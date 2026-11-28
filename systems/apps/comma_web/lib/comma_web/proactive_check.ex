@@ -1861,7 +1861,10 @@ defmodule CommaWeb.ProactiveCheck do
         {:ok, {:settle, "briefing", assessment}}
 
       decision in ~w(interrupt ask signal) and routable?(item) ->
-        cleaned = sanitize_message_links(message, matter, matters, opts)
+        cleaned =
+          message
+          |> sanitize_message_links(matter, matters, opts)
+          |> Comma.ProviderDisplay.replace_raw_ids(matter)
 
         if cleaned == "" or byte_size(cleaned) > 2_400,
           do: {:error, :invalid_attention_decision},
@@ -2018,6 +2021,17 @@ defmodule CommaWeb.ProactiveCheck do
   # for the first time. An unknown receipt time does not make the mail fresh.
   defp model_view(item, now) do
     at = age_from(item)
+    facts = item["facts"] || %{}
+    display_facts = if is_map(facts), do: Map.drop(facts, ~w(userNames channelNames)), else: facts
+
+    context =
+      case item["context"] do
+        %{"text" => text} = ctx when is_binary(text) ->
+          Map.put(ctx, "text", Comma.ProviderDisplay.humanize_text(text, facts))
+
+        other ->
+          other
+      end
 
     %{
       "minutesAgo" =>
@@ -2026,12 +2040,12 @@ defmodule CommaWeb.ProactiveCheck do
         ),
       "id" => item["id"],
       "app" => item["app"],
-      "title" => item["title"],
-      "excerpt" => item["excerpt"],
+      "title" => Comma.ProviderDisplay.humanize_text(item["title"], facts),
+      "excerpt" => Comma.ProviderDisplay.humanize_text(item["excerpt"], facts),
       "relationship" => item["relationship"],
       "recipient" => item["recipient"],
-      "context" => item["context"],
-      "facts" => item["facts"],
+      "context" => context,
+      "facts" => display_facts,
       "burstCount" => item["burst_count"],
       "related" => item["related"],
       "linked" => item["linked"],
@@ -2084,43 +2098,53 @@ defmodule CommaWeb.ProactiveCheck do
     key = MailInteraction.key(item["sourceId"], ref["source_ref"])
     current = MailInteraction.entries(conversation)[key]
 
-    command = %{
-      "action" => "present",
-      "automatic" => true,
-      "urgency" => item["urgency"],
-      # The screening's decision: the Router delivers it, and withholds it
-      # only for evidence the screening did not have.
-      "decision" => item["decision"],
-      "reason" => item["reason"],
-      # The pool the handoff and the Router's notification may spend: the
-      # reserve only for a reserve-eligible matter.
-      "pool" => item["pool"],
-      # What happens if the owner does nothing: cost, due time, reversibility.
-      "assessment" => Map.delete(item["assessment"] || %{}, "continues"),
-      # The earlier matter this one continues: the Router sees its decision,
-      # and the notebook shows them together.
-      "continues" => continues(item, key),
-      # How the item reached the owner, such as through the junk folder.
-      "relationship" => item["relationship"],
-      "key" => key,
-      "request_id" =>
-        "check:" <>
-          Base.encode16(:crypto.hash(:sha256, key <> ref["observation_id"]), case: :lower),
-      "generation" => if(is_map(current), do: current["generation"]),
-      "account_id" => item["sourceId"],
-      "thread_id" => ref["source_ref"],
-      "message_id" => ref["observation_id"],
-      "subject" => item["title"],
-      "source_url" => item["url"],
-      "read" => ref["live_read"] || ref["read"],
-      "text" => CommaWeb.Proactive.message(message, item["title"], item["url"]),
-      # What the matter's links said when it was screened, or, for a matter
-      # whose links the screening did not read, when it was handed over.
-      "linked" => evidence["linked"],
-      "linked_after_screening" => evidence["linked_after_screening"],
-      "research" => evidence["research"],
-      "execution" => evidence["execution"]
-    }
+    command =
+      %{
+        "action" => "present",
+        "automatic" => true,
+        "urgency" => item["urgency"],
+        # The screening's decision: the Router delivers it, and withholds it
+        # only for evidence the screening did not have.
+        "decision" => item["decision"],
+        "reason" => item["reason"],
+        # The pool the handoff and the Router's notification may spend: the
+        # reserve only for a reserve-eligible matter.
+        "pool" => item["pool"],
+        # What happens if the owner does nothing: cost, due time, reversibility.
+        "assessment" => Map.delete(item["assessment"] || %{}, "continues"),
+        # The earlier matter this one continues: the Router sees its decision,
+        # and the notebook shows them together.
+        "continues" => continues(item, key),
+        # How the item reached the owner, such as through the junk folder.
+        "relationship" => item["relationship"],
+        "key" => key,
+        "request_id" =>
+          "check:" <>
+            Base.encode16(:crypto.hash(:sha256, key <> ref["observation_id"]), case: :lower),
+        "generation" => if(is_map(current), do: current["generation"]),
+        "account_id" => item["sourceId"],
+        "thread_id" => ref["source_ref"],
+        "message_id" => ref["observation_id"],
+        "subject" => item["title"],
+        "source_url" => item["url"],
+        "read" => ref["live_read"] || ref["read"],
+        "text" => CommaWeb.Proactive.message(message, item["title"], item["url"]),
+        # What the matter's links said when it was screened, or, for a matter
+        # whose links the screening did not read, when it was handed over.
+        "linked" => evidence["linked"],
+        "linked_after_screening" => evidence["linked_after_screening"],
+        "research" => evidence["research"],
+        "execution" => evidence["execution"]
+      }
+      |> then(fn map ->
+        case Comma.ProviderDisplay.channel_label(
+               item["toolkit"],
+               get_in(item, ["facts", "channelName"])
+             ) do
+          channel when is_binary(channel) -> Map.put(map, "channel", channel)
+          _ -> map
+        end
+      end)
 
     with {:ok, command} <- HomeMail.retire_completed_task(command, ctx, home) do
       ConversationServer.mail_interaction(ctx.group_id, home, owner, ctx.agent_id, command)

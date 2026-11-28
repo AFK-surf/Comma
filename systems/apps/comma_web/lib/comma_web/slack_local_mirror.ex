@@ -2,7 +2,8 @@ defmodule CommaWeb.SlackLocalMirror do
   @moduledoc """
   Local ClickHouse read-through for Slack public channels already mirrored by
   Salix (`SalixIM.SlackMessageMirror` + `SalixStore.SlackMirrorBackfillLedger`),
-  plus a bounded ETS cache for Slack display names (`users.info`).
+  plus a bounded ETS cache for Slack display names (`users.info`) and channel
+  names (`channel_id -> name`).
 
   Only eligible public `C...` channels whose backfill ledger covers the
   requested timestamp are served locally. Direct messages (`D...`), private
@@ -16,9 +17,24 @@ defmodule CommaWeb.SlackLocalMirror do
 
   @cache_table :comma_slack_local_mirror_cache
   @user_name_ttl_ms 3_600_000
+  @channel_id_name_ttl_ms 3_600_000
+  @channel_miss_ttl_ms 300_000
   @auth_test_ttl_ms 300_000
   @channel_map_ttl_ms 86_400_000
-  @cache_max_entries 2_048
+  @cache_max_entries 4_096
+  @slack_id_re ~r/^[CDGWU][A-Z0-9]{7,}$/
+  @permanent_channel_errors ~w(
+    channel_not_found
+    not_in_channel
+    missing_scope
+    method_not_supported_for_channel_type
+    invalid_arguments
+  )
+  @permanent_user_errors ~w(
+    user_not_found
+    missing_scope
+    invalid_arguments
+  )
 
   @doc """
   Attempts to answer a Slack Web API `conversations.replies` or
@@ -85,6 +101,106 @@ defmodule CommaWeb.SlackLocalMirror do
   def user_name(_workspace_id, _user_id, fetcher) when is_function(fetcher, 0), do: fetcher.()
 
   @doc """
+  Reads a cached Slack user's display name without invoking Slack HTTP.
+  """
+  @spec cached_user_name(String.t() | nil, String.t() | nil) :: {:ok, String.t()} | :miss
+  def cached_user_name(workspace_id, user_id)
+      when is_binary(workspace_id) and workspace_id != "" and is_binary(user_id) and
+             user_id != "" do
+    cache_get({:user_name, workspace_id, user_id})
+  end
+
+  def cached_user_name(_workspace_id, _user_id), do: :miss
+
+  @doc """
+  Classifies a Slack Web API `users.info` response for `user_profile/3`.
+  """
+  @spec classify_user_info(term()) ::
+          {:ok, %{required(String.t()) => String.t() | nil}} | :not_found | :error
+  def classify_user_info({:ok, %{"ok" => true, "user" => %{} = user}}) do
+    profile = if is_map(user["profile"]), do: user["profile"], else: %{}
+
+    name =
+      [profile["display_name"], profile["real_name"], user["real_name"], user["name"]]
+      |> Enum.find_value(fn
+        value when is_binary(value) ->
+          trimmed = String.trim(value)
+          if trimmed != "", do: trimmed
+
+        _ ->
+          nil
+      end)
+
+    avatar_url =
+      [profile["image_72"], profile["image_48"]]
+      |> Enum.find_value(fn
+        value when is_binary(value) ->
+          trimmed = String.trim(value)
+          if trimmed != "", do: trimmed
+
+        _ ->
+          nil
+      end)
+
+    if is_binary(name),
+      do: {:ok, %{"name" => name, "avatar_url" => avatar_url}},
+      else: :not_found
+  end
+
+  def classify_user_info({:ok, %{"ok" => false, "error" => error}})
+      when error in @permanent_user_errors,
+      do: :not_found
+
+  def classify_user_info(_other), do: :error
+
+  @doc """
+  Reads a Slack user's profile (`%{"name" => ..., "avatar_url" => ...}`) from
+  bounded ETS keyed by `{workspace_id, user_id}`, also warming `user_name/3`.
+  Permanent misses are negative-cached for 5 minutes; transient `:error`
+  responses are never cached.
+  """
+  @spec user_profile(
+          String.t() | nil,
+          String.t() | nil,
+          (-> {:ok, map()} | :not_found | :error | nil)
+        ) :: map() | nil
+  def user_profile(workspace_id, user_id, fetcher)
+      when is_binary(workspace_id) and workspace_id != "" and is_binary(user_id) and
+             user_id != "" and is_function(fetcher, 0) do
+    key = {:user_profile, workspace_id, user_id}
+
+    case cache_get(key) do
+      {:ok, :not_found} ->
+        nil
+
+      {:ok, %{} = profile} ->
+        profile
+
+      :miss ->
+        case fetcher.() do
+          {:ok, %{"name" => name} = profile} when is_binary(name) and name != "" ->
+            cache_put(key, profile, @user_name_ttl_ms)
+            cache_put({:user_name, workspace_id, user_id}, name, @user_name_ttl_ms)
+            profile
+
+          :not_found ->
+            cache_put(key, :not_found, @channel_miss_ttl_ms)
+            nil
+
+          _other ->
+            nil
+        end
+    end
+  end
+
+  def user_profile(_workspace_id, _user_id, fetcher) when is_function(fetcher, 0) do
+    case fetcher.() do
+      {:ok, %{"name" => name} = profile} when is_binary(name) and name != "" -> profile
+      _other -> nil
+    end
+  end
+
+  @doc """
   Caches a verified non-bot Slack `auth.test` payload in ETS for 5 minutes when
   the local mirror is enabled and `tenant_id`, `expected_subject`
   (`provider_user_id` and `provider_workspace_id`), and `token_fingerprint` are
@@ -137,32 +253,193 @@ defmodule CommaWeb.SlackLocalMirror do
       do: fetcher.()
 
   @doc """
-  Registers verified public channel `{name -> {channel_id, base_url}}` mappings
-  observed in Slack search matches, scoped per `(workspace_id, user_id)`, so
-  subsequent `in:#channel` portrait target reads can resolve the channel ID in
-  the local ClickHouse mirror.
+  Returns true when `name` is a human-readable Slack channel name rather than
+  blank text or a raw Slack channel/user ID.
+  """
+  @spec valid_channel_name?(String.t() | nil, term()) :: boolean()
+  def valid_channel_name?(channel_id, name) when is_binary(name) do
+    trimmed = String.trim(name)
+
+    trimmed != "" and trimmed != channel_id and not Regex.match?(@slack_id_re, trimmed)
+  end
+
+  def valid_channel_name?(_channel_id, _name), do: false
+
+  @doc """
+  Classifies a Slack Web API `conversations.info` response for `channel_name/4`.
+
+  Returns `{:ok, name, :public}` for verified public channels,
+  `{:ok, name, :private}` for private or unverified channels (scoped per member),
+  `:not_found` for DMs/MPIMs or permanent Slack lookup errors, and `:error` for
+  transient failures that must not be cached.
+  """
+  @spec classify_channel_info(String.t(), term()) ::
+          {:ok, String.t(), :public | :private} | :not_found | :error
+  def classify_channel_info(channel_id, {:ok, %{"ok" => true, "channel" => %{} = channel}}) do
+    cond do
+      dm_or_mpim?(channel) or (is_binary(channel_id) and String.starts_with?(channel_id, "D")) ->
+        :not_found
+
+      valid_channel_name?(channel_id, channel["name"]) ->
+        visibility =
+          if verified_public_channel?(Map.put_new(channel, "id", channel_id)),
+            do: :public,
+            else: :private
+
+        {:ok, String.trim(channel["name"]), visibility}
+
+      true ->
+        :not_found
+    end
+  end
+
+  def classify_channel_info(_channel_id, {:ok, %{"ok" => false, "error" => error}})
+      when error in @permanent_channel_errors,
+      do: :not_found
+
+  def classify_channel_info(_channel_id, _other), do: :error
+
+  @doc """
+  Reads a cached Slack channel name by `channel_id` without invoking Slack HTTP.
+
+  Returns `{:ok, name}` on a hit, `:not_found` on a cached permanent miss, or
+  `:miss` when no fresh entry exists.
+  """
+  @spec cached_channel_name(String.t() | nil, String.t() | nil, String.t() | nil) ::
+          {:ok, String.t()} | :not_found | :miss
+  def cached_channel_name(workspace_id, user_id, channel_id)
+      when is_binary(workspace_id) and workspace_id != "" and is_binary(channel_id) and
+             channel_id != "" do
+    case cache_get({:public_channel_name, workspace_id, channel_id}) do
+      {:ok, name} ->
+        {:ok, name}
+
+      :miss ->
+        if is_binary(user_id) and user_id != "" do
+          case cache_get({:member_channel_name, workspace_id, user_id, channel_id}) do
+            {:ok, :not_found} -> :not_found
+            {:ok, name} -> {:ok, name}
+            :miss -> :miss
+          end
+        else
+          :miss
+        end
+    end
+  end
+
+  def cached_channel_name(_workspace_id, _user_id, _channel_id), do: :miss
+
+  @doc """
+  Reads a Slack channel's name from a bounded ETS cache keyed by
+  `{:public_channel_name, workspace_id, channel_id}` for verified public
+  channels and `{:member_channel_name, workspace_id, user_id, channel_id}` for
+  private/unverified channels and negative misses. Transient `:error` results
+  are never cached.
+  """
+  @spec channel_name(
+          String.t() | nil,
+          String.t() | nil,
+          String.t() | nil,
+          (-> {:ok, String.t(), :public | :private} | :not_found | :error | nil)
+        ) :: String.t() | nil
+  def channel_name(workspace_id, user_id, channel_id, fetcher)
+      when is_binary(workspace_id) and workspace_id != "" and is_binary(channel_id) and
+             channel_id != "" and is_function(fetcher, 0) do
+    case cached_channel_name(workspace_id, user_id, channel_id) do
+      {:ok, name} ->
+        name
+
+      :not_found ->
+        nil
+
+      :miss ->
+        case fetcher.() do
+          {:ok, name, :public} ->
+            if valid_channel_name?(channel_id, name) do
+              trimmed = String.trim(name)
+
+              cache_put(
+                {:public_channel_name, workspace_id, channel_id},
+                trimmed,
+                @channel_id_name_ttl_ms
+              )
+
+              trimmed
+            end
+
+          {:ok, name, :private} ->
+            if valid_channel_name?(channel_id, name) do
+              trimmed = String.trim(name)
+              cache_delete({:public_channel_name, workspace_id, channel_id})
+
+              if is_binary(user_id) and user_id != "" do
+                cache_put(
+                  {:member_channel_name, workspace_id, user_id, channel_id},
+                  trimmed,
+                  @channel_id_name_ttl_ms
+                )
+              end
+
+              trimmed
+            end
+
+          :not_found ->
+            if is_binary(user_id) and user_id != "" do
+              cache_put(
+                {:member_channel_name, workspace_id, user_id, channel_id},
+                :not_found,
+                @channel_miss_ttl_ms
+              )
+            end
+
+            nil
+
+          _other ->
+            nil
+        end
+    end
+  end
+
+  def channel_name(_workspace_id, _user_id, channel_id, fetcher) when is_function(fetcher, 0) do
+    case fetcher.() do
+      {:ok, name, _visibility} ->
+        if valid_channel_name?(channel_id, name), do: String.trim(name)
+
+      _other ->
+        nil
+    end
+  end
+
+  @doc """
+  Registers channel mappings observed in Slack search matches:
+  - Always warms bounded `channel_id -> name` ETS entries (workspace-shared for
+    verified public channels, per-member for private/unverified channels).
+  - When the local ClickHouse mirror is enabled, also caches verified public
+    `{name -> {channel_id, base_url}}` entries per `(workspace_id, user_id)` so
+    subsequent `in:#channel` portrait target reads can hit ClickHouse.
   """
   @spec register_channels(String.t() | nil, String.t() | nil, [map()]) :: :ok
   def register_channels(workspace_id, user_id, matches)
       when is_binary(workspace_id) and workspace_id != "" and
              is_binary(user_id) and user_id != "" and is_list(matches) do
-    if SlackMessageMirror.enabled?() do
-      Enum.each(matches, fn match ->
-        channel = match["channel"]
+    mirror_enabled? = SlackMessageMirror.enabled?()
 
-        if verified_public_channel?(channel) do
-          channel_id = channel["id"]
-          channel_name = channel["name"]
-          base_url = extract_base_url(match["permalink"])
+    Enum.each(matches, fn match ->
+      channel = match["channel"]
+      cache_channel_entry(workspace_id, user_id, channel)
 
-          cache_put(
-            {:channel_name, workspace_id, user_id, channel_name},
-            {channel_id, base_url},
-            @channel_map_ttl_ms
-          )
-        end
-      end)
-    end
+      if mirror_enabled? and verified_public_channel?(channel) do
+        channel_id = channel["id"]
+        channel_name = String.trim(channel["name"])
+        base_url = extract_base_url(match["permalink"])
+
+        cache_put(
+          {:channel_name, workspace_id, user_id, channel_name},
+          {channel_id, base_url},
+          @channel_map_ttl_ms
+        )
+      end
+    end)
 
     :ok
   rescue
@@ -170,6 +447,21 @@ defmodule CommaWeb.SlackLocalMirror do
   end
 
   def register_channels(_workspace_id, _user_id, _matches), do: :ok
+
+  @doc """
+  Warms bounded `channel_id -> name` ETS entries from raw Slack
+  `conversations.list` channel objects.
+  """
+  @spec register_directory_channels(String.t() | nil, String.t() | nil, [map()]) :: :ok
+  def register_directory_channels(workspace_id, user_id, channels)
+      when is_binary(workspace_id) and workspace_id != "" and is_list(channels) do
+    Enum.each(channels, &cache_channel_entry(workspace_id, user_id, &1))
+    :ok
+  rescue
+    _ -> :ok
+  end
+
+  def register_directory_channels(_workspace_id, _user_id, _channels), do: :ok
 
   @doc """
   Attempts to serve an `in:#channel after:YYYY-MM-DD` target search from the
@@ -410,7 +702,7 @@ defmodule CommaWeb.SlackLocalMirror do
 
   defp verified_public_channel?(channel) when is_map(channel) do
     public_channel?(channel["id"]) and
-      is_binary(channel["name"]) and channel["name"] != "" and
+      valid_channel_name?(channel["id"], channel["name"]) and
       channel["is_channel"] == true and
       channel["is_private"] == false and
       channel["is_group"] != true and
@@ -419,6 +711,44 @@ defmodule CommaWeb.SlackLocalMirror do
   end
 
   defp verified_public_channel?(_other), do: false
+
+  defp dm_or_mpim?(%{} = channel), do: channel["is_im"] == true or channel["is_mpim"] == true
+
+  defp cache_channel_entry(workspace_id, user_id, %{"id" => channel_id, "name" => name} = channel)
+       when is_binary(channel_id) and channel_id != "" do
+    cond do
+      dm_or_mpim?(channel) or String.starts_with?(channel_id, "D") ->
+        :ok
+
+      not valid_channel_name?(channel_id, name) ->
+        :ok
+
+      verified_public_channel?(channel) ->
+        cache_put(
+          {:public_channel_name, workspace_id, channel_id},
+          String.trim(name),
+          @channel_id_name_ttl_ms
+        )
+
+      String.starts_with?(channel_id, ["C", "G"]) ->
+        cache_delete({:public_channel_name, workspace_id, channel_id})
+
+        if is_binary(user_id) and user_id != "" do
+          cache_put(
+            {:member_channel_name, workspace_id, user_id, channel_id},
+            String.trim(name),
+            @channel_id_name_ttl_ms
+          )
+        else
+          :ok
+        end
+
+      true ->
+        :ok
+    end
+  end
+
+  defp cache_channel_entry(_workspace_id, _user_id, _channel), do: :ok
 
   defp resolve_target_channel(workspace_id, user_id, channel_name) do
     case cache_get({:channel_name, workspace_id, user_id, channel_name}) do
@@ -521,14 +851,29 @@ defmodule CommaWeb.SlackLocalMirror do
     end
   end
 
-  defp cache_put(key, value, ttl_ms) do
-    ensure_cache_table()
-
-    if SystemsRuntime.ETS.info(@cache_table, :size) >= @cache_max_entries do
-      SystemsRuntime.ETS.delete_all_objects(@cache_table)
+  defp cache_delete(key) do
+    if SystemsRuntime.ETS.whereis(@cache_table) != :undefined do
+      SystemsRuntime.ETS.delete(@cache_table, key)
     end
 
-    expires_at = SystemsClock.monotonic_time(:millisecond) + ttl_ms
+    :ok
+  end
+
+  defp cache_put(key, value, ttl_ms) do
+    ensure_cache_table()
+    now = SystemsClock.monotonic_time(:millisecond)
+
+    if SystemsRuntime.ETS.info(@cache_table, :size) >= @cache_max_entries do
+      SystemsRuntime.ETS.select_delete(@cache_table, [
+        {{:_, :_, :"$1"}, [{:"=<", :"$1", now}], [true]}
+      ])
+
+      if SystemsRuntime.ETS.info(@cache_table, :size) >= @cache_max_entries do
+        SystemsRuntime.ETS.delete_all_objects(@cache_table)
+      end
+    end
+
+    expires_at = now + ttl_ms
     SystemsRuntime.ETS.insert(@cache_table, {key, value, expires_at})
     :ok
   end

@@ -488,8 +488,8 @@ defmodule Comma.MemberSourceItems do
     # Version the complete stored evidence, not the shortened prompt alone.
     # Dates, roles and surrounding context can change the required action.
     # The quote is display text outside the version; prep-only attendee facts
-    # are excluded from the version so adding them does not force one-time
-    # re-screening of already-settled calendar rows on rollout.
+    # and Slack display channel names are excluded from the version so adding
+    # or refreshing them does not force re-screening of settled rows.
     fp_content = fingerprint_content(content)
     version = Enum.map(@content -- [:fingerprint], &[&1, fp_content[&1]])
     digest = :crypto.hash(:sha256, Jason.encode!(version)) |> Base.encode16(case: :lower)
@@ -507,6 +507,20 @@ defmodule Comma.MemberSourceItems do
     end)
     |> Map.update(:context, nil, fn
       %{} = ctx -> Map.drop(ctx, ~w(attendeeCount))
+      other -> other
+    end)
+  end
+
+  defp fingerprint_content(%{toolkit: "slack"} = content) do
+    Map.update(content, :facts, %{}, fn
+      %{} = facts -> Map.drop(facts, ~w(channelName userNames channelNames))
+      other -> other
+    end)
+  end
+
+  defp fingerprint_content(%{toolkit: toolkit} = content) when toolkit in ~w(feishu lark) do
+    Map.update(content, :facts, %{}, fn
+      %{} = facts -> Map.drop(facts, ~w(channelName))
       other -> other
     end)
   end

@@ -875,7 +875,6 @@ internal class GlassLens(
             uniform float lineWidth;
             uniform float clearEdge;
             const float HIGHLIGHT_TAIL = 0.8;
-            const float CLEAR_SOLID = 2.857;
             uniform float highlight;
             uniform float shadow;
             uniform float shadowReach;
@@ -966,27 +965,39 @@ internal class GlassLens(
                 
                 float inner = -d;
                 // Measured normal by normal against the iOS 27 glass. A thin crescent of light hugs the dark line, widest on the
-                // edges that face up or down and running out only as the edge turns fully sideways; a soft glow falls away
+                // edges that face up or down and running out before the edge turns sideways; a soft glow falls away
                 // under it on the straight runs, shorter along the bottom. The line stays light until past the diagonal and
                 // then darkens quickly.
                 float side = abs(outward.x);
                 float up = abs(outward.y);
-                float lineEnd = lineWidth * 1.4;
-                float crescent = lineWidth * (clearEdge > 0.0 ? 0.9 + 1.6 * up * up : 0.4 + 0.5 * up * up);
-                // The light falls off as a curve with no knee: a thin peak, then a faint tail that runs on into the glass. A band
-                // with a solid part and an end reads as a hard edge however narrow it is.
-                float past = max(inner - lineEnd, 0.0);
-                float thin = (1.0 - smoothstep(0.0, crescent, past)) * smoothstep(0.05, 0.4, up);
-                float tail = HIGHLIGHT_TAIL * exp(-past / (outward.y > 0.0 ? highlight * 0.75 : highlight)) * smoothstep(0.45, 0.95, up);
                 if (clearEdge > 0.0) {
-                    thin = (1.0 - smoothstep(crescent * 0.7, crescent, past)) * smoothstep(0.05, 0.4, up);
-                    tail = 1.0 - smoothstep(CLEAR_SOLID * lineWidth, outward.y > 0.0 ? highlight * 0.6 : highlight, inner);
-                    tail = tail * tail * tail * smoothstep(0.8, 0.97, up);
+                    // Measured on the iOS 27 tab bar's lifted lens: a crisp ~0.65 dp dark contour hugs the outer edge,
+                    // with a razor-thin (~0.8 dp FWHM) specular peak right inside it along top/bottom that decays
+                    // exponentially without a flat shelf and fades cleanly to zero along the vertical sides.
+                    float edgeIn = lineWidth * 0.9;
+                    float past = inner - edgeIn;
+                    float ridge = 0.25 * lineWidth;
+                    float decay = max(highlight * (outward.y > 0.0 ? 0.26 : 0.32), 0.35 * lineWidth);
+                    float angular = smoothstep(0.25, 0.92, up);
+                    float peak = smoothstep(-ridge, ridge, past) * exp(-max(past - ridge, 0.0) / decay);
+                    float glow = 0.14 * exp(-max(past, 0.0) / max(highlight * 0.85, 1.0)) * smoothstep(0.65, 0.96, up);
+                    float lit = max(peak, glow) * angular;
+                    color = mix(color, rim.rgb, clamp(rim.a * lit, 0.0, 1.0));
+                    color = mix(color, line.rgb, line.a * (0.55 + 0.45 * smoothstep(0.35, 0.9, side))
+                        * (1.0 - smoothstep(lineWidth * 0.45, lineWidth * 0.95, inner)));
+                } else {
+                    float lineEnd = lineWidth * 1.4;
+                    float crescent = lineWidth * (0.4 + 0.5 * up * up);
+                    // The light falls off as a curve with no knee: a thin peak, then a faint tail that runs on into the glass. A band
+                    // with a solid part and an end reads as a hard edge however narrow it is.
+                    float past = max(inner - lineEnd, 0.0);
+                    float thin = (1.0 - smoothstep(0.0, crescent, past)) * smoothstep(0.05, 0.4, up);
+                    float tail = HIGHLIGHT_TAIL * exp(-past / (outward.y > 0.0 ? highlight * 0.75 : highlight)) * smoothstep(0.45, 0.95, up);
+                    float lit = max(thin, tail);
+                    color = mix(color, rim.rgb, rim.a * lit);
+                    color = mix(color, line.rgb, line.a * (0.33 + 0.67 * smoothstep(0.5, 0.95, side))
+                        * (1.0 - smoothstep(lineWidth * 0.7, lineEnd, inner)));
                 }
-                float lit = max(thin, tail);
-                color = mix(color, rim.rgb, rim.a * lit);
-                color = mix(color, line.rgb, line.a * (0.33 + 0.67 * smoothstep(0.5, 0.95, side))
-                    * (1.0 - smoothstep(lineWidth * 0.7, lineEnd, inner)));
                 return half4(half3(color * cover), half(cover));
             }
         """.trimIndent()

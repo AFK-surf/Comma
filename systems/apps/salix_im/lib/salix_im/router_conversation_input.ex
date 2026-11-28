@@ -97,6 +97,9 @@ defmodule SalixIM.RouterConversationInput do
             else: StationTaskQuestionSync.prepare_user_answer(group_id, conversation, attrs)
 
         case station_sync do
+          {:already_answered, existing_id} ->
+            {:ok, %{"message_id" => existing_id, "inserted" => false}}
+
           {:stale_card, _ref, question_id, binding} ->
             locale =
               case attrs["client_metadata"] do

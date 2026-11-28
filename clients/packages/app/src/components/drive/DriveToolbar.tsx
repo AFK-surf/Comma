@@ -155,7 +155,6 @@ function DriveFilterMenu({
             <MenuItem
               activeClassName="bg-secondary-hover text-sidebar-text-highlight"
               appearance="sidebar"
-              className="pointer-events-auto"
               contentClassName="h-8"
               gutter="none"
               icon={<DevicesIcon />}
@@ -189,7 +188,6 @@ function DriveFilterMenu({
             <MenuItem
               activeClassName="bg-secondary-hover text-sidebar-text-highlight"
               appearance="sidebar"
-              className="pointer-events-auto"
               contentClassName="h-8"
               gutter="none"
               icon={<BranchIcon />}

@@ -124,7 +124,10 @@ defmodule CommaWeb.ProactiveNotebook do
 
     row = fn item ->
       Map.merge(
-        %{"title" => item.title, "url" => item.url},
+        %{
+          "title" => Comma.ProviderDisplay.humanize_text(item.title, item.facts),
+          "url" => item.url
+        },
         Map.take(item.attention, ~w(urgency outcome reason next_at role))
       )
     end
@@ -575,7 +578,7 @@ defmodule CommaWeb.ProactiveNotebook do
         |> Enum.filter(&is_binary/1)
 
       "- " <>
-        link(item.title, item.url) <>
+        link(Comma.ProviderDisplay.humanize_text(item.title, item.facts), item.url) <>
         if(parts == [], do: "", else: " — " <> Enum.join(parts, t.separator))
     end)
   end
@@ -590,7 +593,9 @@ defmodule CommaWeb.ProactiveNotebook do
   # Pool items whose next move belongs to someone else.
   defp others_move(facts, t) do
     for %{attention: %{"outcome" => "waiting"}} = item <- facts.judged do
-      "- " <> link(item.title, item.url) <> " — " <> t.others_move
+      "- " <>
+        link(Comma.ProviderDisplay.humanize_text(item.title, item.facts), item.url) <>
+        " — " <> t.others_move
     end
     |> Enum.take(@section_limit)
   end
@@ -615,7 +620,8 @@ defmodule CommaWeb.ProactiveNotebook do
       at = if is_integer(item.attention["at"]), do: time(item.attention["at"], facts)
 
       "- " <>
-        link(item.title, item.url) <> " — " <> reason <> if(at, do: " (" <> at <> ")", else: "")
+        link(Comma.ProviderDisplay.humanize_text(item.title, item.facts), item.url) <>
+        " — " <> reason <> if(at, do: " (" <> at <> ")", else: "")
     end)
   end
 

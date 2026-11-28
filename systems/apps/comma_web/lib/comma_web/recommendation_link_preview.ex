@@ -483,11 +483,13 @@ defmodule CommaWeb.RecommendationLinkPreview do
   # is required, while the channel name and the author are best-effort
   # garnishes read with the same token.
   defp read({:slack_message, host, channel_id, ts, thread_ts}, _settings, workspace, source, href) do
+    identity = source["memberIdentity"]
+
     with {:ok, token} <- slack_token(workspace, source),
          get = fn endpoint -> slack_request(token, endpoint) end,
          {:ok, message, channel_name, author} <-
-           slack_message_get(get, source["memberIdentity"], host, channel_id, ts, thread_ts) do
-      {:ok, slack_message_preview(message, channel_id, channel_name, author, href)}
+           slack_message_get(get, identity, host, channel_id, ts, thread_ts) do
+      {:ok, slack_message_preview(message, channel_id, channel_name, author, href, identity)}
     end
   end
 
@@ -944,7 +946,8 @@ defmodule CommaWeb.RecommendationLinkPreview do
     with :ok <- slack_workspace_check(get, identity, host),
          {:ok, data} <- get.(slack_message_endpoint(channel_id, ts, thread_ts)),
          {:ok, message} <- slack_message(data, ts, thread_ts) do
-      {:ok, message, slack_channel_name(get, channel_id), slack_author(get, message["user"])}
+      {:ok, message, slack_channel_name(get, identity, channel_id),
+       slack_author(get, identity, message["user"])}
     end
   end
 
@@ -1040,58 +1043,84 @@ defmodule CommaWeb.RecommendationLinkPreview do
   defp slack_message(_data, _ts, _thread_ts),
     do: {:error, {:unavailable, :invalid_provider_response}}
 
-  defp slack_channel_name(get, channel_id) do
-    case get.(slack_endpoint("conversations.info", [{"channel", channel_id}])) do
-      {:ok, %{"ok" => true, "channel" => %{"name" => name}}} -> string(name)
-      _ -> nil
-    end
+  defp slack_channel_name(get, identity, channel_id) do
+    workspace_id = if is_map(identity), do: identity["provider_workspace_id"]
+    user_id = if is_map(identity), do: identity["provider_user_id"]
+
+    CommaWeb.SlackLocalMirror.channel_name(workspace_id, user_id, channel_id, fn ->
+      response = get.(slack_endpoint("conversations.info", [{"channel", channel_id}]))
+      CommaWeb.SlackLocalMirror.classify_channel_info(channel_id, response)
+    end)
   end
 
-  defp slack_author(get, user_id) when is_binary(user_id) and user_id != "" do
-    case get.(slack_endpoint("users.info", [{"user", user_id}])) do
-      {:ok, %{"ok" => true, "user" => %{} = user}} ->
-        profile = if is_map(user["profile"]), do: user["profile"], else: %{}
+  defp slack_author(get, identity, user_id) when is_binary(user_id) and user_id != "" do
+    workspace_id = if is_map(identity), do: identity["provider_workspace_id"]
 
-        name =
-          string(profile["display_name"]) || string(profile["real_name"]) ||
-            string(user["real_name"]) || string(user["name"])
-
-        if name do
-          Map.merge(
-            %{"name" => name},
-            avatar(string(profile["image_72"]) || string(profile["image_48"]))
-          )
-        end
+    case CommaWeb.SlackLocalMirror.user_profile(workspace_id, user_id, fn ->
+           response = get.(slack_endpoint("users.info", [{"user", user_id}]))
+           CommaWeb.SlackLocalMirror.classify_user_info(response)
+         end) do
+      %{"name" => name} = profile when is_binary(name) and name != "" ->
+        Map.merge(%{"name" => name}, avatar(string(profile["avatar_url"])))
 
       _ ->
         nil
     end
   end
 
-  defp slack_author(_get, _user_id), do: nil
+  defp slack_author(_get, _identity, _user_id), do: nil
 
   defp slack_endpoint(method, params), do: CommaWeb.SlackWebAPI.url(method, params)
 
-  defp slack_message_preview(message, channel_id, channel_name, author, href) do
+  defp slack_message_preview(message, channel_id, channel_name, author, href, identity) do
     %{
       "kind" => "slack_message",
       "href" => href,
       "channel" => %{"id" => channel_id, "name" => channel_name},
       "author" => author,
-      "text" => slack_text(message["text"]),
+      "text" => slack_text(message["text"], identity),
       "postedAt" => slack_ts_ms(message["ts"])
     }
   end
 
   @slack_text_limit 280
 
-  defp slack_text(text) when is_binary(text) do
-    if String.length(text) > @slack_text_limit,
-      do: String.slice(text, 0, @slack_text_limit - 1) <> "…",
-      else: text
+  defp slack_text(text, identity) when is_binary(text) do
+    workspace_id = if is_map(identity), do: identity["provider_workspace_id"]
+    viewer_id = if is_map(identity), do: identity["provider_user_id"]
+
+    user_names =
+      ~r/<@([UW][A-Z0-9]+)(?:\|[^>]*)?>/
+      |> Regex.scan(text, capture: :all_but_first)
+      |> List.flatten()
+      |> Enum.uniq()
+      |> Enum.reduce(%{}, fn id, acc ->
+        case CommaWeb.SlackLocalMirror.cached_user_name(workspace_id, id) do
+          {:ok, name} -> Map.put(acc, id, name)
+          :miss -> acc
+        end
+      end)
+
+    channel_names =
+      ~r/<#([CG][A-Z0-9]+)(?:\|[^>]*)?>/
+      |> Regex.scan(text, capture: :all_but_first)
+      |> List.flatten()
+      |> Enum.uniq()
+      |> Enum.reduce(%{}, fn id, acc ->
+        case CommaWeb.SlackLocalMirror.cached_channel_name(workspace_id, viewer_id, id) do
+          {:ok, name} -> Map.put(acc, id, name)
+          _ -> acc
+        end
+      end)
+
+    humanized = Comma.ProviderDisplay.humanize_text(text, user_names, channel_names)
+
+    if String.length(humanized) > @slack_text_limit,
+      do: String.slice(humanized, 0, @slack_text_limit - 1) <> "…",
+      else: humanized
   end
 
-  defp slack_text(_text), do: ""
+  defp slack_text(_text, _identity), do: ""
 
   defp slack_ts_ms(ts) when is_binary(ts) do
     with [seconds, micros] <- String.split(ts, ".", parts: 2),

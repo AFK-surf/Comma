@@ -64,7 +64,6 @@ export interface InboxFilterMenuProps {
 const submenuRowProps = {
   activeClassName: "bg-secondary-hover text-sidebar-text-highlight",
   appearance: "sidebar",
-  className: "pointer-events-auto",
   contentClassName: "h-8",
   gutter: "none",
   shortcut: <ChevronRightSmallIcon className="size-4" />,

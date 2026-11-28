@@ -138,7 +138,11 @@ export function createChatEntry(
     workspaceId: target.workspaceId,
   };
   entry.releaseSubscription = channel.subscribe(() => {
-    host.store?.changed(target, channel.getSnapshot());
+    host.store?.changed(
+      target,
+      channel.getSnapshot(),
+      channel.getCanonicalServerMessages()
+    );
     onChanged(entry);
   });
   // What was being sent when the device stopped goes again, with the same request id: the server keeps it once.

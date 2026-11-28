@@ -22,7 +22,20 @@ defmodule CommaWeb.RecommendationLarkMemberSource do
   @search_page 40
   @chats 20
   @events 10
+  @cache_table :comma_lark_chat_name_cache
+  @chat_name_ttl_ms 3_600_000
+  @chat_miss_ttl_ms 300_000
+  @cache_max_entries 2_048
   @applink %{"feishu" => "https://applink.feishu.cn", "lark" => "https://applink.larksuite.com"}
+
+  @doc false
+  def clear_cache do
+    if SystemsRuntime.ETS.whereis(@cache_table) != :undefined do
+      SystemsRuntime.ETS.delete_all_objects(@cache_table)
+    end
+
+    :ok
+  end
 
   @doc """
   Reads with `request.(method, path, options)`, where `path` starts at the
@@ -75,7 +88,7 @@ defmodule CommaWeb.RecommendationLarkMemberSource do
           |> Enum.take(@chats)
 
         {message_records, chat_name_failure} =
-          case chat_names(request, Enum.map(matches, & &1["chat_id"])) do
+          case chat_names(provider, me, request, Enum.map(matches, & &1["chat_id"])) do
             {:ok, names} ->
               {Enum.flat_map(matches, fn message ->
                  message_record(
@@ -173,24 +186,53 @@ defmodule CommaWeb.RecommendationLarkMemberSource do
   # Names are context only when permanently unavailable (e.g. missing scope),
   # which stays constant across polls. A transient failure returns an error so
   # messages are not re-emitted without chat names and re-judged twice.
-  defp chat_names(_request, []), do: {:ok, %{}}
+  defp chat_names(_provider, _me, _request, []), do: {:ok, %{}}
 
-  defp chat_names(request, chat_ids) do
-    case request.(:post, "/im/v1/chats/batch_query",
-           params: [user_id_type: "open_id"],
-           json: %{"chat_ids" => Enum.uniq(chat_ids)}
-         ) do
-      {:ok, data} ->
-        names =
-          for %{"chat_id" => id} = chat <- list(data["items"]),
-              is_binary(chat["name"]) and chat["name"] != "",
-              into: %{},
-              do: {id, chat["name"]}
+  defp chat_names(provider, me, request, chat_ids) do
+    unique_ids = chat_ids |> Enum.filter(&(is_binary(&1) and &1 != "")) |> Enum.uniq()
 
-        {:ok, names}
+    {cached, misses} =
+      Enum.reduce(unique_ids, {%{}, []}, fn id, {hits, missing} ->
+        case cache_get({:chat_name, provider, me, id}) do
+          {:ok, :not_found} -> {hits, missing}
+          {:ok, name} -> {Map.put(hits, id, name), missing}
+          :miss -> {hits, [id | missing]}
+        end
+      end)
 
-      {:error, reason} ->
-        if RecommendationMemberRead.transient?(reason), do: {:error, reason}, else: {:ok, %{}}
+    case Enum.reverse(misses) do
+      [] ->
+        {:ok, cached}
+
+      uncached ->
+        case request.(:post, "/im/v1/chats/batch_query",
+               params: [user_id_type: "open_id"],
+               json: %{"chat_ids" => uncached}
+             ) do
+          {:ok, data} ->
+            fetched =
+              for %{"chat_id" => id} = chat <- list(data["items"]),
+                  is_binary(id) and is_binary(chat["name"]) and String.trim(chat["name"]) != "",
+                  into: %{},
+                  do: {id, String.trim(chat["name"])}
+
+            Enum.each(uncached, fn id ->
+              case Map.fetch(fetched, id) do
+                {:ok, name} ->
+                  cache_put({:chat_name, provider, me, id}, name, @chat_name_ttl_ms)
+
+                :error ->
+                  cache_put({:chat_name, provider, me, id}, :not_found, @chat_miss_ttl_ms)
+              end
+            end)
+
+            {:ok, Map.merge(cached, fetched)}
+
+          {:error, reason} ->
+            if RecommendationMemberRead.transient?(reason),
+              do: {:error, reason},
+              else: {:ok, cached}
+        end
     end
   end
 
@@ -212,6 +254,11 @@ defmodule CommaWeb.RecommendationLarkMemberSource do
           "chat" => chat_name,
           "sender" => sender
         }
+        |> then(fn map ->
+          if is_binary(chat_name) and chat_name != "",
+            do: Map.put(map, "channelName", chat_name),
+            else: map
+        end)
         |> RecommendationSourceContext.attach(~w(sender chat text), "message")
         |> RecommendationSourceQuote.put(title: chat_name, author: sender, body: {:plain, text})
       ]
@@ -326,5 +373,52 @@ defmodule CommaWeb.RecommendationLarkMemberSource do
       0 -> nil
       value -> value |> DateTime.from_unix!() |> DateTime.to_iso8601()
     end
+  end
+
+  defp ensure_cache_table do
+    case SystemsRuntime.ETS.whereis(@cache_table) do
+      :undefined ->
+        try do
+          SystemsRuntime.ETS.new(@cache_table, [
+            :named_table,
+            :public,
+            :set,
+            read_concurrency: true
+          ])
+        rescue
+          ArgumentError -> @cache_table
+        end
+
+      _ref ->
+        @cache_table
+    end
+  end
+
+  defp cache_get(key) do
+    ensure_cache_table()
+    now = SystemsClock.monotonic_time(:millisecond)
+
+    case SystemsRuntime.ETS.lookup(@cache_table, key) do
+      [{^key, value, expires_at}] when expires_at > now -> {:ok, value}
+      _ -> :miss
+    end
+  end
+
+  defp cache_put(key, value, ttl_ms) do
+    ensure_cache_table()
+    now = SystemsClock.monotonic_time(:millisecond)
+
+    if SystemsRuntime.ETS.info(@cache_table, :size) >= @cache_max_entries do
+      SystemsRuntime.ETS.select_delete(@cache_table, [
+        {{:_, :_, :"$1"}, [{:"=<", :"$1", now}], [true]}
+      ])
+
+      if SystemsRuntime.ETS.info(@cache_table, :size) >= @cache_max_entries do
+        SystemsRuntime.ETS.delete_all_objects(@cache_table)
+      end
+    end
+
+    SystemsRuntime.ETS.insert(@cache_table, {key, value, now + ttl_ms})
+    :ok
   end
 end

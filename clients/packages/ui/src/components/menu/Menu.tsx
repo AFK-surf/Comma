@@ -48,6 +48,11 @@ import {
   clearContextSelectionHighlight,
   paintContextSelectionHighlight,
 } from "./preserveTextSelection";
+import {
+  SUBMENU_SAFE_AREA_MANAGED,
+  createMenuSafeAreaController,
+  type MenuSafeAreaController,
+} from "./submenuSafeArea";
 import { cx, definedProps } from "../utils";
 import {
   menuClasses,
@@ -338,9 +343,12 @@ export const SubmenuTrigger = AriaSubmenuTrigger;
 interface MenuPopoverGroup {
   popovers: Set<HTMLElement>;
   rootPopover: HTMLElement | null;
+  safeAreaControllers: Set<MenuSafeAreaController>;
+  onSafeAreaReleaseOutside: ((point: { x: number; y: number }) => void) | null;
 }
 
 const MenuPopoverGroupContext = createContext<MenuPopoverGroup | null>(null);
+const ParentMenuSafeAreaContext = createContext<MenuSafeAreaController | null>(null);
 
 function findExpandedSubmenuTrigger(popover: HTMLElement) {
   const labelledBy = popover.getAttribute("aria-labelledby");
@@ -500,6 +508,11 @@ function useCloseSubmenusOnPointerLeave(isEnabled: boolean, group: MenuPopoverGr
         }
       }
     };
+    const scheduleCloseAt = (point: { x: number; y: number }) => {
+      pointerPosition = point;
+      cancelClose();
+      closeTimeout = uiClock.after(motionDuration.submenuCloseDelay, closeOpenSubmenu);
+    };
     const handlePointerOver = (event: PointerEvent) => {
       if (event.pointerType === "mouse" && isInsideGroup(event.target)) {
         cancelClose();
@@ -514,15 +527,25 @@ function useCloseSubmenusOnPointerLeave(isEnabled: boolean, group: MenuPopoverGr
         return;
       }
 
-      pointerPosition = { x: event.clientX, y: event.clientY };
-      cancelClose();
-      closeTimeout = uiClock.after(motionDuration.submenuCloseDelay, closeOpenSubmenu);
+      const point = { x: event.clientX, y: event.clientY };
+      for (const controller of group.safeAreaControllers) {
+        if (controller.holdAcrossGap(point)) {
+          cancelClose();
+          return;
+        }
+      }
+
+      scheduleCloseAt(point);
     };
 
+    group.onSafeAreaReleaseOutside = scheduleCloseAt;
     document.addEventListener("pointerover", handlePointerOver, true);
     document.addEventListener("pointerout", handlePointerOut, true);
 
     return () => {
+      if (group.onSafeAreaReleaseOutside === scheduleCloseAt) {
+        group.onSafeAreaReleaseOutside = null;
+      }
       cancelClose();
       document.removeEventListener("pointerover", handlePointerOver, true);
       document.removeEventListener("pointerout", handlePointerOut, true);
@@ -832,17 +855,19 @@ const AnchorMenuPopover = forwardRef<HTMLDivElement, MenuPopoverProps>(
     ref
   ) {
     const inheritedGroup = useContext(MenuPopoverGroupContext);
+    const parentSafeArea = useContext(ParentMenuSafeAreaContext);
     const popoverContext = useSlottedContext(PopoverContext, props.slot);
+    const isSubmenuPopover =
+      (props.trigger ?? popoverContext?.trigger) === "SubmenuTrigger";
     const resolvedAnimation =
-      animation === "auto"
-        ? (props.trigger ?? popoverContext?.trigger) === "SubmenuTrigger"
-          ? "fade"
-          : "anchor"
-        : animation;
+      animation === "auto" ? (isSubmenuPopover ? "fade" : "anchor") : animation;
     const ownedGroup = useRef<MenuPopoverGroup>({
       popovers: new Set(),
       rootPopover: null,
+      safeAreaControllers: new Set(),
+      onSafeAreaReleaseOutside: null,
     }).current;
+    const [safeAreaController] = useState(() => createMenuSafeAreaController());
     const interactionRef = useRef<HTMLDivElement | null>(null);
     const group = closeSubmenusOnPointerLeave ? ownedGroup : inheritedGroup;
     const handleKeyDownCapture = useCallback(
@@ -853,7 +878,16 @@ const AnchorMenuPopover = forwardRef<HTMLDivElement, MenuPopoverProps>(
       },
       [group]
     );
-    const combinedRef = useMemo(() => mergeRefs(ref, interactionRef), [ref]);
+    const attachSafeAreaParent = useCallback(
+      (popover: HTMLDivElement | null) => {
+        safeAreaController.attachParent(popover);
+      },
+      [safeAreaController]
+    );
+    const combinedRef = useMemo(
+      () => mergeRefs(ref, interactionRef, attachSafeAreaParent),
+      [attachSafeAreaParent, ref]
+    );
     const popoverRef = useMenuPopoverRef(
       group,
       combinedRef,
@@ -867,13 +901,42 @@ const AnchorMenuPopover = forwardRef<HTMLDivElement, MenuPopoverProps>(
     });
     const overlayState = useContext(OverlayTriggerStateContext);
     const isOpen = props.isOpen ?? overlayState?.isOpen ?? false;
-    useOpeningClickKeepsMenuOpen(
-      isOpen,
-      interactionRef,
-      props.triggerRef ?? popoverContext?.triggerRef
-    );
+    const activeTriggerRef = props.triggerRef ?? popoverContext?.triggerRef;
+    useOpeningClickKeepsMenuOpen(isOpen, interactionRef, activeTriggerRef);
     useSelectionAsideWhileOpen(isOpen, props.isNonModal, interactionRef);
     useCloseSubmenusOnPointerLeave(closeSubmenusOnPointerLeave, ownedGroup);
+
+    useEffect(() => {
+      if (!group) return;
+      group.safeAreaControllers.add(safeAreaController);
+      safeAreaController.setOnReleaseOutsideGroup((point) => {
+        group.onSafeAreaReleaseOutside?.(point);
+      });
+      return () => {
+        group.safeAreaControllers.delete(safeAreaController);
+        safeAreaController.setOnReleaseOutsideGroup(null);
+      };
+    }, [group, safeAreaController]);
+
+    useEffect(() => () => safeAreaController.destroy(), [safeAreaController]);
+
+    useLayoutEffect(() => {
+      if (!parentSafeArea || !isSubmenuPopover || !isOpen) return;
+      return parentSafeArea.registerSubmenu({
+        getSubmenuElement: () => interactionRef.current,
+        getTriggerElement: () =>
+          activeTriggerRef?.current instanceof HTMLElement
+            ? activeTriggerRef.current
+            : null,
+        containsTarget: (target) => safeAreaController.containsDescendant(target),
+      });
+    }, [
+      activeTriggerRef,
+      isOpen,
+      isSubmenuPopover,
+      parentSafeArea,
+      safeAreaController,
+    ]);
 
     // React Aria's useOverlayPosition skips resetting overlay.style.maxHeight
     // before re-measuring when a maxHeight prop is given, which traps menus
@@ -958,6 +1021,7 @@ const AnchorMenuPopover = forwardRef<HTMLDivElement, MenuPopoverProps>(
         }
         data-animation={resolvedAnimation}
         data-slot="menu-popover"
+        data-submenu-safe-area={SUBMENU_SAFE_AREA_MANAGED}
       >
         {(values) => (
           <ScrollArea
@@ -980,12 +1044,18 @@ const AnchorMenuPopover = forwardRef<HTMLDivElement, MenuPopoverProps>(
       </AriaPopover>
     );
 
+    const providedPopover = (
+      <ParentMenuSafeAreaContext.Provider value={safeAreaController}>
+        {popover}
+      </ParentMenuSafeAreaContext.Provider>
+    );
+
     return closeSubmenusOnPointerLeave ? (
       <MenuPopoverGroupContext.Provider value={ownedGroup}>
-        {popover}
+        {providedPopover}
       </MenuPopoverGroupContext.Provider>
     ) : (
-      popover
+      providedPopover
     );
   }
 );

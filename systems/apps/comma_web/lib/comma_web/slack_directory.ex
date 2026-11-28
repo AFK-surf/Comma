@@ -7,7 +7,14 @@ defmodule CommaWeb.SlackDirectory do
   """
 
   alias Comma.Workspaces
-  alias CommaWeb.{RecommendationMemberIdentity, RecommendationOAuthSource, SlackWebAPI}
+
+  alias CommaWeb.{
+    RecommendationMemberIdentity,
+    RecommendationOAuthSource,
+    SlackLocalMirror,
+    SlackWebAPI
+  }
+
   alias Salix.Control.OAuthBindings
 
   @channel_page_size 200
@@ -55,12 +62,16 @@ defmodule CommaWeb.SlackDirectory do
 
   defp page(workspace, user_id, method, key, query, cursor, row) do
     case source(workspace, user_id) do
-      {:ok, source, team_id} ->
+      {:ok, source, team_id, provider_user_id} ->
         query = if cursor in [nil, ""], do: query, else: Map.put(query, "cursor", cursor)
         url = SlackWebAPI.url(method, query)
 
         case RecommendationOAuthSource.member_get(workspace, user_id, source, url) do
           {:ok, %{^key => rows} = body} when is_list(rows) ->
+            if method == "conversations.list" do
+              SlackLocalMirror.register_directory_channels(team_id, provider_user_id, rows)
+            end
+
             {:ok,
              %{
                "data" => Enum.flat_map(rows, &row.(&1, team_id)),
@@ -90,9 +101,9 @@ defmodule CommaWeb.SlackDirectory do
     with {:ok, %{"binding_id" => binding_id}} <-
            OAuthBindings.select_provider_record(workspace["default_group_id"], "slack", "slack"),
          source = %{"kind" => "managed_oauth", "appId" => "slack", "connectionId" => binding_id},
-         {:ok, %{"provider_workspace_id" => team_id}} <-
+         {:ok, %{"provider_workspace_id" => team_id} = identity} <-
            RecommendationMemberIdentity.resolve(workspace, user_id, source) do
-      {:ok, source, team_id}
+      {:ok, source, team_id, identity["provider_user_id"]}
     else
       _ -> :none
     end

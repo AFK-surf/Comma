@@ -155,6 +155,18 @@ defmodule CommaWeb.OpenThreadsTest do
              "ok" => true,
              "messages" => %{"matches" => page_2_threads, "paging" => %{"pages" => 2}}
            }}
+
+        {"/api/conversations.info", _, _} ->
+          {:ok,
+           %{
+             "ok" => true,
+             "channel" => %{
+               "id" => params["channel"],
+               "name" => "eng",
+               "is_channel" => true,
+               "is_private" => false
+             }
+           }}
       end
     end
 

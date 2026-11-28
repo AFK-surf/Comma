@@ -12,7 +12,11 @@ import {
   chatSmokeWorkspace,
   startChatSmokeStub,
 } from "../../../e2e/p0/chat-stub";
-import { chooseTaskStatus, openTaskDetails } from "../../../e2e/helpers/task-panel";
+import {
+  chooseTaskStatus,
+  closeTaskDetails,
+  openTaskDetails,
+} from "../../../e2e/helpers/task-panel";
 import { findElectronWindowByRole } from "../src/test-support/electron-window";
 import { closeElectronTestApp } from "./close-electron-test-app";
 
@@ -107,6 +111,7 @@ test(
       const taskListEventStreamsBeforeFailure = stub.taskListEventStreamRequestCount;
       stub.failNextConversationListRead();
       await chooseTaskStatus(await openTaskDetails(appWindow), "Done");
+      await closeTaskDetails(appWindow);
       await expect.poll(() => stub.taskStatusRequestCount).toBe(1);
       await stub.waitForFailedConversationListRead();
 

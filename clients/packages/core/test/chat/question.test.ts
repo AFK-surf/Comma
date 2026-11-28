@@ -3,11 +3,12 @@
 import { CoreClient } from "@comma/core-kernel/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ChatQuestionPart } from "@comma/chat-contract";
-import type { ChatViewValue } from "../../src/contract.ts";
+import type { ChatAppendedValue, ChatViewValue } from "../../src/contract.ts";
 import {
   FakeHost,
   inProcessOpener,
   json,
+  offline,
   signedIn,
   startTestCore,
 } from "../../src/testing/index.ts";
@@ -575,5 +576,539 @@ describe("an Agent's question card", () => {
       .parts!.find((part): part is ChatQuestionPart => part.kind === "question")!;
     expect(card1.state).toEqual({ status: "answered", choiceIds: ["c1"] });
     expect(card2.state).toEqual({ status: "open" });
+  });
+
+  it("keeps silent independent question answers on disk across restart without reopening the card", async () => {
+    const independentCard = {
+      ...asked,
+      content: [
+        asked.content[0],
+        {
+          ...(asked.content[1] as Record<string, unknown>),
+          independent: true,
+          skip_behavior: "dismiss",
+        },
+        asked.content[2],
+      ],
+    };
+    const silentAnswer = {
+      message_id: "m2",
+      seq: 2,
+      kind: "message",
+      actor_type: "user",
+      created_at: 2,
+      client_request_id: "question-answer:m1",
+      reply_to_message_id: "m1",
+      content: [
+        { type: "text", text: "挪到周四" },
+        {
+          type: "question_answer",
+          question_message_id: "m1",
+          choice_ids: ["c1"],
+          skipped: false,
+        },
+      ],
+    };
+
+    const host = new FakeHost();
+    host.api
+      .onStream(events)
+      .onStream("/v1/comma/groups/grp_1/conversations/events")
+      .on("GET", base, detail([independentCard, silentAnswer]));
+
+    const firstCore = startTestCore(host);
+    firstCore.observeSession(signedIn());
+    const firstClient = new CoreClient(inProcessOpener(firstCore, host, "win_main"), {
+      schedule: () => undefined,
+    });
+    let firstValue: ChatViewValue | undefined;
+    firstClient.subscribe(
+      view,
+      (v) => (firstValue = v as ChatViewValue),
+      () => undefined
+    );
+    await host.time!.pass(1_500);
+
+    const firstCard = firstValue!
+      .state!.messages.find((m) => m.messageId === "m1")!
+      .parts!.find((part): part is ChatQuestionPart => part.kind === "question")!;
+    expect(firstCard.state).toEqual({ status: "answered", choiceIds: ["c1"] });
+    expect(firstValue!.state!.messages.map((m) => m.messageId)).toEqual(["m1"]);
+    expect(firstValue!.state!.serverMessages.map((m) => m.messageId)).toEqual(["m1"]);
+
+    const account = firstCore.session.current()!;
+    const keptItems = account.items<{ messageId: string }>("chatMessages:grp_1/cnv_1")!;
+    expect(keptItems.map((m) => m.messageId)).toEqual(["m1", "m2"]);
+    expect(
+      account.doc<{ canonical?: boolean }>("chat:grp_1/cnv_1")?.value.canonical
+    ).toBe(true);
+
+    firstClient.close();
+    firstCore.close();
+
+    // Restart offline: the card must stay answered and the silent answer must stay hidden.
+    host.api.on("GET", base, offline());
+    const secondCore = startTestCore(host);
+    secondCore.observeSession(signedIn());
+    const secondClient = new CoreClient(inProcessOpener(secondCore, host, "win_main"), {
+      schedule: () => undefined,
+    });
+    let secondValue: ChatViewValue | undefined;
+    secondClient.subscribe(
+      view,
+      (v) => (secondValue = v as ChatViewValue),
+      () => undefined
+    );
+    await host.time!.pass(100);
+
+    const offlineCard = secondValue!
+      .state!.messages.find((m) => m.messageId === "m1")!
+      .parts!.find((part): part is ChatQuestionPart => part.kind === "question")!;
+    expect(offlineCard.state).toEqual({ status: "answered", choiceIds: ["c1"] });
+    expect(secondValue!.state!.messages.map((m) => m.messageId)).toEqual(["m1"]);
+    expect(secondValue!.state!.serverMessages.map((m) => m.messageId)).toEqual(["m1"]);
+
+    secondClient.close();
+    secondCore.close();
+
+    // Reconnecting with an incremental after_seq=2 response (no new messages) must keep the card answered.
+    const seenResumedGets: string[] = [];
+    host.api.on("GET", base, (req) => {
+      seenResumedGets.push(req.path);
+      return json(200, { ...detail([]), after_seq: 2 });
+    });
+    const thirdCore = startTestCore(host);
+    thirdCore.observeSession(signedIn());
+    const thirdClient = new CoreClient(inProcessOpener(thirdCore, host, "win_main"), {
+      schedule: () => undefined,
+    });
+    let thirdValue: ChatViewValue | undefined;
+    thirdClient.subscribe(
+      view,
+      (v) => (thirdValue = v as ChatViewValue),
+      () => undefined
+    );
+    await host.time!.pass(200);
+    expect(seenResumedGets.some((path) => path.includes("after_seq=2"))).toBe(true);
+    const resumedCard = thirdValue!
+      .state!.messages.find((m) => m.messageId === "m1")!
+      .parts!.find((part): part is ChatQuestionPart => part.kind === "question")!;
+    expect(resumedCard.state).toEqual({ status: "answered", choiceIds: ["c1"] });
+    expect(thirdValue!.state!.messages.map((m) => m.messageId)).toEqual(["m1"]);
+    thirdClient.close();
+    thirdCore.close();
+  });
+
+  it("heals a pre-fix persisted cache that stripped silent question answers instead of reopening answered cards", async () => {
+    const independentCard = {
+      ...asked,
+      content: [
+        asked.content[0],
+        {
+          ...(asked.content[1] as Record<string, unknown>),
+          independent: true,
+          skip_behavior: "dismiss",
+        },
+        asked.content[2],
+      ],
+    };
+    const silentAnswer = {
+      message_id: "m2",
+      seq: 2,
+      kind: "message",
+      actor_type: "user",
+      created_at: 2,
+      client_request_id: "question-answer:m1",
+      reply_to_message_id: "m1",
+      content: [
+        { type: "text", text: "挪到周四" },
+        {
+          type: "question_answer",
+          question_message_id: "m1",
+          choice_ids: ["c1"],
+          skipped: false,
+        },
+      ],
+    };
+
+    const host = new FakeHost();
+    host.api
+      .onStream(events)
+      .onStream("/v1/comma/groups/grp_1/conversations/events")
+      .on("GET", base, detail([independentCard, silentAnswer]));
+
+    const firstCore = startTestCore(host);
+    firstCore.observeSession(signedIn());
+    const firstClient = new CoreClient(inProcessOpener(firstCore, host, "win_main"), {
+      schedule: () => undefined,
+    });
+    firstClient.subscribe(
+      view,
+      () => undefined,
+      () => undefined
+    );
+    await host.time!.pass(1_500);
+
+    // Simulate a pre-fix persisted cache on disk: no `canonical` flag, silent answer m2 missing,
+    // stale etag present, `ranges` claiming [1, 2] was covered, plus a failed pending retry on m1.
+    const account = firstCore.session.current()!;
+    const keptDoc = structuredClone(
+      account.doc<Record<string, unknown>>("chat:grp_1/cnv_1")!.value
+    );
+    delete keptDoc.canonical;
+    keptDoc.etag = '"pre-fix-etag"';
+    account.putDoc("chat:grp_1/cnv_1", keptDoc, 0);
+    account.putDoc(
+      "chatPending:grp_1/cnv_1",
+      [
+        {
+          clientRequestId: "question-answer:m1",
+          text: "5808 关了吧",
+          createdAt: 3,
+          status: "failed",
+          error: "Send failed",
+          replyToMessageId: "m1",
+          questionAnswer: {
+            questionMessageId: "m1",
+            choiceIds: [],
+            otherText: "5808 关了吧",
+            skipped: false,
+          },
+        },
+      ],
+      0
+    );
+    const keptItems = account
+      .items<{ messageId: string }>("chatMessages:grp_1/cnv_1")!
+      .filter((m) => m.messageId !== "m2");
+    account.putItems("chatMessages:grp_1/cnv_1", keptItems, (m) => m.messageId);
+    firstClient.close();
+    firstCore.runner.shutdown();
+
+    // First launch offline past WRITE_MS: early flush must NOT wipe kept items or stamp canonical:true with stale etag.
+    host.api.on("GET", base, offline());
+    const offlineCore = startTestCore(host, { replays: false });
+    offlineCore.observeSession(signedIn());
+    const offlineClient = new CoreClient(
+      inProcessOpener(offlineCore, host, "win_main"),
+      {
+        schedule: () => undefined,
+      }
+    );
+    offlineClient.subscribe(
+      view,
+      () => undefined,
+      () => undefined
+    );
+    await host.time!.pass(1_500);
+    const offlineAccount = offlineCore.session.current()!;
+    expect(
+      offlineAccount.doc<{ canonical?: boolean }>("chat:grp_1/cnv_1")?.value.canonical
+    ).toBeUndefined();
+    expect(
+      offlineAccount
+        .items<{ messageId: string }>("chatMessages:grp_1/cnv_1")!
+        .map((m) => m.messageId)
+    ).toEqual(["m1"]);
+    offlineClient.close();
+    offlineCore.close();
+
+    const seenGets: string[] = [];
+    host.api.on("GET", base, (req) => {
+      seenGets.push(req.path);
+      return json(200, detail([independentCard, silentAnswer]));
+    });
+
+    // Online launch: must perform a full read (no after_seq), fold the card + failed pending,
+    // clear stale etag, and NOT flood chatAppended with historical messages as new notifications.
+    const secondCore = startTestCore(host, { replays: false });
+    secondCore.observeSession(signedIn());
+    const mainClient = new CoreClient(inProcessOpener(secondCore, host), {
+      schedule: () => undefined,
+    });
+    const appendedBatches: ChatAppendedValue[][] = [];
+    mainClient.subscribe(
+      { topic: "chatAppended" },
+      (v) => {
+        const items = (v as { appended: ChatAppendedValue[] }).appended;
+        if (items.length > 0) appendedBatches.push(items);
+      },
+      () => undefined
+    );
+    const secondClient = new CoreClient(inProcessOpener(secondCore, host, "win_main"), {
+      schedule: () => undefined,
+    });
+    let secondValue: ChatViewValue | undefined;
+    secondClient.subscribe(
+      view,
+      (v) => (secondValue = v as ChatViewValue),
+      () => undefined
+    );
+    await host.time!.pass(1_500);
+
+    expect(seenGets.length).toBeGreaterThan(0);
+    expect(seenGets[0]).not.toContain("after_seq=");
+    expect(appendedBatches).toEqual([]);
+    expect(secondValue!.state!.pending).toEqual([]);
+    const healedCard = secondValue!
+      .state!.messages.find((m) => m.messageId === "m1")!
+      .parts!.find((part): part is ChatQuestionPart => part.kind === "question")!;
+    expect(healedCard.state).toEqual({ status: "answered", choiceIds: ["c1"] });
+    const upgradedAccount = secondCore.session.current()!;
+    const upgradedDoc = upgradedAccount.doc<{ canonical?: boolean; etag?: string }>(
+      "chat:grp_1/cnv_1"
+    )?.value;
+    expect(upgradedDoc?.canonical).toBe(true);
+    expect(upgradedDoc?.etag).toBeUndefined();
+    expect(
+      upgradedAccount
+        .items<{ messageId: string }>("chatMessages:grp_1/cnv_1")!
+        .map((m) => m.messageId)
+    ).toEqual(["m1", "m2"]);
+    mainClient.close();
+    secondClient.close();
+    secondCore.close();
+  });
+
+  it("reconciles a pending question-answer when sf-card-sync resolves the same card and does not resend on restart", async () => {
+    const independentCard = {
+      ...asked,
+      content: [
+        asked.content[0],
+        {
+          ...(asked.content[1] as Record<string, unknown>),
+          independent: true,
+          skip_behavior: "dismiss",
+        },
+        asked.content[2],
+      ],
+    };
+    const sfSyncAnswer = {
+      message_id: "m2",
+      seq: 2,
+      kind: "message",
+      actor_type: "user",
+      created_at: 2,
+      client_request_id: "sf-card-sync:m1",
+      reply_to_message_id: "m1",
+      content: [
+        {
+          type: "question_answer",
+          question_message_id: "m1",
+          choice_ids: ["c2"],
+          skipped: false,
+        },
+      ],
+    };
+
+    const host = new FakeHost();
+    host.api
+      .onStream(events)
+      .onStream("/v1/comma/groups/grp_1/conversations/events")
+      .on("GET", base, detail([independentCard]));
+    const releasePost = host.api.hold("POST", `${base}/messages`);
+    host.api.on("POST", `${base}/messages`, offline());
+
+    const firstCore = startTestCore(host);
+    firstCore.observeSession(signedIn());
+    const firstClient = new CoreClient(inProcessOpener(firstCore, host, "win_main"), {
+      schedule: () => undefined,
+    });
+    let firstValue: ChatViewValue | undefined;
+    firstClient.subscribe(
+      view,
+      (v) => (firstValue = v as ChatViewValue),
+      () => undefined
+    );
+    await host.time!.pass(100);
+
+    void firstClient
+      .call("chatView.answerQuestion", {
+        ...named,
+        questionMessageId: "m1",
+        choiceIds: ["c1"],
+        skipped: false,
+      })
+      .catch(() => undefined);
+    await host.time!.pass(20);
+    expect(firstValue!.state!.pending).toHaveLength(1);
+    expect(firstValue!.state!.pending[0]!.clientRequestId).toBe("question-answer:m1");
+
+    // Card is resolved via still.fail (`sf-card-sync:m1`) while the local send is still in flight.
+    host.api.open(events)!.named("snapshot", snapshot([independentCard, sfSyncAnswer]));
+    await host.time!.pass(1_500);
+
+    expect(firstValue!.state!.pending).toEqual([]);
+    const foldedCard = firstValue!
+      .state!.messages.find((m) => m.messageId === "m1")!
+      .parts!.find((part): part is ChatQuestionPart => part.kind === "question")!;
+    expect(foldedCard.state).toEqual({ status: "answered", choiceIds: ["c2"] });
+
+    firstClient.close();
+    firstCore.close();
+    releasePost();
+
+    // Simulate a crash/background-#refresh window where the persisted pending doc still holds
+    // status:"sending" for question-answer:m1 while chatMessages already contains sf-card-sync:m1.
+    // Restarting must reconcile it in seed() and NOT resend POST /messages.
+    const postsBeforeRestart = host.api.seen("POST", `${base}/messages`).length;
+    host.api.on("GET", base, detail([independentCard, sfSyncAnswer]));
+    const prepCore = startTestCore(host, { replays: false });
+    prepCore.observeSession(signedIn());
+    const prepAccount = prepCore.session.current()!;
+    prepAccount.putDoc(
+      "chatPending:grp_1/cnv_1",
+      [
+        {
+          clientRequestId: "question-answer:m1",
+          text: "挪到周四",
+          createdAt: 3,
+          status: "sending",
+          replyToMessageId: "m1",
+          questionAnswer: {
+            questionMessageId: "m1",
+            choiceIds: ["c1"],
+            skipped: false,
+          },
+        },
+      ],
+      0
+    );
+    prepCore.runner.shutdown();
+
+    const secondCore = startTestCore(host, { replays: false });
+    secondCore.observeSession(signedIn());
+    const secondClient = new CoreClient(inProcessOpener(secondCore, host, "win_main"), {
+      schedule: () => undefined,
+    });
+    let secondValue: ChatViewValue | undefined;
+    secondClient.subscribe(
+      view,
+      (v) => (secondValue = v as ChatViewValue),
+      () => undefined
+    );
+    await host.time!.pass(200);
+    expect(host.api.seen("POST", `${base}/messages`).length).toBe(postsBeforeRestart);
+    expect(secondValue!.state!.pending).toEqual([]);
+    secondClient.close();
+    secondCore.close();
+  });
+
+  it("drops cached ranges and etag on pre-fix caches even without a visible question card", async () => {
+    const plainMsg = {
+      message_id: "m10",
+      seq: 10,
+      kind: "message",
+      actor_type: "agent",
+      created_at: 10,
+      content: [{ type: "text", text: "普通消息" }],
+    };
+    const host = new FakeHost();
+    host.api
+      .onStream(events)
+      .onStream("/v1/comma/groups/grp_1/conversations/events")
+      .on("GET", base, detail([plainMsg]));
+
+    const firstCore = startTestCore(host);
+    firstCore.observeSession(signedIn());
+    const firstClient = new CoreClient(inProcessOpener(firstCore, host, "win_main"), {
+      schedule: () => undefined,
+    });
+    firstClient.subscribe(
+      view,
+      () => undefined,
+      () => undefined
+    );
+    await host.time!.pass(1_500);
+
+    const account = firstCore.session.current()!;
+    const keptDoc = structuredClone(
+      account.doc<Record<string, unknown>>("chat:grp_1/cnv_1")!.value
+    );
+    delete keptDoc.canonical;
+    keptDoc.etag = '"old-plain-etag"';
+    account.putDoc("chat:grp_1/cnv_1", keptDoc, 0);
+    firstClient.close();
+    firstCore.runner.shutdown();
+
+    const seenGets: string[] = [];
+    host.api.on("GET", base, (req) => {
+      seenGets.push(req.path);
+      return json(200, detail([plainMsg]));
+    });
+
+    const secondCore = startTestCore(host, { replays: false });
+    secondCore.observeSession(signedIn());
+    const secondClient = new CoreClient(inProcessOpener(secondCore, host, "win_main"), {
+      schedule: () => undefined,
+    });
+    secondClient.subscribe(
+      view,
+      () => undefined,
+      () => undefined
+    );
+    await host.time!.pass(1_500);
+
+    expect(seenGets.length).toBeGreaterThan(0);
+    expect(seenGets[0]).not.toContain("after_seq=");
+    const upgradedDoc = secondCore.session
+      .current()!
+      .doc<{ canonical?: boolean; etag?: string }>("chat:grp_1/cnv_1")?.value;
+    expect(upgradedDoc?.canonical).toBe(true);
+    expect(upgradedDoc?.etag).toBeUndefined();
+    secondClient.close();
+    secondCore.close();
+  });
+
+  it("restarts the stream and folds a question card when answering fails with 409 conflict", async () => {
+    const host = new FakeHost();
+    host.api
+      .onStream(events)
+      .onStream("/v1/comma/groups/grp_1/conversations/events")
+      .on("GET", base, detail([asked]))
+      .on("POST", `${base}/messages`, () => json(409, { error: "conflict" }));
+
+    const core = startTestCore(host);
+    core.observeSession(signedIn());
+    const client = new CoreClient(inProcessOpener(core, host, "win_main"), {
+      schedule: () => undefined,
+    });
+    let value: ChatViewValue | undefined;
+    client.subscribe(
+      view,
+      (v) => (value = v as ChatViewValue),
+      () => undefined
+    );
+    await host.time!.pass(100);
+    const streamBeforeConflict = host.api.open(events)!;
+    streamBeforeConflict.named("snapshot", snapshot([asked]));
+    await host.time!.pass(100);
+
+    await expect(
+      client.call("chatView.answerQuestion", {
+        ...named,
+        questionMessageId: "m1",
+        choiceIds: ["c2"],
+        skipped: false,
+      })
+    ).rejects.toThrow();
+
+    await host.time!.pass(100);
+    const streamAfterConflict = host.api.open(events);
+    expect(streamAfterConflict).toBeDefined();
+    expect(streamAfterConflict).not.toBe(streamBeforeConflict);
+    streamAfterConflict!.named(
+      "snapshot",
+      snapshot([asked, answer(2, ["c1"], "把同步会挪到周四。")])
+    );
+    await host.time!.pass(100);
+
+    expect(value!.state!.pending).toEqual([]);
+    const card = value!
+      .state!.messages.find((m) => m.messageId === "m1")!
+      .parts!.find((part): part is ChatQuestionPart => part.kind === "question")!;
+    expect(card.state).toEqual({ status: "answered", choiceIds: ["c1"] });
+    client.close();
+    core.close();
   });
 });

@@ -191,6 +191,44 @@ class GlassSheetTest {
         assertTrue("expected no sharp shadow cutoff near circle: nearMenu=$nearMenu nearCircle=$nearCircle", abs(nearCircle - nearMenu) <= 4)
     }
 
+    @Config(sdk = [35], qualifiers = DARK)
+    @Test fun `a clear lens keeps its top rim highlight narrow and leaves vertical sides unlit`() {
+        LiquidGlass.enabled = true
+        Robolectric.buildActivity(ComponentActivity::class.java).use { controller ->
+            val activity = controller.get()
+            activity.setTheme(R.style.Theme_Chat)
+            controller.create()
+            val density = activity.resources.displayMetrics.density
+            val box = dp(RectF(150f, 300f, 246f, 374f), density)
+            val lens = GlassLens(activity, R.color.token_glass_tint_lens, highlightDp = 1.7f, clearEdge = true, rimShare = 1.25f, inset = 0f)
+            lens.setShapes(GlassShape(box, box.height() / 2f), null, 0, 0, 0f)
+            val view = View(activity).apply {
+                background = ColorDrawable(Color.rgb(36, 36, 36))
+                setRenderEffect(lens.effect())
+            }
+            activity.setContentView(view)
+            controller.start().resume().visible()
+            repeat(3) { ShadowLooper.idleMainLooper(16, TimeUnit.MILLISECONDS) }
+            val decor = activity.window.decorView
+            val bitmap = Bitmap.createBitmap(decor.width, decor.height, Bitmap.Config.ARGB_8888)
+            var result = -1
+            PixelCopy.request(activity.window, bitmap, { result = it }, Handler(Looper.getMainLooper()))
+            ShadowLooper.idleMainLooper()
+            assertEquals(PixelCopy.SUCCESS, result)
+            val shot = Shot(bitmap, density)
+
+            // Peak sits right inside the ~0.65 dp outer contour and decays well before 2.3 dp (no thick flat shelf).
+            val peak = level(shot, 198f, 300f + 0.9f)
+            val inner = level(shot, 198f, 300f + 2.3f)
+            assertTrue("expected crisp top specular peak ($peak) above 36 backdrop", peak >= 60)
+            assertTrue("expected top highlight to decay rapidly by 2.3 dp: peak=$peak inner=$inner", inner - 36 <= (peak - 36) / 3)
+
+            // Vertical side at mid-height stays unlit (no bright white stripe along left/right edges).
+            val sideRim = level(shot, 150f + 1.0f, 337f)
+            assertTrue("expected vertical side unlit near backdrop 36, got $sideRim", sideRim <= 42)
+        }
+    }
+
     private class Shot(val bitmap: Bitmap, val density: Float)
 
     private fun dp(rect: RectF, density: Float) =

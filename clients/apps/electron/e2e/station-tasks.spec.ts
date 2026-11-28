@@ -3,7 +3,11 @@ import { readFile, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { startChatSmokeStub } from "../../../e2e/p0/chat-stub";
 import { chatSmokeWorkspace } from "../../../e2e/p0/chat-stub-records";
-import { chooseTaskStatus, openTaskDetails } from "../../../e2e/helpers/task-panel";
+import {
+  chooseTaskStatus,
+  closeTaskDetails,
+  openTaskDetails,
+} from "../../../e2e/helpers/task-panel";
 import { expect, test as base } from "./electron-test";
 import { startE2eStation } from "./fixtures/station";
 
@@ -118,7 +122,11 @@ test(
       await expect(activity.getByTestId("task-activity-step")).toHaveText(
         /Ran the checkout tests twice/
       );
-      await expect(page.getByText(/Ran the checkout tests twice/)).toHaveCount(1);
+      await expect(
+        page
+          .locator(".comma-chat-scroll-viewport")
+          .getByText(/Ran the checkout tests twice/)
+      ).toHaveCount(0);
       // Its labels are set on its station.
       await details.getByTestId("task-panel-labels").getByText("Add label").click();
       await page
@@ -133,6 +141,7 @@ test(
       await chooseTaskStatus(details, "Done");
       await station.heard("status", 1);
       expect(station.status(8)).toBe("done");
+      await closeTaskDetails(page);
 
       // A picture its agent posts shows in the chat and saves, read from the machine, as any Task's from Comma.
       const bytes = readFileSync(picture);

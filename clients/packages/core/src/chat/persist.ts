@@ -35,6 +35,7 @@ import {
   idleConversationChannelState,
   messageSeqs,
   normalizeServerMessages,
+  reconcilePending,
   type ChatMessage,
   type ConversationChannelState,
   type PendingSend,
@@ -59,7 +60,27 @@ type Kept = {
   pending?: PendingSend[];
   /** The validator of the last read, for a background read to cost a 304 when nothing changed. */
   etag?: string;
+  /** Set once `serverMessages` keeps canonical server rows instead of display-projected rows. */
+  canonical?: true;
 };
+
+/**
+ * Older cores wrote display-projected `serverMessages`, which stripped silent `question_answer` rows while
+ * keeping the seq ranges that covered them. Any un-upgraded cache (`canonical !== true`) drops its cached
+ * `ranges` and `etag` so the next read fetches a full canonical window once; when the cached window also
+ * holds a question card, its messages are withheld until that full read arrives so answered cards do not
+ * reopen after restart.
+ */
+function isUnupgradedCache(kept: Kept | undefined): boolean {
+  return Boolean(kept && kept.canonical !== true);
+}
+
+function hasQuestionCard(kept: Kept | undefined): boolean {
+  if (!kept) return false;
+  return kept.serverMessages.some((message) =>
+    message.parts?.some((part) => part.kind === "question")
+  );
+}
 
 /**
  * A conversation as kept: its document, with its messages kept one by one (in the order of their seq; one without a
@@ -155,7 +176,11 @@ export class ChatStore implements ChatConversationStore {
   readonly #shown: (target: ChatTarget) => boolean;
   readonly #dirty = new Map<
     string,
-    { target: ChatTarget; state: ConversationChannelState }
+    {
+      target: ChatTarget;
+      state: ConversationChannelState;
+      canonicalServerMessages: ChatMessage[];
+    }
   >();
   #timer: TimerHandle | undefined;
   /** Each open group feed (one per group with kept conversations), to stop when its group has none left. */
@@ -163,7 +188,7 @@ export class ChatStore implements ChatConversationStore {
   /** The unsent sends last written for each kept conversation: a change of them is written at once. */
   readonly #writtenPending = new Map<string, string>();
   /** The state each kept conversation was last written from: a change of none of what is kept writes nothing. */
-  readonly #written = new Map<string, ConversationChannelState>();
+  readonly #written = new Map<string, KeptSource>();
   #account: Account | null = null;
 
   constructor(ctx: Ctx, env: ChatEnv, shown: (target: ChatTarget) => boolean) {
@@ -200,28 +225,35 @@ export class ChatStore implements ChatConversationStore {
     const keptPending = account.doc<PendingSend[]>(pendingName(target))?.value;
     const keptDraft = account.doc<string>(draftName(target))?.value;
     if (!kept && !keptPending && keptDraft === undefined) return undefined;
-    const pending = keptPending ?? kept?.pending ?? [];
-    const serverMessages = kept?.serverMessages ?? [];
+    const unupgraded = isUnupgradedCache(kept);
+    const staleQuestions = unupgraded && hasQuestionCard(kept);
+    const rawPending = keptPending ?? kept?.pending ?? [];
+    const serverMessages = staleQuestions ? [] : (kept?.serverMessages ?? []);
+    const ranges = unupgraded ? undefined : kept?.ranges;
     // What an earlier core kept is checked as it comes back in, once: a conversation the chat contract no longer
     // takes is not shown, and is read from the server as one never kept.
     if (
       !serverMessages.every((m) => chatMessageSchema.safeParse(m).success) ||
-      !pending.every((p) => chatPendingSendSchema.safeParse(p).success)
+      !rawPending.every((p) => chatPendingSendSchema.safeParse(p).success)
     )
       return undefined;
+    const draft = keptDraft ?? kept?.draft ?? "";
+    const pending = reconcilePending(rawPending, serverMessages);
+    if (staleQuestions && pending.length === 0 && draft === "") return undefined;
+    const conversation = staleQuestions ? undefined : kept?.conversation;
     this.#remember(account, target);
     return {
       state: {
         ...idleConversationChannelState,
-        conversation: kept?.conversation,
+        conversation,
         serverMessages,
         messages: serverMessages,
-        ...(kept?.ranges?.length
-          ? { history: { hasOlder: true, loadingOlder: false, ranges: kept.ranges } }
+        ...(ranges?.length
+          ? { history: { hasOlder: true, loadingOlder: false, ranges } }
           : {}),
-        draft: keptDraft ?? kept?.draft ?? "",
+        draft,
         pending,
-        status: kept?.conversation || serverMessages.length > 0 ? "ready" : "idle",
+        status: conversation || serverMessages.length > 0 ? "ready" : "idle",
         syncWarning: "stale",
       },
       resend: pending
@@ -230,14 +262,18 @@ export class ChatStore implements ChatConversationStore {
     };
   }
 
-  changed(target: ChatTarget, state: ConversationChannelState): void {
+  changed(
+    target: ChatTarget,
+    state: ConversationChannelState,
+    canonicalServerMessages: ChatMessage[]
+  ): void {
     // A conversation the server refused (gone, forbidden) is not kept.
     if (state.errorKind && state.errorKind !== "network") return;
     // A reply streaming in changes the conversation many times a second and none of what is kept.
+    const next: KeptSource = { state, canonicalServerMessages };
     const written = this.#written.get(docName(target));
-    if (!this.#dirty.has(docName(target)) && written && sameKept(written, state))
-      return;
-    this.#dirty.set(docName(target), { target, state });
+    if (!this.#dirty.has(docName(target)) && written && sameKept(written, next)) return;
+    this.#dirty.set(docName(target), { target, state, canonicalServerMessages });
     // An unsent send is written at once, alone: a device that stops right after sends it again (same request id), and
     // a send that ended is not sent again. The rest waits to rest like any change.
     const account = this.#account;
@@ -263,13 +299,13 @@ export class ChatStore implements ChatConversationStore {
     const dirty = [...this.#dirty.values()];
     this.#dirty.clear();
     if (!account || account.closed) return;
-    for (const { target, state } of dirty) {
+    for (const { target, state, canonicalServerMessages } of dirty) {
+      const next: KeptSource = { state, canonicalServerMessages };
       const wrote = this.#written.get(docName(target));
-      this.#written.set(docName(target), state);
       const pending = state.pending;
       if (
         !state.conversation &&
-        state.serverMessages.length === 0 &&
+        canonicalServerMessages.length === 0 &&
         !state.draft &&
         !pending.length
       ) {
@@ -280,19 +316,40 @@ export class ChatStore implements ChatConversationStore {
           account.doc(draftName(target))
         )
           this.#forget(account, target);
+        this.#written.set(docName(target), next);
         continue;
       }
       this.#keepPending(account, target, pending);
       account.putDoc(draftName(target), state.draft, this.#ctx.now());
       const was = keptOf(account, target);
+      // Keep the existing transcript untouched until a real canonical server snapshot has arrived.
+      if (
+        (!state.conversation && canonicalServerMessages.length === 0) ||
+        (isUnupgradedCache(was) && state.syncWarning !== undefined)
+      ) {
+        continue;
+      }
+      this.#written.set(docName(target), next);
       // A draft written alone leaves the conversation as it was: its messages are not written again for a keystroke.
-      if (was && wrote && sameKept({ ...wrote, draft: state.draft }, state)) continue;
+      if (
+        was?.canonical === true &&
+        wrote &&
+        sameKept(
+          {
+            state: { ...wrote.state, draft: state.draft },
+            canonicalServerMessages: wrote.canonicalServerMessages,
+          },
+          next
+        )
+      )
+        continue;
       this.#keep(account, target, {
         conversation: state.conversation
           ? withoutMessages(state.conversation)
           : was?.conversation,
-        ...keptHistory(state.serverMessages, state.history?.ranges),
-        ...(was?.etag ? { etag: was.etag } : {}),
+        ...keptHistory(canonicalServerMessages, state.history?.ranges),
+        canonical: true,
+        ...(was?.canonical === true && was.etag ? { etag: was.etag } : {}),
       });
     }
   }
@@ -451,15 +508,18 @@ export class ChatStore implements ChatConversationStore {
     const read = Effect.gen({ self: this }, function* () {
       const was = keptOf(account, target);
       if (!was) return;
+      const resync = isUnupgradedCache(was);
       // Only the messages after the newest one kept: those kept are not read again.
-      const heldThrough = SeqCoverage.of(was.ranges ?? []).tail?.[1];
+      const heldThrough = resync
+        ? undefined
+        : SeqCoverage.of(was.ranges ?? []).tail?.[1];
       const resume = heldThrough === undefined ? "" : `&after_seq=${heldThrough}`;
       const answer = yield* Effect.result(
         ctx.api.get(
           account,
           `${path}?message_limit=${MAX_MESSAGES}${resume}`,
           commaConversationSchema,
-          was.etag
+          resync ? undefined : was.etag
         )
       );
       if (account.closed || this.#shown(target)) return;
@@ -473,25 +533,31 @@ export class ChatStore implements ChatConversationStore {
       const conversation = answer.success.value;
       const serverMessages = normalizeServerMessages(
         conversation.messages ?? [],
-        was.serverMessages,
+        resync ? [] : was.serverMessages,
         conversation.kind,
         target.conversationId
       );
       // Kept anew from the server: a later change of the conversation writes what it shows over it.
       this.#written.delete(docName(target));
+      const { etag: prevEtag, ...wasRest } = was;
       putKept(
         account,
         target,
         {
-          ...was,
+          ...wasRest,
           conversation: withoutMessages(conversation),
           ...keptHistory(
             serverMessages,
-            SeqCoverage.of(was.ranges ?? [])
+            SeqCoverage.of(resync ? [] : (was.ranges ?? []))
               .addRuns(messageSeqs(conversation.messages ?? []))
               .ranges.map(([first, last]): [number, number] => [first, last])
           ),
-          ...(answer.success.etag ? { etag: answer.success.etag } : {}),
+          canonical: true,
+          ...(answer.success.etag
+            ? { etag: answer.success.etag }
+            : !resync && prevEtag
+              ? { etag: prevEtag }
+              : {}),
         },
         ctx.now()
       );
@@ -517,16 +583,24 @@ function pendingKey(pending: readonly PendingSend[]): string {
   return JSON.stringify(pending.map((item) => [item.clientRequestId, item.status]));
 }
 
+type KeptSource = {
+  state: ConversationChannelState;
+  canonicalServerMessages: ChatMessage[];
+};
+
 /** Whether `a` and `b` keep the same: the conversation, its messages and read ranges, the draft and unsent sends. */
-function sameKept(a: ConversationChannelState, b: ConversationChannelState): boolean {
-  const ra = a.history?.ranges ?? [];
-  const rb = b.history?.ranges ?? [];
+function sameKept(a: KeptSource, b: KeptSource): boolean {
+  const ra = a.state.history?.ranges ?? [];
+  const rb = b.state.history?.ranges ?? [];
   return (
-    a.conversation === b.conversation &&
-    a.draft === b.draft &&
-    a.pending === b.pending &&
-    a.serverMessages.length === b.serverMessages.length &&
-    a.serverMessages.every((message, i) => message === b.serverMessages[i]) &&
+    a.state.conversation === b.state.conversation &&
+    a.state.draft === b.state.draft &&
+    a.state.pending === b.state.pending &&
+    (a.canonicalServerMessages === b.canonicalServerMessages ||
+      (a.canonicalServerMessages.length === b.canonicalServerMessages.length &&
+        a.canonicalServerMessages.every(
+          (message, i) => message === b.canonicalServerMessages[i]
+        ))) &&
     ra.length === rb.length &&
     ra.every(([from, to], i) => from === rb[i]![0] && to === rb[i]![1])
   );

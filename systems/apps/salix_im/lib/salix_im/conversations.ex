@@ -443,6 +443,44 @@ defmodule SalixIM.Conversations do
     end
   end
 
+  @doc """
+  Returns the committed `message_id` for a `client_request_id` in the given
+  conversation via the indexed `request_identity` column, or `{:error, :not_found}`.
+  """
+  @spec get_group_conversation_message_id_by_client_request_id(
+          String.t(),
+          String.t(),
+          String.t()
+        ) :: {:ok, String.t()} | {:error, term()}
+  def get_group_conversation_message_id_by_client_request_id(
+        group_id,
+        conversation_id,
+        client_request_id
+      )
+      when is_binary(group_id) and is_binary(conversation_id) and
+             is_binary(client_request_id) do
+    identity = ConversationMessage.request_identity(%{"client_request_id" => client_request_id})
+
+    if is_binary(identity) do
+      case ConversationPGStore.identity_by_request_identity(
+             ConversationPGStore.new(group_id, conversation_id),
+             identity
+           ) do
+        {:ok, %{"message_id" => message_id, "seq" => seq, "tombstone" => false}}
+        when is_binary(message_id) and is_integer(seq) ->
+          {:ok, message_id}
+
+        {:ok, _} ->
+          {:error, :not_found}
+
+        error ->
+          error
+      end
+    else
+      {:error, :not_found}
+    end
+  end
+
   @doc false
   @spec task_search_content_window(map()) :: {:ok, map()} | {:error, term()}
   def task_search_content_window(

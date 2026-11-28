@@ -11,9 +11,16 @@ import {
   type KeyboardEvent,
   type UIEvent,
 } from "react";
+import { uiClock, type CancelUiTimer } from "../../../clock";
+import { motionDuration } from "../../../tokens";
 import { ChevronLeftSmallIcon, ChevronRightSmallIcon } from "../../icons";
 import { InputBase } from "../../input/InputBase";
 import { menuFilterFieldClasses } from "../../menu/styles";
+import {
+  createSubmenuSafeAreaTracker,
+  resolveSubmenuSide,
+  type SafeAreaPoint,
+} from "../../menu/submenuSafeArea";
 import { ScrollArea, ScrollAreaLoadMore } from "../../scroll-area";
 import { isImeKeyEvent } from "../../utils";
 import { useAiInputMenuNavigation } from "./useAiInputMenuNavigation";
@@ -120,8 +127,26 @@ export const AiInputMenuBrowsePanel = ({
     overlay: boolean;
     keyboard: boolean;
   } | null>(null);
-  const openSubmenu = (item: AiInputMenuItem, keyboard = false) => {
+  const [safeAreaTracker] = useState(() => createSubmenuSafeAreaTracker());
+  const safeAreaIdleRef = useRef<CancelUiTimer | null>(null);
+  const cancelSafeAreaIdle = () => {
+    safeAreaIdleRef.current?.();
+    safeAreaIdleRef.current = null;
+  };
+  const disarmSafeArea = () => {
+    cancelSafeAreaIdle();
+    safeAreaTracker.disarm();
+  };
+  useEffect(() => () => cancelSafeAreaIdle(), []);
+
+  const openSubmenu = (
+    item: AiInputMenuItem,
+    keyboard = false,
+    pointer?: SafeAreaPoint
+  ) => {
+    cancelSafeAreaIdle();
     if (!item.browse) {
+      safeAreaTracker.disarm();
       setSubmenu(null);
       return;
     }
@@ -135,11 +160,17 @@ export const AiInputMenuBrowsePanel = ({
     }
     // Beside the panel where there is room: after it, else before it, else over it.
     const left = bounds.right + CHOICES_WIDTH > visible.right;
+    const overlay = left && bounds.left - CHOICES_WIDTH < visible.left;
+    if (keyboard || overlay || !pointer) {
+      safeAreaTracker.disarm();
+    } else {
+      safeAreaTracker.recordTriggerPoint(pointer, left ? "left" : "right");
+    }
     setSubmenu({
       item,
       top: Math.max(0, row.getBoundingClientRect().top - bounds.top),
       left,
-      overlay: left && bounds.left - CHOICES_WIDTH < visible.left,
+      overlay,
       keyboard,
     });
   };
@@ -167,24 +198,14 @@ export const AiInputMenuBrowsePanel = ({
     observer.observe(panel);
     return () => observer.disconnect();
   }, [submenu]);
-  // The pointer's previous position over the rows. A move from there that
-  // heads into the open choices crosses other rows on its way; it must not
-  // swap the choices for theirs.
-  const pointerRef = useRef<Point | null>(null);
-  const headsIntoSubmenu = (from: Point | null, x: number, y: number) => {
-    const panel = submenuRef.current;
-    if (!from || !panel || !submenu || submenu.overlay) return false;
-    const bounds = panel.getBoundingClientRect();
-    const edge = submenu.left ? bounds.right : bounds.left;
-    return insideTriangle(
-      { x, y },
-      from,
-      { x: edge, y: bounds.top },
-      { x: edge, y: bounds.bottom }
-    );
+  const pickItem = (item: AiInputMenuItem) => {
+    disarmSafeArea();
+    if (item.browse) {
+      openSubmenu(item, true);
+    } else {
+      onSelectItem(item);
+    }
   };
-  const pickItem = (item: AiInputMenuItem) =>
-    item.browse ? openSubmenu(item, true) : onSelectItem(item);
   const [query, setQuery] = useState(initialQuery);
   // Filtering a whole source is deferred: keystrokes land in the field at
   // once, the rows follow, and the gap between the two — real only for a
@@ -273,6 +294,7 @@ export const AiInputMenuBrowsePanel = ({
 
   const handleScroll = (event: UIEvent<HTMLDivElement>) => {
     if (committing) return;
+    disarmSafeArea();
     setSubmenu(null);
     const viewport = event.currentTarget;
     const remaining =
@@ -315,6 +337,7 @@ export const AiInputMenuBrowsePanel = ({
       }
       if (items.length === 0) return;
       const delta = event.key === "ArrowDown" ? 1 : -1;
+      disarmSafeArea();
       setSubmenu(null);
       setActiveIndex((current) => (current + delta + items.length) % items.length);
       return;
@@ -359,6 +382,7 @@ export const AiInputMenuBrowsePanel = ({
     <div
       className={`${aiInputMenuBrowse} relative`}
       data-testid="ai-input-menu-browse"
+      onPointerLeave={disarmSafeArea}
       ref={rootRef}
       style={
         browse.compact
@@ -389,6 +413,7 @@ export const AiInputMenuBrowsePanel = ({
         }
         onBlur={handleBlur}
         onChange={(event) => {
+          disarmSafeArea();
           setSubmenu(null);
           setQuery(event.currentTarget.value);
         }}
@@ -474,16 +499,56 @@ export const AiInputMenuBrowsePanel = ({
                         event.preventDefault();
                         pickItem(item);
                       }}
+                      onPointerLeave={cancelSafeAreaIdle}
                       onPointerMove={(event) => {
-                        const from = pointerRef.current;
-                        const { clientX: x, clientY: y } = event;
-                        pointerRef.current = { x, y };
+                        const point = { x: event.clientX, y: event.clientY };
+                        const isMouseLike =
+                          event.pointerType !== "touch" && event.pointerType !== "pen";
+                        const panel = submenuRef.current;
+                        const openSubmenuRow =
+                          isMouseLike && submenu && !submenu.overlay
+                            ? document.getElementById(optionId(submenu.item.id) ?? "")
+                            : null;
+
                         if (submenu?.item.id === item.id) {
+                          cancelSafeAreaIdle();
+                          if (panel && openSubmenuRow) {
+                            const side = resolveSubmenuSide(
+                              panel.getBoundingClientRect(),
+                              openSubmenuRow.getBoundingClientRect()
+                            );
+                            safeAreaTracker.recordTriggerPoint(point, side);
+                          }
                           handlePointerMove(event, itemIndex);
                           return;
                         }
-                        if (headsIntoSubmenu(from, x, y)) return;
-                        if (handlePointerMove(event, itemIndex)) openSubmenu(item);
+
+                        if (
+                          panel &&
+                          openSubmenuRow &&
+                          safeAreaTracker.evaluate(
+                            point,
+                            panel.getBoundingClientRect(),
+                            openSubmenuRow.getBoundingClientRect()
+                          )
+                        ) {
+                          cancelSafeAreaIdle();
+                          safeAreaIdleRef.current = uiClock.after(
+                            motionDuration.submenuSafeAreaIdle,
+                            () => {
+                              safeAreaIdleRef.current = null;
+                              safeAreaTracker.disarm();
+                              setActiveIndex(itemIndex);
+                              openSubmenu(item, false, point);
+                            }
+                          );
+                          return;
+                        }
+
+                        cancelSafeAreaIdle();
+                        if (handlePointerMove(event, itemIndex)) {
+                          openSubmenu(item, false, isMouseLike ? point : undefined);
+                        }
                       }}
                       role="option"
                       type="button"
@@ -545,6 +610,7 @@ export const AiInputMenuBrowsePanel = ({
       {submenuBrowse && submenu ? (
         <div
           className={aiInputMenuPanel}
+          onPointerEnter={disarmSafeArea}
           ref={submenuRef}
           style={
             submenu.overlay
@@ -566,6 +632,7 @@ export const AiInputMenuBrowsePanel = ({
             initialQuery=""
             listId={`${listId}-choices`}
             onBack={() => {
+              disarmSafeArea();
               setSubmenu(null);
               inputRef.current?.focus();
             }}
@@ -614,16 +681,4 @@ function visibleBounds(element: HTMLElement) {
     }
   }
   return visible;
-}
-
-type Point = { x: number; y: number };
-
-/** Whether `p` lies inside the triangle `a`, `b`, `c` (either winding). */
-function insideTriangle(p: Point, a: Point, b: Point, c: Point) {
-  const side = (from: Point, to: Point) =>
-    (to.x - from.x) * (p.y - from.y) - (to.y - from.y) * (p.x - from.x);
-  const ab = side(a, b);
-  const bc = side(b, c);
-  const ca = side(c, a);
-  return (ab >= 0 && bc >= 0 && ca >= 0) || (ab <= 0 && bc <= 0 && ca <= 0);
 }

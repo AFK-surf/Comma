@@ -16,8 +16,13 @@ defmodule CommaWeb.RecommendationMemberSourceTest do
     )
 
     start_supervised!(SalixStore.S3.Fake)
+    CommaWeb.SlackLocalMirror.clear_cache()
+    CommaWeb.RecommendationLarkMemberSource.clear_cache()
 
     on_exit(fn ->
+      CommaWeb.SlackLocalMirror.clear_cache()
+      CommaWeb.RecommendationLarkMemberSource.clear_cache()
+
       for {app, key, value} <- [
             {:salix_store, :s3_backend, previous},
             {:comma_web, :recommendation_oauth_http_options, http}
@@ -232,6 +237,17 @@ defmodule CommaWeb.RecommendationMemberSourceTest do
             "UGONE" ->
               Req.Test.json(conn, %{"ok" => false, "error" => "user_not_found"})
           end
+
+        "/api/conversations.info" ->
+          Req.Test.json(conn, %{
+            "ok" => true,
+            "channel" => %{
+              "id" => "C1",
+              "name" => "eng",
+              "is_channel" => true,
+              "is_private" => false
+            }
+          })
       end
     end)
 
@@ -239,6 +255,8 @@ defmodule CommaWeb.RecommendationMemberSourceTest do
              RecommendationOAuthSource.read_member(ctx.workspace, "user", source)
 
     assert item["memberRelation"] == "mentioned_you"
+    assert item["channelName"] == "eng"
+    assert item["userNames"] == %{"UMEMBER" => "Zanwei"}
     # The quote names a mentioned person; one Slack cannot name stays an ID.
     assert item["quote"]["lines"] == ["<@UMEMBER|Zanwei> please review with <@UGONE>"]
     assert identity["provider_workspace_id"] == "TWORKSPACE"
@@ -1879,7 +1897,8 @@ defmodule CommaWeb.RecommendationMemberSourceTest do
                  "text" => "@Ada can you sign off?",
                  "permalink" => mention_link,
                  "memberRelation" => "mentioned_you",
-                 "chat" => "Launch"
+                 "chat" => "Launch",
+                 "channelName" => "Launch"
                },
                %{
                  "text" => "Design review",
@@ -1889,6 +1908,45 @@ defmodule CommaWeb.RecommendationMemberSourceTest do
              ] = records
 
       assert mention_link == "https://#{applink}/client/chat/open?openChatId=oc_launch"
+
+      # A second read hits the cached chat name without calling chats/batch_query again.
+      Req.Test.stub(__MODULE__, fn conn ->
+        case conn.request_path do
+          "/open-apis/authen/v1/user_info" ->
+            Req.Test.json(conn, %{"code" => 0, "data" => %{"open_id" => "ou_me"}})
+
+          "/open-apis/im/v1/messages/search" ->
+            Req.Test.json(conn, %{
+              "code" => 0,
+              "data" => %{"items" => [%{"meta_data" => %{"message_id" => "om_mention"}}]}
+            })
+
+          "/open-apis/im/v1/messages/mget" ->
+            Req.Test.json(conn, %{
+              "code" => 0,
+              "data" => %{
+                "items" => [
+                  message.(
+                    "om_mention",
+                    "oc_launch",
+                    "ou_bo",
+                    "@_user_1 can you sign off?",
+                    1_000
+                  )
+                ]
+              }
+            })
+
+          "/open-apis/calendar/v4/calendars/primary/events/instance_view" ->
+            Req.Test.json(conn, %{"code" => 0, "data" => %{"items" => []}})
+
+          "/open-apis/im/v1/chats/batch_query" ->
+            flunk("expected cached Feishu/Lark chat name to avoid repeated batch_query")
+        end
+      end)
+
+      assert {:ok, %{"messages" => %{"matches" => [%{"channelName" => "Launch"}]}}, _} =
+               RecommendationOAuthSource.read_member(ctx.workspace, "user", source)
 
       fact = %{
         "sourceId" => source["connectionId"],

@@ -18,6 +18,8 @@ defmodule CommaWeb.RecommendationSlackMemberSource do
   @message_chars 1_200
   @message_preamble_chars 360
   @mention ~r/<@([UW][A-Z0-9]+)>/
+  @channel_mention ~r/<#([CG][A-Z0-9]+)(?:\|([^>]*))?>/
+  @permalink_channel ~r</archives/([CG][A-Z0-9]+)/p\d+>
   @named_most 20
   # A channel message that asks someone for something.
   @asks ~r/[?？]|请|谁|帮忙|please|can you|could you|<!here|<!channel|<@/iu
@@ -106,7 +108,8 @@ defmodule CommaWeb.RecommendationSlackMemberSource do
         |> Enum.uniq_by(& &1["permalink"])
         |> Enum.map(&Map.update(&1, "text", "", fn text -> bounded_message_text(text, user) end))
 
-      names = mention_names(request, team, Enum.map(matches, & &1["text"]))
+      names = mention_names(request, team, matches)
+      c_names = channel_names(request, team, user, matches)
 
       selected =
         Enum.map(matches, fn item ->
@@ -127,12 +130,27 @@ defmodule CommaWeb.RecommendationSlackMemberSource do
             )
             |> Map.fetch!("context")
 
+          channel_name = resolved_channel_name(item, c_names)
+          item_users = item_user_names(item, neighbors, names)
+          item_channels = item_channel_names(item, neighbors, c_names)
+
           item
           |> Map.take(~w(text ts permalink memberRelation))
           |> Map.put("context", context)
+          |> then(fn map ->
+            if is_binary(channel_name) and channel_name != "",
+              do: Map.put(map, "channelName", channel_name),
+              else: map
+          end)
+          |> then(fn map ->
+            if item_users != %{}, do: Map.put(map, "userNames", item_users), else: map
+          end)
+          |> then(fn map ->
+            if item_channels != %{}, do: Map.put(map, "channelNames", item_channels), else: map
+          end)
           |> CommaWeb.RecommendationSourceQuote.put(
             author: item["username"],
-            body: {:slack, named(item["text"], names)}
+            body: {:slack, named(item["text"], names, c_names)}
           )
         end)
 
@@ -219,19 +237,28 @@ defmodule CommaWeb.RecommendationSlackMemberSource do
       parents =
         Map.new(read, fn {key, [first | _]} -> {key, String.slice(first["text"], 0, 1_200)} end)
 
+      c_names = channel_names(request, team, user, own)
+
       {:ok,
        Enum.map(own, fn message ->
          key = {get_in(message, ["channel", "id"]), slack_thread(message)}
          thread = {get_in(message, ["channel", "id"]), own_thread(message, replies?)}
 
+         direct? =
+           get_in(message, ["channel", "is_im"]) == true or
+             get_in(message, ["channel", "is_mpim"]) == true
+
+         channel =
+           if direct?,
+             do: get_in(message, ["channel", "name"]),
+             else: resolved_channel_name(message, c_names)
+
          %{
            "text" => message["text"],
            "ts" => message["ts"],
            "permalink" => message["permalink"],
-           "channel" => get_in(message, ["channel", "name"]),
-           "direct" =>
-             get_in(message, ["channel", "is_im"]) == true or
-               get_in(message, ["channel", "is_mpim"]) == true,
+           "channel" => channel,
+           "direct" => direct?,
            "thread" => parents[key],
            "replies" => if(replies?, do: later(read[thread], message["ts"], user))
          }
@@ -532,19 +559,105 @@ defmodule CommaWeb.RecommendationSlackMemberSource do
   end
 
   # Slack writes a mention as the person's ID. The quote names them as
-  # `<@U…|name>`, at most #{@named_most} people per read; a person whose name
-  # cannot be read stays an ID.
-  defp mention_names(request, team, texts) do
-    texts
-    |> Enum.flat_map(&Regex.scan(@mention, &1, capture: :all_but_first))
-    |> List.flatten()
+  # `<@U…|name>`, at most #{@named_most} uncached people per read; a person
+  # whose name cannot be read stays an ID.
+  defp mention_names(request, team, matches) do
+    ids =
+      matches
+      |> Enum.flat_map(fn item ->
+        texts = [item["text"] | neighbor_texts(item)]
+
+        mentioned =
+          texts
+          |> Enum.flat_map(&Regex.scan(@mention, &1 || "", capture: :all_but_first))
+          |> List.flatten()
+
+        neighbor_users =
+          for key <- ~w(previous_2 previous next next_2),
+              %{"user" => uid} <- [item[key]],
+              is_binary(uid) and Regex.match?(~r/^[UW][A-Z0-9]+$/, uid),
+              do: uid
+
+        mentioned ++ neighbor_users
+      end)
+      |> Enum.uniq()
+
+    {cached, misses} =
+      Enum.reduce(ids, {%{}, []}, fn id, {hits, missing} ->
+        case SlackLocalMirror.cached_user_name(team, id) do
+          {:ok, name} -> {Map.put(hits, id, name), missing}
+          :miss -> {hits, [id | missing]}
+        end
+      end)
+
+    fetched =
+      misses
+      |> Enum.reverse()
+      |> Enum.take(@named_most)
+      |> RecommendationMemberRead.map(
+        &{&1, SlackLocalMirror.user_name(team, &1, fn -> user_name(request, &1) end)},
+        3
+      )
+      |> Enum.reduce(%{}, fn
+        {id, name}, acc when is_binary(name) and name != "" -> Map.put(acc, id, name)
+        _other, acc -> acc
+      end)
+
+    Map.merge(cached, fetched)
+  end
+
+  defp neighbor_texts(item) do
+    for key <- ~w(previous_2 previous next next_2),
+        %{"text" => text} <- [item[key]],
+        is_binary(text),
+        do: text
+  end
+
+  defp item_user_names(item, neighbors, names) do
+    texts =
+      [
+        item["text"]
+        | for({_k, %{"text" => text}} <- neighbors, is_binary(text), do: text)
+      ]
+
+    ids =
+      (texts
+       |> Enum.flat_map(&Regex.scan(@mention, &1 || "", capture: :all_but_first))
+       |> List.flatten()) ++
+        for({_k, %{"user" => uid}} <- neighbors, is_binary(uid), do: uid)
+
+    ids
     |> Enum.uniq()
-    |> Enum.take(@named_most)
-    |> RecommendationMemberRead.map(
-      &{&1, SlackLocalMirror.user_name(team, &1, fn -> user_name(request, &1) end)},
-      3
-    )
-    |> Map.new()
+    |> Enum.reduce(%{}, fn id, acc ->
+      case names[id] do
+        name when is_binary(name) and name != "" -> Map.put(acc, id, name)
+        _ -> acc
+      end
+    end)
+  end
+
+  defp item_channel_names(item, neighbors, c_names) do
+    texts =
+      [
+        item["text"]
+        | for({_k, %{"text" => text}} <- neighbors, is_binary(text), do: text)
+      ]
+
+    ids =
+      for text <- texts,
+          match <- Regex.scan(@channel_mention, text || ""),
+          id = Enum.at(match, 1),
+          is_binary(id),
+          do: id
+
+    ids
+    |> Enum.uniq()
+    |> Enum.reduce(%{}, fn id, acc ->
+      case c_names[id] do
+        name when is_binary(name) and name != "" -> Map.put(acc, id, name)
+        _ -> acc
+      end
+    end)
   end
 
   defp user_name(request, user) do
@@ -562,14 +675,156 @@ defmodule CommaWeb.RecommendationSlackMemberSource do
     end
   end
 
-  defp named(text, names) do
-    Regex.replace(@mention, text, fn mention, user ->
-      case names[user] do
-        name when is_binary(name) -> "<@#{user}|#{name}>"
-        _ -> mention
-      end
+  defp named(text, names, channel_names) do
+    text
+    |> then(fn body ->
+      Regex.replace(@mention, body, fn mention, user ->
+        case names[user] do
+          name when is_binary(name) -> "<@#{user}|#{name}>"
+          _ -> mention
+        end
+      end)
+    end)
+    |> then(fn body ->
+      Regex.replace(@channel_mention, body, fn mention, channel_id, label ->
+        format_channel_mention(mention, channel_id, label, channel_names)
+      end)
     end)
   end
+
+  defp format_channel_mention(mention, channel_id, label, channel_names) do
+    cond do
+      SlackLocalMirror.valid_channel_name?(channel_id, label) ->
+        mention
+
+      is_binary(channel_names[channel_id]) ->
+        clean =
+          channel_names[channel_id]
+          |> String.replace(~r/[<>|\s]+/u, " ")
+          |> String.trim()
+
+        if clean != "", do: "<##{channel_id}|#{clean}>", else: mention
+
+      true ->
+        mention
+    end
+  end
+
+  defp channel_names(request, team, user, matches) do
+    ids =
+      matches
+      |> Enum.flat_map(fn item ->
+        match_ids =
+          case match_channel_id_needing_lookup(item) do
+            id when is_binary(id) -> [id]
+            _ -> []
+          end
+
+        text_ids =
+          for text <- [item["text"] | neighbor_texts(item)],
+              match <- Regex.scan(@channel_mention, text || ""),
+              id = Enum.at(match, 1),
+              label = Enum.at(match, 2),
+              is_binary(id) and not SlackLocalMirror.valid_channel_name?(id, label),
+              do: id
+
+        match_ids ++ text_ids
+      end)
+      |> Enum.uniq()
+
+    {cached, misses} =
+      Enum.reduce(ids, {%{}, []}, fn id, {hits, missing} ->
+        case SlackLocalMirror.cached_channel_name(team, user, id) do
+          {:ok, name} -> {Map.put(hits, id, name), missing}
+          :not_found -> {hits, missing}
+          :miss -> {hits, [id | missing]}
+        end
+      end)
+
+    fetched =
+      misses
+      |> Enum.reverse()
+      |> Enum.take(@named_most)
+      |> RecommendationMemberRead.map(
+        fn id ->
+          {id,
+           SlackLocalMirror.channel_name(team, user, id, fn ->
+             fetch_channel_info(request, id)
+           end)}
+        end,
+        3
+      )
+      |> Enum.reduce(%{}, fn
+        {id, name}, acc when is_binary(name) and name != "" -> Map.put(acc, id, name)
+        _other, acc -> acc
+      end)
+
+    Map.merge(cached, fetched)
+  end
+
+  defp fetch_channel_info(request, channel_id) do
+    response =
+      request.(
+        "GET",
+        SlackWebAPI.url("conversations.info", %{"channel" => channel_id}),
+        max_bytes: 200_000
+      )
+
+    SlackLocalMirror.classify_channel_info(channel_id, response)
+  end
+
+  defp match_channel_id_needing_lookup(item) do
+    channel = item["channel"]
+
+    if dm_or_mpim?(channel) do
+      nil
+    else
+      channel_id =
+        case get_in(item, ["channel", "id"]) || permalink_channel_id(item["permalink"]) do
+          id when is_binary(id) -> if(String.starts_with?(id, ["C", "G"]), do: id)
+          _ -> nil
+        end
+
+      if is_binary(channel_id) and
+           not SlackLocalMirror.valid_channel_name?(channel_id, get_in(item, ["channel", "name"])) do
+        channel_id
+      end
+    end
+  end
+
+  defp resolved_channel_name(item, channel_names) do
+    channel = item["channel"]
+
+    if dm_or_mpim?(channel) do
+      nil
+    else
+      channel_id = get_in(item, ["channel", "id"]) || permalink_channel_id(item["permalink"])
+      raw_name = get_in(item, ["channel", "name"])
+
+      cond do
+        SlackLocalMirror.valid_channel_name?(channel_id, raw_name) ->
+          String.trim(raw_name)
+
+        is_binary(channel_id) ->
+          channel_names[channel_id]
+
+        true ->
+          nil
+      end
+    end
+  end
+
+  defp dm_or_mpim?(%{} = channel), do: channel["is_im"] == true or channel["is_mpim"] == true
+  defp dm_or_mpim?(_other), do: false
+
+  defp permalink_channel_id(permalink) when is_binary(permalink) do
+    case Regex.run(@permalink_channel, permalink) do
+      [_, channel_id] -> channel_id
+      _ -> nil
+    end
+  end
+
+  defp permalink_channel_id(_permalink), do: nil
 
   defp bot?(match),
     do: is_nil(match["user"]) or is_binary(match["bot_id"]) or match["subtype"] == "bot_message"

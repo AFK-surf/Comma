@@ -541,4 +541,266 @@ defmodule CommaWeb.SlackLocalMirrorTest do
     assert "https://acme.slack.com/archives/C_PUB_E2E/p1795021500000200?thread_ts=1795020900.000100&cid=C_PUB_E2E" in permalinks
     assert "https://acme.slack.com/archives/C_PRIV_E2E/p1795021900000100" in permalinks
   end
+
+  test "channel_name caches public channels workspace-wide, isolates private channels per member, negative-caches permanent errors, and works without ClickHouse mirror" do
+    SystemsRuntime.delete_env(:salix_im, :slack_message_mirror_mod)
+    {:ok, calls} = Agent.start_link(fn -> 0 end)
+
+    bump = fn result ->
+      fn ->
+        Agent.update(calls, &(&1 + 1))
+        result
+      end
+    end
+
+    # Public channel is shared across members in the same workspace.
+    assert "comma-ios" ==
+             SlackLocalMirror.channel_name(
+               "T123",
+               "UUSERA",
+               "C0BEVT4QPC7",
+               bump.({:ok, "comma-ios", :public})
+             )
+
+    assert "comma-ios" ==
+             SlackLocalMirror.channel_name(
+               "T123",
+               "UUSERB",
+               "C0BEVT4QPC7",
+               bump.({:ok, "should-not-run", :public})
+             )
+
+    assert Agent.get(calls, & &1) == 1
+
+    # Private channel is isolated to the member who resolved it.
+    assert "exec-sync" ==
+             SlackLocalMirror.channel_name(
+               "T123",
+               "UUSERA",
+               "C0PRIV00001",
+               bump.({:ok, "exec-sync", :private})
+             )
+
+    assert "exec-sync" ==
+             SlackLocalMirror.channel_name(
+               "T123",
+               "UUSERA",
+               "C0PRIV00001",
+               bump.({:ok, "should-not-run", :private})
+             )
+
+    assert Agent.get(calls, & &1) == 2
+
+    assert nil ==
+             SlackLocalMirror.channel_name(
+               "T123",
+               "UUSERB",
+               "C0PRIV00001",
+               bump.(:not_found)
+             )
+
+    # Permanent miss is negative-cached for User B, so repeated lookups do not hit Slack.
+    assert nil ==
+             SlackLocalMirror.channel_name(
+               "T123",
+               "UUSERB",
+               "C0PRIV00001",
+               bump.({:ok, "should-not-run", :private})
+             )
+
+    assert Agent.get(calls, & &1) == 3
+
+    # Transient errors are never cached.
+    assert nil == SlackLocalMirror.channel_name("T123", "UUSERA", "C0TEMP00001", bump.(:error))
+
+    assert "recovered-chan" ==
+             SlackLocalMirror.channel_name(
+               "T123",
+               "UUSERA",
+               "C0TEMP00001",
+               bump.({:ok, "recovered-chan", :public})
+             )
+
+    assert Agent.get(calls, & &1) == 5
+
+    # Raw Slack IDs are rejected as channel names.
+    refute SlackLocalMirror.valid_channel_name?("C0BEVT4QPC7", "C0BEVT4QPC7")
+    refute SlackLocalMirror.valid_channel_name?("C0OTHER0001", "C0BEVT4QPC7")
+    assert SlackLocalMirror.valid_channel_name?("C0BEVT4QPC7", "comma-ios")
+
+    # register_channels and register_directory_channels warm channel_id -> name even without mirror.
+    SlackLocalMirror.register_channels("T123", "UUSERA", [
+      %{
+        "channel" => %{
+          "id" => "C0WARM00001",
+          "name" => "eng-release",
+          "is_channel" => true,
+          "is_private" => false
+        }
+      },
+      %{
+        "channel" => %{
+          "id" => "C0PRIV00002",
+          "name" => "founders-only",
+          "is_channel" => true,
+          "is_private" => true
+        }
+      },
+      %{
+        "channel" => %{
+          "id" => "D0DM0000001",
+          "name" => "UOTHER123",
+          "is_im" => true
+        }
+      }
+    ])
+
+    assert {:ok, "eng-release"} ==
+             SlackLocalMirror.cached_channel_name("T123", "UUSERB", "C0WARM00001")
+
+    assert {:ok, "founders-only"} ==
+             SlackLocalMirror.cached_channel_name("T123", "UUSERA", "C0PRIV00002")
+
+    assert :miss == SlackLocalMirror.cached_channel_name("T123", "UUSERB", "C0PRIV00002")
+    assert :miss == SlackLocalMirror.cached_channel_name("T123", "UUSERA", "D0DM0000001")
+
+    SlackLocalMirror.register_directory_channels("T123", "UUSERA", [
+      %{
+        "id" => "C0DIR000001",
+        "name" => "design-crit",
+        "is_channel" => true,
+        "is_private" => false
+      }
+    ])
+
+    assert {:ok, "design-crit"} ==
+             SlackLocalMirror.cached_channel_name("T123", "UUSERB", "C0DIR000001")
+  end
+
+  test "RecommendationSlackMemberSource.read/4 preserves channelName, resolves ID-like names and <#C...> mentions via cached conversations.info, and skips DMs" do
+    {:ok, info_calls} = Agent.start_link(fn -> [] end)
+
+    request = fn "GET", url, _opts ->
+      uri = URI.parse(url)
+      method = Path.basename(uri.path || "")
+      params = URI.decode_query(uri.query || "")
+
+      case method do
+        "auth.test" ->
+          {:ok, %{"ok" => true, "user_id" => "UOWNER", "team_id" => "T123"}}
+
+        "search.messages" ->
+          query = params["query"] || ""
+
+          cond do
+            String.starts_with?(query, "<@UOWNER>") ->
+              {:ok,
+               %{
+                 "ok" => true,
+                 "messages" => %{
+                   "matches" => [
+                     %{
+                       "text" => "<@UOWNER> check <#C0BEVT4QPC7> please",
+                       "ts" => "1795020100.000100",
+                       "user" => "UCATS",
+                       "username" => "catsjuice",
+                       "permalink" =>
+                         "https://afk-ai.slack.com/archives/C0KNOWN0001/p1795020100000100",
+                       "channel" => %{
+                         "id" => "C0KNOWN0001",
+                         "name" => "general",
+                         "is_channel" => true,
+                         "is_private" => false
+                       }
+                     },
+                     %{
+                       "text" => "<@UOWNER> comma 新的 tf 更新了",
+                       "ts" => "1795020200.000100",
+                       "user" => "UCATS",
+                       "username" => "catsjuice",
+                       "permalink" =>
+                         "https://afk-ai.slack.com/archives/C0BEVT4QPC7/p1795020200000100",
+                       "channel" => %{
+                         "id" => "C0BEVT4QPC7",
+                         "name" => "C0BEVT4QPC7",
+                         "is_channel" => true,
+                         "is_private" => false
+                       }
+                     }
+                   ]
+                 }
+               }}
+
+            String.starts_with?(query, "to:me") ->
+              {:ok,
+               %{
+                 "ok" => true,
+                 "messages" => %{
+                   "matches" => [
+                     %{
+                       "text" => "hey ping me",
+                       "ts" => "1795020300.000100",
+                       "user" => "UCATS",
+                       "username" => "catsjuice",
+                       "permalink" =>
+                         "https://afk-ai.slack.com/archives/D0DM0000001/p1795020300000100",
+                       "channel" => %{
+                         "id" => "D0DM0000001",
+                         "name" => "UCATS",
+                         "is_im" => true
+                       }
+                     }
+                   ]
+                 }
+               }}
+
+            true ->
+              {:ok, %{"ok" => true, "messages" => %{"matches" => []}}}
+          end
+
+        "users.info" ->
+          {:ok, %{"ok" => true, "user" => %{"name" => "peng"}}}
+
+        "conversations.info" ->
+          Agent.update(info_calls, &[params["channel"] | &1])
+
+          {:ok,
+           %{
+             "ok" => true,
+             "channel" => %{
+               "id" => params["channel"],
+               "name" => "comma-ios",
+               "is_channel" => true,
+               "is_private" => false
+             }
+           }}
+      end
+    end
+
+    assert {:ok, %{"messages" => %{"matches" => matches}}, _subject} =
+             RecommendationSlackMemberSource.read(request, ~U[2026-11-28 13:00:00Z])
+
+    by_url = Map.new(matches, &{&1["permalink"], &1})
+
+    known = by_url["https://afk-ai.slack.com/archives/C0KNOWN0001/p1795020100000100"]
+    assert known["channelName"] == "general"
+    assert known["userNames"] == %{"UOWNER" => "peng"}
+    assert known["channelNames"] == %{"C0BEVT4QPC7" => "comma-ios"}
+    assert known["quote"]["lines"] == ["<@UOWNER|peng> check <#C0BEVT4QPC7|comma-ios> please"]
+
+    resolved = by_url["https://afk-ai.slack.com/archives/C0BEVT4QPC7/p1795020200000100"]
+    assert resolved["channelName"] == "comma-ios"
+
+    dm = by_url["https://afk-ai.slack.com/archives/D0DM0000001/p1795020300000100"]
+    refute Map.has_key?(dm, "channelName")
+
+    # Only C0BEVT4QPC7 needed conversations.info (not C0KNOWN0001 or D0DM0000001).
+    assert Agent.get(info_calls, & &1) == ["C0BEVT4QPC7"]
+
+    # A second read hits ETS cache and makes zero additional conversations.info calls.
+    assert {:ok, %{"messages" => %{"matches" => _}}, _subject} =
+             RecommendationSlackMemberSource.read(request, ~U[2026-11-28 13:05:00Z])
+
+    assert Agent.get(info_calls, & &1) == ["C0BEVT4QPC7"]
+  end
 end

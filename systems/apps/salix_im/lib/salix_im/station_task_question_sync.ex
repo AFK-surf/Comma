@@ -414,8 +414,17 @@ defmodule SalixIM.StationTaskQuestionSync do
   Handles a Home user `question_answer` replying to a still.fail-bound card
   before the message is committed to `ConversationActor`.
 
+  Before forwarding or dismissing, checks whether Home already has a committed
+  `question_answer` for `question_id` via indexed `request_identity` lookup
+  (`question-answer:<id>` / `sf-card-sync:<id>`), falling back to a recent-40
+  page scan. A card whose earlier answer already committed in Home (including
+  after a prior `fallback_to_router`) intentionally folds to that committed
+  answer without sending another station `say` or `read` RPC.
+
   Returns:
   - `:passthrough` when the message is not answering a bound still.fail card
+  - `{:already_answered, existing_message_id}` when Home already has a committed
+    answer for `question_id`
   - `{:handled, sync_info, extra_metadata}` when handled directly without waking
     the Router (dismissed locally, or forwarded cleanly to still.fail)
   - `{:stale_card, ref, question_id, binding}` when the station rejected the
@@ -425,6 +434,7 @@ defmodule SalixIM.StationTaskQuestionSync do
   """
   @spec prepare_user_answer(String.t(), map(), map()) ::
           :passthrough
+          | {:already_answered, String.t()}
           | {:handled, term(), map()}
           | {:stale_card, String.t(), String.t(), map()}
           | {:fallback_to_router, map()}
@@ -443,20 +453,26 @@ defmodule SalixIM.StationTaskQuestionSync do
            get_in(question_message, ["metadata", "station_task_question"]),
          {station_id, thread} <- StationHostedTasks.parse(ref),
          :ok <- ConversationQuestion.admit_answer(answer, question_message) do
-      if answer["skipped"] == true do
-        {:handled, {:dismissed, ref, question_id}, %{"dismissed_station_task" => ref}}
-      else
-        forward_answer(
-          group_id,
-          conversation,
-          attrs,
-          answer,
-          question_message,
-          binding,
-          ref,
-          station_id,
-          thread
-        )
+      case find_existing_question_answer(group_id, conversation["conversation_id"], question_id) do
+        {:ok, existing_id} ->
+          {:already_answered, existing_id}
+
+        :none ->
+          if answer["skipped"] == true do
+            {:handled, {:dismissed, ref, question_id}, %{"dismissed_station_task" => ref}}
+          else
+            forward_answer(
+              group_id,
+              conversation,
+              attrs,
+              answer,
+              question_message,
+              binding,
+              ref,
+              station_id,
+              thread
+            )
+          end
       end
     else
       _ -> :passthrough
@@ -558,6 +574,33 @@ defmodule SalixIM.StationTaskQuestionSync do
   end
 
   defp find_existing_question_answer(group_id, home_id, question_id) do
+    case find_existing_question_answer_by_request_id(group_id, home_id, question_id) do
+      {:ok, id} ->
+        {:ok, id}
+
+      :none ->
+        find_existing_question_answer_in_recent_page(group_id, home_id, question_id)
+    end
+  end
+
+  defp find_existing_question_answer_by_request_id(group_id, home_id, question_id) do
+    Enum.find_value(
+      ["question-answer:" <> question_id, "sf-card-sync:" <> question_id],
+      :none,
+      fn client_request_id ->
+        case Conversations.get_group_conversation_message_id_by_client_request_id(
+               group_id,
+               home_id,
+               client_request_id
+             ) do
+          {:ok, id} -> {:ok, id}
+          _ -> nil
+        end
+      end
+    )
+  end
+
+  defp find_existing_question_answer_in_recent_page(group_id, home_id, question_id) do
     case Conversations.list_group_conversation_message_page(group_id, home_id, limit: 40) do
       {:ok, %{"messages" => messages}} when is_list(messages) ->
         messages

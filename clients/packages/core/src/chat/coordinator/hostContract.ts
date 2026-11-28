@@ -72,12 +72,22 @@ export type ChatCoordinatorOptions = {
 
 /** Conversations kept on the device, by target. */
 export interface ChatConversationStore {
-  /** What the device kept of `target`: shown at once, then read again; and the sends to make again. */
+  /**
+   * What the device kept of `target`: shown at once, then read again; and the sends to make again.
+   * `state.serverMessages` must hold canonical server rows (not display-projected rows from `getSnapshot()`).
+   */
   seed(
     target: ChatTarget
   ): { state: ConversationChannelState; resend: string[] } | undefined;
-  /** `target` changed: keep it (the store decides when to write). */
-  changed(target: ChatTarget, state: ConversationChannelState): void;
+  /**
+   * `target` changed: keep it (the store decides when to write). `canonicalServerMessages` must be the channel's raw
+   * server messages before display-only question-answer hiding (`channel.getCanonicalServerMessages()`).
+   */
+  changed(
+    target: ChatTarget,
+    state: ConversationChannelState,
+    canonicalServerMessages: ChatMessage[]
+  ): void;
 }
 
 /**

@@ -18,6 +18,15 @@ export async function openTaskDetails(page: Page): Promise<Locator> {
   return popover;
 }
 
+/** Dismisses the details popover when folded; leaves a docked panel alone. */
+export async function closeTaskDetails(page: Page): Promise<void> {
+  const popover = page.getByTestId("task-panel-popover");
+  if ((await popover.count()) === 0) return;
+  await expect(page.getByRole("menu")).toHaveCount(0);
+  await popover.press("Escape");
+  await expect(popover).toHaveCount(0);
+}
+
 /** The details' status pill; it opens the status menu. */
 export function taskStatusPill(details: Locator): Locator {
   return details.getByTestId("task-conversation-status");
@@ -30,7 +39,9 @@ export async function chooseTaskStatus(
 ): Promise<void> {
   await taskStatusPill(details).click();
   const name = status === "Done" ? /^(Done|完成)$/ : /^(Cancelled|已取消)$/;
-  await details.page().getByRole("menuitem", { name }).click();
+  const page = details.page();
+  await page.getByRole("menuitem", { name }).click();
+  await expect(page.getByRole("menu")).toHaveCount(0);
 }
 
 /**

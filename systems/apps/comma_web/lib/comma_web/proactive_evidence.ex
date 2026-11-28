@@ -13,7 +13,13 @@ defmodule CommaWeb.ProactiveEvidence do
   that cannot be read is left out.
   """
 
-  alias CommaWeb.{ProactiveMatters, RecommendationOAuthSource}
+  alias CommaWeb.{
+    ProactiveMatters,
+    RecommendationMemberIdentity,
+    RecommendationOAuthSource,
+    SlackLocalMirror
+  }
+
   alias SalixAgent.Tools.Web
 
   @limit 3
@@ -157,9 +163,22 @@ defmodule CommaWeb.ProactiveEvidence do
             {:github, "https://api.github.com/repos/#{repo}/#{endpoint(kind)}/#{number}", :issue}
 
     owner = item["recipient"]
+    facts = if is_map(item["facts"]), do: item["facts"], else: %{}
+
+    channel_name =
+      case facts["channelName"] do
+        name when is_binary(name) and name != "" -> name
+        _ -> nil
+      end
+
+    user_names = if is_map(facts["userNames"]), do: facts["userNames"], else: %{}
+    channel_names = if is_map(facts["channelNames"]), do: facts["channelNames"], else: %{}
 
     threads =
-      case Regex.run(~r<archives/(C[A-Z0-9]+)/p(\d+)(\?thread_ts=([\d.]+))?>, item["url"] || "") do
+      case Regex.run(
+             ~r<archives/([CG][A-Z0-9]+)/p(\d+)(\?thread_ts=([\d.]+))?>,
+             item["url"] || ""
+           ) do
         [_, channel, digits, _query, thread] ->
           url =
             CommaWeb.SlackWebAPI.url("conversations.replies", %{
@@ -169,7 +188,15 @@ defmodule CommaWeb.ProactiveEvidence do
             })
 
           since = with {ts, _seconds} <- permalink_ts(digits), do: ts
-          [{:slack, url, {:thread, owner, since}}]
+
+          ctx = %{
+            channel_id: channel,
+            channel_name: channel_name,
+            user_names: user_names,
+            channel_names: channel_names
+          }
+
+          [{:slack, url, {:thread, owner, since, ctx}}]
 
         [_, channel, digits] ->
           case permalink_ts(digits) do
@@ -182,7 +209,14 @@ defmodule CommaWeb.ProactiveEvidence do
                   "limit" => @channel_limit
                 })
 
-              [{:slack, url, {:channel_after, owner}}]
+              ctx = %{
+                channel_id: channel,
+                channel_name: channel_name,
+                user_names: user_names,
+                channel_names: channel_names
+              }
+
+              [{:slack, url, {:channel_after, owner, ctx}}]
 
             nil ->
               []
@@ -280,8 +314,33 @@ defmodule CommaWeb.ProactiveEvidence do
         end
     end
 
-    read(targets(matter), get)
+    targets = targets(matter)
+
+    slack_scope =
+      with true <- Enum.any?(targets, &(elem(&1, 0) == :slack)),
+           %{} = slack_source <- grants["slack"],
+           {:ok, %{"provider_workspace_id" => team_id} = identity} <-
+             RecommendationMemberIdentity.resolve(workspace, owner, slack_source) do
+        %{team_id: team_id, user_id: identity["provider_user_id"]}
+      else
+        _ -> %{}
+      end
+
+    targets =
+      if slack_scope == %{},
+        do: targets,
+        else: Enum.map(targets, &attach_slack_scope(&1, slack_scope))
+
+    read(targets, get)
   end
+
+  defp attach_slack_scope({:slack, url, {:thread, owner, since, %{} = ctx}}, scope),
+    do: {:slack, url, {:thread, owner, since, Map.merge(ctx, scope)}}
+
+  defp attach_slack_scope({:slack, url, {:channel_after, owner, %{} = ctx}}, scope),
+    do: {:slack, url, {:channel_after, owner, Map.merge(ctx, scope)}}
+
+  defp attach_slack_scope(target, _scope), do: target
 
   defp summarize(:run, %{"html_url" => url} = run),
     do: %{
@@ -309,17 +368,22 @@ defmodule CommaWeb.ProactiveEvidence do
       else: summary
   end
 
-  defp summarize({:thread, owner, since}, %{"ok" => true, "messages" => [_ | _] = messages}),
-    do: %{
+  defp summarize(
+         {:thread, owner, since, %{} = ctx},
+         %{"ok" => true, "messages" => [_ | _] = messages}
+       ) do
+    %{
       "kind" => "slack_thread",
       "replies" => length(messages) - 1,
       "owner_replied" => owner_spoke?(Enum.filter(tl(messages), &later?(&1["ts"], since)), owner),
-      "latest" => messages |> Enum.take(-@thread_tail) |> Enum.map(&brief/1)
+      "latest" => messages |> Enum.take(-@thread_tail) |> Enum.map(&brief(&1, ctx))
     }
+    |> maybe_put_channel(resolve_channel_name(ctx))
+  end
 
   # The channel's messages after a message posted straight in it, newest
   # first as Slack returns them. Its thread replies stay in the thread.
-  defp summarize({:channel_after, owner}, %{"ok" => true, "messages" => messages})
+  defp summarize({:channel_after, owner, %{} = ctx}, %{"ok" => true, "messages" => messages})
        when is_list(messages) do
     after_it = Enum.reverse(messages)
 
@@ -328,8 +392,9 @@ defmodule CommaWeb.ProactiveEvidence do
       "window_seconds" => @channel_window,
       "messages" => length(after_it),
       "owner_replied" => owner_spoke?(after_it, owner),
-      "first" => after_it |> Enum.take(@thread_tail) |> Enum.map(&brief/1)
+      "first" => after_it |> Enum.take(@thread_tail) |> Enum.map(&brief(&1, ctx))
     }
+    |> maybe_put_channel(resolve_channel_name(ctx))
   end
 
   defp summarize(:web_page, %{"url" => url} = page) when is_binary(url) do
@@ -351,6 +416,12 @@ defmodule CommaWeb.ProactiveEvidence do
 
   defp summarize(_kind, _body), do: nil
 
+  defp maybe_put_channel(summary, channel_name)
+       when is_binary(channel_name) and channel_name != "",
+       do: Map.put(summary, "channel", "#" <> channel_name)
+
+  defp maybe_put_channel(summary, _channel_name), do: summary
+
   # After the item's message; without its ts, any reply counts.
   defp later?(_ts, nil), do: true
   defp later?(ts, since) when is_binary(ts), do: ts_value(ts) > ts_value(since)
@@ -366,10 +437,81 @@ defmodule CommaWeb.ProactiveEvidence do
   defp owner_spoke?(_messages, nil), do: nil
   defp owner_spoke?(messages, owner), do: Enum.any?(messages, &(&1["user"] == owner))
 
-  defp brief(message),
-    do: %{
-      "from" => message["user"] || message["username"] || message["bot_id"],
+  defp resolve_channel_name(%{channel_name: name}) when is_binary(name) and name != "", do: name
+
+  defp resolve_channel_name(%{team_id: team_id, user_id: user_id, channel_id: channel_id}) do
+    case SlackLocalMirror.cached_channel_name(team_id, user_id, channel_id) do
+      {:ok, name} -> name
+      _ -> nil
+    end
+  end
+
+  defp resolve_channel_name(_ctx), do: nil
+
+  defp brief(message, ctx) do
+    user_id = message["user"]
+    team_id = Map.get(ctx, :team_id)
+    viewer_id = Map.get(ctx, :user_id)
+    user_names = Map.get(ctx, :user_names, %{})
+    channel_names = Map.get(ctx, :channel_names, %{})
+
+    from =
+      resolve_user_name(user_id, team_id, user_names) ||
+        user_id || message["username"] || message["bot_id"]
+
+    raw_text = message["text"] || ""
+
+    resolved_users =
+      ~r/<@([UW][A-Z0-9]+)(?:\|[^>]*)?>/
+      |> Regex.scan(raw_text, capture: :all_but_first)
+      |> List.flatten()
+      |> Enum.reduce(user_names, fn id, acc ->
+        case resolve_user_name(id, team_id, acc) do
+          name when is_binary(name) -> Map.put(acc, id, name)
+          _ -> acc
+        end
+      end)
+
+    resolved_channels =
+      ~r/<#([CG][A-Z0-9]+)(?:\|[^>]*)?>/
+      |> Regex.scan(raw_text, capture: :all_but_first)
+      |> List.flatten()
+      |> Enum.reduce(channel_names, fn id, acc ->
+        if Map.has_key?(acc, id) do
+          acc
+        else
+          case SlackLocalMirror.cached_channel_name(team_id, viewer_id, id) do
+            {:ok, name} -> Map.put(acc, id, name)
+            _ -> acc
+          end
+        end
+      end)
+
+    text =
+      raw_text
+      |> Comma.ProviderDisplay.humanize_text(resolved_users, resolved_channels)
+      |> String.slice(0, @text_bytes)
+
+    %{
+      "from" => from,
       "ts" => message["ts"],
-      "text" => String.slice(message["text"] || "", 0, @text_bytes)
+      "text" => text
     }
+  end
+
+  defp resolve_user_name(user_id, team_id, user_names)
+       when is_binary(user_id) and user_id != "" do
+    case user_names[user_id] do
+      name when is_binary(name) and name != "" ->
+        name
+
+      _ ->
+        case SlackLocalMirror.cached_user_name(team_id, user_id) do
+          {:ok, name} -> name
+          :miss -> nil
+        end
+    end
+  end
+
+  defp resolve_user_name(_user_id, _team_id, _user_names), do: nil
 end

@@ -5632,16 +5632,22 @@ defmodule CommaWeb.Router do
 
   post "/v1/comma/groups/:group_id/conversations/:conversation_id/messages" do
     with_user(conn, fn user, session ->
+      body_params = conn.body_params || %{}
+
       case Comma.Conversations.send_message(
              user,
              session,
              group_id,
              conversation_id,
-             conn.body_params || %{},
+             body_params,
              conversation_transcript_options(conn)
            ) do
-        {:ok, conversation} -> send_json(conn, 202, conversation)
-        {:error, reason} -> conversation_error(conn, reason)
+        {:ok, conversation} ->
+          send_json(conn, 202, conversation)
+
+        {:error, reason} ->
+          log_conversation_send_conflict(group_id, conversation_id, body_params, reason)
+          conversation_error(conn, reason)
       end
     end)
   end
@@ -6859,6 +6865,28 @@ defmodule CommaWeb.Router do
 
   defp group_file_read_error(conn, _internal_reason),
     do: send_error(conn, 503, :workspace_unavailable)
+
+  defp log_conversation_send_conflict(group_id, conversation_id, body_params, reason)
+       when reason == :idempotency_conflict or
+              (is_tuple(reason) and elem(reason, 0) == :conflict) do
+    client_request_id =
+      case body_params["client_request_id"] do
+        id when is_binary(id) and id != "" -> id
+        _ -> nil
+      end
+
+    detail =
+      case reason do
+        {:conflict, internal_message} when is_binary(internal_message) -> internal_message
+        other -> inspect(other)
+      end
+
+    Logger.warning(
+      "conversation message send conflict group_id=#{group_id} conversation_id=#{conversation_id} client_request_id=#{inspect(client_request_id)} reason=#{detail}"
+    )
+  end
+
+  defp log_conversation_send_conflict(_group_id, _conversation_id, _body_params, _reason), do: :ok
 
   # Salix/storage failures may contain canonical Group, Conversation, Message,
   # participant, or object-store keys. Only explicitly enumerated product

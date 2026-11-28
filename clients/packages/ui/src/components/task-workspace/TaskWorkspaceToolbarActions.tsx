@@ -162,10 +162,6 @@ export interface TaskWorkspaceToolbarActionsProps {
 export const taskToolbarIconButtonClassName =
   "relative inline-flex size-6 shrink-0 scale-100 items-center justify-center rounded-full border border-primary bg-fg-button text-markdown-icon-primary shadow-xs outline-none after:absolute after:left-1/2 after:top-1/2 after:size-10 after:-translate-x-1/2 after:-translate-y-1/2 transition-[scale,background-color,color] duration-[var(--motion-duration-feedback-out)] ease-[var(--motion-easing-smooth-out)] hover:bg-fg-button hover:text-markdown-icon-primary active:scale-[var(--motion-scale-tactile-pressed)] active:duration-[var(--motion-duration-feedback-in)] data-[pressed]:scale-[var(--motion-scale-tactile-pressed)] data-[pressed]:duration-[var(--motion-duration-feedback-in)] focus-visible:shadow-focus-gray-shadow-xs motion-reduce:transition-none motion-reduce:active:scale-100 motion-reduce:data-[pressed]:scale-100 [&_svg]:size-3";
 
-// React Aria's submenu grace area disables pointer events on the parent menu.
-// These panels are flush, so keep sibling triggers directly hit-testable.
-const connectedSubmenuTriggerClasses = "pointer-events-auto";
-
 function useDismissableNonModalPopover(
   isOpen: boolean,
   onOpenChange: (isOpen: boolean) => void
@@ -394,7 +390,6 @@ function TaskStatusFilter({
             <MenuItem
               activeClassName="bg-secondary-hover text-sidebar-text-highlight"
               appearance="sidebar"
-              className={connectedSubmenuTriggerClasses}
               contentClassName="h-8"
               gutter="none"
               icon={taskNeutralIcon()}
@@ -416,7 +411,6 @@ function TaskStatusFilter({
               <MenuItem
                 activeClassName="bg-secondary-hover text-sidebar-text-highlight"
                 appearance="sidebar"
-                className={connectedSubmenuTriggerClasses}
                 contentClassName="h-8"
                 gutter="none"
                 icon={<SquareCursorIcon />}
@@ -464,7 +458,6 @@ function filterSubmenuItem(section: TaskFilterSection | TaskFilterSectionGroup) 
     <MenuItem
       activeClassName="bg-secondary-hover text-sidebar-text-highlight"
       appearance="sidebar"
-      className={connectedSubmenuTriggerClasses}
       contentClassName="h-8"
       gutter="none"
       icon={section.icon}

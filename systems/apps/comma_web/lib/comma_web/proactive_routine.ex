@@ -183,18 +183,24 @@ defmodule CommaWeb.ProactiveRoutine do
       |> Enum.filter(&(is_binary(&1) and &1 != ""))
       |> Enum.join("\n")
 
+    facts = item.facts || %{}
+    channel = Comma.ProviderDisplay.channel_label(item.toolkit, facts["channelName"])
+
     %{
       "evidence" => %{
         "kind" => "member_source_pool",
         "changed_at" => DateTime.to_iso8601(item.changed_at)
       },
       "source_id" => item.source_id,
-      "title" => item.title,
-      "body" => body,
+      "title" => Comma.ProviderDisplay.humanize_text(item.title, facts),
+      "body" => Comma.ProviderDisplay.humanize_text(body, facts),
       "relationship" => item.relationship,
       "url" => item.url,
       "task_id" => nil
     }
+    |> then(fn map ->
+      if is_binary(channel), do: Map.put(map, "channel", channel), else: map
+    end)
     |> Map.merge(
       reference(
         item.source_id,

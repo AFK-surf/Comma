@@ -486,6 +486,7 @@ export type ConversationChannelOptions = {
   groupId: string;
   env: ConversationChannelEnv;
   initialKind?: CommaConversationKind;
+  /** Seeded state; `initialState.serverMessages` must hold canonical server rows, never `getSnapshot().serverMessages`. */
   initialState?: ConversationChannelState;
   locale?: CommaLocale;
   onCanonicalMessagesAppended?: (input: {
@@ -648,7 +649,16 @@ export class ConversationChannel {
       this.state = options.initialState;
       this.serverMessages = options.initialState.serverMessages;
       this.coverage = SeqCoverage.of(options.initialState.history?.ranges ?? []);
-      this.hasObservedCanonicalSnapshot = true;
+      this.hasObservedCanonicalSnapshot =
+        options.initialState.serverMessages.length > 0;
+      const reconciledPending = reconcilePending(
+        this.state.pending,
+        this.serverMessages
+      );
+      if (reconciledPending !== this.state.pending) {
+        this.state = { ...this.state, pending: reconciledPending };
+      }
+      this.rebuildState({ emit: false });
     }
     // A Task opened again shows where it ran last time at once; the detail and the stream then say where it runs now.
     const remembered = rememberedTaskRuns.get(
@@ -800,6 +810,11 @@ export class ConversationChannel {
 
   getSnapshot() {
     return this.state;
+  }
+
+  /** Raw server messages before display-only question-answer hiding, for persistence. */
+  getCanonicalServerMessages(): ChatMessage[] {
+    return this.serverMessages;
   }
 
   getObservationState(): ConversationObservationState {
@@ -1625,6 +1640,17 @@ export class ConversationChannel {
             pending: replacePending(this.state.pending, failed),
           };
           this.rebuildState({ emit: true });
+          if (
+            pending.questionAnswer &&
+            error instanceof CommaApiError &&
+            error.status === 409 &&
+            this.active
+          ) {
+            if (this.transportMode === "task-events") {
+              this.taskDetailRefreshNeeded = true;
+            }
+            this.restartCurrentStreamOrPoll();
+          }
         })
       ),
       Effect.ensuring(
@@ -4789,20 +4815,36 @@ function vfsPathValue(block: Record<string, unknown>) {
   return stringValue(block.path)?.trim();
 }
 
-function reconcilePending(pending: PendingSend[], serverMessages: ChatMessage[]) {
+export function reconcilePending(
+  pending: PendingSend[],
+  serverMessages: ChatMessage[]
+) {
   // Nothing waits to be sent (the common case): the transcript is not walked.
   if (pending.length === 0) return pending;
-  const seenClientRequestIds = new Set(
-    serverMessages.flatMap((message) => {
-      const ids = message.clientRequestId ? [message.clientRequestId] : [];
-      if (message.role === "user") {
-        ids.push(message.messageId);
+  const seenClientRequestIds = new Set<string>();
+  const answeredQuestionIds = new Set<string>();
+  for (const message of serverMessages) {
+    if (message.clientRequestId) {
+      seenClientRequestIds.add(message.clientRequestId);
+    }
+    if (message.role === "user") {
+      seenClientRequestIds.add(message.messageId);
+    }
+    if (message.parts) {
+      for (const part of message.parts) {
+        if (part.kind === "question-answer") {
+          answeredQuestionIds.add(part.questionMessageId);
+        }
       }
-      return ids;
-    })
-  );
+    }
+  }
   const left = pending.filter(
-    (item) => !seenClientRequestIds.has(item.clientRequestId)
+    (item) =>
+      !seenClientRequestIds.has(item.clientRequestId) &&
+      !(
+        item.questionAnswer &&
+        answeredQuestionIds.has(item.questionAnswer.questionMessageId)
+      )
   );
   return left.length === pending.length ? pending : left;
 }

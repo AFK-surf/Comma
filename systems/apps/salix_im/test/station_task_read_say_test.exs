@@ -852,4 +852,227 @@ defmodule SalixIM.StationTaskReadSayTest do
       0 -> Enum.reverse(acc)
     end
   end
+
+  test "re-answering an already-answered independent card with different text beyond 40 messages folds without station RPC or 409",
+       ctx do
+    {:ok, home} = SalixIM.RouterConversationInput.ensure(ctx.group_id)
+    home_id = home["conversation_id"]
+    ref = "station:#{ctx.station_id}:carded"
+
+    assert {:ok, notif} =
+             SalixIM.StationTaskQuestionSync.build_home_notification(
+               %{
+                 ref: ref,
+                 kind: "need",
+                 card_kind: "options",
+                 title: "PR #5808",
+                 url: "https://still.fail/c/5808",
+                 note: "5808 怎么处理？",
+                 observation: "needs_review:5808",
+                 cas_supported?: true,
+                 locale: "zh-CN"
+               },
+               messages: [
+                 %{
+                   "seq" => 38,
+                   "author_kind" => "agent",
+                   "card" => %{
+                     "type" => "options",
+                     "options" => [
+                       %{"label" => "5808 关了", "recommended" => true},
+                       %{"label" => "留着"}
+                     ]
+                   }
+                 }
+               ]
+             )
+
+    {:ok, %{"message_id" => q_id}} =
+      SalixIM.ConversationServer.append_group_conversation_agent_message(
+        ctx.group_id,
+        home_id,
+        ctx.router_id,
+        %{
+          "content" => notif.content,
+          "client_request_id" => "notif-5808-1",
+          "delivery_filter" => %{"participant_ids" => []},
+          "metadata" => notif.metadata
+        }
+      )
+
+    question_block = SalixIM.ConversationQuestion.question_block(notif.content)
+    choice_id = hd(question_block["choices"])["id"]
+    answer_request_id = "question-answer:" <> q_id
+
+    # First answer commits in Home and forwards to still.fail.
+    assert {:ok, %{"message_id" => first_answer_id, "inserted" => true}} =
+             SalixIM.RouterConversationInput.append_user_message(ctx.group_id, %{
+               "user_id" => "usr_owner",
+               "client_request_id" => answer_request_id,
+               "reply_to_message_id" => q_id,
+               "content" => [
+                 %{"type" => "text", "text" => "5808 关了"},
+                 %{
+                   "type" => "question_answer",
+                   "question_message_id" => q_id,
+                   "choice_ids" => [choice_id],
+                   "skipped" => false
+                 }
+               ]
+             })
+
+    assert_received {:hosted_say, "carded", "5808 关了", "comma-card:" <> ^answer_request_id,
+                     "Router", %{"expected_card_seq" => 38}}
+
+    # Advance Home by >40 messages so the original answer falls outside the recent-40 page scan.
+    for i <- 1..45 do
+      assert {:ok, _} =
+               SalixIM.ConversationServer.append_group_conversation_agent_message(
+                 ctx.group_id,
+                 home_id,
+                 ctx.router_id,
+                 %{
+                   "content" => [%{"type" => "text", "text" => "filler #{i}"}],
+                   "client_request_id" => "filler-5808-#{i}",
+                   "delivery_filter" => %{"participant_ids" => []}
+                 }
+               )
+    end
+
+    # Same-body idempotent retry beyond 40 messages folds to the original id without station RPC.
+    assert {:ok, %{"message_id" => ^first_answer_id, "inserted" => false}} =
+             SalixIM.RouterConversationInput.append_user_message(ctx.group_id, %{
+               "user_id" => "usr_owner",
+               "client_request_id" => answer_request_id,
+               "reply_to_message_id" => q_id,
+               "content" => [
+                 %{"type" => "text", "text" => "5808 关了"},
+                 %{
+                   "type" => "question_answer",
+                   "question_message_id" => q_id,
+                   "choice_ids" => [choice_id],
+                   "skipped" => false
+                 }
+               ]
+             })
+
+    refute_received {:hosted_say, _, _, _, _, _}
+    refute_received {:hosted_read, _, _}
+
+    # A stale client re-submitting different text with the same question-answer idempotency key
+    # must fold to the existing committed answer without calling station say/read or raising 409.
+    assert {:ok, %{"message_id" => ^first_answer_id, "inserted" => false}} =
+             SalixIM.RouterConversationInput.append_user_message(ctx.group_id, %{
+               "user_id" => "usr_owner",
+               "client_request_id" => answer_request_id,
+               "reply_to_message_id" => q_id,
+               "content" => [
+                 %{"type" => "text", "text" => "5808 关了吧"},
+                 %{
+                   "type" => "question_answer",
+                   "question_message_id" => q_id,
+                   "choice_ids" => [],
+                   "other_text" => "5808 关了吧",
+                   "skipped" => false
+                 }
+               ]
+             })
+
+    refute_received {:hosted_say, _, _, _, _, _}
+    refute_received {:hosted_read, _, _}
+  end
+
+  test "stale click on an sf-card-sync resolved card beyond 40 messages reuses existing receipt via request_identity without station RPC",
+       ctx do
+    {:ok, home} = SalixIM.RouterConversationInput.ensure(ctx.group_id)
+    home_id = home["conversation_id"]
+    ref = "station:#{ctx.station_id}:stale"
+
+    assert {:ok, notif} =
+             SalixIM.StationTaskQuestionSync.build_home_notification(
+               %{
+                 ref: ref,
+                 kind: "need",
+                 card_kind: "options",
+                 title: "旧卡片同步",
+                 url: "https://still.fail/c/stale-old",
+                 note: "确认合并吗？",
+                 observation: "needs_review:6001",
+                 cas_supported?: true,
+                 locale: "zh-CN"
+               },
+               messages: [
+                 %{
+                   "seq" => 62,
+                   "author_kind" => "agent",
+                   "card" => %{
+                     "type" => "options",
+                     "options" => [
+                       %{"label" => "合并", "recommended" => true},
+                       %{"label" => "先不合"}
+                     ]
+                   }
+                 }
+               ]
+             )
+
+    {:ok, %{"message_id" => q_id}} =
+      SalixIM.ConversationServer.append_group_conversation_agent_message(
+        ctx.group_id,
+        home_id,
+        ctx.router_id,
+        %{
+          "content" => notif.content,
+          "client_request_id" => "notif-stale-old-1",
+          "delivery_filter" => %{"participant_ids" => []},
+          "metadata" => notif.metadata
+        }
+      )
+
+    question_block = SalixIM.ConversationQuestion.question_block(notif.content)
+    choice_id = hd(question_block["choices"])["id"]
+
+    assert {:ok, %{"message_id" => folded_id, "inserted" => true}} =
+             SalixIM.RouterConversationInput.append_resolved_question_answer(
+               ctx.group_id,
+               "usr_owner",
+               q_id,
+               "合并",
+               %{"type" => "question_answer", "choice_ids" => [choice_id], "skipped" => false},
+               ref
+             )
+
+    for i <- 1..45 do
+      assert {:ok, _} =
+               SalixIM.ConversationServer.append_group_conversation_agent_message(
+                 ctx.group_id,
+                 home_id,
+                 ctx.router_id,
+                 %{
+                   "content" => [%{"type" => "text", "text" => "filler sf #{i}"}],
+                   "client_request_id" => "filler-sf-#{i}",
+                   "delivery_filter" => %{"participant_ids" => []}
+                 }
+               )
+    end
+
+    assert {:ok, %{"message_id" => ^folded_id, "inserted" => false}} =
+             SalixIM.RouterConversationInput.append_user_message(ctx.group_id, %{
+               "user_id" => "usr_owner",
+               "client_request_id" => "question-answer:" <> q_id,
+               "reply_to_message_id" => q_id,
+               "content" => [
+                 %{"type" => "text", "text" => "先不合"},
+                 %{
+                   "type" => "question_answer",
+                   "question_message_id" => q_id,
+                   "choice_ids" => [Enum.at(question_block["choices"], 1)["id"]],
+                   "skipped" => false
+                 }
+               ]
+             })
+
+    refute_received {:hosted_say, _, _, _, _, _}
+    refute_received {:hosted_read, _, _}
+  end
 end

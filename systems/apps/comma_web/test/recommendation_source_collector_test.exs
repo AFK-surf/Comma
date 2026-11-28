@@ -564,6 +564,18 @@ defmodule CommaWeb.RecommendationSourceCollectorTest do
 
         {"/api/users.info", _} ->
           {:ok, %{"ok" => true, "user" => %{"name" => "peng", "profile" => %{}}}}
+
+        {"/api/conversations.info", _} ->
+          {:ok,
+           %{
+             "ok" => true,
+             "channel" => %{
+               "id" => params["channel"],
+               "name" => "eng",
+               "is_channel" => true,
+               "is_private" => false
+             }
+           }}
       end
     end
 
@@ -808,6 +820,18 @@ defmodule CommaWeb.RecommendationSourceCollectorTest do
 
         "/api/users.info" ->
           {:ok, %{"ok" => true, "user" => %{"name" => "peng", "profile" => %{}}}}
+
+        "/api/conversations.info" ->
+          {:ok,
+           %{
+             "ok" => true,
+             "channel" => %{
+               "id" => params["channel"],
+               "name" => "eng",
+               "is_channel" => true,
+               "is_private" => false
+             }
+           }}
       end
     end
   end

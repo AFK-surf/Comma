@@ -25,7 +25,7 @@ patchedDependencies:
     hash: 7359719bb486b673d22f8836749ad82140b96f9aa3dfd739d4c4d9ad53151215
     path: patches/playwright-core@1.61.0.patch
   react-aria@3.49.0:
-    hash: 9b24d6911faf87dd8d77ba1111bb6d4492d03ca40501141ffe539ae66de2cd18
+    hash: ea7c0620d2a4c4d1a1a452145090bd4a9c95102869babbce67904be08b6cd284
     path: patches/react-aria@3.49.0.patch
 
 importers:
@@ -757,7 +757,7 @@ importers:
         version: 16.3.2(@testing-library/dom@10.4.1)(@types/react-dom@19.2.3(@types/react@19.2.17))(@types/react@19.2.17)(react-dom@19.2.7(react@19.2.7))(react@19.2.7)
       react-aria:
         specifier: ^3.49.0
-        version: 3.49.0(patch_hash=9b24d6911faf87dd8d77ba1111bb6d4492d03ca40501141ffe539ae66de2cd18)(react-dom@19.2.7(react@19.2.7))(react@19.2.7)
+        version: 3.49.0(patch_hash=ea7c0620d2a4c4d1a1a452145090bd4a9c95102869babbce67904be08b6cd284)(react-dom@19.2.7(react@19.2.7))(react@19.2.7)
       sonner:
         specifier: ^2.0.8
         version: 2.0.8(@types/react@19.2.17)(react-dom@19.2.7(react@19.2.7))(react@19.2.7)
@@ -818,7 +818,7 @@ importers:
         version: 19.2.7
       react-aria:
         specifier: ^3.49.0
-        version: 3.49.0(patch_hash=9b24d6911faf87dd8d77ba1111bb6d4492d03ca40501141ffe539ae66de2cd18)(react-dom@19.2.7(react@19.2.7))(react@19.2.7)
+        version: 3.49.0(patch_hash=ea7c0620d2a4c4d1a1a452145090bd4a9c95102869babbce67904be08b6cd284)(react-dom@19.2.7(react@19.2.7))(react@19.2.7)
       react-aria-components:
         specifier: ^1.18.0
         version: 1.18.0(react-dom@19.2.7(react@19.2.7))(react@19.2.7)
@@ -16117,11 +16117,11 @@ snapshots:
       '@swc/helpers': 0.5.23
       client-only: 0.0.1
       react: 19.2.7
-      react-aria: 3.49.0(patch_hash=9b24d6911faf87dd8d77ba1111bb6d4492d03ca40501141ffe539ae66de2cd18)(react-dom@19.2.7(react@19.2.7))(react@19.2.7)
+      react-aria: 3.49.0(patch_hash=ea7c0620d2a4c4d1a1a452145090bd4a9c95102869babbce67904be08b6cd284)(react-dom@19.2.7(react@19.2.7))(react@19.2.7)
       react-dom: 19.2.7(react@19.2.7)
       react-stately: 3.47.0(react@19.2.7)
 
-  react-aria@3.49.0(patch_hash=9b24d6911faf87dd8d77ba1111bb6d4492d03ca40501141ffe539ae66de2cd18)(react-dom@19.2.7(react@19.2.7))(react@19.2.7):
+  react-aria@3.49.0(patch_hash=ea7c0620d2a4c4d1a1a452145090bd4a9c95102869babbce67904be08b6cd284)(react-dom@19.2.7(react@19.2.7))(react@19.2.7):
     dependencies:
       '@internationalized/date': 3.12.2
       '@internationalized/number': 3.6.7

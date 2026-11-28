@@ -236,6 +236,90 @@ defmodule Comma.MemberSourceItemsTest do
              {arrived.fingerprint, arrived.changed_at, %{"outcome" => "quiet"}}
   end
 
+  test "adding or refreshing Slack channelName updates facts in place without changing fingerprint or re-screening" do
+    {profile, _workspace} = profile_fixture!()
+    now = ~U[2026-11-28 08:00:00.000000Z]
+    assert {:ok, _} = record(profile, %{"ca-slack" => []}, ["ca-slack"], now)
+
+    base = %{
+      "item_key" => "slack-msg-1",
+      "toolkit" => "slack",
+      "url" => "https://afk-ai.slack.com/archives/C0BEVT4QPC7/p1795872000000100",
+      "app" => "Slack",
+      "title" => "comma 新的 tf 更新了",
+      "excerpt" => "comma 新的 tf 更新了",
+      "relationship" => "mentioned_you",
+      "facts" => %{"ts" => "1795872000.000100"}
+    }
+
+    at = DateTime.add(now, 900)
+    assert {:ok, %{new: 1}} = record(profile, %{"ca-slack" => [base]}, ["ca-slack"], at)
+    assert [arrived] = MemberSourceItems.pending(profile.id, 24)
+    :ok = MemberSourceItems.settle([arrived], %{"outcome" => "quiet"})
+
+    named =
+      base
+      |> put_in(["facts", "channelName"], "comma-ios")
+      |> put_in(["facts", "userNames"], %{"UOWNER" => "peng"})
+      |> put_in(["facts", "channelNames"], %{"C0BEVT4QPC7" => "comma-ios"})
+
+    assert {:ok, %{new: 0, changed: 0}} =
+             record(profile, %{"ca-slack" => [named]}, ["ca-slack"], DateTime.add(now, 1_800))
+
+    refute MemberSourceItems.pending?(profile.id)
+    stored = Repo.get!(MemberSourceItem, arrived.id)
+
+    assert stored.facts == %{
+             "ts" => "1795872000.000100",
+             "channelName" => "comma-ios",
+             "userNames" => %{"UOWNER" => "peng"},
+             "channelNames" => %{"C0BEVT4QPC7" => "comma-ios"}
+           }
+
+    assert {stored.fingerprint, stored.changed_at, stored.attention} ==
+             {arrived.fingerprint, arrived.changed_at, %{"outcome" => "quiet"}}
+
+    # Feishu/Lark channelName is also excluded from fingerprinting.
+    assert {:ok, _} = record(profile, %{"ca-feishu" => []}, ["ca-feishu"], now)
+
+    feishu_base = %{
+      "item_key" => "feishu-msg-1",
+      "toolkit" => "feishu",
+      "url" => "https://applink.feishu.cn/client/chat/open?openChatId=oc_launch",
+      "app" => "Feishu",
+      "title" => "@Ada can you sign off?",
+      "excerpt" => "@Ada can you sign off?",
+      "relationship" => "mentioned_you",
+      "facts" => %{}
+    }
+
+    assert {:ok, %{new: 1}} =
+             record(
+               profile,
+               %{"ca-feishu" => [feishu_base]},
+               ["ca-feishu"],
+               DateTime.add(now, 2_700)
+             )
+
+    assert [feishu_arrived] = MemberSourceItems.pending(profile.id, 24)
+    :ok = MemberSourceItems.settle([feishu_arrived], %{"outcome" => "quiet"})
+
+    feishu_named = put_in(feishu_base, ["facts", "channelName"], "Launch")
+
+    assert {:ok, %{new: 0, changed: 0}} =
+             record(
+               profile,
+               %{"ca-feishu" => [feishu_named]},
+               ["ca-feishu"],
+               DateTime.add(now, 3_600)
+             )
+
+    refute MemberSourceItems.pending?(profile.id)
+    feishu_stored = Repo.get!(MemberSourceItem, feishu_arrived.id)
+    assert feishu_stored.facts == %{"channelName" => "Launch"}
+    assert feishu_stored.fingerprint == feishu_arrived.fingerprint
+  end
+
   test "an item waits only while its source's latest successful collection returns it" do
     {profile, _workspace} = profile_fixture!()
     now = ~U[2026-09-24 08:00:00.000000Z]

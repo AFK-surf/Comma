@@ -766,6 +766,17 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
 
         {"/api/conversations.history", nil} ->
           %{"ok" => true, "messages" => Map.get(state, :history, [])}
+
+        {"/api/conversations.info", nil} ->
+          %{
+            "ok" => true,
+            "channel" => %{
+              "id" => "C123",
+              "name" => "general",
+              "is_channel" => true,
+              "is_private" => false
+            }
+          }
       end
     end
 
@@ -4522,7 +4533,8 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
     assert [{messages, [], _opts}] = DraftLLM.requests()
     assert [candidate] = Jason.decode!(List.last(messages).content)["candidates"]
     assert candidate["title"] == "review the plan"
-    assert candidate["excerpt"] == "https://example.com/plan\n<@UCOMMALOCAL> review the plan"
+    assert candidate["excerpt"] == "https://example.com/plan\n@comma-local-user review the plan"
+    assert candidate["facts"]["channelName"] == "general"
     assert candidate["recipient"] == "UCOMMALOCAL"
     assert candidate["context"]["scope"] == "search_neighbors"
     assert candidate["context"]["text"] =~ "The revised plan is ready for review."

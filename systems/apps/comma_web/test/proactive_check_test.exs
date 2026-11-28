@@ -598,6 +598,93 @@ defmodule CommaWeb.ProactiveCheckTest do
              )
   end
 
+  test "ProactiveCheck humanizes Slack/Feishu IDs across model_view, decide/5, and ProactiveEvidence while preserving URLs" do
+    url = "https://afk-ai.slack.com/archives/C0BEVT4QPC7/p1795872000000100"
+
+    facts = %{
+      "channelName" => "comma-ios",
+      "userNames" => %{"UOWNER" => "peng", "UCATS" => "catsjuice"},
+      "channelNames" => %{"C0BEVT4QPC7" => "comma-ios"}
+    }
+
+    matter = %{
+      "id" => "i1",
+      "toolkit" => "slack",
+      "url" => url,
+      "title" => "<@UOWNER> check <#C0BEVT4QPC7>",
+      "recipient" => "UOWNER",
+      "excerpt" => "<@UOWNER> comma 新的 tf 更新了，见 <#C0BEVT4QPC7>",
+      "facts" => facts
+    }
+
+    %{"candidates" => [projected]} = ProactiveCheck.attention_input([matter], [], [], @now)
+    assert projected["title"] == "@peng check #comma-ios"
+    assert projected["excerpt"] == "@peng comma 新的 tf 更新了，见 #comma-ios"
+    assert projected["facts"] == %{"channelName" => "comma-ios"}
+
+    answer = %{
+      "id" => "i1",
+      "decision" => "interrupt",
+      "role" => "act",
+      "link" => "mentioned",
+      "cost" => "catsjuice waits for tab feedback",
+      "message" => "@UCATS 在 #C0BEVT4QPC7（<#C0BEVT4QPC7>）点名 <@UOWNER>，原消息见 [Slack](#{url})。"
+    }
+
+    assert {:ok, {:handoff, _item, cleaned}} = ProactiveCheck.decide(answer, matter, @now)
+
+    assert cleaned ==
+             "@catsjuice 在 #comma-ios（#comma-ios）点名 @peng，原消息见 [Slack](#{url})。"
+
+    feishu_url = "https://applink.feishu.cn/client/chat/open?openChatId=oc_launch"
+
+    feishu_matter = %{
+      "id" => "i2",
+      "toolkit" => "feishu",
+      "url" => feishu_url,
+      "facts" => %{"channelName" => "Comma 研发群"}
+    }
+
+    feishu_answer = %{
+      "id" => "i2",
+      "decision" => "interrupt",
+      "role" => "act",
+      "link" => "mentioned",
+      "cost" => "approval needed",
+      "message" => "Ada 在 oc_launch 点名你，原消息见 [飞书](#{feishu_url})。"
+    }
+
+    assert {:ok, {:handoff, _item, feishu_cleaned}} =
+             ProactiveCheck.decide(feishu_answer, feishu_matter, @now)
+
+    assert feishu_cleaned == "Ada 在 Comma 研发群 点名你，原消息见 [飞书](#{feishu_url})。"
+
+    targets = CommaWeb.ProactiveEvidence.targets(matter)
+
+    read =
+      CommaWeb.ProactiveEvidence.read(targets, fn :slack, _req_url ->
+        {:ok,
+         %{
+           "ok" => true,
+           "messages" => [
+             %{
+               "ts" => "1795872010.000100",
+               "user" => "UCATS",
+               "text" => "<@UOWNER> ping in <#C0BEVT4QPC7>"
+             }
+           ]
+         }}
+      end)
+
+    assert [
+             %{
+               "kind" => "slack_channel_after",
+               "channel" => "#comma-ios",
+               "first" => [%{"from" => "catsjuice", "text" => "@peng ping in #comma-ios"}]
+             }
+           ] = read
+  end
+
   defp candidate(toolkit, facts) do
     item = %MemberSourceItem{
       id: "mail",

@@ -685,7 +685,6 @@ describe("TaskWorkspace", () => {
       "shadow-2xl"
     );
     expect(statusEntry).toHaveAttribute("data-appearance", "sidebar");
-    expect(statusEntry).toHaveClass("pointer-events-auto");
     expect(statusEntry).not.toHaveClass("px-sm");
     expect(statusEntry.firstElementChild).toHaveClass(
       "h-8",
@@ -696,7 +695,6 @@ describe("TaskWorkspace", () => {
     );
     expect(containsIconGlyph(statusEntry, <CircleDashedIcon />)).toBe(true);
     expect(containsIconGlyph(workerEntry, <SquareCursorIcon />)).toBe(true);
-    expect(workerEntry).toHaveClass("pointer-events-auto");
     expect(
       workerEntry.querySelector('[data-slot="menu-item-shortcut"] svg')
     ).toHaveClass("size-4");

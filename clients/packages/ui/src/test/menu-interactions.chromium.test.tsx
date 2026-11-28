@@ -9,8 +9,11 @@ import {
   MenuPopover,
   MenuSeparator,
   MenuTrigger,
+  SharedSubmenu,
+  SharedSubmenuScope,
   SubmenuTrigger,
 } from "@comma/ui/components/menu";
+import { motionDuration, spacing } from "@comma/ui/tokens";
 import {
   SelectionActionBar,
   type SelectionActionBarAnchor,
@@ -223,17 +226,20 @@ function MenuFixture() {
           <MenuPopover closeSubmenusOnPointerLeave isNonModal>
             <Menu aria-label="Connected filters">
               <SubmenuTrigger delay={0}>
-                <MenuItem className="pointer-events-auto" id="status" shortcut="›">
+                <MenuItem id="status" shortcut="›">
                   Status
                 </MenuItem>
                 <MenuPopover animation="none" offset={0} placement="left top">
                   <Menu aria-label="Status options">
                     <MenuItem id="backlog">Backlog</MenuItem>
+                    <MenuItem id="todo">Todo</MenuItem>
+                    <MenuItem id="in-progress">In progress</MenuItem>
+                    <MenuItem id="done">Done</MenuItem>
                   </Menu>
                 </MenuPopover>
               </SubmenuTrigger>
               <SubmenuTrigger delay={0}>
-                <MenuItem className="pointer-events-auto" id="worker" shortcut="›">
+                <MenuItem id="worker" shortcut="›">
                   Worker
                 </MenuItem>
                 <MenuPopover animation="none" offset={0} placement="left top">
@@ -242,7 +248,99 @@ function MenuFixture() {
                   </Menu>
                 </MenuPopover>
               </SubmenuTrigger>
+              <SubmenuTrigger delay={0}>
+                <MenuItem id="platform" shortcut="›">
+                  Platform
+                </MenuItem>
+                <MenuPopover animation="none" offset={0} placement="left top">
+                  <Menu aria-label="Platform options">
+                    <MenuItem id="slack">Slack</MenuItem>
+                  </Menu>
+                </MenuPopover>
+              </SubmenuTrigger>
             </Menu>
+          </MenuPopover>
+        </MenuTrigger>
+        <MenuTrigger>
+          <Button hierarchy="secondary-gray">Open safe-area actions</Button>
+          <MenuPopover
+            closeSubmenusOnPointerLeave
+            offset={spacing.xs}
+            placement="bottom start"
+          >
+            <Menu
+              aria-label="Safe-area actions"
+              onAction={(key) => setLastTaskAction(String(key))}
+            >
+              <SubmenuTrigger delay={motionDuration.submenuOpenDelay}>
+                <MenuItem id="share" shortcut="›">
+                  Share
+                </MenuItem>
+                <MenuPopover animation="none" offset={spacing.xs} placement="right top">
+                  <Menu
+                    aria-label="Share options"
+                    onAction={(key) => setLastTaskAction(String(key))}
+                  >
+                    <MenuItem id="copy-link">Copy link</MenuItem>
+                    <MenuItem id="email">Email</MenuItem>
+                    <MenuItem id="message">Message</MenuItem>
+                    <MenuItem id="invite">Invite people</MenuItem>
+                    <MenuItem id="embed">Embed</MenuItem>
+                  </Menu>
+                </MenuPopover>
+              </SubmenuTrigger>
+              <SubmenuTrigger delay={motionDuration.submenuOpenDelay}>
+                <MenuItem id="move-to" shortcut="›">
+                  Move to
+                </MenuItem>
+                <MenuPopover animation="none" offset={spacing.xs} placement="right top">
+                  <Menu
+                    aria-label="Move to options"
+                    onAction={(key) => setLastTaskAction(String(key))}
+                  >
+                    <MenuItem id="inbox">Inbox</MenuItem>
+                    <MenuItem id="archive">Archive</MenuItem>
+                  </Menu>
+                </MenuPopover>
+              </SubmenuTrigger>
+              <MenuItem id="duplicate">Duplicate</MenuItem>
+            </Menu>
+          </MenuPopover>
+        </MenuTrigger>
+        <MenuTrigger>
+          <Button hierarchy="secondary-gray">Open shared submenu</Button>
+          <MenuPopover closeSubmenusOnPointerLeave placement="bottom start">
+            <SharedSubmenuScope>
+              <Menu aria-label="Models">
+                <SubmenuTrigger delay={0}>
+                  <MenuItem id="gpt" shortcut="›">
+                    GPT
+                  </MenuItem>
+                  <SharedSubmenu>
+                    <MenuPopover animation="none" offset={0} placement="right top">
+                      <Menu aria-label="GPT efforts">
+                        <MenuItem id="gpt-low">Low effort</MenuItem>
+                        <MenuItem id="gpt-medium">Medium effort</MenuItem>
+                        <MenuItem id="gpt-high">High effort</MenuItem>
+                        <MenuItem id="gpt-max">Max effort</MenuItem>
+                      </Menu>
+                    </MenuPopover>
+                  </SharedSubmenu>
+                </SubmenuTrigger>
+                <SubmenuTrigger delay={0}>
+                  <MenuItem id="claude" shortcut="›">
+                    Claude
+                  </MenuItem>
+                  <SharedSubmenu>
+                    <MenuPopover animation="none" offset={0} placement="right top">
+                      <Menu aria-label="Claude efforts">
+                        <MenuItem id="claude-standard">Standard</MenuItem>
+                      </Menu>
+                    </MenuPopover>
+                  </SharedSubmenu>
+                </SubmenuTrigger>
+              </Menu>
+            </SharedSubmenuScope>
           </MenuPopover>
         </MenuTrigger>
         <SelectionMenuFixture />
@@ -417,6 +515,20 @@ const rectOf = (element: Element) => element.getBoundingClientRect();
 const center = (element: Element) => {
   const rect = rectOf(element);
   return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+};
+const sweepPointer = async (
+  from: { x: number; y: number },
+  to: { x: number; y: number },
+  steps: number
+) => {
+  for (let step = 1; step <= steps; step += 1) {
+    const t = step / steps;
+    await commands.mouseMove(
+      from.x + (to.x - from.x) * t,
+      from.y + (to.y - from.y) * t,
+      1
+    );
+  }
 };
 /** Where the first text in `element` starts to paint. */
 const textLeft = (element: Element) => {
@@ -944,12 +1056,138 @@ describe("menu, tooltip and selection components in the browser", () => {
     await expect.element(worker).toHaveFocus();
 
     await userEvent.keyboard("{ArrowDown}");
-    await expect.element(status).toHaveFocus();
+    await expect
+      .element(page.getByRole("menuitem", { name: "Platform" }))
+      .toHaveFocus();
     await userEvent.keyboard("{Escape}");
     await expect
       .element(page.getByRole("menu", { name: "Open connected filters" }))
       .not.toBeInTheDocument();
     await expect.element(trigger).toHaveFocus();
+  });
+
+  it("safe triangle preserves diagonal sweeps across siblings and gaps, switches instantly vertically, and allows direct clicks", async () => {
+    await mountFixture();
+
+    // 1. Right-opening menu with 4px gap: diagonal sweep Share -> Move to -> gap -> Embed
+    await userEvent.click(page.getByRole("button", { name: "Open safe-area actions" }));
+    await finishMotion();
+    const share = page.getByRole("menuitem", { name: "Share" });
+    const moveTo = page.getByRole("menuitem", { name: "Move to" });
+    const duplicate = page.getByRole("menuitem", { name: "Duplicate" });
+    const shareMenu = page.getByRole("dialog", { name: "Share" });
+    const moveToMenu = page.getByRole("dialog", { name: "Move to" });
+
+    const shareRect = rectOf(share.element());
+    const startPt = {
+      x: shareRect.left + shareRect.width * 0.4,
+      y: shareRect.top + shareRect.height * 0.65,
+    };
+    await commands.mouseMove(startPt.x, startPt.y, 1);
+    await expect.element(shareMenu).toBeVisible();
+
+    const embed = page.getByRole("menuitem", { name: "Embed" });
+    const embedPt = center(embed.element());
+    await sweepPointer(startPt, embedPt, 12);
+    await expect.element(shareMenu).toBeVisible();
+    await expect.element(moveToMenu).not.toBeInTheDocument();
+    await expect.element(embed).toHaveFocus();
+
+    // 2. Smooth multi-step straight vertical move Share -> Move to (after
+    // sliding horizontally right on Share) switches immediately (0ms)
+    await commands.mouseMove(shareRect.left + 16, shareRect.top + 8, 1);
+    await expect.element(shareMenu).toBeVisible();
+    await sweepPointer(
+      { x: shareRect.left + 16, y: shareRect.top + 8 },
+      { x: shareRect.left + shareRect.width * 0.72, y: shareRect.top + 8 },
+      6
+    );
+    const moveToRect = rectOf(moveTo.element());
+    const verticalX = shareRect.left + shareRect.width * 0.72;
+    await sweepPointer(
+      { x: verticalX, y: shareRect.top + 8 },
+      { x: verticalX, y: moveToRect.top + moveToRect.height / 2 },
+      12
+    );
+    await expect.element(moveToMenu).toBeVisible();
+    await expect.element(shareMenu).not.toBeInTheDocument();
+
+    // 3. Diagonal pause inside safe triangle over Move to auto-releases after idle timeout
+    await commands.mouseMove(startPt.x, startPt.y, 1);
+    await expect.element(shareMenu).toBeVisible();
+    const midMoveToPt = {
+      x: moveToRect.left + moveToRect.width * 0.72,
+      y: moveToRect.top + moveToRect.height * 0.5,
+    };
+    await commands.mouseMove(midMoveToPt.x, midMoveToPt.y, 1);
+    await expect.element(shareMenu).toBeVisible();
+    await expect.element(moveToMenu).not.toBeInTheDocument();
+    const idleSteps = Math.ceil(motionDuration.submenuSafeAreaIdle / 32) + 2;
+    for (let i = 0; i < idleSteps; i += 1) {
+      await nextFrames();
+    }
+    await expect.element(moveToMenu).toBeVisible();
+
+    // 4. Clicking Duplicate while inside Share's safe triangle executes on first click
+    await commands.mouseMove(startPt.x, startPt.y, 1);
+    await expect.element(shareMenu).toBeVisible();
+    const dupRect = rectOf(duplicate.element());
+    const dupSafePt = {
+      x: dupRect.left + dupRect.width * 0.85,
+      y: dupRect.top + dupRect.height * 0.5,
+    };
+    await sweepPointer(startPt, dupSafePt, 4);
+    await expect.element(shareMenu).toBeVisible();
+    await commands.mouseDown("left");
+    await commands.mouseUp("left");
+    await expect
+      .element(page.getByTestId("last-task-action"))
+      .toHaveTextContent("Last task action: duplicate");
+  });
+
+  it("safe triangle works for left-opening connected filters and SharedSubmenu", async () => {
+    await mountFixture();
+
+    // Left-opening flush connected filters: diagonal sweep Status -> Worker -> Platform -> Done
+    await userEvent.click(page.getByRole("button", { name: "Open connected filters" }));
+    await finishMotion();
+    const status = page.getByRole("menuitem", { name: "Status" });
+    const statusMenu = page.getByRole("dialog", { name: "Status" });
+    const workerMenu = page.getByRole("dialog", { name: "Worker" });
+    const statusRect = rectOf(status.element());
+    const statusStart = {
+      x: statusRect.left + statusRect.width * 0.65,
+      y: statusRect.top + statusRect.height * 0.55,
+    };
+    await commands.mouseMove(statusStart.x, statusStart.y, 1);
+    await expect.element(statusMenu).toBeVisible();
+
+    const done = page.getByRole("menuitem", { name: "Done" });
+    await sweepPointer(statusStart, center(done.element()), 14);
+    await expect.element(statusMenu).toBeVisible();
+    await expect.element(workerMenu).not.toBeInTheDocument();
+    await expect.element(done).toHaveFocus();
+    await userEvent.keyboard("{Escape}");
+
+    // SharedSubmenu: diagonal sweep GPT -> Claude -> Max effort
+    await userEvent.click(page.getByRole("button", { name: "Open shared submenu" }));
+    await finishMotion();
+    const gpt = page.getByRole("menuitem", { name: "GPT" });
+    const gptMenu = page.getByRole("dialog", { name: "GPT" });
+    const claudeMenu = page.getByRole("dialog", { name: "Claude" });
+    const gptRect = rectOf(gpt.element());
+    const gptStart = {
+      x: gptRect.left + gptRect.width * 0.4,
+      y: gptRect.top + gptRect.height * 0.65,
+    };
+    await commands.mouseMove(gptStart.x, gptStart.y, 1);
+    await expect.element(gptMenu).toBeVisible();
+
+    const maxEffort = page.getByRole("menuitem", { name: "Max effort" });
+    await sweepPointer(gptStart, center(maxEffort.element()), 12);
+    await expect.element(gptMenu).toBeVisible();
+    await expect.element(claudeMenu).not.toBeInTheDocument();
+    await expect.element(maxEffort).toHaveFocus();
   });
 
   it("task list pointer context menu exits in place without locking the app", async () => {

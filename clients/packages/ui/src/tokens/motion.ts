@@ -98,6 +98,8 @@ export const motionDuration = {
   pointerIntent: 100,
   submenuOpenDelay: 80,
   submenuCloseDelay: 80,
+  /** How long a paused pointer inside a submenu's safe triangle holds it open before releasing to the row underneath. */
+  submenuSafeAreaIdle: 280,
   loginStageEnter: 750,
   loginStageExit: 380,
   caretBlink: 1100,

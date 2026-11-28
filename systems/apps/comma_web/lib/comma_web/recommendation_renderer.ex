@@ -339,6 +339,9 @@ defmodule CommaWeb.RecommendationRenderer do
   simply weave your knowledge of them into a natural, tailored recommendation.
   You may use inline Markdown links ([label](url)) only to exact https:// URLs
   present in the input evidence; never invent URLs or link /memory/... paths.
+  For Slack or Feishu/Lark items, name the channel or group using
+  facts.channelName (#name for Slack) when present; never write raw IDs like
+  #C..., #G..., <@U...>, oc_..., or ou_....
   State only facts directly supported by the item or context: preserve date
   granularity (do not turn a day like "tomorrow" into "12:00 a.m."), keep
   numbers and discounts accurate (in Chinese, -80% is 2 折 / 省 80%, never 八折),

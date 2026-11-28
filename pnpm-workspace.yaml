@@ -59,6 +59,8 @@ patchedDependencies:
   # which holds no message, and a frame that is not whole JSON fails with its
   # size and the kernel's mbuf counters, which show whether socket memory ran out.
   playwright-core@1.61.0: patches/playwright-core@1.61.0.patch
-  # Keep cancellation listeners until every CSS property has settled.
-  # A once-only listener retains detached chat viewports after multiple cancellations.
+  # Keep cancellation listeners until every CSS property has settled (a once-only
+  # listener retains detached chat viewports after multiple cancellations), and
+  # let MenuPopover's geometric safe-area controller replace useSafelyMouseToSubmenu
+  # when data-submenu-safe-area="managed" is set.
   react-aria@3.49.0: patches/react-aria@3.49.0.patch

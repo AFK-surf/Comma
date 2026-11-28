@@ -103,7 +103,11 @@ defmodule CommaWeb.RecommendationLinkPreviewTest do
       SystemsRuntime.Proc.self()
     )
 
+    CommaWeb.SlackLocalMirror.clear_cache()
+
     on_exit(fn ->
+      CommaWeb.SlackLocalMirror.clear_cache()
+
       Enum.each(previous, fn
         {key, nil} -> SystemsRuntime.delete_env(:comma_web, key)
         {key, value} -> SystemsRuntime.put_env(:comma_web, key, value)
@@ -710,6 +714,20 @@ defmodule CommaWeb.RecommendationLinkPreviewTest do
       assert_received {:slack, "/api/conversations.info", %{"channel" => "C01234567"}, ^bearer}
       assert_received {:slack, "/api/users.info", %{"user" => "U777"}, ^bearer}
       refute_received {:proxy_session, _, _, _}
+
+      # A second preview in the same channel reuses the cached channel name and author profile.
+      assert {:ok, preview2} =
+               authorized_preview(
+                 workspace(),
+                 [source("googlecalendar", "ca-calendar"), ctx.source],
+                 @message_href,
+                 ctx.source["connectionId"]
+               )
+
+      assert preview2["channel"] == %{"id" => "C01234567", "name" => "launch"}
+      assert preview2["author"]["name"] == "zanwei"
+      refute_received {:slack, "/api/conversations.info", _, _}
+      refute_received {:slack, "/api/users.info", _, _}
     end
 
     test "trims long text and keeps failed garnishes silent", ctx do

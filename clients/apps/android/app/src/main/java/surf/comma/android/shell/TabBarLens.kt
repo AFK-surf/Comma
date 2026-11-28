@@ -66,7 +66,10 @@ internal class TabBarLens(context: Context, private val record: (Canvas) -> Unit
     private val pad = (PAD_DP * density).roundToInt()
     private val page = context.getColor(R.color.token_bg_primary)
     private val node = RenderNode("tab-bar-lens")
-    private val lens = GlassLens(context, R.color.token_glass_tint_lens, shadow = SHADOW, dispersion = DISPERSION, highlightDp = 4f, clearEdge = true,
+    private val lens = GlassLens(context, R.color.token_glass_tint_lens, shadow = SHADOW, dispersion = DISPERSION,
+        highlightDp = HIGHLIGHT_DP, clearEdge = true,
+        lineShare = if (resources.configuration.isNightModeActive) LINE_SHARE_DARK else LINE_SHARE_LIGHT,
+        rimShare = if (resources.configuration.isNightModeActive) RIM_SHARE_DARK else RIM_SHARE_LIGHT,
         depthShare = RIM_REACH, sideShare = SIDE_REACH, ringShare = RING, bandShare = 1.2f, flare = FLARE, paleFringe = 0.55f, iridescence = 0.018f, innerShadow = INNER_SHADOW, inset = 0f,
         shadowReachDp = 20f, shadowDropDp = 7f)
     /** The lens's middle along the bar, as the bar lies at rest. */
@@ -369,6 +372,12 @@ internal class TabBarLens(context: Context, private val record: (Canvas) -> Unit
         private const val REBOUND = 0.7f
         private const val REBOUND_MS = 130L
         private const val SHADOW = 0.045f
+        /** Highlight decay reach in dp and light/dark rim & contour weights, matched to the iOS 27 lifted tab lens. */
+        private const val HIGHLIGHT_DP = 1.7f
+        private const val RIM_SHARE_LIGHT = 0.65f
+        private const val RIM_SHARE_DARK = 1.25f
+        private const val LINE_SHARE_LIGHT = 0.72f
+        private const val LINE_SHARE_DARK = 1.0f
         /** A clear ball, not a clear disc: it darkens towards its rim. */
         private const val INNER_SHADOW = 0.05f
         /**

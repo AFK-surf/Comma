@@ -1,5 +1,6 @@
 defmodule CommaWeb.CommaMessageResourceTest do
   use Comma.DataCase, async: false
+  import ExUnit.CaptureLog
   require SystemsRuntime.Proc
 
   @admin_token "test-token"
@@ -202,8 +203,15 @@ defmodule CommaWeb.CommaMessageResourceTest do
 
     answer.(["c1"], "question-answer:" <> question_id) |> expect_status(202)
 
-    other_device = answer.(["c2"], "question-answer:" <> question_id)
+    {other_device, conflict_log} =
+      with_log(fn -> answer.(["c2"], "question-answer:" <> question_id) end)
+
     assert other_device.status == 409, inspect(other_device.body)
+    assert conflict_log =~ "conversation message send conflict"
+    assert conflict_log =~ "group_id=#{group_id}"
+    assert conflict_log =~ "conversation_id=#{conversation_id}"
+    assert conflict_log =~ "question-answer:#{question_id}"
+    assert conflict_log =~ "idempotency identity was already used for different content"
 
     updated = user_req(session["token"], :get, url) |> expect_status(200)
 

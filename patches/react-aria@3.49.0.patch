@@ -34,3 +34,39 @@ diff --git a/dist/private/utils/runAfterTransition.cjs b/dist/private/utils/runA
              });
          }
          transitions.add(e.propertyName);
+diff --git a/dist/private/menu/useSafelyMouseToSubmenu.js b/dist/private/menu/useSafelyMouseToSubmenu.js
+--- a/dist/private/menu/useSafelyMouseToSubmenu.js
++++ b/dist/private/menu/useSafelyMouseToSubmenu.js
+@@ -56,7 +56,7 @@
+     (0, $53fed047b798be36$export$e5c5a5f917a5871c)(()=>{
+         let submenu = submenuRef.current;
+         let menu = menuRef.current;
+-        if (isDisabled || !submenu || !isOpen || modality !== 'pointer' || !menu) {
++        if (isDisabled || !submenu || !isOpen || modality !== 'pointer' || !menu || menu.closest?.('[data-submenu-safe-area="managed"]')) {
+             reset();
+             return;
+         }
+diff --git a/dist/private/menu/useSafelyMouseToSubmenu.mjs b/dist/private/menu/useSafelyMouseToSubmenu.mjs
+--- a/dist/private/menu/useSafelyMouseToSubmenu.mjs
++++ b/dist/private/menu/useSafelyMouseToSubmenu.mjs
+@@ -56,7 +56,7 @@
+     (0, $c4867b2f328c2698$export$e5c5a5f917a5871c)(()=>{
+         let submenu = submenuRef.current;
+         let menu = menuRef.current;
+-        if (isDisabled || !submenu || !isOpen || modality !== 'pointer' || !menu) {
++        if (isDisabled || !submenu || !isOpen || modality !== 'pointer' || !menu || menu.closest?.('[data-submenu-safe-area="managed"]')) {
+             reset();
+             return;
+         }
+diff --git a/dist/private/menu/useSafelyMouseToSubmenu.cjs b/dist/private/menu/useSafelyMouseToSubmenu.cjs
+--- a/dist/private/menu/useSafelyMouseToSubmenu.cjs
++++ b/dist/private/menu/useSafelyMouseToSubmenu.cjs
+@@ -62,7 +62,7 @@
+     (0, $429333cab433657c$exports.useLayoutEffect)(()=>{
+         let submenu = submenuRef.current;
+         let menu = menuRef.current;
+-        if (isDisabled || !submenu || !isOpen || modality !== 'pointer' || !menu) {
++        if (isDisabled || !submenu || !isOpen || modality !== 'pointer' || !menu || menu.closest?.('[data-submenu-safe-area="managed"]')) {
+             reset();
+             return;
+         }

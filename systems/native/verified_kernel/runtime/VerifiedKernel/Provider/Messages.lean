@@ -13,6 +13,10 @@ def callId (m : Term) : Term := coalesce [field m "tool_call_id", field m "tool_
 def openaiRole (m : Term) : Term :=
   match field m "role" with | .atom name => b name | value => value
 def reasoningFields : List String := ["reasoning_content", "reasoning", "reasoning_details", "thought", "thoughts", "thought_signature", "thought_signatures"]
+/-- The `provider_meta` key that maps each Chat Completions call id of an assistant message to the
+`extra_content` the provider returned on that call. Gemini puts the call's thought signature there
+and refuses a later request whose history omits it. -/
+def callExtraKey : String := "chat_tool_call_extra"
 
 /-! ## Runtime messages after the leading context run
 
@@ -299,12 +303,16 @@ def chatMessage (m model : Term) : KernelM (List Term) := do
   if role == b "user" then
     return [obj [("role", role), ("content", ← Content.inputTime m (← Content.convert "chat" m))]]
   if role != b "assistant" then return []
-  let calls ← (items (field m "tool_calls")).mapM fun c => do
-    return obj [("id", callField c "id"), ("type", b "function"), ("function",
-      obj [("name", callField c "name"), ("arguments", ← encode (coalesce [callField c "args", empty]))])]
   let mModel := field m "model"
   let metadata := field m "provider_meta"
-  let extra := if mModel.isBinary && model.isBinary && mModel != model then empty else
+  let otherModel := mModel.isBinary && model.isBinary && mModel != model
+  -- Each call returns the `extra_content` its provider gave it, for the same model only.
+  let callExtras := if otherModel then nil else field metadata callExtraKey
+  let calls ← (items (field m "tool_calls")).mapM fun c => do
+    return putOptional (obj [("id", callField c "id"), ("type", b "function"), ("function",
+      obj [("name", callField c "name"), ("arguments", ← encode (coalesce [callField c "args", empty]))])])
+      "extra_content" (callExtras.get (callField c "id"))
+  let extra := if otherModel then empty else
     select (coalesce [get metadata "chat_message_extra", metadata.get (a "chat_message_extra")]) reasoningFields true
   let base := obj [("role", role), ("content", ← str (coalesce [field m "content", b ""]))]
   return [mergeMaps (if calls.isEmpty then base else base.put (b "tool_calls") (list calls)) extra]
@@ -424,20 +432,30 @@ def wireCallStep (r : WireIds × CallMap Term × List Term) (c : Term) :
   let (ids, wireId) ← wireCall r.1 c
   return (ids, r.2.1.insert ⟨callField c "id"⟩ wireId, putField c "id" wireId :: r.2.2)
 
-/-- An assistant message with its calls at their wire ids. Reasoning details follow the calls. -/
+/-- The call extras of an assistant message (`callExtraKey`) at the calls' wire ids. -/
+def withWireCallExtras (m : Term) (renamed : CallMap Term) : Term :=
+  let metadata := field m "provider_meta"
+  match field metadata callExtraKey with
+  | .map entries =>
+    let entries := entries.map fun (id, extra) => ((renamed.get? ⟨id⟩).getD id, extra)
+    putField m "provider_meta" (putField metadata callExtraKey (.map entries))
+  | _ => m
+
+/-- An assistant message with its calls at their wire ids. Reasoning details and call extras
+follow the calls. -/
 def withWireCalls (m : Term) (calls : List Term) (renamed : CallMap Term) : Term :=
   if calls.isEmpty then m else
   let m := putField m "tool_calls" (list calls)
   let metadata := field m "provider_meta"
   let extra := field metadata "chat_message_extra"
   let details := get extra "reasoning_details"
-  if !details.isList then m else
+  if !details.isList then withWireCallExtras m renamed else
   let details := (items details).map fun detail =>
     match renamed.get? ⟨get detail "id"⟩ with
     | some wireId => detail.put (b "id") wireId
     | none => detail
-  putField m "provider_meta" (putField metadata "chat_message_extra"
-    (extra.put (b "reasoning_details") (list details)))
+  withWireCallExtras (putField m "provider_meta" (putField metadata "chat_message_extra"
+    (extra.put (b "reasoning_details") (list details)))) renamed
 
 /-- One message at its wire ids. A result answers the newest waiting call with its id. A repeated
 result keeps the newest call of its id. Another result keeps its id unless a call uses it. -/

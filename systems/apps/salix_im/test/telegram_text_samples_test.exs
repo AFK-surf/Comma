@@ -100,6 +100,22 @@ defmodule SalixIM.TelegramTextSamplesTest do
     end
   end
 
+  test "nested ordered and unordered lists preserve indentation and CJK code bold" do
+    source = """
+    1. 第一项
+       - 子项甲
+       - 子项乙
+    2. 第二项
+       - 语音**没给 `voice_item.text`**中文
+    """
+
+    assert {:ok, body} = TelegramText.message(source)
+    html = body.fields["text"]
+    assert_valid_html(html, :message)
+    assert html == "1. 第一项\n  • 子项甲\n  • 子项乙\n2. 第二项\n  • 语音<b>没给 voice_item.text</b>中文"
+    assert body.plain == "1. 第一项\n  • 子项甲\n  • 子项乙\n2. 第二项\n  • 语音没给 voice_item.text中文"
+  end
+
   # This validator covers our emitted subset, not arbitrary HTML or Telegram's
   # server parser. It deliberately checks structural rules independently of MDEx.
   defp assert_valid_html(html, mode) do

@@ -220,9 +220,9 @@ A long press offers Retry while the card has no picture and Open file for a mess
 
 ## Mini Apps
 
-The Apps tab lists the current Workspace's own, shared and installed apps. Search reads this list. It makes no request per app.
-The list follows its core topic (`miniApps`) only while Apps is shown. Another account or Workspace starts the tab again from its list.
-A second press on Apps returns to the list and clears its search.
+Apps is a page of the tab bar's menu. It lists the current Workspace's own, shared and installed apps. Search reads this list. It makes no request per app.
+The list follows its core topic (`miniApps`) only while Apps is shown. Another account or Workspace starts the page again from its list.
+A second choice of Apps in the menu returns to the list and clears its search.
 Chat Mini App cards show the icon, name, summary and deployed Version. A press opens that Version in the restricted container. Cards start no WebView.
 
 Public `/a/<token>` links open the Shared app page in the matching staging or production build. A link that arrives before sign-in waits for it.
@@ -277,8 +277,12 @@ A widget may load HTTPS images, styles, fonts and scripts, as on iOS.
 
 ## Settings
 
+The tab bar holds Home, Inbox and People, and a last slot that opens a menu of Apps, Drive, Plugins and Settings.
+The last slot shows the menu page last chosen. Each menu page keeps its own stack of pages.
+
 Settings uses the desktop groups: Comma, Preferences, Work, System, Archived, Shared and Advanced.
-Comma holds Drive and System Files and Plugins. Profile, Workspace and account actions keep their own sections.
+Comma holds Drive and System Files and Plugins. Under the tab bar, Drive and Plugins are pages of its menu, and the Settings list leaves the Comma group out.
+Profile, Workspace and account actions keep their own sections.
 The Workspace pages use the same client core calls and topics as the desktop and iOS clients.
 Each page belongs to the account and Workspace it opened in. After a change, Settings returns to its list.
 

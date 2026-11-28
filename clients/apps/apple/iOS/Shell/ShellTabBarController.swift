@@ -65,8 +65,27 @@ final class ShellTabBarController: UIViewController, UITabBarControllerDelegate,
         let avatar: AvatarKey?
         let style: UIUserInterfaceStyle
         let orientation: TabOverflowMenuView.Orientation
+        let inMenu: Bool
     }
     private var lastMoreArtKey: MoreArtKey?
+    private var renderedMoreArt: (normal: UIImage?, selected: UIImage?) = (nil, nil)
+    /// Short-lived overlay animating the 4th (`More`) slot's double chevron between its large standalone state and
+    /// its small muted companion state when switching between primary and overflow tabs. Hidden with zero idle cost at rest.
+    let moreTransitionView: UIView = {
+        let view = UIView()
+        view.isHidden = true
+        view.isUserInteractionEnabled = false
+        view.accessibilityElementsHidden = true
+        view.backgroundColor = .clear
+        return view
+    }()
+    private var moreTransitionAnimator: UIViewPropertyAnimator?
+    private var moreTransitionIconAnimator: UIViewPropertyAnimator?
+    private var activeMoreTransitionTarget: Bool?
+    /// Deferred Large -> Small transition queued when the user picks an overflow page from `overflowMenu` while coming
+    /// from a primary tab, fired the frame the menu finishes closing so the chevron morph is clearly visible.
+    private var pendingMoreTransitionAfterMenuClose: AppTab?
+    var isAnimatingMoreSlotTransition: Bool { activeMoreTransitionTarget != nil }
 
     /// Liquid Glass overflow menu overlay; stays hidden (`isHidden = true`, zero `CADisplayLink`) except while open/morphing.
     let overflowMenu = TabOverflowMenuView()
@@ -212,12 +231,18 @@ final class ShellTabBarController: UIViewController, UITabBarControllerDelegate,
         overflowMenu.onVisibilityChange = { [weak self] visible in
             if !visible {
                 self?.clearStrandedDragScales()
+                if let tab = self?.pendingMoreTransitionAfterMenuClose {
+                    self?.pendingMoreTransitionAfterMenuClose = nil
+                    self?.refreshMoreTabArt(force: true)
+                    self?.animateMoreSlotTransition(toSelected: true, overflowTab: tab)
+                }
             }
             self?.layoutRouterCircle()
         }
         overflowMenu.onTabsShownChange = { [weak self] shown in
             self?.updateDotsForMorph(shown)
         }
+        view.addSubview(moreTransitionView)
         view.addSubview(overflowMenu)
 
         // Unread/attention dots sit ABOVE `overflowMenu` (fading with `tabsShown`) so `overflowMenu`'s `UIGlassEffect`
@@ -247,6 +272,7 @@ final class ShellTabBarController: UIViewController, UITabBarControllerDelegate,
         view.addGestureRecognizer(takeOver)
 
         registerForTraitChanges([UITraitUserInterfaceStyle.self, UITraitVerticalSizeClass.self, UITraitLayoutDirection.self]) { (self: Self, _) in
+            self.cancelMoreSlotTransition()
             self.restingPlatterFrame = nil
             self.restingSlotFrames = nil
             self.restingRouterFrame = nil
@@ -266,6 +292,7 @@ final class ShellTabBarController: UIViewController, UITabBarControllerDelegate,
         systemBar.view.layoutIfNeeded()
         systemBar.tabBar.layoutIfNeeded()
         if lastLayoutSize != .zero, lastLayoutSize != view.bounds.size {
+            cancelMoreSlotTransition()
             restingPlatterFrame = nil
             restingSlotFrames = nil
             restingRouterFrame = nil
@@ -318,9 +345,12 @@ final class ShellTabBarController: UIViewController, UITabBarControllerDelegate,
     /// Shows `next` in the bar, touching only what changed (zero work during normal tab taps on iOS 26.1+).
     func apply(_ next: ShellTabBar) {
         let last = bar
+        let wasInMenu = last.selection.inMenu
+        let isInMenu = next.selection.inMenu
+        let previousOverflow = overflowSelection
         bar = next
         let targetTab: UITab?
-        if next.selection.inMenu {
+        if isInMenu {
             if overflowSelection != next.selection {
                 overflowSelection = next.selection
             }
@@ -338,8 +368,11 @@ final class ShellTabBarController: UIViewController, UITabBarControllerDelegate,
                 }
             }
         }
-        if last.avatar != next.avatar || next.selection.inMenu {
+        if last.avatar != next.avatar || wasInMenu != isInMenu || isInMenu {
             refreshMoreTabArt(force: false)
+        }
+        if wasInMenu != isInMenu, !overflowMenu.isActive, activeMoreTransitionTarget != isInMenu {
+            animateMoreSlotTransition(toSelected: isInMenu, overflowTab: isInMenu ? overflowSelection : previousOverflow)
         }
         if overflowMenu.isActive {
             syncOverflowMenuModel()
@@ -374,6 +407,7 @@ final class ShellTabBarController: UIViewController, UITabBarControllerDelegate,
 
     func zoomSource(in page: UIView, viewport: UIView) -> UIView? {
         guard let window = viewIfLoaded?.window, window === viewport.window else { return nil }
+        cancelMoreSlotTransition()
         overflowMenu.dismissImmediately()
         zoomPage = page
         zoomViewport = viewport
@@ -880,6 +914,7 @@ final class ShellTabBarController: UIViewController, UITabBarControllerDelegate,
                                   livePlatter: CGRect? = nil) {
         guard zoomPage == nil, !overflowMenu.isOpen,
               let anchor = buildAnchor(handoffLens: handoffLens, livePlatter: livePlatter) else { return }
+        cancelMoreSlotTransition()
         syncOverflowMenuModel()
         ensureOverlayZOrder()
         overflowMenu.open(anchor: anchor, tracking: tracking, at: point)
@@ -887,9 +922,11 @@ final class ShellTabBarController: UIViewController, UITabBarControllerDelegate,
 
     private func handleOverflowPick(_ id: String) {
         guard let tab = Self.overflowTabs.first(where: { $0.identifier == id }) else { return }
+        let wasInMenu = bar.selection.inMenu
         overflowSelection = tab
         bar.selection = tab
-        refreshMoreTabArt(force: false)
+        pendingMoreTransitionAfterMenuClose = wasInMenu ? nil : tab
+        refreshMoreTabArt(force: true)
         if systemBar.selectedTab !== moreTab { systemBar.selectedTab = moreTab }
         syncOverflowMenuModel()
         navigation.select(tab)
@@ -1061,6 +1098,9 @@ final class ShellTabBarController: UIViewController, UITabBarControllerDelegate,
     }
 
     func tabBarController(_ controller: UITabBarController, didSelectTab selected: UITab, previousTab: UITab?) {
+        if previousTab === moreTab, selected !== moreTab, !overflowMenu.isActive {
+            animateMoreSlotTransition(toSelected: false, overflowTab: overflowSelection)
+        }
         if let tab = appTab(selected), tab != navigation.tab {
             navigation.select(tab)
         }
@@ -1103,80 +1143,266 @@ final class ShellTabBarController: UIViewController, UITabBarControllerDelegate,
     private func refreshMoreTabArt(force: Bool) {
         let orientation = currentOrientation()
         let style = traitCollection.userInterfaceStyle
-        let key = MoreArtKey(tab: overflowSelection, avatar: bar.avatar, style: style, orientation: orientation)
+        let inMenu = bar.selection.inMenu
+        let key = MoreArtKey(tab: overflowSelection, avatar: bar.avatar, style: style, orientation: orientation, inMenu: inMenu)
         guard force || lastMoreArtKey != key else { return }
         lastMoreArtKey = key
         moreTab.accessibilityIdentifier = "tab-more"
-        moreTab.accessibilityLabel = String(localized: "More, \(overflowSelection.title)")
-        let normal = overflowTabImage(for: overflowSelection, selected: false, orientation: orientation)
-        let selected = overflowTabImage(for: overflowSelection, selected: true, orientation: orientation)
+        moreTab.accessibilityLabel = inMenu ? String(localized: "More, \(overflowSelection.title)") : String(localized: "More")
+        let normal = unselectedOverflowTabImage(orientation: orientation)
+        let selected = selectedOverflowTabImage(for: overflowSelection, orientation: orientation)
+        renderedMoreArt = (normal: normal, selected: selected)
+        applyRenderedMoreTabArt()
+        // When closing from a primary tab into a newly picked overflow tab, keep the large standalone chevron in the
+        // closing snapshot so the 0.0 pt handoff flows directly into the Large -> Small chevron morph.
+        if pendingMoreTransitionAfterMenuClose != nil {
+            overflowMenu.moreTabArt = (normal: normal, selected: normal)
+        } else {
+            overflowMenu.moreTabArt = (normal: normal, selected: selected)
+        }
+    }
+
+    private func applyRenderedMoreTabArt() {
+        let normal: UIImage?
+        let selected: UIImage?
+        if activeMoreTransitionTarget != nil {
+            // Blank both unselected and selected art while `moreTransitionView` animates the 4th slot so UIKit never
+            // paints a static source or destination glyph behind the in-flight chevron/icon overlay.
+            normal = renderedMoreArt.normal.map { blankImage(size: $0.size) }
+            selected = renderedMoreArt.selected.map { blankImage(size: $0.size) }
+        } else {
+            normal = renderedMoreArt.normal
+            selected = renderedMoreArt.selected
+        }
         if #available(iOS 26.1, *) {
             moreTab.image = normal
             moreTab.selectedImage = selected
         } else {
-            moreTab.image = bar.selection == overflowSelection ? selected : normal
+            moreTab.image = bar.selection.inMenu ? selected : normal
         }
-        overflowMenu.moreTabArt = (normal: normal, selected: selected)
     }
 
-    /// Renders the 4th slot's `glyph/avatar + chevron` image:
-    /// - Horizontal (`iPhone` / `Duo unfolded`): `[glyph] + 3pt + chevron.up` side-by-side.
-    /// - Vertical trailing (`Duo right rail`): `[glyph]` above `3pt + chevron.left` (pointing inward toward content).
-    /// - Vertical leading (`Duo left rail`): `[glyph]` above `3pt + chevron.right` (pointing inward toward content).
-    private func overflowTabImage(for tab: AppTab, selected: Bool, orientation: TabOverflowMenuView.Orientation) -> UIImage? {
-        let source: UIImage?
+    private func blankImage(size: CGSize) -> UIImage {
+        let safe = CGSize(width: max(1, size.width), height: max(1, size.height))
+        let format = UIGraphicsImageRendererFormat(for: traitCollection)
+        return UIGraphicsImageRenderer(size: safe, format: format).image { _ in }.withRenderingMode(.alwaysOriginal)
+    }
+
+    /// Double chevron for the 4th (`More`) slot:
+    /// - Horizontal (`iPhone` / `Duo unfolded`): upright `chevron.up.chevron.down` (up & down arrows).
+    /// - Vertical (`Duo left/right rail`): `chevron.up.chevron.down` rotated 90° (left & right arrows).
+    private func moreChevronImage(large: Bool, orientation: TabOverflowMenuView.Orientation) -> UIImage? {
+        let cfg = UIImage.SymbolConfiguration(
+            pointSize: large ? Self.largeChevronPointSize : Self.smallChevronPointSize,
+            weight: large ? .semibold : .bold
+        )
+        guard let base = UIImage(systemName: "chevron.up.chevron.down", withConfiguration: cfg) else { return nil }
+        guard orientation != .horizontal else { return base.withRenderingMode(.alwaysTemplate) }
+        let size = CGSize(width: ceil(base.size.height), height: ceil(base.size.width))
+        let format = UIGraphicsImageRendererFormat(for: traitCollection)
+        let rotated = UIGraphicsImageRenderer(size: size, format: format).image { ctx in
+            let cg = ctx.cgContext
+            cg.translateBy(x: size.width / 2, y: size.height / 2)
+            cg.rotate(by: .pi / 2)
+            base.withTintColor(.black, renderingMode: .alwaysOriginal)
+                .draw(in: CGRect(x: -base.size.width / 2, y: -base.size.height / 2,
+                                 width: base.size.width, height: base.size.height))
+        }
+        return rotated.withRenderingMode(.alwaysTemplate)
+    }
+
+    private func overflowSourceImage(for tab: AppTab) -> UIImage? {
         if tab.showsAvatar, let avatar = bar.avatar.flatMap(avatarImage) {
-            source = avatar
-        } else {
-            source = ShellTabArt.glyph(tab, selected: selected)
+            return avatar
         }
-        guard let source else { return nil }
-        let chevronName: String
-        switch orientation {
-        case .horizontal: chevronName = "chevron.up"
-        case .vertical(let trailing): chevronName = trailing ? "chevron.left" : "chevron.right"
-        }
-        let chevronCfg = UIImage.SymbolConfiguration(pointSize: 9, weight: .bold)
-        let chevron = UIImage(systemName: chevronName, withConfiguration: chevronCfg)
-        let isOriginal = source.renderingMode == .alwaysOriginal
-        let glyphSize = isOriginal ? source.size : CGSize(width: 24, height: 24)
-        let chevSize = chevron?.size ?? .zero
-        let gap: CGFloat = chevron == nil ? 0 : 3
-        let isVertical = orientation != .horizontal
-        let canvasSize: CGSize = isVertical
+        return ShellTabArt.glyph(tab, selected: true) ?? ShellTabArt.glyph(tab, selected: false)
+    }
+
+    private func overflowSelectedLayout(glyphSize: CGSize, chevSize: CGSize, isVertical: Bool)
+        -> (canvas: CGSize, glyph: CGRect, chevron: CGRect)
+    {
+        let gap: CGFloat = chevSize == .zero ? 0 : Self.chevronGap
+        let canvas: CGSize = isVertical
             ? CGSize(width: ceil(max(glyphSize.width, 24, chevSize.width)),
                      height: ceil(glyphSize.height + gap + chevSize.height))
             : CGSize(width: ceil(glyphSize.width + gap + chevSize.width),
                      height: ceil(max(glyphSize.height, 24, chevSize.height)))
+        let glyphRect: CGRect
+        let chevRect: CGRect
+        if isVertical {
+            glyphRect = CGRect(x: (canvas.width - glyphSize.width) / 2, y: 0,
+                               width: glyphSize.width, height: glyphSize.height)
+            chevRect = CGRect(x: (canvas.width - chevSize.width) / 2, y: glyphRect.maxY + gap,
+                              width: chevSize.width, height: chevSize.height)
+        } else {
+            glyphRect = CGRect(x: 0, y: (canvas.height - glyphSize.height) / 2,
+                               width: glyphSize.width, height: glyphSize.height)
+            chevRect = CGRect(x: glyphRect.maxX + gap, y: (canvas.height - chevSize.height) / 2,
+                              width: chevSize.width, height: chevSize.height)
+        }
+        return (canvas, glyphRect, chevRect)
+    }
+
+    /// Unselected 4th (`More`) slot art: standalone large up/down (horizontal) or left/right (vertical) double chevron.
+    private func unselectedOverflowTabImage(orientation: TabOverflowMenuView.Orientation) -> UIImage? {
+        guard let chevron = moreChevronImage(large: true, orientation: orientation) else { return nil }
+        let chevSize = chevron.size
+        let canvasSize = CGSize(width: ceil(max(24, chevSize.width)), height: ceil(max(24, chevSize.height)))
         let format = UIGraphicsImageRendererFormat(for: traitCollection)
         let rendered = UIGraphicsImageRenderer(size: canvasSize, format: format).image { _ in
-            let glyphRect: CGRect
-            let chevRect: CGRect
-            if isVertical {
-                glyphRect = CGRect(x: (canvasSize.width - glyphSize.width) / 2, y: 0,
-                                   width: glyphSize.width, height: glyphSize.height)
-                chevRect = CGRect(x: (canvasSize.width - chevSize.width) / 2, y: glyphRect.maxY + gap,
-                                  width: chevSize.width, height: chevSize.height)
-            } else {
-                glyphRect = CGRect(x: 0, y: (canvasSize.height - glyphSize.height) / 2,
-                                   width: glyphSize.width, height: glyphSize.height)
-                chevRect = CGRect(x: glyphRect.maxX + gap, y: (canvasSize.height - chevSize.height) / 2,
-                                  width: chevSize.width, height: chevSize.height)
-            }
+            let rect = CGRect(x: (canvasSize.width - chevSize.width) / 2,
+                              y: (canvasSize.height - chevSize.height) / 2,
+                              width: chevSize.width, height: chevSize.height)
+            chevron.withTintColor(.black, renderingMode: .alwaysOriginal).draw(in: rect)
+        }
+        return rendered.withRenderingMode(.alwaysTemplate)
+    }
+
+    /// Selected 4th (`More`) slot art: active overflow page's glyph/avatar paired with a smaller, muted double chevron.
+    private func selectedOverflowTabImage(for tab: AppTab, orientation: TabOverflowMenuView.Orientation) -> UIImage? {
+        guard let source = overflowSourceImage(for: tab) else { return nil }
+        let chevron = moreChevronImage(large: false, orientation: orientation)
+        let isOriginal = source.renderingMode == .alwaysOriginal
+        let glyphSize = isOriginal ? source.size : CGSize(width: 24, height: 24)
+        let chevSize = chevron?.size ?? .zero
+        let layout = overflowSelectedLayout(glyphSize: glyphSize, chevSize: chevSize, isVertical: orientation != .horizontal)
+        let format = UIGraphicsImageRendererFormat(for: traitCollection)
+        let rendered = UIGraphicsImageRenderer(size: layout.canvas, format: format).image { _ in
             if isOriginal {
-                source.draw(in: glyphRect)
+                source.draw(in: layout.glyph)
                 if let chevron {
-                    let color = (selected ? UIColor(CommaTheme.textPrimary) : Self.restingGlyph).resolvedColor(with: traitCollection)
-                    chevron.withTintColor(color, renderingMode: .alwaysOriginal).draw(in: chevRect)
+                    let color = UIColor(CommaTheme.textPrimary)
+                        .withAlphaComponent(Self.mutedChevronAlpha)
+                        .resolvedColor(with: traitCollection)
+                    chevron.withTintColor(color, renderingMode: .alwaysOriginal).draw(in: layout.chevron)
                 }
             } else {
-                let black = UIColor.black
-                source.withTintColor(black, renderingMode: .alwaysOriginal).draw(in: glyphRect)
-                chevron?.withTintColor(black, renderingMode: .alwaysOriginal).draw(in: chevRect)
+                source.withTintColor(.black, renderingMode: .alwaysOriginal).draw(in: layout.glyph)
+                chevron?.withTintColor(UIColor.black.withAlphaComponent(Self.mutedChevronAlpha),
+                                       renderingMode: .alwaysOriginal).draw(in: layout.chevron)
             }
         }
         return rendered.withRenderingMode(isOriginal ? .alwaysOriginal : .alwaysTemplate)
     }
+
+    /// Smoothly morphs the 4th (`More`) slot's double chevron between its large standalone state and its small muted
+    /// companion state alongside the overflow page's glyph/avatar.
+    private func animateMoreSlotTransition(toSelected: Bool, overflowTab: AppTab) {
+        cancelMoreSlotTransition()
+        guard isViewLoaded, view.window != nil, !overflowMenu.isActive, !UIAccessibility.isReduceMotionEnabled else { return }
+        guard let slotRect = moreTab.frame(in: view), !slotRect.isEmpty else { return }
+        let orientation = currentOrientation()
+        let isVertical = orientation != .horizontal
+        guard let source = overflowSourceImage(for: overflowTab),
+              let largeChevron = moreChevronImage(large: true, orientation: orientation),
+              let smallChevron = moreChevronImage(large: false, orientation: orientation) else { return }
+
+        let isOriginal = source.renderingMode == .alwaysOriginal
+        let glyphSize = isOriginal ? source.size : CGSize(width: 24, height: 24)
+        let largeChevSize = largeChevron.size
+        let smallChevSize = smallChevron.size
+        guard largeChevSize.width > 0, largeChevSize.height > 0 else { return }
+
+        let layout = overflowSelectedLayout(glyphSize: glyphSize, chevSize: smallChevSize, isVertical: isVertical)
+        let cx = slotRect.width / 2
+        let cy = slotRect.height / 2
+        let glyphCenter = CGPoint(x: cx + layout.glyph.midX - layout.canvas.width / 2,
+                                  y: cy + layout.glyph.midY - layout.canvas.height / 2)
+        let smallChevCenter = CGPoint(x: cx + layout.chevron.midX - layout.canvas.width / 2,
+                                      y: cy + layout.chevron.midY - layout.canvas.height / 2)
+        let largeChevCenter = CGPoint(x: cx, y: cy)
+        let scaleRatio = isVertical
+            ? smallChevSize.width / largeChevSize.width
+            : smallChevSize.height / largeChevSize.height
+        let smallTransform = CGAffineTransform(scaleX: scaleRatio, y: scaleRatio)
+        let hiddenIconTransform = CGAffineTransform(scaleX: 0.5, y: 0.5)
+
+        let iconView = UIImageView(image: isOriginal ? source : source.withRenderingMode(.alwaysTemplate))
+        iconView.contentMode = .scaleAspectFit
+        iconView.tintColor = UIColor(CommaTheme.textPrimary)
+        iconView.bounds = CGRect(origin: .zero, size: glyphSize)
+        iconView.center = glyphCenter
+
+        let chevronView = UIImageView(image: largeChevron.withRenderingMode(.alwaysTemplate))
+        chevronView.contentMode = .scaleAspectFit
+        chevronView.tintColor = UIColor(CommaTheme.textPrimary)
+        chevronView.bounds = CGRect(origin: .zero, size: largeChevSize)
+
+        if toSelected {
+            iconView.transform = hiddenIconTransform
+            iconView.alpha = 0
+            chevronView.center = largeChevCenter
+            chevronView.transform = .identity
+            chevronView.alpha = 1
+        } else {
+            iconView.transform = .identity
+            iconView.alpha = 1
+            chevronView.center = smallChevCenter
+            chevronView.transform = smallTransform
+            chevronView.alpha = Self.mutedChevronAlpha
+        }
+
+        moreTransitionView.subviews.forEach { $0.removeFromSuperview() }
+        moreTransitionView.frame = slotRect
+        moreTransitionView.addSubview(iconView)
+        moreTransitionView.addSubview(chevronView)
+        moreTransitionView.isHidden = false
+        activeMoreTransitionTarget = toSelected
+        applyRenderedMoreTabArt()
+        ensureOverlayZOrder()
+
+        let chevAnimator = UIViewPropertyAnimator(duration: 0.36, dampingRatio: 0.84) {
+            if toSelected {
+                chevronView.center = smallChevCenter
+                chevronView.transform = smallTransform
+                chevronView.alpha = Self.mutedChevronAlpha
+            } else {
+                chevronView.center = largeChevCenter
+                chevronView.transform = .identity
+                chevronView.alpha = 1
+            }
+        }
+        let iconAnimator = UIViewPropertyAnimator(duration: toSelected ? 0.30 : 0.22, dampingRatio: 0.90) {
+            if toSelected {
+                iconView.transform = .identity
+                iconView.alpha = 1
+            } else {
+                iconView.transform = hiddenIconTransform
+                iconView.alpha = 0
+            }
+        }
+        chevAnimator.addCompletion { [weak self] position in
+            guard let self, position == .end, self.moreTransitionAnimator === chevAnimator else { return }
+            self.finishMoreSlotTransition()
+        }
+        moreTransitionAnimator = chevAnimator
+        moreTransitionIconAnimator = iconAnimator
+        chevAnimator.startAnimation()
+        iconAnimator.startAnimation()
+    }
+
+    private func finishMoreSlotTransition() {
+        moreTransitionAnimator = nil
+        moreTransitionIconAnimator = nil
+        activeMoreTransitionTarget = nil
+        moreTransitionView.isHidden = true
+        moreTransitionView.subviews.forEach { $0.removeFromSuperview() }
+        applyRenderedMoreTabArt()
+    }
+
+    private func cancelMoreSlotTransition() {
+        pendingMoreTransitionAfterMenuClose = nil
+        moreTransitionAnimator?.stopAnimation(true)
+        moreTransitionIconAnimator?.stopAnimation(true)
+        if activeMoreTransitionTarget != nil || !moreTransitionView.isHidden {
+            finishMoreSlotTransition()
+        }
+    }
+
+    private static let largeChevronPointSize: CGFloat = 17
+    private static let smallChevronPointSize: CGFloat = 10
+    private static let mutedChevronAlpha: CGFloat = 0.42
+    private static let chevronGap: CGFloat = 3
 
     private static let restingGlyph = UIColor { traits in
         traits.userInterfaceStyle == .dark ? UIColor(white: 1, alpha: 0.99) : UIColor(white: 0, alpha: 0.94)

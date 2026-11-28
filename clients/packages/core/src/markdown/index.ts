@@ -5,3 +5,4 @@ export * from "./tree.ts";
 export * from "./parts.ts";
 export * from "./message.ts";
 export * from "./stream.ts";
+export { findBareHttpUrls, type BareUrlMatch } from "./bareLinks.ts";

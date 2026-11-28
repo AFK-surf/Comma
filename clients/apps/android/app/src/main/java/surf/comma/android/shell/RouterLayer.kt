@@ -332,7 +332,9 @@ internal class RouterLayer(
         page.alpha = 1f - circleShows
         snapshot.alpha = circleShows
         updateDrawingOrder(circleShows)
-        // The mark stands in a square at the shape's top, the shape's width or its height where that is less.
+        // The mark stands in a square at the shape's top, the shape's width or its height where that is less. It keeps
+        // its own size in a circle of any size: the circle of a slim bar is smaller, and its mark is not.
+        circle()?.width()?.takeIf { it > 0f }?.let { snapshot.share = ShellTabBar.MARK_DP * resources.displayMetrics.density / it }
         val markSide = minOf(shapeWidth, shapeHeight)
         val markLeft = left + (shapeWidth - markSide) / 2f
         snapshot.layout(markLeft.roundToInt(), top.roundToInt(), (markLeft + markSide).roundToInt(), (top + markSide).roundToInt())
@@ -602,13 +604,21 @@ internal class RouterLayer(
             setTint(context.getColor(R.color.token_text_primary))
         }
 
+        /** The mark's width as a share of the circle's. */
+        var share = ShellTabBar.MARK_DP / ShellTabBar.HEIGHT_DP.toFloat()
+            set(value) {
+                if (field == value) return
+                field = value
+                invalidate()
+            }
+
         init {
             importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
         }
 
         override fun onDraw(canvas: Canvas) {
             if (width <= 0) return
-            val half = (width * ShellTabBar.MARK_DP / ShellTabBar.HEIGHT_DP.toFloat() / 2f).roundToInt()
+            val half = (width * share / 2f).roundToInt()
             val centre = (width / 2f).roundToInt()
             mark.setBounds(centre - half, centre - half, centre + half, centre + half)
             mark.draw(canvas)

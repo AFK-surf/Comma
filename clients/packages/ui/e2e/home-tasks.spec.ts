@@ -1,96 +1,42 @@
 import { expect, test } from "@playwright/test";
 
-test("status indicator switches the home task cards", async ({ page }) => {
-  await page.goto("/iframe.html?id=app-components-home-tasks--default&viewMode=story");
+const story = "/iframe.html?id=app-components-home-tasks--default&viewMode=story";
 
-  const stack = page.getByTestId("home-tasks-card-stack");
-  await expect(stack.getByTestId("home-task-card")).toHaveCount(2);
-  await expect(stack.getByTestId("home-task-card").first()).toContainText(
-    "Summarizing recent OpenAI's update and create a HTML"
-  );
-
-  // Playwright pierces the status-indicator shadow DOM; segment 1 = Needs Review.
-  await page.locator('status-indicator [role="radio"]').nth(1).click();
-
-  await expect(
-    page.locator('[data-role="current"]').getByTestId("home-task-card").first()
-  ).toContainText("Start on refraction UI library");
-  // The outgoing page ghosts away after the slide.
-  await expect(page.locator('[data-role="outgoing"]')).toHaveCount(0);
-  await expect(page.getByTestId("home-task-card")).toHaveCount(2);
-
-  // Return to In progress, then reproduce an automatic controlled switch while
-  // a task card — rather than the indicator — owns keyboard focus.
-  await page.locator('status-indicator [role="radio"]').nth(0).click();
-  await expect(
-    page.locator('[data-role="current"]').getByTestId("home-task-card").first()
-  ).toContainText("Summarizing recent OpenAI's update and create a HTML");
-  await expect(page.locator('[data-role="outgoing"]')).toHaveCount(0);
-
-  const focusedCard = page
-    .locator('[data-role="current"]')
-    .getByTestId("home-task-card")
-    .first();
-  await focusedCard.evaluate((card) => {
-    card.addEventListener(
-      "click",
-      () => {
-        document.body.dataset.outgoingTaskActivated = "true";
-      },
-      { once: true }
-    );
-  });
-  await focusedCard.focus();
-  await expect(focusedCard).toBeFocused();
-
-  await page.locator("status-indicator").evaluate((indicator) => {
-    const element = indicator as HTMLElement & { value: string };
-    element.value = "needs-review";
-    element.dispatchEvent(
-      new CustomEvent("change", {
-        bubbles: true,
-        composed: true,
-        detail: { index: 1, label: "Needs Review", value: "needs-review" },
-      })
-    );
-  });
-
-  const outgoing = page.locator('[data-role="outgoing"]');
-  await expect(outgoing).toHaveAttribute("aria-hidden", "true");
-  await expect(outgoing).toHaveAttribute("inert", "");
-  await expect(outgoing.locator('[data-slot="scroll-area-viewport"]')).toHaveAttribute(
-    "tabindex",
-    "-1"
-  );
-  await expect(page.getByRole("heading", { name: "Tasks" })).toBeFocused();
-  await expect(
-    page.locator('[data-role="current"]').getByTestId("home-task-card").first()
-  ).toContainText("Start on refraction UI library");
-  expect(
-    await page.evaluate(() => {
-      const active = document.activeElement;
-      return (
-        active !== document.body && active?.closest('[aria-hidden="true"]') === null
-      );
-    })
-  ).toBe(true);
-  await page.keyboard.press("Enter");
-  await expect(page.getByRole("heading", { name: "Tasks" })).toBeFocused();
-  await expect(page.locator("body")).not.toHaveAttribute(
-    "data-outgoing-task-activated",
-    "true"
-  );
-  await expect(page.locator('[data-role="outgoing"]')).toHaveCount(0);
-  await expect(page.getByRole("heading", { name: "Tasks" })).toBeFocused();
-});
-
-test("home rail cards reorder by drag with the same well and settle", async ({
+test("the board shows every group at once and a header folds its own group", async ({
   page,
 }) => {
-  await page.goto("/iframe.html?id=app-components-home-tasks--default&viewMode=story");
+  await page.goto(story);
 
-  const stack = page.getByTestId("home-tasks-card-stack");
-  const cards = stack.getByTestId("home-task-card");
+  const groups = page.getByTestId("home-tasks-group");
+  await expect(groups).toHaveCount(4);
+  const running = page.locator(
+    '[data-testid="home-tasks-group"][data-group="in_progress"]'
+  );
+  const review = page.locator(
+    '[data-testid="home-tasks-group"][data-group="needs_review"]'
+  );
+  await expect(running.getByTestId("home-task-card")).toHaveCount(2);
+  await expect(review.getByTestId("home-task-card")).toHaveCount(2);
+
+  const header = running.getByRole("button", { expanded: true });
+  await header.click();
+  await expect(running.getByRole("button", { expanded: false })).toBeVisible();
+  await expect(running.getByTestId("home-task-card")).toHaveCount(0);
+  await expect(review.getByTestId("home-task-card")).toHaveCount(2);
+
+  await running.getByRole("button", { expanded: false }).click();
+  await expect(running.getByTestId("home-task-card")).toHaveCount(2);
+});
+
+test("home board cards reorder by drag with the same well and settle", async ({
+  page,
+}) => {
+  await page.goto(story);
+
+  const running = page.locator(
+    '[data-testid="home-tasks-group"][data-group="in_progress"]'
+  );
+  const cards = running.getByTestId("home-task-card");
   await expect(cards).toHaveCount(2);
   await expect(cards.first()).toContainText(
     "Summarizing recent OpenAI's update and create a HTML"
@@ -109,14 +55,10 @@ test("home rail cards reorder by drag with the same well and settle", async ({
 
   // Same gesture grammar as the board: the origin paints itself as the well
   // and the neighbour slides over it.
-  const slots = stack.locator('[data-slot="task-card-reorder-item"]');
+  const slots = running.locator('[data-slot="task-card-reorder-item"]');
   await expect(slots.nth(0)).toHaveAttribute("data-dragging", "true");
   await expect(slots.nth(0)).toHaveClass(/bg-quaternary/);
-  expect(
-    await slots
-      .nth(1)
-      .evaluate((slot) => getComputedStyle(slot.firstElementChild!).transform)
-  ).not.toBe("none");
+  await expect(slots.nth(1).locator(":scope > div")).not.toHaveCSS("transform", "none");
 
   await page.mouse.up();
   await expect(cards.first()).toContainText("Implement UI library to Comma repo");

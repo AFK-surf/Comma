@@ -9,12 +9,15 @@ import CommaCore
  * (`SelectableBubbleText`): a selection starts and stops anywhere in the bubble. A tap in the transcript outside the
  * bubbles ends it.
  */
-@MainActor final class MessageSelectionController: NSObject, UIGestureRecognizerDelegate {
+@MainActor final class MessageSelectionController: NSObject, UIGestureRecognizerDelegate, UIEditMenuInteractionDelegate {
     let rowID: String
     private let end: () -> Void
     private let views = NSHashTable<UITextView>.weakObjects()
     private lazy var tap = UITapGestureRecognizer(target: self, action: #selector(tappedOutside))
     private var started = false
+    private var editMenu: UIEditMenuInteraction?
+    private weak var editMenuView: UITextView?
+    private var menuTask: Task<Void, Never>?
 
     init(rowID: String, end: @escaping () -> Void) {
         self.rowID = rowID
@@ -22,7 +25,7 @@ import CommaCore
     }
 
     /// A bubble's text is on screen. The message's first one takes the selection, whole, so the handles show where
-    /// to drag from.
+    /// to drag from, and opens the system edit menu bar once the context menu has dismissed.
     fileprivate func attach(_ view: UITextView, first: Bool) {
         views.add(view)
         if tap.view == nil, let scroll = view.enclosingScrollView {
@@ -34,16 +37,93 @@ import CommaCore
         started = true
         view.becomeFirstResponder()
         view.selectAll(nil)
+        scheduleEditMenu(for: view)
     }
 
     fileprivate func detach(_ view: UITextView) {
+        if view === editMenuView { dismissEditMenu() }
         views.remove(view)
         if views.allObjects.isEmpty { tap.view?.removeGestureRecognizer(tap) }
     }
 
     @objc private func tappedOutside() {
+        dismissEditMenu()
         tap.view?.removeGestureRecognizer(tap)
         end()
+    }
+
+    private func scheduleEditMenu(for view: UITextView) {
+        dismissEditMenu()
+        let interaction = UIEditMenuInteraction(delegate: self)
+        view.addInteraction(interaction)
+        editMenu = interaction
+        editMenuView = view
+        // Wait for the long-press context menu to finish dismissing before presenting the edit menu bar,
+        // otherwise UIKit suppresses or immediately tears down the edit menu during the context menu transition.
+        menuTask = Task { @MainActor [weak self, weak view] in
+            try? await Task.sleep(for: .milliseconds(350))
+            guard let self, let view, !Task.isCancelled,
+                  view.window != nil, view.isFirstResponder, view.selectedRange.length > 0,
+                  let interaction = self.editMenu, self.editMenuView === view else { return }
+            let target = Self.selectionTargetRect(in: view)
+            let config = UIEditMenuConfiguration(identifier: nil, sourcePoint: CGPoint(x: target.midX, y: target.minY))
+            interaction.presentEditMenu(with: config)
+        }
+    }
+
+    private func dismissEditMenu() {
+        menuTask?.cancel()
+        menuTask = nil
+        editMenu?.dismissMenu()
+        if let editMenu, let editMenuView {
+            editMenuView.removeInteraction(editMenu)
+        }
+        editMenu = nil
+        editMenuView = nil
+    }
+
+    nonisolated func editMenuInteraction(_ interaction: UIEditMenuInteraction,
+                                         targetRectFor configuration: UIEditMenuConfiguration) -> CGRect {
+        MainActor.assumeIsolated {
+            guard let view = editMenuView else { return .zero }
+            return Self.selectionTargetRect(in: view)
+        }
+    }
+
+    nonisolated func editMenuInteraction(_ interaction: UIEditMenuInteraction,
+                                         willDismissMenuFor configuration: UIEditMenuConfiguration,
+                                         animator: any UIEditMenuInteractionAnimating) {
+        MainActor.assumeIsolated {
+            animator.addCompletion { [weak self, weak interaction] in
+                Task { @MainActor in
+                    guard let self, let interaction, self.editMenu === interaction else { return }
+                    self.editMenuView?.removeInteraction(interaction)
+                    self.editMenu = nil
+                    self.editMenuView = nil
+                }
+            }
+        }
+    }
+
+    /// The visible bounding rectangle of `view`'s selected text, in `view`'s own coordinates.
+    static func selectionTargetRect(in view: UITextView) -> CGRect {
+        view.layoutIfNeeded()
+        let raw: CGRect
+        if let range = view.selectedTextRange {
+            let rects = view.selectionRects(for: range).map(\.rect).filter { !$0.isEmpty }
+            if let union = rects.reduce(nil as CGRect?, { acc, rect in acc?.union(rect) ?? rect }) {
+                raw = union
+            } else {
+                let first = view.firstRect(for: range)
+                raw = first.isNull || first.isInfinite || first.isEmpty ? view.bounds : first
+            }
+        } else {
+            raw = view.bounds
+        }
+        guard let scroll = view.enclosingScrollView else { return raw }
+        let visible = view.convert(scroll.bounds.inset(by: scroll.adjustedContentInset), from: scroll)
+        let clipped = raw.intersection(visible)
+        return clipped.isNull || clipped.isEmpty ? raw : clipped
     }
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {

@@ -73,6 +73,8 @@ internal class PageHost(context: Context, private val onEmpty: () -> Unit) : Fra
      */
     var columns = false
         private set
+    /** Whether a wide window splits into those columns; false for a stack whose first page is not a list of the others. */
+    var splits = true
     /** Told when the pages change, so the list can mark the page shown beside it. */
     var onStackChanged: (() -> Unit)? = null
     private val leadingWidth get() = (width * LEADING_FRACTION).toInt().coerceIn(dp(LEADING_MIN_DP), dp(LEADING_MAX_DP))
@@ -86,7 +88,7 @@ internal class PageHost(context: Context, private val onEmpty: () -> Unit) : Fra
     private fun moves(entry: Entry?) = entry != null && !(columns && entry === entries.firstOrNull())
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-        val wide = MeasureSpec.getSize(widthMeasureSpec) / resources.displayMetrics.density >= COLUMNS_MIN_DP &&
+        val wide = splits && MeasureSpec.getSize(widthMeasureSpec) / resources.displayMetrics.density >= COLUMNS_MIN_DP &&
             MeasureSpec.getSize(heightMeasureSpec) / resources.displayMetrics.density >= COLUMNS_MIN_HEIGHT_DP
         if (wide != columns) {
             columns = wide

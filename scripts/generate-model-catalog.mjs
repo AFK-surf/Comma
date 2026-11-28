@@ -248,13 +248,6 @@ export function buildCatalog(snapshot, extra = additions) {
     }
   }
 
-  // `relays`: a gateway also serves another source's models under a path prefix.
-  for (const [source, config] of Object.entries(sources))
-    for (const [relayed, prefix] of Object.entries(config.relays ?? {}))
-      for (const model of models.values())
-        if (model.routes[relayed])
-          model.routes[source] = { model: prefix + model.routes[relayed].model, protocol: model.routes[relayed].protocol };
-
   // The Gemini plan serves what the subscription worker's Antigravity executor
   // runs, by its own ids. A model the catalog already has gains the route; any
   // other becomes a Google model of its own. Ids such as `-high` and `-low`
@@ -300,6 +293,15 @@ export function buildCatalog(snapshot, extra = additions) {
       model.routes[source] = route;
     }
   }
+
+  // `relays`: a gateway also serves another source's models under a path
+  // prefix. It runs after the additions so their routes are relayed too. The
+  // first relay that serves a model keeps its route.
+  for (const [source, config] of Object.entries(sources))
+    for (const [relayed, prefix] of Object.entries(config.relays ?? {}))
+      for (const model of models.values())
+        if (model.routes[relayed] && !model.routes[source])
+          model.routes[source] = { model: prefix + model.routes[relayed].model, protocol: model.routes[relayed].protocol };
 
   // A context cap applies to a model of the rule's vendor whose family is one
   // the rule names (or a variant of it, "GPT Sol Pro" for "GPT Sol") or whose

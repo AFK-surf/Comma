@@ -32,7 +32,7 @@ defmodule SalixWeb.Dashboard.TenantLiveTest do
     assert html =~ "copy it now"
   end
 
-  test "saving a platform Router marks the tenant's Routers; clearing removes the record" do
+  test "saving a platform Router marks the tenant's Routers; clearing moves them to the platform Router model" do
     alias SalixAgent.{AccountPool, Control, PlatformRouter}
 
     platform = AccountPool.platform_tenant()
@@ -88,8 +88,29 @@ defmodule SalixWeb.Dashboard.TenantLiveTest do
               }
             }} = Control.get(router_id, tenant)
 
+    # A second Router whose admin then chose its own model keeps that model.
+    chosen =
+      SalixAgent.TestSupport.create_control_agent_in_group!(tenant, router["group_id"], %{
+        role: "router"
+      })
+
+    chosen_id = chosen["agent_id"]
+
+    own = %{"kind" => "catalog", "model" => "gpt-5.4"}
+    {:ok, _} = SalixAgent.AgentControl.configure(chosen_id, %{"model" => own}, tenant)
+
     html = render_click(element(view, "button[phx-click=clear-router]"))
-    assert html =~ "Platform Router cleared."
+    assert html =~ "Platform Router cleared. 1 Router(s) now follow the platform Router model."
     assert {:error, :not_found} = PlatformRouter.get(tenant)
+
+    # Regression: the cleared Router kept the marked model, which the
+    # tenant's own Profiles did not serve, so its next round had no model.
+    assert {:ok, %{"model" => %{"kind" => "platform", "tier" => "router"}}} =
+             Control.get(router_id, tenant)
+
+    assert {:ok, %{"model" => %{"kind" => "catalog", "model" => "gpt-5.4"} = kept}} =
+             Control.get(chosen_id, tenant)
+
+    refute Map.has_key?(kept, "platform")
   end
 end

@@ -1,6 +1,10 @@
 import type { ChatQuestionPart } from "@comma/chat-contract";
 import { CoreProvider } from "@comma/core-client";
-import type { ChatMessage, ConversationChannelState } from "@comma/core/chat";
+import type {
+  ChatImagePreviewRef,
+  ChatMessage,
+  ConversationChannelState,
+} from "@comma/core/chat";
 import { createdTasksOf } from "@comma/core/chat";
 import { initializeCommaI18n } from "@comma/i18n";
 import {
@@ -618,6 +622,95 @@ describe("chat task panel", () => {
     expect(thread.querySelector('[data-message-id="msg_q1"]')).not.toBeNull();
   });
 
+  it("renders staged image file attachments when opening a question card in focus", async () => {
+    const user = userEvent.setup();
+    const question = openQuestion("msg_q_img", "Pick a screenshot");
+    const blobRef1 = {
+      hash: "deadbeef1",
+      kind: "blob" as const,
+      size: 12,
+      uuid: "blob_shot_1",
+    };
+    const blobRef2 = {
+      hash: "deadbeef2",
+      kind: "blob" as const,
+      size: 16,
+      uuid: "blob_shot_2",
+    };
+    const previewLocalFile = vi.fn(async (previewRef: ChatImagePreviewRef) => {
+      const name = typeof previewRef === "string" ? "string-ref" : previewRef.fileName;
+      return {
+        url: `blob:https://comma.local/${name}`,
+        release: () => {},
+      };
+    });
+    const actions: ConversationViewActions = {
+      ...createActions(),
+      previewLocalFile,
+    };
+
+    renderConversation({
+      actions,
+      state: settled({
+        messages: [
+          message("msg_u1", "user", "Check screenshots"),
+          message("msg_q_img", "assistant", "Before / After:", {
+            attachments: [
+              {
+                agentId: "agt_router",
+                attachmentIndex: 1,
+                blockType: "file",
+                blobRef: blobRef1,
+                fileName: "shot-1.png",
+                workspacePath: "/uploads/stillfail/abc/shot-1.png",
+              },
+              {
+                agentId: "agt_router",
+                attachmentIndex: 2,
+                blockType: "file",
+                blobRef: blobRef2,
+                fileName: "shot-2.png",
+                workspacePath: "/uploads/stillfail/abc/shot-2.png",
+              },
+            ],
+            parts: [{ kind: "markdown", text: "Before / After:" }, question],
+          }),
+        ],
+      }),
+    });
+
+    await user.click(await screen.findByTestId("chat-dock-card-question:msg_q_img"));
+    const thread = await screen.findByRole("region", { name: "Reply thread" });
+    const focusedImage1 = await within(thread).findByRole("img", {
+      name: "shot-1.png",
+    });
+    const focusedImage2 = await within(thread).findByRole("img", {
+      name: "shot-2.png",
+    });
+    expect(focusedImage1).toHaveAttribute("src", "blob:https://comma.local/shot-1.png");
+    expect(focusedImage2).toHaveAttribute("src", "blob:https://comma.local/shot-2.png");
+    expect(previewLocalFile).toHaveBeenCalledWith(
+      {
+        agentId: "agt_router",
+        blobRef: blobRef1,
+        fileName: "shot-1.png",
+        kind: "agent-blob",
+        mediaType: "image/png",
+      },
+      expect.any(AbortSignal)
+    );
+    expect(previewLocalFile).toHaveBeenCalledWith(
+      {
+        agentId: "agt_router",
+        blobRef: blobRef2,
+        fileName: "shot-2.png",
+        kind: "agent-blob",
+        mediaType: "image/png",
+      },
+      expect.any(AbortSignal)
+    );
+  });
+
   it("hands an answered card over to the next pending card until none is left", async () => {
     const user = userEvent.setup();
     const withQuestions = (open: ReadonlySet<string>) =>
@@ -820,7 +913,7 @@ describe("chat task panel", () => {
     expect(screen.queryByTestId("chat-dock-attention-popover")).toBeNull();
   });
 
-  it("filters between running tasks and loops inside the active popover", async () => {
+  it("groups running tasks and loops into sections when both are present, and omits headers for a single kind", async () => {
     const user = userEvent.setup();
     const running: ChatCreatedTask = {
       archiveVersion: undefined,
@@ -848,9 +941,9 @@ describe("chat task panel", () => {
       version: 1,
     };
 
-    render(
+    const { rerender } = render(
       <ChatTaskPanel
-        items={[running, loop]}
+        items={[loop, running]}
         onArchive={vi.fn()}
         onDismiss={vi.fn()}
         onOpen={vi.fn()}
@@ -859,21 +952,69 @@ describe("chat task panel", () => {
     );
 
     await user.click(screen.getByTestId("chat-task-panel-toggle"));
+    const popover = screen.getByTestId("chat-dock-active-popover");
+    expect(popover.querySelector(".comma-chat-dock-popover-title svg")).toBeNull();
+    // Header has only the Close button.
+    const head = popover.querySelector(".comma-chat-dock-popover-head")!;
+    expect(within(head as HTMLElement).getAllByRole("button")).toHaveLength(1);
+
+    // Both groups render with In progress above Loops even when the loop came first in items.
+    const inProgressSection = screen.getByTestId("chat-dock-active-in-progress");
+    const loopsSection = screen.getByTestId("chat-dock-active-loops");
     expect(
-      screen
-        .getByTestId("chat-dock-active-popover")
-        .querySelector(".comma-chat-dock-popover-title svg")
+      inProgressSection.compareDocumentPosition(loopsSection) &
+        Node.DOCUMENT_POSITION_FOLLOWING
+    ).toBeTruthy();
+    expect(
+      within(
+        inProgressSection.querySelector<HTMLElement>(".comma-chat-dock-section-label")!
+      ).getByText("In progress")
+    ).toBeVisible();
+    expect(
+      within(inProgressSection).getByTestId("chat-task-item-cnv_run")
+    ).toBeVisible();
+    expect(
+      within(
+        loopsSection.querySelector<HTMLElement>(".comma-chat-dock-section-label")!
+      ).getByText("Loops")
+    ).toBeVisible();
+    expect(within(loopsSection).getByTestId("chat-task-item-cnv_loop")).toBeVisible();
+
+    // With only Loops remaining, the redundant section header is omitted.
+    rerender(
+      <ChatTaskPanel
+        items={[loop]}
+        onArchive={vi.fn()}
+        onDismiss={vi.fn()}
+        onOpen={vi.fn()}
+        onReveal={vi.fn()}
+      />
+    );
+    expect(screen.queryByTestId("chat-dock-active-in-progress")).toBeNull();
+    const loopsOnlySection = screen.getByTestId("chat-dock-active-loops");
+    expect(loopsOnlySection.querySelector(".comma-chat-dock-section-label")).toBeNull();
+    expect(
+      within(loopsOnlySection).getByTestId("chat-task-item-cnv_loop")
+    ).toBeVisible();
+
+    // With only In progress tasks remaining, the redundant section header is also omitted.
+    rerender(
+      <ChatTaskPanel
+        items={[running]}
+        onArchive={vi.fn()}
+        onDismiss={vi.fn()}
+        onOpen={vi.fn()}
+        onReveal={vi.fn()}
+      />
+    );
+    expect(screen.queryByTestId("chat-dock-active-loops")).toBeNull();
+    const inProgressOnlySection = screen.getByTestId("chat-dock-active-in-progress");
+    expect(
+      inProgressOnlySection.querySelector(".comma-chat-dock-section-label")
     ).toBeNull();
-    expect(screen.getByTestId("chat-task-item-cnv_run")).toBeVisible();
-    expect(screen.getByTestId("chat-task-item-cnv_loop")).toBeVisible();
-
-    await user.click(screen.getByRole("button", { name: "Loops 1" }));
-    expect(screen.queryByTestId("chat-task-item-cnv_run")).toBeNull();
-    expect(screen.getByTestId("chat-task-item-cnv_loop")).toBeVisible();
-
-    await user.click(screen.getByRole("button", { name: "In progress 1" }));
-    expect(screen.getByTestId("chat-task-item-cnv_run")).toBeVisible();
-    expect(screen.queryByTestId("chat-task-item-cnv_loop")).toBeNull();
+    expect(
+      within(inProgressOnlySection).getByTestId("chat-task-item-cnv_run")
+    ).toBeVisible();
   });
 
   it("dismisses a settled task without revealing its turn", async () => {

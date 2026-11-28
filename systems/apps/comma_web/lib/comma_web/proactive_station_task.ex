@@ -71,8 +71,10 @@ defmodule CommaWeb.ProactiveStationTask do
   # Bounded retry backoff (seconds) when `task.read` fails transiently for an
   # `options` or `text` stop.
   @read_retry_delays_s [10, 20, 30]
-  @max_card_images 4
+  @max_card_images 10
   @max_card_image_bytes 10_000_000
+  @max_card_total_bytes 30_000_000
+  @max_card_stage_ms 8_000
   @max_image_chunks 64
   @image_extensions ~w(.png .jpg .jpeg .webp .gif)
 
@@ -906,16 +908,53 @@ defmodule CommaWeb.ProactiveStationTask do
     with true <- is_binary(agent_id) and agent_id != "",
          {station_id, thread} <- StationHostedTasks.parse(ref),
          scope when is_map(scope) <- station_read_scope(ctx) do
-      files
-      |> Enum.filter(&eligible_card_image?/1)
-      |> Enum.uniq_by(& &1["name"])
-      |> Enum.take(@max_card_images)
-      |> Enum.flat_map(fn file ->
-        case stage_card_image(agent_id, scope, station_id, thread, ref, seq, file) do
-          {:ok, block} -> [block]
-          :error -> []
-        end
-      end)
+      deadline_ms = SystemsClock.monotonic_time(:millisecond) + @max_card_stage_ms
+
+      candidates =
+        files
+        |> Enum.filter(&eligible_card_image?/1)
+        |> Enum.uniq_by(& &1["name"])
+        |> Enum.take(@max_card_images)
+
+      {blocks, _used_bytes} =
+        Enum.reduce_while(candidates, {[], 0}, fn %{"size" => declared_size} = file,
+                                                  {acc, used_bytes} ->
+          remaining_bytes = @max_card_total_bytes - used_bytes
+
+          cond do
+            SystemsClock.monotonic_time(:millisecond) >= deadline_ms ->
+              {:halt, {acc, used_bytes}}
+
+            remaining_bytes <= 0 or declared_size > remaining_bytes ->
+              {:halt, {acc, used_bytes}}
+
+            true ->
+              max_file_bytes = min(@max_card_image_bytes, remaining_bytes)
+
+              case stage_card_image(
+                     agent_id,
+                     scope,
+                     station_id,
+                     thread,
+                     ref,
+                     seq,
+                     file,
+                     max_file_bytes,
+                     deadline_ms
+                   ) do
+                {:ok, block, bytes} ->
+                  {:cont, {[block | acc], used_bytes + bytes}}
+
+                {:halt_timeout, _reason} ->
+                  {:halt, {acc, used_bytes}}
+
+                :error ->
+                  {:cont, {acc, used_bytes}}
+              end
+          end
+        end)
+
+      Enum.reverse(blocks)
     else
       _ -> []
     end
@@ -933,10 +972,17 @@ defmodule CommaWeb.ProactiveStationTask do
 
   defp eligible_card_image?(_), do: false
 
-  defp stage_card_image(agent_id, scope, station_id, thread, ref, seq, %{
-         "name" => name,
-         "size" => size
-       }) do
+  defp stage_card_image(
+         agent_id,
+         scope,
+         station_id,
+         thread,
+         ref,
+         seq,
+         %{"name" => name, "size" => size},
+         max_file_bytes,
+         deadline_ms
+       ) do
     digest =
       :crypto.hash(:sha256, "#{ref}:#{seq}:#{name}")
       |> Base.encode16(case: :lower)
@@ -945,13 +991,31 @@ defmodule CommaWeb.ProactiveStationTask do
     path = "/uploads/stillfail/#{digest}/#{safe_upload_name(name)}"
     state = SalixStore.Blob.put_stream_init(agent_id)
 
-    with {:ok, state} <-
-           pull_station_file(scope, station_id, thread, seq, name, size, 0, 0, state),
+    with {:ok, state, total_bytes} <-
+           pull_station_file(
+             scope,
+             station_id,
+             thread,
+             seq,
+             name,
+             size,
+             max_file_bytes,
+             deadline_ms,
+             0,
+             0,
+             state
+           ),
          {:ok, blob_ref} <- SalixStore.Blob.put_stream_finish(state),
          {:ok, _entry} <- SalixIM.Ports.AgentWorkspace.put_ref(agent_id, path, blob_ref) do
       wire_ref = Map.new(blob_ref, fn {k, v} -> {to_string(k), v} end)
-      {:ok, %{"type" => "file", "path" => path, "file_name" => name, "blob_ref" => wire_ref}}
+
+      {:ok, %{"type" => "file", "path" => path, "file_name" => name, "blob_ref" => wire_ref},
+       total_bytes}
     else
+      {:error, :stage_timeout, state} ->
+        SalixStore.Blob.put_stream_abort(state)
+        {:halt_timeout, :stage_timeout}
+
       {:error, _reason, state} ->
         SalixStore.Blob.put_stream_abort(state)
         :error
@@ -963,9 +1027,21 @@ defmodule CommaWeb.ProactiveStationTask do
     _ -> :error
   end
 
-  defp pull_station_file(_scope, _station_id, _thread, _seq, _name, size, offset, _chunks, state)
+  defp pull_station_file(
+         _scope,
+         _station_id,
+         _thread,
+         _seq,
+         _name,
+         size,
+         _max_file_bytes,
+         _deadline_ms,
+         offset,
+         _chunks,
+         state
+       )
        when offset >= size,
-       do: {:ok, state}
+       do: {:ok, state, offset}
 
   defp pull_station_file(
          _scope,
@@ -974,6 +1050,8 @@ defmodule CommaWeb.ProactiveStationTask do
          _seq,
          _name,
          _size,
+         _max_file_bytes,
+         _deadline_ms,
          _offset,
          chunks,
          state
@@ -981,36 +1059,62 @@ defmodule CommaWeb.ProactiveStationTask do
        when chunks >= @max_image_chunks,
        do: {:error, :too_many_chunks, state}
 
-  defp pull_station_file(scope, station_id, thread, seq, name, size, offset, chunks, state) do
-    with {:ok, %{"data" => data} = resp} when is_binary(data) <-
-           StationHostedTasks.read_file(scope, station_id, thread, seq, name, offset),
-         expected_size =
-           if(
-             is_integer(resp["size"]) and resp["size"] > 0 and
-               resp["size"] <= @max_card_image_bytes,
-             do: resp["size"],
-             else: size
-           ),
-         {:ok, part} when byte_size(part) > 0 and offset + byte_size(part) <= expected_size <-
-           Base.decode64(data),
-         {:ok, state} <- SalixStore.Blob.put_stream_step(state, part) do
-      pull_station_file(
-        scope,
-        station_id,
-        thread,
-        seq,
-        name,
-        expected_size,
-        offset + byte_size(part),
-        chunks + 1,
-        state
-      )
+  defp pull_station_file(
+         scope,
+         station_id,
+         thread,
+         seq,
+         name,
+         size,
+         max_file_bytes,
+         deadline_ms,
+         offset,
+         chunks,
+         state
+       ) do
+    if SystemsClock.monotonic_time(:millisecond) >= deadline_ms do
+      {:error, :stage_timeout, state}
     else
-      {:error, reason, state} -> {:error, reason, state}
-      {:error, reason} -> {:error, reason, state}
-      _ -> {:error, :invalid_file_chunk, state}
+      with {:ok, %{"data" => data} = resp} when is_binary(data) <-
+             StationHostedTasks.read_file(scope, station_id, thread, seq, name, offset),
+           {:ok, expected_size} <- resolve_expected_size(resp["size"], size, max_file_bytes),
+           {:ok, part} when byte_size(part) > 0 and offset + byte_size(part) <= expected_size <-
+             Base.decode64(data),
+           {:ok, state} <- SalixStore.Blob.put_stream_step(state, part) do
+        pull_station_file(
+          scope,
+          station_id,
+          thread,
+          seq,
+          name,
+          expected_size,
+          max_file_bytes,
+          deadline_ms,
+          offset + byte_size(part),
+          chunks + 1,
+          state
+        )
+      else
+        {:error, reason, state} -> {:error, reason, state}
+        {:error, reason} -> {:error, reason, state}
+        _ -> {:error, :invalid_file_chunk, state}
+      end
     end
   end
+
+  defp resolve_expected_size(resp_size, _declared_size, max_file_bytes)
+       when is_integer(resp_size) and resp_size > 0 do
+    if resp_size <= max_file_bytes,
+      do: {:ok, resp_size},
+      else: {:error, :exceeds_byte_budget}
+  end
+
+  defp resolve_expected_size(_resp_size, declared_size, max_file_bytes)
+       when is_integer(declared_size) and declared_size > 0 and declared_size <= max_file_bytes,
+       do: {:ok, declared_size}
+
+  defp resolve_expected_size(_resp_size, _declared_size, _max_file_bytes),
+    do: {:error, :exceeds_byte_budget}
 
   defp safe_upload_name(name) do
     base = Path.basename(name)

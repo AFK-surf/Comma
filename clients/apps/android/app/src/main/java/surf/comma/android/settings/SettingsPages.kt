@@ -57,8 +57,6 @@ internal interface SettingsContext {
     fun openTask(id: String) {}
     /** Shows the Router chat. */
     fun openRouter() {}
-    /** Opens Settings › Comma › Apps; null where the app has no Apps pages. */
-    val openApps: (() -> Unit)? get() = null
     /** Adds a file to the Router chat's draft; false when it took none. */
     suspend fun attachToRouter(name: String, bytes: ByteArray): Boolean = false
 }
@@ -191,17 +189,14 @@ internal class RootPage(private val ctx: SettingsContext) : SettingsPage {
         layout.section(workspaceSection)
 
         // The desktop's groups. Comma holds Drive and Plugins, which are primary navigation entries on the desktop.
+        // In the tabs they are pages of the tab bar's menu, beside Settings, and are not listed here again.
         val open = { page: () -> SettingsPage -> { _: SettingsRow -> ctx.openFromList(page()) } }
-        val drive = link(R.drawable.ic_settings_file, R.string.ds_drive_and_files, open { surf.comma.android.settings.desktop.DrivePage(ctx) }).opens(surf.comma.android.settings.desktop.DrivePage.KEY)
-        val plugins = link(R.drawable.ic_routine_puzzle, R.string.ds_plugins, open { surf.comma.android.settings.desktop.PluginsPage(ctx) }).opens(surf.comma.android.settings.desktop.PluginsPage.KEY)
-        workspaceRows += listOf(drive, plugins)
-        ctx.openApps?.let { openApps ->
-            val apps = link(R.drawable.ic_tab_apps, R.string.shell_tab_apps) { openApps() }.opens(surf.comma.android.miniapps.MiniAppsListPage.KEY)
-            apps.id = R.id.settings_apps
-            workspaceRows += apps
-            commaSection.add(apps)
+        if (!tab) {
+            val drive = link(R.drawable.ic_settings_file, R.string.ds_drive_and_files, open { surf.comma.android.settings.desktop.DrivePage(ctx) }).opens(surf.comma.android.settings.desktop.DrivePage.KEY)
+            val plugins = link(R.drawable.ic_routine_puzzle, R.string.ds_plugins, open { surf.comma.android.settings.desktop.PluginsPage(ctx) }).opens(surf.comma.android.settings.desktop.PluginsPage.KEY)
+            workspaceRows += listOf(drive, plugins)
+            layout.section(commaSection.add(drive).add(plugins))
         }
-        layout.section(commaSection.add(drive).add(plugins))
 
         val router = link(R.drawable.ic_settings_sparkles, R.string.ds_router_settings, open { surf.comma.android.settings.desktop.RouterSettingsPage(ctx) }).opens(surf.comma.android.settings.desktop.RouterSettingsPage.KEY)
         notifications.id = R.id.settings_reply_notifications

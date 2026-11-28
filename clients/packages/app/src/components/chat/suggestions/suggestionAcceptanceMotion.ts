@@ -365,6 +365,16 @@ function playSuggestionAcceptance(
     for (const animation of editor.getAnimations()) animation.startTime = origin;
   }
 
+  // Only scrolls that move the editor or its own content misalign the copy.
+  // Accepting a suggestion unmounts the chips in the sibling transcript
+  // viewport, clamping its scrollTop; that unrelated scroll must not cancel
+  // the wave.
+  const onScroll = (event: Event) => {
+    const target = event.target;
+    if (target instanceof view.Node && target.contains(editor)) {
+      cancel();
+    }
+  };
   const cancel = () => {
     delete editor.dataset.suggestionAccepting;
     delete editor.dataset.suggestionShimmer;
@@ -377,7 +387,7 @@ function playSuggestionAcceptance(
     editor.removeEventListener("keydown", cancel);
     editor.removeEventListener("blur", cancel);
     doc.removeEventListener("pointerdown", cancel, true);
-    doc.removeEventListener("scroll", cancel, true);
+    doc.removeEventListener("scroll", onScroll, true);
     view.removeEventListener("resize", cancel);
     reducedMotion?.removeEventListener("change", cancel);
   };
@@ -391,7 +401,7 @@ function playSuggestionAcceptance(
   editor.addEventListener("keydown", cancel);
   editor.addEventListener("blur", cancel);
   doc.addEventListener("pointerdown", cancel, true);
-  doc.addEventListener("scroll", cancel, true);
+  doc.addEventListener("scroll", onScroll, true);
   view.addEventListener("resize", cancel);
   reducedMotion?.addEventListener("change", cancel);
   return cancel;

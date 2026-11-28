@@ -51,9 +51,11 @@ internal abstract class WorkspacePage(
     /** The scope of the page this one was opened from; null opens a new one. */
     shared: WorkspaceScope? = null,
     titleText: CharSequence? = null,
+    /** The first page of a tab's own stack: it has nothing to go back to. */
+    tabRoot: Boolean = false,
 ) : SettingsPage {
     protected val activity = ctx.activity
-    protected val layout = SettingsPageLayout(activity, titleText ?: activity.getString(title)) { ctx.back() }
+    protected val layout = SettingsPageLayout(activity, titleText ?: activity.getString(title), showBack = !tabRoot) { ctx.back() }
     final override val view: View = layout
     private val owns = shared == null
     protected val scope: WorkspaceScope? = shared ?: ctx.workspaceScope()

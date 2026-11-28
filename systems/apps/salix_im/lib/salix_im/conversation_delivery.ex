@@ -1803,9 +1803,15 @@ defmodule SalixIM.ConversationDelivery do
         _ -> ""
       end
 
+    status_line =
+      if rec["participant_role_label"] in ["delegator", "router"] do
+        source_context_line("task_status", rec["conversation_status"])
+      end
+
     [
       if(title != "", do: "- conversation_title: " <> Jason.encode!(title)),
-      source_context_line("task_kind", rec["conversation_task_kind"])
+      source_context_line("task_kind", rec["conversation_task_kind"]),
+      status_line
     ]
     |> Enum.reject(&is_nil/1)
   end

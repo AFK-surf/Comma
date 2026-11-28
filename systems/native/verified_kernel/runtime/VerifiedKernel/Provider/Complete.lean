@@ -43,15 +43,19 @@ private def chatStream (events : List Term) (model : Term) : KernelM Term := do
     let old := calls.get idx
     calls := calls.put idx (host [("id", coalesce [field old "id", get fragment "id"]),
       ("name", coalesce [field old "name", get f "name"]),
-      ("args_json", ← cat [coalesce [field old "args_json", b ""], coalesce [get f "arguments", b ""]])])
+      ("args_json", ← cat [coalesce [field old "args_json", b ""], coalesce [get f "arguments", b ""]]),
+      ("extra", coalesce [field old "extra", Response.callExtra fragment])])
   let ordered ← sortedKeys ((← entries calls).map Prod.fst)
   let mut projectedCalls := []
+  let mut extras := []
   for idx in ordered do
     let c := calls.get idx
     let some value := Response.args (field c "args_json") | return Error.permanent "openai_chat" "invalid_tool_arguments"
     projectedCalls := host [("id", field c "id"), ("name", field c "name"), ("args", value)] :: projectedCalls
+    if field c "extra" != nil && (field c "id").isBinary then extras := (field c "id", field c "extra") :: extras
   let usage := (events.find? (fun v => ["usage", "usageMetadata", "usage_metadata"].any (fun key => (get v key).isMap))).getD nil
-  return Usage.attach (result text projectedCalls.reverse (← Response.chatDeltaMetadata deltas)) (Usage.chat usage) model
+  let metadata := Response.withCallExtras (← Response.chatDeltaMetadata deltas) extras.reverse
+  return Usage.attach (result text projectedCalls.reverse metadata) (Usage.chat usage) model
 
 private def anthropicStream (events : List Term) (model : Term) : KernelM Term := do
   let mut blocks := empty

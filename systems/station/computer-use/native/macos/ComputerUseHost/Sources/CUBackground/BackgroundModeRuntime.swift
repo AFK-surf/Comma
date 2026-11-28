@@ -49,7 +49,12 @@ public final class BackgroundModeRuntime: ModeRuntime {
         let taskTitle = (sessionTitle?.isEmpty == false) ? sessionTitle : nil
         let activeApp = args.apps.first
 
-        guard useVirtualDesktop else { return }
+        guard useVirtualDesktop else {
+            if !args.apps.isEmpty {
+                await virtualDesktop.launchAppsInBackgroundIfNeeded(named: args.apps)
+            }
+            return
+        }
 
         do {
             let vdID = try await virtualDesktop.start(initialApps: args.apps)
@@ -228,7 +233,7 @@ public final class BackgroundModeRuntime: ModeRuntime {
             if let preWindowID = resolveWindowID(forCommand: command) {
                 attachBorder(for: preWindowID, reason: "pre-action")
             }
-            let output = try execute(command: command)
+            let output = try await execute(command: command)
             if let post = output.metadata {
                 attachBorder(for: CGWindowID(post.windowID), reason: "post-action")
                 if #available(macOS 14.0, *) {
@@ -243,18 +248,39 @@ public final class BackgroundModeRuntime: ModeRuntime {
 
     // MARK: - Action dispatch
 
-    private func execute(command: ComputerUseCLICommand) throws -> ComputerUseCommandOutput {
+    private func execute(command: ComputerUseCLICommand) async throws -> ComputerUseCommandOutput {
         switch command {
         case .listApps:
             return ComputerUseAction.listApps()
         case let .getAppState(app, title):
             if virtualDesktop.isActive {
-                virtualDesktop.migrateApps(named: [app], preferredWindowTitle: title)
+                await virtualDesktop.ensureAppsOnVirtualDesktop(
+                    named: [app],
+                    preferredWindowTitle: title,
+                    allowLaunch: true
+                )
+            } else {
+                await virtualDesktop.launchAppInBackgroundIfNeeded(named: app)
             }
-            return try ComputerUseAction.getAppState(
+            let output = try ComputerUseAction.getAppState(
                 appIdentifier: app,
                 windowTitle: title
             )
+            if virtualDesktop.isActive,
+               let meta = output.metadata,
+               !VirtualDesktopLayout.isFrame(meta.windowFrame.cgRect, inside: virtualDesktop.displayBounds),
+               virtualDesktop.ensureWindowIDOnVirtualDesktop(
+                   pid: meta.pid,
+                   windowID: CGWindowID(meta.windowID),
+                   windowTitle: meta.windowTitle
+               )
+            {
+                return try ComputerUseAction.getAppState(
+                    appIdentifier: app,
+                    windowTitle: title
+                )
+            }
+            return output
         case let .click(snapshotID, elementIndex, x, y):
             return try ComputerUseAction.click(
                 snapshotID: snapshotID,
@@ -325,11 +351,17 @@ public final class BackgroundModeRuntime: ModeRuntime {
         var target = snapshotID(of: command)
             .flatMap { try? ComputerUseSnapshotStore.load(snapshotID: $0) }
             .map(NotchActivityText.Target.init(metadata:))
-        if case let .getAppState(app, _) = command,
-           let running = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == app }),
-           let name = running.localizedName {
-            // The agent may name the app by bundle id; show its display name.
-            target = NotchActivityText.Target(appName: name, elements: [])
+        if case let .getAppState(app, _) = command {
+            let runningApps = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy != .prohibited }
+            if let idx = AppIdentifierMatcher.bestMatchIndex(
+                for: app,
+                in: runningApps.map(AppIdentity.init(runningApp:))
+            ),
+               let name = runningApps[idx].localizedName
+            {
+                // The agent may name the app by bundle id or English bundle stem; show its display name.
+                target = NotchActivityText.Target(appName: name, elements: [])
+            }
         }
         guard let line = NotchActivityText.describe(command, target: target) else { return }
         notchController.recordStatus(line, appName: target?.appName)

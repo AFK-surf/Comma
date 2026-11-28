@@ -170,6 +170,7 @@ export interface MarkdownStreamProps extends Omit<
   smoothStreaming?: NodeRendererProps["smoothStreaming"];
   showCodeBlockHeader?: boolean;
   showCodeBlockCopy?: boolean;
+  codeBlockEdgeEffect?: "none" | "mask";
   maxAnimatedCharacters?: number;
   blurAnimation?: MarkdownStreamBlurAnimationOptions;
   renderCodeBlockHeader?: (info: MarkdownStreamCodeBlockInfo) => ReactNode;
@@ -204,6 +205,7 @@ interface MarkdownStreamContextValue {
   maxAnimatedCharacters: number;
   showCodeBlockHeader: boolean;
   showCodeBlockCopy: boolean;
+  codeBlockEdgeEffect: "none" | "mask";
   renderCodeBlockHeader?:
     | ((info: MarkdownStreamCodeBlockInfo) => ReactNode)
     | undefined;
@@ -230,6 +232,7 @@ const defaultContext: MarkdownStreamContextValue = {
   maxAnimatedCharacters: 160,
   showCodeBlockHeader: true,
   showCodeBlockCopy: true,
+  codeBlockEdgeEffect: "none",
 };
 
 const MarkdownStreamContext = createContext<MarkdownStreamContextValue>(defaultContext);
@@ -2938,7 +2941,7 @@ function CommaHighlightedCodeBlock({
     <div className="code-block-content" ref={surfaceRef}>
       <ScrollArea
         contentStyle={{ minWidth: "100%" }}
-        edgeEffect="none"
+        edgeEffect={config.codeBlockEdgeEffect}
         onContentResize={onRendered}
         orientation="horizontal"
       >
@@ -4224,6 +4227,7 @@ export const MarkdownStream = ({
   smoothStreaming = "auto",
   showCodeBlockHeader = true,
   showCodeBlockCopy = true,
+  codeBlockEdgeEffect = "none",
   maxAnimatedCharacters = 220,
   blurAnimation: blurAnimationOptions,
   renderCodeBlockHeader,
@@ -4386,6 +4390,7 @@ export const MarkdownStream = ({
       maxAnimatedCharacters,
       showCodeBlockHeader,
       showCodeBlockCopy,
+      codeBlockEdgeEffect,
       settled: false,
       renderCodeBlockHeader,
       onCopyCode,
@@ -4401,6 +4406,7 @@ export const MarkdownStream = ({
       maxAnimatedCharacters,
       showCodeBlockHeader,
       showCodeBlockCopy,
+      codeBlockEdgeEffect,
       renderCodeBlockHeader,
       onCopyCode,
       clipboard,
@@ -4417,6 +4423,7 @@ export const MarkdownStream = ({
       maxAnimatedCharacters,
       showCodeBlockHeader,
       showCodeBlockCopy,
+      codeBlockEdgeEffect,
       settled: true,
       renderCodeBlockHeader,
       onCopyCode,
@@ -4431,6 +4438,7 @@ export const MarkdownStream = ({
       maxAnimatedCharacters,
       showCodeBlockHeader,
       showCodeBlockCopy,
+      codeBlockEdgeEffect,
       renderCodeBlockHeader,
       onCopyCode,
       clipboard,

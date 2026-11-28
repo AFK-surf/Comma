@@ -6,7 +6,7 @@ defmodule SalixIM.WeChatMarkdown do
   This adapter does not fetch URLs or promise client-side link previews.
   """
 
-  @extensions [table: true, strikethrough: true, tasklist: true]
+  @extensions [table: true, strikethrough: true, tasklist: true, cjk_friendly_emphasis: true]
   @cjk ~r/[\x{2E80}-\x{9FFF}\x{AC00}-\x{D7AF}\x{F900}-\x{FAFF}]/u
 
   def render(text) when is_binary(text) do

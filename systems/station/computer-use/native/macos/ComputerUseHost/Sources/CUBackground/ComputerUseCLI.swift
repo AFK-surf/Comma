@@ -99,8 +99,10 @@ public enum ComputerUseCLI {
     Inspection
       list-apps            (no args) — running apps with pid + bundle id.
       get-app-state        app:string (name or bundle id), window_title?:string
-                           — captures a snapshot (screenshot + accessibility
-                           tree), returns a snapshot_id you reference below.
+                           — launches installed apps silently in the background
+                           onto the virtual desktop if needed, captures a
+                           snapshot (screenshot + accessibility tree), returns
+                           a snapshot_id you reference below.
 
     Element actions (all require snapshot_id from get-app-state)
       click                snapshot_id:string, element_index?:int

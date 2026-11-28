@@ -4890,7 +4890,7 @@ defmodule SalixIM.Provider.Internal do
             {:ok,
              SalixIM.SendTiming.measure("im_send_result", fn ->
                best_effort_routed_send_result(scope, conversation_id, message_id, base)
-               |> put_terminal_task_notice(scope, conversation)
+               |> put_task_status_notice(scope, conversation)
              end)}
         end
 
@@ -4901,7 +4901,7 @@ defmodule SalixIM.Provider.Internal do
 
   # Use the conversation already read for this send. This is advice, not a
   # lifecycle transition, and must not affect human ingress or Worker replies.
-  defp put_terminal_task_notice(
+  defp put_task_status_notice(
          result,
          %{agent: %{"role" => "router"}} = scope,
          %{"kind" => "agent_task", "status" => status, "conversation_id" => conversation_id}
@@ -4932,7 +4932,34 @@ defmodule SalixIM.Provider.Internal do
     })
   end
 
-  defp put_terminal_task_notice(result, _scope, _conversation), do: result
+  defp put_task_status_notice(
+         result,
+         %{agent: %{"role" => "router"}} = scope,
+         %{
+           "kind" => "agent_task",
+           "status" => "ready_for_review",
+           "conversation_id" => _conversation_id
+         } = conversation
+       ) do
+    scoped = Map.put_new(conversation, "agent_group_id", scope.group_id)
+
+    if conversation["created_by_agent_id"] == scope.agent_id and
+         SalixIM.TaskWorkerWatch.router_decides_status?(scoped) and
+         not SalixIM.TaskLoop.loop_runs?(scoped) do
+      Map.put(result, "task_status_notice", %{
+        "status" => "ready_for_review",
+        "message" =>
+          "This Task is still ready_for_review, not completed. Sending this message does not change its status. " <>
+            "If the user's message and your reply settle the remaining review or decision with no further work left, " <>
+            "call im_api.internal.update_conversation with status=completed now. " <>
+            "If new executable work is starting for a non-sandbox Worker, set status=active."
+      })
+    else
+      result
+    end
+  end
+
+  defp put_task_status_notice(result, _scope, _conversation), do: result
 
   defp put_activation_provenance_metadata(
          attrs,

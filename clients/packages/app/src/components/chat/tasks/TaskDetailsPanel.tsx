@@ -107,6 +107,8 @@ export interface TaskDetailsPanelProps {
   onReadEarlierActivity?: (() => void) | undefined;
   /** Shows an Activity step's message in the Task chat; absent where no chat is shown. */
   onRevealActivityStep?: ((messageId: string) => void) | undefined;
+  /** DOM id for `aria-controls` on the header details toggle. */
+  id?: string | undefined;
   open: boolean;
   statusState?: TaskDetailsStatusState | undefined;
   /**
@@ -181,6 +183,7 @@ export function TaskDetailsPanel({
   labeled = true,
   properties = true,
   loop,
+  id: panelId,
   open,
   statusState = "idle",
   layout = "column",
@@ -191,6 +194,7 @@ export function TaskDetailsPanel({
   const bucket = taskStatusBucket(conversation.status, { loopState: loop?.state });
   const origin = taskOriginKey(conversation.origin);
   const runModel = run ? taskRunModel(messages, run.model) : undefined;
+  const shownRunModel = runModel ?? messages.task_run_default_model();
   const platform =
     origin === "comma" ? platformKey(conversation.client_platform) : undefined;
   // A Task someone asked for names them in a Request section of its own, in place of its origin.
@@ -334,13 +338,15 @@ export function TaskDetailsPanel({
 
   return (
     <aside
-      // A folded column is gone for assistive tech too.
+      // A folded or collapsed panel is hidden and inert for assistive tech and keyboard focus.
       aria-hidden={!open}
       aria-label={messages.task_panel_region()}
       className="comma-task-panel"
       data-layout={layout}
       data-open={open ? "true" : "false"}
       data-testid="task-details-panel"
+      id={panelId}
+      inert={!open}
     >
       <div className="comma-task-panel-inner">
         {properties ? (
@@ -576,11 +582,7 @@ export function TaskDetailsPanel({
                 {onSwitchRun ? (
                   // The model opens the picker that runs the Task on another one.
                   <button
-                    aria-label={
-                      runModel
-                        ? `${runModel} · ${messages.task_run_switch()}`
-                        : messages.task_run_switch()
-                    }
+                    aria-label={`${shownRunModel} · ${messages.task_run_switch()}`}
                     className="comma-task-panel-pill min-w-0"
                     data-interactive="true"
                     data-testid="task-panel-run-switch"
@@ -591,9 +593,7 @@ export function TaskDetailsPanel({
                     <span className="flex size-5 shrink-0 items-center justify-center">
                       <WorkerModelMark className="size-4" vendor={run.vendor} />
                     </span>
-                    <span className="truncate">
-                      {runModel ?? messages.task_run_switch()}
-                    </span>
+                    <span className="truncate">{shownRunModel}</span>
                   </button>
                 ) : (
                   <span className="comma-task-panel-pill min-w-0">

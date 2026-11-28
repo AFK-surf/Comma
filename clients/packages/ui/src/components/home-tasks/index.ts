@@ -1,7 +1,11 @@
-export { HomeTaskCard, type HomeTaskCardProps } from "./HomeTaskCard";
-export { HomeTasks, type HomeTasksProps } from "./HomeTasks";
 export {
-  HOME_TASKS_BUCKET_ORDER,
-  type HomeTaskEntry,
-  type HomeTaskEntryState,
-} from "./useHomeTasksDisplay";
+  HomeTaskCard,
+  type HomeTaskCardProps,
+  type HomeTaskOpenOptions,
+} from "./HomeTaskCard";
+export {
+  HOME_TASKS_GROUP_ORDER,
+  HomeTasks,
+  type HomeTasksGroupId,
+  type HomeTasksProps,
+} from "./HomeTasks";

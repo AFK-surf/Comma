@@ -30,7 +30,10 @@ defmodule SalixAgent.AudioTranscriber do
               opts :: [
                 terms: [String.t()],
                 glossary_of: {String.t(), String.t()},
-                locale: String.t()
+                locale: String.t(),
+                max_audio_bytes: pos_integer(),
+                max_duration_seconds: pos_integer(),
+                batch_timeout_ms: pos_integer()
               ]
             ) ::
               {:ok, result()} | {:error, term()}

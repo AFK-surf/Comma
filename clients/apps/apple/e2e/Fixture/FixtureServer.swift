@@ -168,6 +168,8 @@ actor FixtureServer {
             json = profile
         case (_, "workspaces/w/skills"):
             json = FixtureData.skills
+        case ("GET", "workspaces/w/plugins"):
+            json = FixtureData.plugins
         // `--models`: the Settings page's read of the models, which the router's @ menu lists; without it the read
         // fails and the menu lists none.
         case ("GET", "model-catalog") where models:

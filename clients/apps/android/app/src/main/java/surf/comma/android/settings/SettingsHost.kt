@@ -70,8 +70,6 @@ internal class SettingsHost(
 
     override fun openRouter() { links?.openRouter?.invoke() }
 
-    override val openApps: (() -> Unit)? get() = links?.openApps
-
     override suspend fun attachToRouter(name: String, bytes: ByteArray): Boolean = links?.attachToRouter?.invoke(name, bytes) == true
 
     override val workspaces get() = surf.comma.android.workspace.WorkspaceGraph.get(activity).tasks.state.value.workspaces
@@ -341,6 +339,4 @@ internal class SettingsLinks(
     val attachToRouter: suspend (String, ByteArray) -> Boolean,
     /** A Task opened from Settings is shown over it. */
     val shown: () -> Unit = {},
-    /** Settings › Comma › Apps. */
-    val openApps: (() -> Unit)? = null,
 )

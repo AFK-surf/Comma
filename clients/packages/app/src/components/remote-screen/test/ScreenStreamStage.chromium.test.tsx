@@ -346,3 +346,103 @@ it("pastes an image only onto the screen it was pasted on, not one opened while 
   read.mockRestore();
   decoder.mockRestore();
 });
+
+it("docks a look-only ScreenStreamWindow inside containment top-right without target or control actions and animates enter/exit symmetrically", async () => {
+  const opened: Parameters<typeof openMeshScreenStream>[0][] = [];
+  vi.mocked(openMeshScreenStream).mockImplementation((peer) => {
+    opened.push(peer);
+    return { send: () => undefined, close: () => undefined };
+  });
+  const source: ScreenStreamSource = {
+    key: "workspace\ndevice\nsandbox-pip",
+    view: { open: () => new Promise(() => undefined), send: () => undefined },
+  };
+  const core = createScriptedCore({ values: () => undefined });
+
+  const layout = document.createElement("div");
+  layout.style.cssText =
+    "position:fixed;inset:0;display:flex;width:960px;height:600px;";
+  const chatPane = document.createElement("div");
+  chatPane.style.cssText = "flex:1;height:600px;";
+  const rightPanel = document.createElement("div");
+  rightPanel.style.cssText = "width:300px;height:600px;";
+  layout.append(chatPane, rightPanel);
+  document.body.append(layout);
+
+  const canvas = document.createElement("canvas");
+  canvas.width = 640;
+  canvas.height = 360;
+  canvas.getContext("2d")!.fillRect(0, 0, 640, 360);
+  const media = canvas.captureStream(0);
+
+  try {
+    const view = render(
+      core.wrap(
+        <ScreenStreamWindow
+          appName={undefined}
+          containment={chatPane}
+          deckKey="sandbox-pip"
+          deviceName="Sandbox screen, live"
+          hideName
+          initialTarget="display"
+          looks
+          onClose={() => undefined}
+          onExpand={() => undefined}
+          source={source}
+        />
+      )
+    );
+    // Still connecting: hidden and inert until first frame arrives.
+    expect(view.queryByTestId("remote-screen")).toBeNull();
+    expect(view.getByTestId("remote-screen-pending")).toHaveAttribute(
+      "data-pending",
+      "true"
+    );
+
+    act(() => {
+      opened[0]!.onStream(media);
+      opened[0]!.onState("live");
+    });
+    const card = view.getByTestId("remote-screen");
+    await metadata(card.querySelector("video")!);
+
+    // Look-only card keeps accessible label without rendering the corner name badge,
+    // and shows expand, fullscreen, close — never Desktop toggle.
+    expect(card.getAttribute("aria-label")).toBe("Sandbox screen, live");
+    expect(card.querySelector(".comma-remote-screen-name")).toBeNull();
+    expect(card.textContent).not.toContain("Sandbox screen, live");
+    expect(card.querySelector('button[aria-label="Desktop"]')).toBeNull();
+    expect(
+      card.querySelector('button[aria-label="Open in side panel"]')
+    ).not.toBeNull();
+    expect(card.querySelector('button[aria-label="Close"]')).not.toBeNull();
+
+    // Arrival Web Animation runs anchored to the top-right corner with blur + transform + scale.
+    const arriveAnims = card.getAnimations();
+    expect(arriveAnims.length).toBeGreaterThan(0);
+    expect(card.style.transformOrigin).toBe("right top");
+    arriveAnims.forEach((a) => a.finish());
+
+    // Docked inside the left chat pane's top-right corner — never overlaps the right panel.
+    const paneRect = chatPane.getBoundingClientRect();
+    const panelRect = rightPanel.getBoundingClientRect();
+    const cardRect = card.getBoundingClientRect();
+    expect(cardRect.right).toBeLessThanOrEqual(paneRect.right);
+    expect(cardRect.right).toBeLessThanOrEqual(panelRect.left);
+    expect(cardRect.top).toBeGreaterThanOrEqual(paneRect.top);
+
+    // Unmounting spawns the inert leaving still animated back into top-right.
+    view.unmount();
+    await Promise.resolve();
+    await Promise.resolve();
+    const leaving = document.body.querySelector<HTMLElement>('[data-leaving="true"]');
+    expect(leaving).not.toBeNull();
+    expect(leaving!.inert).toBe(true);
+    expect(leaving!.style.transformOrigin).toBe("right top");
+    expect(leaving!.getAnimations().length).toBeGreaterThan(0);
+    leaving!.remove();
+  } finally {
+    media.getTracks().forEach((t) => t.stop());
+    layout.remove();
+  }
+});

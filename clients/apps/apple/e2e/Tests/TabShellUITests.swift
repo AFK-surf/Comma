@@ -866,4 +866,76 @@ import UIKit
         _ = app.openRouterChat()
         XCTAssertFalse(app.keyboards.firstMatch.exists, "Reopening the router chat must not show the keyboard")
     }
+
+    func testPluginsSearchInNavigationHeader() throws {
+        let app = XCUIApplication.fixture(light: true, arguments: ["--hide-metrics"])
+        app.openTab("tab-plugins")
+        let github = app.buttons["plugin-github"]
+        XCTAssertTrue(github.waitForExistence(timeout: 10), app.debugDescription)
+
+        let searchButton = app.buttons["pluginsSearchButton"]
+        XCTAssertTrue(searchButton.waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertTrue(searchButton.isHittable, "Plugins search button must be reachable")
+        let homeTab = app.buttons["tab-home"]
+        let verticalRail = homeTab.exists && homeTab.frame.minX > app.frame.midX && homeTab.frame.minY < app.frame.maxY - 100
+        if verticalRail {
+            XCTAssertGreaterThanOrEqual(searchButton.frame.midX, homeTab.frame.minX,
+                                        "On iPhone Duo, Plugins search button moves into the right vertical status rail")
+            XCTAssertLessThan(searchButton.frame.maxY, homeTab.frame.minY,
+                              "Plugins search button stays above the Duo vertical tab bar")
+        } else {
+            XCTAssertLessThan(searchButton.frame.maxY, app.frame.height * 0.25,
+                              "Plugins search button must sit in the top navigation header, not behind the bottom tab bar")
+        }
+        let router = app.buttons["openRouterChat"]
+        if router.exists {
+            XCTAssertFalse(searchButton.frame.intersects(router.frame),
+                           "Plugins search button must not overlap the router button")
+        }
+        let restShot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        restShot.name = "01-plugins-rest"
+        restShot.lifetime = .keepAlways
+        add(restShot)
+
+        searchButton.tap()
+        let field = app.textFields["pluginsSearchField"]
+        XCTAssertTrue(field.waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertTrue(field.isHittable, "Plugins search field must be reachable in the navigation header")
+        XCTAssertLessThan(field.frame.maxY, app.frame.height * 0.25,
+                          "Plugins search field must stay in the top navigation header")
+        field.typeText("Notion")
+
+        let notion = app.buttons["plugin-notion"]
+        XCTAssertTrue(notion.waitForExistence(timeout: 5), "Matching plugin stays visible")
+        XCTAssertTrue(github.waitUntilGone(), "Non-matching plugin is filtered out")
+        let activeShot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        activeShot.name = "02-plugins-search-active"
+        activeShot.lifetime = .keepAlways
+        add(activeShot)
+
+        let close = app.buttons["pluginsSearchClose"]
+        XCTAssertTrue(close.waitUntilHittable(), app.debugDescription)
+        close.tap()
+        XCTAssertTrue(github.waitForExistence(timeout: 5), "Closing search restores the full plugin list")
+        XCTAssertTrue(searchButton.waitUntilHittable(), "Closing search returns the header search button")
+
+        // Verify landscape keeps the search button reachable and clear of the tab bar.
+        XCUIDevice.shared.orientation = .landscapeLeft
+        defer { XCUIDevice.shared.orientation = .portrait }
+        XCTAssertTrue(searchButton.waitUntilHittable(), "Plugins search button stays reachable in landscape")
+        let rail = app.buttons["tab-home"].frame
+        if rail.minX > app.frame.midX, rail.minY < app.frame.maxY - 100 {
+            XCTAssertGreaterThanOrEqual(searchButton.frame.midX, rail.minX,
+                                        "On iPhone Duo, Plugins search button stays in the right vertical status rail")
+            XCTAssertLessThan(searchButton.frame.maxY, rail.minY,
+                              "Plugins search button stays above the Duo vertical tab bar")
+        } else {
+            XCTAssertLessThan(searchButton.frame.maxY, app.frame.height * 0.35,
+                              "Plugins search button stays in the top navigation header in landscape")
+        }
+        let landscapeShot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        landscapeShot.name = "03-plugins-landscape"
+        landscapeShot.lifetime = .keepAlways
+        add(landscapeShot)
+    }
 }

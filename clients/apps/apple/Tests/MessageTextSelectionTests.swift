@@ -41,4 +41,23 @@ import XCTest
         let text = SelectableMessageText.person(MessageBubbles.inline("See [Fix login](comma:task/t1) now"), color: .white)
         XCTAssertEqual(text.string, "See @Fix login now")
     }
+
+    /// The edit menu target rect tracks the selected text and stays clipped to the enclosing scroll view's visible area.
+    func testSelectionTargetRectClipsToEnclosingScrollView() {
+        let scroll = UIScrollView(frame: CGRect(x: 0, y: 0, width: 300, height: 120))
+        let view = UITextView(frame: CGRect(x: 0, y: 0, width: 300, height: 600))
+        view.isEditable = false
+        view.isScrollEnabled = false
+        view.textContainerInset = .zero
+        view.textContainer.lineFragmentPadding = 0
+        view.text = (1...30).map { "Line \($0) of a tall selectable bubble." }.joined(separator: "\n")
+        scroll.addSubview(view)
+        view.layoutIfNeeded()
+        view.selectedRange = NSRange(location: 0, length: view.text.utf16.count)
+
+        let target = MessageSelectionController.selectionTargetRect(in: view)
+        XCTAssertFalse(target.isEmpty)
+        XCTAssertGreaterThanOrEqual(target.minY, 0)
+        XCTAssertLessThanOrEqual(target.maxY, scroll.bounds.height + 1)
+    }
 }

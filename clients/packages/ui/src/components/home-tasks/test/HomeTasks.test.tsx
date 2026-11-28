@@ -1,8 +1,7 @@
-import { render, waitFor } from "@comma/test-utils/render";
+import { fireEvent, render, waitFor, within } from "@comma/test-utils/render";
 import userEvent from "@testing-library/user-event";
-import { beforeAll, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { TaskSummaryViewModel } from "../../task-workspace";
-import { loadStatusIndicatorElement } from "../../status-indicator";
 import { HomeTasks } from "../HomeTasks";
 
 function task(
@@ -21,28 +20,189 @@ function task(
 
 const tasks = [
   task("review-a", "needs_review", 3),
-  task("review-b", "needs_review", 2),
-  task("progress-a", "in_progress", 1),
+  task("progress-a", "in_progress", 2),
+  task("done-a", "done", 1),
 ];
 
-// The status indicator registers its element on a dynamic import: real I/O
-// that the test clock does not move. The tests load it first, as the stories do.
-beforeAll(() => loadStatusIndicatorElement());
+/** Each shown group's name with the titles of its cards, top to bottom. */
+function readBoard(container: HTMLElement) {
+  return [
+    ...container.querySelectorAll<HTMLElement>('[data-testid="home-tasks-group"]'),
+  ].map((group) => [
+    group.dataset.group,
+    ...within(group)
+      .queryAllByTestId("home-task-card")
+      .map((card) => card.getAttribute("aria-label")),
+  ]);
+}
 
 describe("HomeTasks", () => {
-  it("renders only the cards for the selected status bucket", () => {
-    const { getAllByTestId, queryByText } = render(
+  it("shows every group at once: waiting for the reader, running, automated, then done", () => {
+    const loop: TaskSummaryViewModel = {
+      ...task("loop-daily", "loops", 4),
+      loopStanding: { kind: "scheduled", text: "Every day at 9:00 AM" },
+    };
+    const { container } = render(
       <HomeTasks
         onOpenTask={vi.fn()}
-        onStatusChange={vi.fn()}
-        status="needs_review"
-        tasks={tasks}
+        tasks={[...tasks, loop, task("cancelled-a", "cancelled", 5)]}
       />
     );
 
-    const cards = getAllByTestId("home-task-card");
-    expect(cards).toHaveLength(2);
-    expect(queryByText("Task progress-a")).toBeNull();
+    expect(readBoard(container)).toEqual([
+      ["needs_review", "Task review-a"],
+      ["in_progress", "Task progress-a"],
+      ["loops", "Task loop-daily"],
+      // Cancelled Tasks finished too; the newest leads.
+      ["done", "Task cancelled-a", "Task done-a"],
+    ]);
+  });
+
+  it("leaves out a group with no Task and says when there is none at all", () => {
+    const { container, getByText, rerender } = render(
+      <HomeTasks onOpenTask={vi.fn()} tasks={[task("progress-a", "in_progress")]} />
+    );
+    expect(readBoard(container)).toEqual([["in_progress", "Task progress-a"]]);
+
+    rerender(<HomeTasks onOpenTask={vi.fn()} tasks={[]} />);
+    expect(getByText("No tasks")).toBeVisible();
+  });
+
+  it("moves a Task to its new group when its status changes, instead of out of view", () => {
+    const { container, rerender } = render(
+      <HomeTasks onOpenTask={vi.fn()} tasks={tasks} />
+    );
+
+    rerender(
+      <HomeTasks
+        onOpenTask={vi.fn()}
+        tasks={[
+          tasks[0]!,
+          { ...tasks[1]!, statusBucket: "needs_review", updatedAt: 4 },
+          tasks[2]!,
+        ]}
+      />
+    );
+
+    expect(readBoard(container)).toEqual([
+      ["needs_review", "Task review-a", "Task progress-a"],
+      ["done", "Task done-a"],
+    ]);
+  });
+
+  it("holds every card in place while the pointer is over the board", () => {
+    const { container, getByTestId, rerender } = render(
+      <HomeTasks onOpenTask={vi.fn()} tasks={tasks} />
+    );
+    const board = getByTestId("home-tasks-board");
+    fireEvent.pointerEnter(board, { pointerType: "mouse" });
+
+    // A status change and a new Task arrive under the pointer.
+    const moved = { ...tasks[1]!, statusBucket: "done" as const, updatedAt: 9 };
+    rerender(
+      <HomeTasks
+        onOpenTask={vi.fn()}
+        tasks={[task("progress-new", "in_progress", 8), tasks[0]!, moved, tasks[2]!]}
+      />
+    );
+    expect(readBoard(container)).toEqual([
+      ["needs_review", "Task review-a"],
+      ["in_progress", "Task progress-a"],
+      ["done", "Task done-a"],
+    ]);
+
+    // Once the pointer leaves, the board catches up.
+    fireEvent.pointerLeave(board, { pointerType: "mouse" });
+    expect(readBoard(container)).toEqual([
+      ["needs_review", "Task review-a"],
+      ["in_progress", "Task progress-new"],
+      ["done", "Task progress-a", "Task done-a"],
+    ]);
+  });
+
+  it("holds nothing while loading, so Tasks that load under the pointer show", () => {
+    const { container, getByTestId, rerender } = render(
+      <HomeTasks onOpenTask={vi.fn()} ready={false} tasks={[]} />
+    );
+    fireEvent.pointerEnter(getByTestId("home-tasks-board"), { pointerType: "mouse" });
+
+    rerender(<HomeTasks onOpenTask={vi.fn()} ready tasks={tasks} />);
+
+    expect(readBoard(container)).toEqual([
+      ["needs_review", "Task review-a"],
+      ["in_progress", "Task progress-a"],
+      ["done", "Task done-a"],
+    ]);
+  });
+
+  it("lets go when the last held card leaves, so the next Task shows", () => {
+    const only = [task("progress-a", "in_progress", 2)];
+    const { container, getByTestId, queryByText, rerender } = render(
+      <HomeTasks onOpenTask={vi.fn()} tasks={only} />
+    );
+    fireEvent.pointerEnter(getByTestId("home-tasks-board"), { pointerType: "mouse" });
+
+    // The card under the pointer is archived: the board gives way to the
+    // empty state, and the pointer never leaves the board it was over.
+    rerender(<HomeTasks onOpenTask={vi.fn()} tasks={[]} />);
+    expect(queryByText("No tasks")).not.toBeNull();
+
+    rerender(
+      <HomeTasks onOpenTask={vi.fn()} tasks={[task("progress-b", "in_progress", 3)]} />
+    );
+    expect(readBoard(container)).toEqual([["in_progress", "Task progress-b"]]);
+  });
+
+  it("keeps the eight most recently finished Tasks in view", () => {
+    const finished = Array.from({ length: 10 }, (_, index) =>
+      task(`done-${index}`, "done", index)
+    );
+    const { container } = render(<HomeTasks onOpenTask={vi.fn()} tasks={finished} />);
+
+    expect(readBoard(container)).toEqual([
+      ["done", ...[9, 8, 7, 6, 5, 4, 3, 2].map((index) => `Task done-${index}`)],
+    ]);
+  });
+
+  it("folds a group from its header and opens it again", async () => {
+    const { container, getByRole } = render(
+      <HomeTasks onOpenTask={vi.fn()} tasks={tasks} />
+    );
+    const header = getByRole("button", { name: /^Recently done/ });
+    expect(header).toHaveAttribute("aria-expanded", "true");
+
+    await userEvent.click(header);
+    expect(header).toHaveAttribute("aria-expanded", "false");
+    expect(readBoard(container).at(-1)).toEqual(["done"]);
+
+    await userEvent.click(header);
+    expect(readBoard(container).at(-1)).toEqual(["done", "Task done-a"]);
+  });
+
+  it("opens a Task beside the chat, or on its own page with ⌘ or Ctrl held", async () => {
+    const onOpenTask = vi.fn();
+    const { getByRole } = render(<HomeTasks onOpenTask={onOpenTask} tasks={tasks} />);
+    const card = getByRole("button", { name: "Task review-a" });
+
+    await userEvent.click(card);
+    expect(onOpenTask).toHaveBeenLastCalledWith(tasks[0], { newPage: false });
+
+    fireEvent.click(card, { metaKey: true });
+    expect(onOpenTask).toHaveBeenLastCalledWith(tasks[0], { newPage: true });
+    fireEvent.click(card, { ctrlKey: true });
+    expect(onOpenTask).toHaveBeenLastCalledWith(tasks[0], { newPage: true });
+  });
+
+  it("links to every Task from the header, above the cards", async () => {
+    const onShowAll = vi.fn();
+    const { getByRole } = render(
+      <HomeTasks onOpenTask={vi.fn()} onShowAll={onShowAll} tasks={tasks} />
+    );
+
+    const showAll = getByRole("button", { name: "All tasks" });
+    expect(showAll.closest("header")).not.toBeNull();
+    await userEvent.click(showAll);
+    expect(onShowAll).toHaveBeenCalledTimes(1);
   });
 
   it("shimmers a progress line on a running card and omits it elsewhere", () => {
@@ -51,357 +211,45 @@ describe("HomeTasks", () => {
       activityStatus: "thinking",
     };
     const { getByText, queryByText, rerender } = render(
-      <HomeTasks
-        onOpenTask={vi.fn()}
-        onStatusChange={vi.fn()}
-        status="in_progress"
-        tasks={[running]}
-      />
+      <HomeTasks onOpenTask={vi.fn()} tasks={[running]} />
     );
-
     expect(getByText("Thinking")).toHaveClass("comma-shiny-text");
 
     // The line is the progress report, so a task that stopped making progress
     // drops it rather than freezing its last activity under the title.
     rerender(
-      <HomeTasks
-        onOpenTask={vi.fn()}
-        onStatusChange={vi.fn()}
-        status="done"
-        tasks={[{ ...running, statusBucket: "done" }]}
-      />
+      <HomeTasks onOpenTask={vi.fn()} tasks={[{ ...running, statusBucket: "done" }]} />
     );
-
     expect(queryByText("Thinking")).toBeNull();
   });
 
-  it("opens a task when its card is clicked", async () => {
-    const onOpenTask = vi.fn();
-    const { getAllByTestId } = render(
-      <HomeTasks
-        onOpenTask={onOpenTask}
-        onStatusChange={vi.fn()}
-        status="needs_review"
-        tasks={tasks}
-      />
+  it("marks Tasks that arrive after the first fill as new, cascading a batch", async () => {
+    const { container, rerender } = render(
+      <HomeTasks onOpenTask={vi.fn()} tasks={tasks} />
     );
-
-    await userEvent.click(getAllByTestId("home-task-card")[0]!);
-    expect(onOpenTask).toHaveBeenCalledTimes(1);
-    expect(onOpenTask.mock.calls[0]![0].id).toBe("review-a");
-  });
-
-  it("switches the visible cards when the status prop changes", async () => {
-    const { container, getAllByTestId, rerender } = render(
-      <HomeTasks
-        onOpenTask={vi.fn()}
-        onStatusChange={vi.fn()}
-        status="needs_review"
-        tasks={tasks}
-      />
-    );
+    expect(container.querySelector('[data-state="new"]')).toBeNull();
 
     rerender(
       <HomeTasks
         onOpenTask={vi.fn()}
-        onStatusChange={vi.fn()}
-        status="in_progress"
-        tasks={tasks}
-      />
-    );
-
-    // Both pages are on screen during the slide: the incoming panel renders
-    // immediately while the outgoing one ghosts away.
-    expect(container.querySelector('[data-role="current"]')).toHaveTextContent(
-      "Task progress-a"
-    );
-    expect(container.querySelector('[data-role="outgoing"]')).not.toBeNull();
-
-    await waitFor(() => {
-      const cards = getAllByTestId("home-task-card");
-      expect(cards).toHaveLength(1);
-      expect(cards[0]).toHaveTextContent("Task progress-a");
-    });
-  });
-
-  it("keeps the empty state mounted when switching between empty buckets", () => {
-    const props = {
-      onOpenTask: vi.fn(),
-      onStatusChange: vi.fn(),
-      tasks: [] as TaskSummaryViewModel[],
-    };
-    const { getByText, rerender } = render(
-      <HomeTasks {...props} status="needs_review" />
-    );
-    const emptyState = getByText("No tasks");
-
-    rerender(<HomeTasks {...props} status="in_progress" />);
-
-    expect(getByText("No tasks")).toBe(emptyState);
-  });
-
-  it("says the bucket is filtered, not that there are no tasks at all", () => {
-    const props = {
-      onOpenTask: vi.fn(),
-      onStatusChange: vi.fn(),
-      status: "cancelled" as const,
-    };
-    const { getByText, queryByText, rerender } = render(
-      <HomeTasks {...props} tasks={tasks} />
-    );
-
-    expect(getByText("No tasks in this status")).toBeVisible();
-    expect(queryByText("No tasks", { exact: true })).toBeNull();
-
-    rerender(<HomeTasks {...props} tasks={[]} />);
-
-    expect(getByText("No tasks", { exact: true })).toBeVisible();
-  });
-
-  it("only shows the status indicator when at least one task exists", async () => {
-    const props = {
-      onOpenTask: vi.fn(),
-      onStatusChange: vi.fn(),
-      status: "cancelled" as const,
-    };
-    const { container, rerender } = render(<HomeTasks {...props} tasks={[]} />);
-
-    expect(container.querySelector(".comma-home-tasks-footer")).toBeNull();
-    expect(container.querySelector("status-indicator")).toBeNull();
-
-    rerender(<HomeTasks {...props} tasks={[tasks[0]!]} />);
-    await waitFor(() => {
-      expect(container.querySelector("status-indicator")).not.toBeNull();
-    });
-    expect(container.querySelector(".comma-home-tasks-footer")).not.toBeNull();
-    expect(container.querySelector('[data-role="current"]')).toBeNull();
-    expect(container).toHaveTextContent("No tasks in this status");
-
-    rerender(<HomeTasks {...props} tasks={[]} />);
-    expect(container.querySelector(".comma-home-tasks-footer")).toBeNull();
-    expect(container.querySelector("status-indicator")).toBeNull();
-  });
-
-  it("moves focus before hiding the indicator with the last task", async () => {
-    const props = {
-      onOpenTask: vi.fn(),
-      onStatusChange: vi.fn(),
-      status: "needs_review" as const,
-    };
-    const { container, getByRole, rerender } = render(
-      <HomeTasks {...props} tasks={[tasks[0]!]} />
-    );
-    await waitFor(() => {
-      expect(
-        container
-          .querySelector<HTMLElement>("status-indicator")
-          ?.shadowRoot?.querySelector('[role="radio"]')
-      ).not.toBeNull();
-    });
-    const indicator = container.querySelector<HTMLElement>("status-indicator");
-    const selectedStatus =
-      indicator?.shadowRoot?.querySelector<HTMLElement>('[role="radio"]');
-
-    selectedStatus?.focus();
-    expect(indicator?.shadowRoot?.activeElement).toBe(selectedStatus);
-
-    rerender(<HomeTasks {...props} tasks={[]} />);
-
-    expect(getByRole("heading", { name: "Tasks" })).toHaveFocus();
-    expect(document.activeElement).not.toBe(document.body);
-  });
-
-  it("moves focus out of a page before it becomes an inert outgoing panel", async () => {
-    const onOpenTask = vi.fn();
-    const props = { onOpenTask, onStatusChange: vi.fn(), tasks };
-    const { container, getByRole, rerender } = render(
-      <HomeTasks {...props} status="needs_review" />
-    );
-    const focusedCard = getByRole("button", { name: "Task review-a" });
-
-    focusedCard.focus();
-    expect(focusedCard).toHaveFocus();
-
-    rerender(<HomeTasks {...props} status="in_progress" />);
-
-    const outgoing = container.querySelector('[data-role="outgoing"]');
-    expect(outgoing).not.toBeNull();
-    expect(outgoing).toHaveAttribute("aria-hidden", "true");
-    expect(outgoing).toHaveAttribute("inert");
-    expect(
-      outgoing?.querySelector('[data-slot="scroll-area-viewport"]')
-    ).toHaveAttribute("tabindex", "-1");
-    expect(getByRole("heading", { name: "Tasks" })).toHaveFocus();
-    expect(document.activeElement).not.toBe(document.body);
-    await userEvent.keyboard("{Enter}");
-    expect(getByRole("heading", { name: "Tasks" })).toHaveFocus();
-    expect(onOpenTask).not.toHaveBeenCalled();
-  });
-
-  it("moves focus before the focused task leaves the selected page", async () => {
-    const props = { onOpenTask: vi.fn(), onStatusChange: vi.fn(), tasks };
-    const { getByRole, queryByRole, rerender } = render(
-      <HomeTasks {...props} status="needs_review" />
-    );
-    const focusedCard = getByRole("button", { name: "Task review-a" });
-
-    focusedCard.focus();
-    expect(focusedCard).toHaveFocus();
-
-    rerender(
-      <HomeTasks
-        {...props}
-        status="needs_review"
-        tasks={tasks.map((candidateTask) =>
-          candidateTask.id === "review-a"
-            ? { ...candidateTask, statusBucket: "in_progress" }
-            : candidateTask
-        )}
-      />
-    );
-
-    expect(getByRole("heading", { name: "Tasks" })).toHaveFocus();
-    await waitFor(() => {
-      expect(queryByRole("button", { name: "Task review-a" })).toBeNull();
-    });
-    expect(document.activeElement).not.toBe(document.body);
-  });
-
-  it("moves focus before an emptied selected page unmounts its viewport", async () => {
-    const props = {
-      onOpenTask: vi.fn(),
-      onStatusChange: vi.fn(),
-      status: "needs_review" as const,
-    };
-    const { container, getByRole, rerender } = render(
-      <HomeTasks {...props} tasks={[tasks[0]!]} />
-    );
-    const viewport = container.querySelector<HTMLDivElement>(
-      '[data-role="current"] [data-slot="scroll-area-viewport"]'
-    );
-
-    expect(viewport).toHaveAttribute("tabindex", "0");
-    viewport!.focus();
-    expect(viewport).toHaveFocus();
-
-    rerender(<HomeTasks {...props} tasks={[]} />);
-
-    expect(getByRole("heading", { name: "Tasks" })).toHaveFocus();
-    await waitFor(() => {
-      expect(container.querySelector('[data-role="current"]')).toBeNull();
-    });
-    expect(document.activeElement).not.toBe(document.body);
-
-    rerender(<HomeTasks {...props} ready={false} tasks={[]} />);
-    expect(
-      container.querySelector(
-        '[data-role="current"] [data-slot="scroll-area-viewport"]'
-      )
-    ).toHaveAttribute("tabindex", "-1");
-  });
-
-  it("recovers instantly when the selection scrubs back to the displayed bucket", async () => {
-    const props = { onOpenTask: vi.fn(), onStatusChange: vi.fn(), tasks };
-    const { getAllByTestId, rerender } = render(
-      <HomeTasks {...props} status="needs_review" />
-    );
-
-    rerender(<HomeTasks {...props} status="in_progress" />);
-    rerender(<HomeTasks {...props} status="needs_review" />);
-
-    await waitFor(() => {
-      const cards = getAllByTestId("home-task-card");
-      expect(cards).toHaveLength(2);
-      expect(cards[0]).toHaveTextContent("Task review-a");
-    });
-  });
-
-  it("reports indicator changes as task status buckets", async () => {
-    const onStatusChange = vi.fn();
-    const { container } = render(
-      <HomeTasks
-        onOpenTask={vi.fn()}
-        onStatusChange={onStatusChange}
-        status="needs_review"
-        tasks={tasks}
-      />
-    );
-
-    // The element registers lazily on first mount.
-    await waitFor(() => {
-      expect(container.querySelector("status-indicator")).not.toBeNull();
-    });
-    const indicator = container.querySelector("status-indicator");
-    indicator!.dispatchEvent(
-      new CustomEvent("change", {
-        bubbles: true,
-        composed: true,
-        detail: { index: 3, label: "Cancel", value: "cancel" },
-      })
-    );
-
-    expect(onStatusChange).toHaveBeenCalledWith("cancelled");
-  });
-
-  it("marks tasks that arrive after the initial fill as new", async () => {
-    const props = {
-      onOpenTask: vi.fn(),
-      onStatusChange: vi.fn(),
-      status: "needs_review" as const,
-      tasks,
-    };
-    const { container, getAllByTestId, rerender } = render(<HomeTasks {...props} />);
-
-    rerender(
-      <HomeTasks {...props} tasks={[task("review-new", "needs_review", 9), ...tasks]} />
-    );
-
-    await waitFor(() => {
-      expect(getAllByTestId("home-task-card")).toHaveLength(3);
-    });
-    const newItem = container.querySelector('[data-state="new"]');
-    expect(newItem).not.toBeNull();
-    expect(newItem).toHaveTextContent("Task review-new");
-
-    // After the pop finishes the card settles, rejoining the FLIP glide.
-    await waitFor(
-      () => {
-        expect(container.querySelector('[data-state="new"]')).toBeNull();
-      },
-      { timeout: 1_000 }
-    );
-  });
-
-  it("cascades cards that arrive together and settles the whole batch", async () => {
-    const props = {
-      onOpenTask: vi.fn(),
-      onStatusChange: vi.fn(),
-      status: "needs_review" as const,
-      tasks,
-    };
-    const { container, getAllByTestId, rerender } = render(<HomeTasks {...props} />);
-
-    rerender(
-      <HomeTasks
-        {...props}
         tasks={[
           task("review-new-a", "needs_review", 11),
           task("review-new-b", "needs_review", 10),
-          task("review-new-c", "needs_review", 9),
           ...tasks,
         ]}
       />
     );
 
-    await waitFor(() => {
-      expect(getAllByTestId("home-task-card")).toHaveLength(5);
-    });
     const fresh = [...container.querySelectorAll<HTMLElement>('[data-state="new"]')];
-    expect(fresh).toHaveLength(3);
+    expect(fresh.map((item) => item.textContent?.includes("review-new"))).toEqual([
+      true,
+      true,
+    ]);
     expect(
       fresh.map((item) => item.style.getPropertyValue("--comma-home-tasks-new-index"))
-    ).toEqual(["0", "1", "2"]);
+    ).toEqual(["0", "1"]);
 
+    // After the pop finishes the cards settle, rejoining the glide.
     await waitFor(
       () => {
         expect(container.querySelector('[data-state="new"]')).toBeNull();
@@ -410,116 +258,38 @@ describe("HomeTasks", () => {
     );
   });
 
-  it("measures card offsets only when the cards change", async () => {
-    const props = {
-      onStatusChange: vi.fn(),
-      status: "needs_review" as const,
-      tasks,
-    };
-    const { getAllByTestId, rerender } = render(
-      <HomeTasks {...props} onOpenTask={vi.fn()} />
+  it("does not animate the first fill after loading", () => {
+    const { container, rerender } = render(
+      <HomeTasks onOpenTask={vi.fn()} ready={false} tasks={[]} />
     );
-    const offsets = vi.spyOn(HTMLElement.prototype, "offsetTop", "get");
+
+    rerender(<HomeTasks onOpenTask={vi.fn()} ready tasks={tasks} />);
+
+    expect(container.querySelectorAll('[data-testid="home-task-card"]')).toHaveLength(
+      3
+    );
+    expect(container.querySelector('[data-state="new"]')).toBeNull();
+  });
+
+  it("measures card offsets only when the cards change", () => {
+    const { rerender } = render(<HomeTasks onOpenTask={vi.fn()} tasks={tasks} />);
+    const measure = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect");
 
     try {
       // The retained Home re-renders its rail as it pauses behind another
       // page. No card moves, so reading offsets would only force a layout.
-      rerender(<HomeTasks {...props} onOpenTask={vi.fn()} />);
-      expect(offsets).not.toHaveBeenCalled();
+      rerender(<HomeTasks onOpenTask={vi.fn()} tasks={tasks} />);
+      expect(measure).not.toHaveBeenCalled();
 
       rerender(
         <HomeTasks
-          {...props}
           onOpenTask={vi.fn()}
           tasks={[task("review-c", "needs_review", 4), ...tasks]}
         />
       );
-      await waitFor(() => expect(getAllByTestId("home-task-card")).toHaveLength(3));
-      expect(offsets).toHaveBeenCalled();
+      expect(measure).toHaveBeenCalled();
     } finally {
-      offsets.mockRestore();
+      measure.mockRestore();
     }
-  });
-
-  it("does not animate the very first data fill", async () => {
-    const props = {
-      onOpenTask: vi.fn(),
-      onStatusChange: vi.fn(),
-      ready: false,
-      status: "needs_review" as const,
-      tasks: [] as TaskSummaryViewModel[],
-    };
-    const { container, getAllByTestId, rerender } = render(<HomeTasks {...props} />);
-
-    rerender(<HomeTasks {...props} ready tasks={tasks} />);
-
-    await waitFor(() => {
-      expect(getAllByTestId("home-task-card")).toHaveLength(2);
-    });
-    expect(container.querySelector('[data-state="new"]')).toBeNull();
-  });
-
-  it("shows automated Loop tasks in their own loops bucket and switches cleanly with in_progress", async () => {
-    const onOpenTask = vi.fn();
-    const oneShot: TaskSummaryViewModel = {
-      ...task("one-shot", "in_progress", 3),
-      title: "Fix release script",
-    };
-    const scheduledLoop: TaskSummaryViewModel = {
-      ...task("loop-daily", "loops", 2),
-      title: "Daily AI radar",
-      loopStanding: {
-        kind: "scheduled",
-        text: "Every day at 9:00 AM",
-        nextRunText: "Next run Nov 22, 9:00 AM",
-      },
-    };
-    const watchingLoop: TaskSummaryViewModel = {
-      ...task("loop-watch", "loops", 1),
-      title: "Watch PR CI",
-      loopStanding: {
-        kind: "event_triggered",
-        text: "Pull request updated",
-      },
-    };
-    const all = [
-      oneShot,
-      scheduledLoop,
-      watchingLoop,
-      task("review-a", "needs_review", 4),
-    ];
-
-    const { getAllByTestId, getByText, queryByText, rerender } = render(
-      <HomeTasks
-        onOpenTask={onOpenTask}
-        onStatusChange={vi.fn()}
-        status="in_progress"
-        tasks={all}
-      />
-    );
-
-    expect(getAllByTestId("home-task-card")).toHaveLength(1);
-    expect(getByText("Fix release script")).toBeVisible();
-    expect(queryByText("Daily AI radar")).toBeNull();
-    expect(queryByText("Watch PR CI")).toBeNull();
-
-    rerender(
-      <HomeTasks
-        onOpenTask={onOpenTask}
-        onStatusChange={vi.fn()}
-        status="loops"
-        tasks={all}
-      />
-    );
-
-    await waitFor(() => {
-      expect(getAllByTestId("home-task-card")).toHaveLength(2);
-    });
-    expect(getByText("Daily AI radar")).toBeVisible();
-    expect(getByText("Watch PR CI")).toBeVisible();
-    expect(queryByText("Fix release script")).toBeNull();
-
-    await userEvent.click(getByText("Daily AI radar"));
-    expect(onOpenTask).toHaveBeenCalledWith(scheduledLoop);
   });
 });

@@ -604,8 +604,10 @@ final class TabOverflowMenuView: UIView {
         let format = UIGraphicsImageRendererFormat(for: traitCollection)
         let overflowItem = overflow.first { $0.id == overflowID } ?? overflow.first
         let slotCount = primaryItems.count + (overflowItem == nil ? 0 : 1)
-        let chevronCfg = UIImage.SymbolConfiguration(pointSize: 9, weight: .bold)
-        let chevron = UIImage(systemName: "chevron.up", withConfiguration: chevronCfg)
+        let smallChevronCfg = UIImage.SymbolConfiguration(pointSize: 10, weight: .bold)
+        let smallChevron = UIImage(systemName: "chevron.up.chevron.down", withConfiguration: smallChevronCfg)
+        let largeChevronCfg = UIImage.SymbolConfiguration(pointSize: 17, weight: .semibold)
+        let largeChevron = UIImage(systemName: "chevron.up.chevron.down", withConfiguration: largeChevronCfg)
         let chevronFirst = canvasAngle < 0
         let lensLift = handoffLens?.lift ?? 0
         return UIGraphicsImageRenderer(size: barFrame.size, format: format).image { ctx in
@@ -658,7 +660,12 @@ final class TabOverflowMenuView: UIView {
                     drawn.draw(in: CGRect(x: -art.size.width / 2, y: -art.size.height / 2,
                                           width: art.size.width, height: art.size.height))
                     cg.restoreGState()
-                } else if isOverflow, let chevron {
+                } else if isOverflow, !selected, let largeChevron {
+                    let chevSize = largeChevron.size
+                    largeChevron.withTintColor(color, renderingMode: .alwaysOriginal)
+                        .draw(in: CGRect(x: rect.midX - chevSize.width / 2, y: rect.midY - chevSize.height / 2,
+                                         width: chevSize.width, height: chevSize.height))
+                } else if isOverflow, let chevron = smallChevron {
                     let chevSize = chevron.size
                     let gap: CGFloat = 3
                     let total = Metrics.glyph + gap + chevSize.width
@@ -675,7 +682,7 @@ final class TabOverflowMenuView: UIView {
                     tintedGlyph.draw(in: CGRect(x: -drawSize.width / 2, y: -drawSize.height / 2,
                                                 width: drawSize.width, height: drawSize.height))
                     cg.restoreGState()
-                    chevron.withTintColor(color, renderingMode: .alwaysOriginal)
+                    chevron.withTintColor(color.withAlphaComponent(0.42), renderingMode: .alwaysOriginal)
                         .draw(in: CGRect(x: chevCenterX - chevSize.width / 2, y: rect.midY - chevSize.height / 2,
                                          width: chevSize.width, height: chevSize.height))
                 } else {
@@ -711,53 +718,20 @@ final class TabOverflowMenuView: UIView {
                                       width: art.size.width, height: art.size.height))
             }
         }
-        guard let item = overflow.first(where: { $0.id == overflowID }) ?? overflow.first,
-              let source = item.image else { return nil }
-        let chevronCfg = UIImage.SymbolConfiguration(pointSize: 9, weight: .bold)
-        let chevron = UIImage(systemName: "chevron.up", withConfiguration: chevronCfg)
-        let chevronFirst = canvasAngle < 0
-        let isOriginal = source.renderingMode == .alwaysOriginal
-        let drawSize: CGSize
-        if isOriginal, source.size.width > 0, source.size.height > 0 {
-            drawSize = source.size
-        } else if source.size.width > 0, source.size.height > 0 {
-            let maxSide = max(source.size.width, source.size.height)
-            let fit = maxSide > Metrics.glyph ? Metrics.glyph / maxSide : 1
-            drawSize = CGSize(width: source.size.width * fit, height: source.size.height * fit)
-        } else {
-            drawSize = CGSize(width: Metrics.glyph, height: Metrics.glyph)
-        }
-        let tintedGlyph = isOriginal ? source : source.withTintColor(color, renderingMode: .alwaysOriginal)
-        let chevSize = chevron?.size ?? .zero
-        let gap: CGFloat = chevron == nil ? 0 : 3
-        let total = Metrics.glyph + gap + chevSize.width
-        let baseW = ceil(max(total, drawSize.width) + 8)
-        let baseH = ceil(max(Metrics.glyph, drawSize.height, chevSize.height) + 8)
+        let largeChevronCfg = UIImage.SymbolConfiguration(pointSize: 17, weight: .semibold)
+        guard let chevron = UIImage(systemName: "chevron.up.chevron.down", withConfiguration: largeChevronCfg) else { return nil }
+        let chevSize = chevron.size
+        let baseW = ceil(max(Metrics.glyph, chevSize.width) + 8)
+        let baseH = ceil(max(Metrics.glyph, chevSize.height) + 8)
         let size = CGSize(width: ceil(baseW * zoom), height: ceil(baseH * zoom))
         let format = UIGraphicsImageRendererFormat(for: traitCollection)
         return UIGraphicsImageRenderer(size: size, format: format).image { ctx in
             let cg = ctx.cgContext
-            let cx = size.width / 2, cy = size.height / 2
-            cg.translateBy(x: cx, y: cy)
+            cg.translateBy(x: size.width / 2, y: size.height / 2)
             cg.scaleBy(x: zoom, y: zoom)
-            let start = -total / 2
-            let iconCenterX = chevronFirst
-                ? start + chevSize.width + gap + Metrics.glyph / 2
-                : start + Metrics.glyph / 2
-            let chevCenterX = chevronFirst
-                ? start + chevSize.width / 2
-                : start + Metrics.glyph + gap + chevSize.width / 2
-            cg.saveGState()
-            cg.translateBy(x: iconCenterX, y: 0)
-            cg.rotate(by: -canvasAngle)
-            tintedGlyph.draw(in: CGRect(x: -drawSize.width / 2, y: -drawSize.height / 2,
-                                        width: drawSize.width, height: drawSize.height))
-            cg.restoreGState()
-            if let chevron {
-                chevron.withTintColor(color, renderingMode: .alwaysOriginal)
-                    .draw(in: CGRect(x: chevCenterX - chevSize.width / 2, y: -chevSize.height / 2,
-                                     width: chevSize.width, height: chevSize.height))
-            }
+            chevron.withTintColor(color, renderingMode: .alwaysOriginal)
+                .draw(in: CGRect(x: -chevSize.width / 2, y: -chevSize.height / 2,
+                                 width: chevSize.width, height: chevSize.height))
         }
     }
 
@@ -2050,9 +2024,15 @@ final class GlassTabBar: UIView, UIGestureRecognizerDelegate {
             let slot = slots[i]
             slot.icon.image = glyph
             slot.icon.tintColor = selected ? .label : Self.restingGlyph
-            slot.chevron?.tintColor = selected ? .label : Self.restingGlyph
-            slot.accessibilityIdentifier = i == overflowSlot ? "tab-more" : item.id
-            slot.accessibilityLabel = i == overflowSlot ? String(localized: "More, \(item.title)") : item.title
+            if i == overflowSlot {
+                slot.chevron?.tintColor = selected ? UIColor.label.withAlphaComponent(0.42) : Self.restingGlyph
+                slot.setShowsIcon(selected, animated: window != nil && !UIAccessibility.isReduceMotionEnabled)
+                slot.accessibilityIdentifier = "tab-more"
+                slot.accessibilityLabel = selected ? String(localized: "More, \(item.title)") : String(localized: "More")
+            } else {
+                slot.accessibilityIdentifier = item.id
+                slot.accessibilityLabel = item.title
+            }
             slot.accessibilityTraits = selected ? [.button, .selected] : .button
             slot.accessibilityValue = i == overflowSlot
                 ? overflow.compactMap { itemValues[$0.id] }.first : itemValues[item.id]
@@ -3001,8 +2981,9 @@ final class GlassTabBar: UIView, UIGestureRecognizerDelegate {
                 slot.layoutIfNeeded()
                 let zoom = lensZoom(at: CGPoint(x: frame.midX, y: frame.midY), lens: lensRect, lift: lift)
                 for view in [slot.icon, slot.chevron].compactMap({ $0 }) {
-                    guard let image = view.image else { continue }
+                    guard let image = view.image, view.alpha > 0.01 else { continue }
                     let color = (view.tintColor ?? .label).resolvedColor(with: traitCollection)
+                        .withAlphaComponent(view.alpha * (view.tintColor?.cgColor.alpha ?? 1))
                     let rect = view.frame.offsetBy(dx: frame.minX, dy: frame.minY)
                     let centre = CGPoint(x: frame.midX, y: frame.midY)
                     let scaled = CGRect(x: centre.x + (rect.minX - centre.x) * zoom,
@@ -3292,7 +3273,8 @@ private final class MenuRow: UIView {
     @objc func tick(_ link: CADisplayLink) { bar?.tick(link) }
 }
 
-/// One tab's glyph, with the overflow slot's chevron. VoiceOver activates it as a button.
+/// One tab's glyph, with the overflow slot's double chevron (large standalone when unselected, small muted beside
+/// the active overflow glyph when selected, with a smooth spring transition between the two states).
 private final class SlotView: UIView {
     let icon = UIImageView()
     let chevron: UIImageView?
@@ -3300,35 +3282,70 @@ private final class SlotView: UIView {
     /// The chevron before the glyph along the bar rather than after: on the iPhone Duo's trailing bar that puts it
     /// below the glyph on screen.
     var chevronFirst = false { didSet { if chevronFirst != oldValue { setNeedsLayout() } } }
+    private var showsIcon: Bool
+    private let smallScale: CGFloat
 
     init(chevron: Bool) {
-        self.chevron = chevron
-            ? UIImageView(image: UIImage(systemName: "chevron.up",
-                                         withConfiguration: UIImage.SymbolConfiguration(pointSize: 9, weight: .bold)))
-            : nil
+        let largeImage = UIImage(systemName: "chevron.up.chevron.down",
+                                 withConfiguration: UIImage.SymbolConfiguration(pointSize: 17, weight: .semibold))
+        let smallImage = UIImage(systemName: "chevron.up.chevron.down",
+                                 withConfiguration: UIImage.SymbolConfiguration(pointSize: 10, weight: .bold))
+        if let large = largeImage, let small = smallImage, large.size.height > 0 {
+            self.smallScale = small.size.height / large.size.height
+        } else {
+            self.smallScale = 0.59
+        }
+        self.chevron = chevron ? UIImageView(image: largeImage) : nil
+        self.showsIcon = !chevron
         super.init(frame: .zero)
         isUserInteractionEnabled = false
         isAccessibilityElement = true
         icon.contentMode = .center
+        icon.alpha = showsIcon ? 1 : 0
         addSubview(icon)
-        if let chevron = self.chevron { addSubview(chevron) }
+        if let chevron = self.chevron {
+            chevron.contentMode = .center
+            chevron.sizeToFit()
+            addSubview(chevron)
+        }
     }
 
     @available(*, unavailable) required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    func setShowsIcon(_ next: Bool, animated: Bool) {
+        guard chevron != nil, showsIcon != next else { return }
+        showsIcon = next
+        setNeedsLayout()
+        if animated {
+            UIView.animate(withDuration: 0.34, delay: 0, usingSpringWithDamping: 0.86, initialSpringVelocity: 0) {
+                self.layoutIfNeeded()
+            }
+        }
+    }
 
     override func layoutSubviews() {
         super.layoutSubviews()
         let side: CGFloat = 24
         if let chevron {
-            chevron.sizeToFit()
-            // The chevron's extent along the bar: it is turned with the bar, so its own height there.
-            let along = chevron.transform.a == 0 ? chevron.bounds.height : chevron.bounds.width
-            let total = side + 3 + along
-            let start = bounds.midX - total / 2
-            let iconX = chevronFirst ? start + along + 3 : start
-            icon.bounds = CGRect(x: 0, y: 0, width: side, height: side)
-            icon.center = CGPoint(x: iconX + side / 2, y: bounds.midY)
-            chevron.center = CGPoint(x: chevronFirst ? start + along / 2 : iconX + side + 3 + along / 2, y: bounds.midY)
+            let baseSize = chevron.image?.size ?? chevron.bounds.size
+            chevron.bounds = CGRect(origin: .zero, size: baseSize)
+            if showsIcon {
+                let along = baseSize.width * smallScale
+                let total = side + 3 + along
+                let start = bounds.midX - total / 2
+                let iconX = chevronFirst ? start + along + 3 : start
+                icon.bounds = CGRect(x: 0, y: 0, width: side, height: side)
+                icon.center = CGPoint(x: iconX + side / 2, y: bounds.midY)
+                icon.alpha = 1
+                chevron.transform = CGAffineTransform(scaleX: smallScale, y: smallScale)
+                chevron.center = CGPoint(x: chevronFirst ? start + along / 2 : iconX + side + 3 + along / 2, y: bounds.midY)
+            } else {
+                icon.bounds = CGRect(x: 0, y: 0, width: side, height: side)
+                icon.center = CGPoint(x: bounds.midX, y: bounds.midY)
+                icon.alpha = 0
+                chevron.transform = .identity
+                chevron.center = CGPoint(x: bounds.midX, y: bounds.midY)
+            }
         } else {
             icon.bounds = CGRect(x: 0, y: 0, width: side, height: side)
             icon.center = CGPoint(x: bounds.midX, y: bounds.midY)

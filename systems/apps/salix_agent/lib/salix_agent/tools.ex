@@ -588,7 +588,7 @@ defmodule SalixAgent.Tools do
     end
 
     name = call[:name] || call["name"]
-    timeout_ms = tool_timeout_ms(name, call[:args] || call["args"] || %{}) + 1_000
+    timeout_ms = tool_timeout_ms(name, call[:args] || call["args"] || %{}, ctx) + 1_000
 
     case DependencyJob.start(
            dependency_kind(name),
@@ -729,7 +729,7 @@ defmodule SalixAgent.Tools do
   end
 
   @doc false
-  def tool_timeout_ms(name, args \\ %{}) do
+  def tool_timeout_ms(name, args \\ %{}, ctx \\ %{}) do
     name = to_string(name)
 
     :salix_agent
@@ -738,10 +738,20 @@ defmodule SalixAgent.Tools do
     |> case do
       # Operator config wins; otherwise honor a per-call timeout (Exec), then
       # fall back to the per-tool default.
-      nil -> call_tool_timeout_ms(name, args) || default_tool_timeout_ms(name)
+      nil -> call_tool_timeout_ms(name, args, ctx) || default_tool_timeout_ms(name)
       timeout -> timeout
     end
   end
+
+  defp call_tool_timeout_ms("audio.transcribe", _args, ctx) do
+    if SalixAgent.Tools.Media.router_short_audio_only?(ctx) do
+      SalixAgent.Tools.Media.router_audio_dispatch_timeout_ms()
+    else
+      nil
+    end
+  end
+
+  defp call_tool_timeout_ms(name, args, _ctx), do: call_tool_timeout_ms(name, args)
 
   # A long cloud-VM `Exec` (e.g. `timeout: 120`) must not be killed at the 30s
   # default. Derive the outer deadline from the caller's seconds, plus a grace
@@ -1104,7 +1114,7 @@ defmodule SalixAgent.Tools do
 
   defp run_one_with_timeout(call, ctx) do
     name = call[:name] || call["name"]
-    timeout = tool_timeout_ms(name, call[:args] || call["args"] || %{})
+    timeout = tool_timeout_ms(name, call[:args] || call["args"] || %{}, ctx)
     started_at = SystemsClock.system_time(:millisecond)
 
     CommaLog.log("tool_start", %{

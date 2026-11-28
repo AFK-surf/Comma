@@ -151,6 +151,7 @@ vi.mock("../../chat/conversation/useConversation", () => {
 vi.mock("../../chat/conversation/ConversationView", () => ({
   ConversationView: ({
     onOpenConversationRef,
+    onOpenPage,
     state,
   }: {
     onOpenConversationRef?: (conversationRef: {
@@ -158,10 +159,16 @@ vi.mock("../../chat/conversation/ConversationView", () => ({
       kind: "agent_task";
       title: string;
     }) => void;
+    onOpenPage?: () => void;
     state: { testConversationId: string };
   }) => (
     <div data-testid={`mock-conversation-${state.testConversationId}`}>
       <span>Sidebar task {state.testConversationId}</span>
+      {onOpenPage ? (
+        <button onClick={onOpenPage} type="button">
+          Open task
+        </button>
+      ) : null}
       {state.testConversationId === "task-a" ? (
         <button
           onClick={() =>

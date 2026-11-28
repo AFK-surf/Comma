@@ -462,6 +462,142 @@ final class GlassTabBarTests: XCTestCase {
         XCTAssertTrue(menu.isHidden, "Overlay hides cleanly once close morph settles")
     }
 
+    func testMoreTabShowsLargeChevronUnselectedMutedSmallChevronSelectedAndAnimatesTransition() async throws {
+        let harness = try StoreHarness()
+        await harness.start()
+        let navigation = AppNavigation()
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let original = scene.windows.first(where: \.isKeyWindow)
+        let window = UIWindow(windowScene: scene)
+        let bar = ShellTabBarController(store: harness.store, navigation: navigation, bar: ShellTabBar())
+        window.rootViewController = bar
+        window.frame = CGRect(x: 0, y: 0, width: 402, height: 874)
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+            original?.makeKeyAndVisible()
+        }
+        window.layoutIfNeeded()
+        bar.view.layoutIfNeeded()
+        bar.systemBar.view.layoutIfNeeded()
+        bar.systemBar.tabBar.layoutIfNeeded()
+
+        let moreTab = try XCTUnwrap(bar.systemBar.tabs.first { $0.accessibilityIdentifier == "tab-more" })
+        // 1. Unselected (Home active): standalone large double chevron, label "More".
+        XCTAssertEqual(moreTab.accessibilityLabel, "More")
+        let normalImg = try XCTUnwrap(moreTab.image)
+        XCTAssertEqual(normalImg.renderingMode, .alwaysTemplate)
+        if #available(iOS 26.1, *) {
+            let selectedImg = try XCTUnwrap(moreTab.selectedImage)
+            XCTAssertGreaterThan(selectedImg.size.width, normalImg.size.width,
+                                 "Selected More image pairs the overflow glyph with the small double chevron")
+            // Left region (icon) has full-opacity pixels; right region (chevron) has muted (~0.42) alpha.
+            let (iconAlpha, chevronAlpha) = try sampleLeftRightMaxAlpha(selectedImg)
+            XCTAssertGreaterThan(iconAlpha, 0.9, "Overflow glyph renders at full opacity")
+            XCTAssertGreaterThan(chevronAlpha, 0.25, "Small double chevron remains clearly visible")
+            XCTAssertLessThan(chevronAlpha, 0.65, "Small double chevron must be visibly muted vs the icon")
+        }
+
+        // 2. Switching Home -> Apps triggers the smooth Large -> Small chevron transition overlay, then restores art.
+        bar.apply(ShellTabBar(selection: .apps))
+        XCTAssertEqual(moreTab.accessibilityLabel, "More, Apps")
+        XCTAssertTrue(bar.isAnimatingMoreSlotTransition, "Large -> Small chevron transition starts on entering More")
+        XCTAssertFalse(bar.moreTransitionView.isHidden)
+        try await Task.sleep(for: .milliseconds(450))
+        XCTAssertFalse(bar.isAnimatingMoreSlotTransition, "Transition completes cleanly")
+        XCTAssertTrue(bar.moreTransitionView.isHidden)
+
+        // 3. Switching Apps -> Home triggers Small -> Large chevron transition, then restores standalone chevron.
+        bar.apply(ShellTabBar(selection: .home))
+        XCTAssertEqual(moreTab.accessibilityLabel, "More")
+        XCTAssertTrue(bar.isAnimatingMoreSlotTransition, "Small -> Large chevron transition starts on leaving More")
+        XCTAssertFalse(bar.moreTransitionView.isHidden)
+        try await Task.sleep(for: .milliseconds(450))
+        XCTAssertFalse(bar.isAnimatingMoreSlotTransition)
+        XCTAssertTrue(bar.moreTransitionView.isHidden)
+        let restoredNormal = try XCTUnwrap(moreTab.image)
+        let (leftA, rightA) = try sampleLeftRightMaxAlpha(restoredNormal)
+        XCTAssertGreaterThan(max(leftA, rightA), 0.9, "Standalone large chevron is restored after transition")
+
+        if let snapDir = ProcessInfo.processInfo.environment["GLASS_TAB_BAR_SNAPSHOT_DIR"] {
+            let dirURL = URL(fileURLWithPath: snapDir)
+            try FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
+            let snapWindow = { (name: String) throws in
+                window.layoutIfNeeded()
+                let img = UIGraphicsImageRenderer(size: window.bounds.size).image { _ in
+                    window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
+                }
+                try img.pngData()?.write(to: dirURL.appendingPathComponent(name))
+            }
+            for style: UIUserInterfaceStyle in [.light, .dark] {
+                let tag = style == .dark ? "dark" : "light"
+                window.overrideUserInterfaceStyle = style
+                bar.view.backgroundColor = style == .dark ? UIColor(white: 0.08, alpha: 1) : .white
+                bar.apply(ShellTabBar(selection: .home))
+                try await Task.sleep(for: .milliseconds(420))
+                try snapWindow("more_unselected_\(tag).png")
+
+                bar.apply(ShellTabBar(selection: .apps))
+                try await Task.sleep(for: .milliseconds(420))
+                try snapWindow("more_selected_apps_\(tag).png")
+
+                bar.apply(ShellTabBar(selection: .settings, avatar: AvatarKey(photo: nil, name: "CatsJuice", colorScheme: style == .dark ? .dark : .light)))
+                try await Task.sleep(for: .milliseconds(420))
+                try snapWindow("more_selected_settings_\(tag).png")
+            }
+
+            if ProcessInfo.processInfo.environment["GLASS_TAB_BAR_DEMO_RECORD"] == "1" {
+                window.overrideUserInterfaceStyle = .light
+                bar.view.backgroundColor = .white
+                let avatar = AvatarKey(photo: nil, name: "CatsJuice", colorScheme: .light)
+                bar.apply(ShellTabBar(selection: .home, avatar: avatar))
+                try await Task.sleep(for: .milliseconds(900))
+
+                // Case 1: Home -> Apps (Large -> Small: chevron shrinks, slides right & dims; Apps icon scales in)
+                bar.apply(ShellTabBar(selection: .apps, avatar: avatar))
+                try await Task.sleep(for: .milliseconds(1100))
+
+                // Case 2: Apps -> Home (Small -> Large: Apps icon shrinks out; chevron enlarges, slides left & turns primary)
+                bar.apply(ShellTabBar(selection: .home, avatar: avatar))
+                try await Task.sleep(for: .milliseconds(1100))
+
+                // Case 3: Home -> open More menu -> pick Settings -> close menu -> Large -> Small with avatar
+                _ = bar.tabBarController(bar.systemBar, shouldSelectTab: moreTab)
+                try await Task.sleep(for: .milliseconds(650))
+                bar.overflowMenu.onPick?(AppTab.settings.identifier)
+                bar.overflowMenu.close()
+                try await Task.sleep(for: .milliseconds(1200))
+
+                // Case 4: Settings -> Inbox (Small -> Large: avatar shrinks out; chevron enlarges, slides left & turns primary)
+                bar.apply(ShellTabBar(selection: .inbox, avatar: avatar))
+                try await Task.sleep(for: .milliseconds(1000))
+            }
+        }
+    }
+
+    private func sampleLeftRightMaxAlpha(_ image: UIImage) throws -> (left: CGFloat, right: CGFloat) {
+        let cg = try XCTUnwrap(image.cgImage)
+        let width = cg.width, height = cg.height
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        let ctx = try XCTUnwrap(CGContext(
+            data: &pixels, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: width, height: height))
+        let splitX = Int(Double(width) * 0.68)
+        var leftMax: UInt8 = 0
+        var rightMax: UInt8 = 0
+        for y in 0..<height {
+            for x in 0..<width {
+                let a = pixels[(y * width + x) * 4 + 3]
+                if x < splitX { leftMax = max(leftMax, a) }
+                else { rightMax = max(rightMax, a) }
+            }
+        }
+        return (CGFloat(leftMax) / 255.0, CGFloat(rightMax) / 255.0)
+    }
+
     private func findByIdentifier(_ id: String, in root: UIView) -> UIView? {
         if root.accessibilityIdentifier == id { return root }
         for sub in root.subviews { if let found = findByIdentifier(id, in: sub) { return found } }

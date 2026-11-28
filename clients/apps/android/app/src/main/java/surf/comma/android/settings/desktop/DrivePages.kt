@@ -24,10 +24,11 @@ import surf.comma.android.ui.theme.DesignTypography.Level
 import java.io.File
 
 /**
- * Settings > Drive and System Files: one space at a time, its folders then files, with a breadcrumb back to any
- * parent. The bar holds the space filter and the new memory file action; search stays above the breadcrumb.
+ * Drive and System Files, a page of the tab bar's menu (and of Settings where there is no menu): one space at a
+ * time, its folders then files, with a breadcrumb back to any parent. The bar holds the space filter and the new
+ * memory file action; search stays above the breadcrumb.
  */
-internal class DrivePage(ctx: SettingsContext) : WorkspacePage(ctx, R.string.ds_drive, KEY) {
+internal class DrivePage(ctx: SettingsContext, tabRoot: Boolean = false) : WorkspacePage(ctx, R.string.ds_drive, KEY, tabRoot = tabRoot) {
     private val model = scope?.let(::DriveModel)
     private val search = activity.fieldRow(activity.getString(R.string.ds_drive_search)) { model?.query = it }
     private val crumbs = LinearLayout(activity).apply {

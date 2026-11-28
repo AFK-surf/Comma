@@ -21,12 +21,17 @@ defmodule Salix.Bindings.AgentAudioTranscriber do
     transcriber = Keyword.get(opts, :transcriber, Transcribe)
     config_fun = Keyword.get(opts, :config_fun, &asr_config/0)
     {prompt, corrections} = prompt_and_corrections(opts)
+    max_audio_bytes = bounded_max_audio_bytes(opts[:max_audio_bytes])
+
+    transcribe_opts =
+      [voice: true] ++
+        Keyword.take(opts, [:max_audio_bytes, :max_duration_seconds, :batch_timeout_ms])
 
     with {:ok, cfg} <- config_fun.(),
          :ok <- validate_agent_id(agent_id),
          :ok <- validate_path(path),
          {:ok, stream, size} <- stream_fun.(%{agent_id: agent_id}, path),
-         :ok <- validate_audio_stream_size(size),
+         :ok <- validate_audio_stream_size(size, max_audio_bytes),
          {:ok, result} <-
            transcriber.transcribe_audio_stream_with_metadata(
              cfg,
@@ -34,7 +39,7 @@ defmodule Salix.Bindings.AgentAudioTranscriber do
              size,
              Path.basename(path),
              prompt,
-             voice: true
+             transcribe_opts
            ) do
       {:ok, correct_transcript(result, corrections)}
     end
@@ -182,17 +187,24 @@ defmodule Salix.Bindings.AgentAudioTranscriber do
     end
   end
 
-  defp validate_audio_stream_size(size)
-       when is_integer(size) and size > 0 and size <= @max_audio_bytes,
+  defp validate_audio_stream_size(size, max_bytes \\ @max_audio_bytes)
+
+  defp validate_audio_stream_size(size, max_bytes)
+       when is_integer(size) and size > 0 and size <= max_bytes,
        do: :ok
 
-  defp validate_audio_stream_size(0), do: {:error, :asr_audio_empty}
+  defp validate_audio_stream_size(0, _max_bytes), do: {:error, :asr_audio_empty}
 
-  defp validate_audio_stream_size(size)
-       when is_integer(size) and size > @max_audio_bytes,
+  defp validate_audio_stream_size(size, max_bytes)
+       when is_integer(size) and size > max_bytes,
        do: {:error, :asr_audio_too_large}
 
-  defp validate_audio_stream_size(_size), do: {:error, :asr_audio_size_invalid}
+  defp validate_audio_stream_size(_size, _max_bytes), do: {:error, :asr_audio_size_invalid}
+
+  defp bounded_max_audio_bytes(value) when is_integer(value) and value > 0,
+    do: min(value, @max_audio_bytes)
+
+  defp bounded_max_audio_bytes(_value), do: @max_audio_bytes
 
   # The platform's transcription model (`SalixAgent.PlatformModels` tier
   # `transcription`).

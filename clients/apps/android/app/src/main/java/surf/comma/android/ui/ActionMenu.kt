@@ -26,7 +26,6 @@ import surf.comma.android.ui.kit.rounded
 import surf.comma.android.ui.theme.DesignMotion
 import surf.comma.android.ui.theme.DesignSpring
 import surf.comma.android.ui.theme.DesignTypography.Level
-import surf.comma.android.ui.widget.GlassBackdrop
 import surf.comma.android.ui.widget.GlassMenuLayer
 import surf.comma.android.ui.widget.GlassMenuMorph
 import surf.comma.android.ui.widget.LiquidGlass
@@ -129,7 +128,7 @@ class ActionMenu(private val context: Context) {
         val layer = GlassMenuLayer.over(anchor, placed)
         if (layer != null) {
             val radius = context.dp(if (morphs) MORPH_RADIUS_DP else 14).toFloat()
-            val backdrop = layer.backdrop(placed, radius, if (morphs) GlassBackdrop.REST_SHADOW else 0f)
+            val backdrop = layer.backdrop(placed, radius, shadow = morphs)
             list.background = backdrop
             dismiss = layer::dismiss
             layer.show(frame, cardX - side, cardY - top)

@@ -47,8 +47,6 @@ import type { ChatCreatedTask } from "./useChatCreatedTasks";
 export type ChatTaskOpenTarget = "chat" | "page";
 export type ChatDockPopoverKind = "attention" | "active";
 
-type ActiveTaskFilter = "all" | "in_progress" | "loops";
-
 type ChatTaskActions = {
   onArchive: (task: ChatCreatedTask) => Promise<void>;
   onDismiss: (task: ChatCreatedTask) => void;
@@ -58,6 +56,8 @@ type ChatTaskActions = {
 
 /** Rows on screen at once; past this the list scrolls inside the popover. */
 const VISIBLE_ROWS = 5;
+/** Cap per section when two active lists stack, keeping the popover within short viewports. */
+const VISIBLE_ROWS_SPLIT = 4;
 
 type RowGeometry = { block: number; gap: number };
 
@@ -166,9 +166,9 @@ export const ChatTaskPanel = memo(function ChatTaskPanel({
   const [openPopover, setOpenPopover] = useState<ChatDockPopoverKind | null>(
     defaultOpenPopover
   );
-  const [activeFilter, setActiveFilter] = useState<ActiveTaskFilter>("all");
   const attentionScrollOffsetRef = useRef(0);
-  const activeScrollOffsetRef = useRef(0);
+  const inProgressScrollOffsetRef = useRef(0);
+  const loopsScrollOffsetRef = useRef(0);
 
   const attentionTasks = useMemo(
     () => items.filter((task) => !isActiveTask(task)),
@@ -252,17 +252,14 @@ export const ChatTaskPanel = memo(function ChatTaskPanel({
     );
   }, [attentionTasks, focusCard]);
 
-  const inProgressCount = useMemo(
-    () => activeTasks.filter((task) => task.statusBucket === "in_progress").length,
+  const inProgressTasks = useMemo(
+    () => activeTasks.filter((task) => task.statusBucket === "in_progress"),
     [activeTasks]
   );
-  const loopsCount = activeCount - inProgressCount;
-  const filteredActiveTasks = useMemo(() => {
-    if (activeFilter === "all" || inProgressCount === 0 || loopsCount === 0) {
-      return activeTasks;
-    }
-    return activeTasks.filter((task) => task.statusBucket === activeFilter);
-  }, [activeFilter, activeTasks, inProgressCount, loopsCount]);
+  const loopTasks = useMemo(
+    () => activeTasks.filter((task) => task.statusBucket === "loops"),
+    [activeTasks]
+  );
 
   const hasLiveRunning = useMemo(
     () =>
@@ -291,7 +288,8 @@ export const ChatTaskPanel = memo(function ChatTaskPanel({
   const restAttentionCount = Math.max(0, attentionCount - 1);
   const formattedAttentionCount = formatNumber(attentionCount, locale);
   const formattedActiveCount = formatNumber(activeCount, locale);
-  const activeOnlyLoops = inProgressCount === 0 && loopsCount > 0;
+  const activeOnlyLoops = inProgressTasks.length === 0 && loopTasks.length > 0;
+  const hasBothActiveGroups = inProgressTasks.length > 0 && loopTasks.length > 0;
   const activePillLabel = activeOnlyLoops
     ? messages.chat_dock_active_loops_count({
         count: activeCount,
@@ -421,65 +419,95 @@ export const ChatTaskPanel = memo(function ChatTaskPanel({
                 })}
               </span>
             </div>
-            <div className="comma-chat-dock-popover-head-right">
-              {inProgressCount > 0 && loopsCount > 0 ? (
-                <div className="comma-chat-dock-filter-group">
-                  {(
-                    [
-                      [
-                        "all",
-                        messages.chat_dock_filter_all({
-                          formattedCount: formattedActiveCount,
-                        }),
-                      ],
-                      [
-                        "in_progress",
-                        messages.chat_dock_filter_in_progress({
-                          formattedCount: formatNumber(inProgressCount, locale),
-                        }),
-                      ],
-                      [
-                        "loops",
-                        messages.chat_dock_filter_loops({
-                          formattedCount: formatNumber(loopsCount, locale),
-                        }),
-                      ],
-                    ] as const
-                  ).map(([filterKey, label]) => (
-                    <AriaButton
-                      aria-pressed={activeFilter === filterKey}
-                      className="comma-chat-dock-filter-btn"
-                      data-active={activeFilter === filterKey ? "true" : undefined}
-                      data-no-press-feedback
-                      key={filterKey}
-                      onPress={() => setActiveFilter(filterKey)}
-                    >
-                      {label}
-                    </AriaButton>
-                  ))}
+            <AriaButton
+              aria-label={messages.chat_dock_close()}
+              className="comma-chat-dock-popover-close"
+              data-no-press-feedback
+              onPress={() => setOpenPopover(null)}
+            >
+              <XIcon aria-hidden />
+            </AriaButton>
+          </div>
+          {inProgressTasks.length > 0 ? (
+            <div
+              aria-labelledby={
+                hasBothActiveGroups
+                  ? `${popoverId}-active-in-progress-label`
+                  : undefined
+              }
+              className="comma-chat-dock-section"
+              data-testid="chat-dock-active-in-progress"
+              role={hasBothActiveGroups ? "group" : undefined}
+            >
+              {hasBothActiveGroups ? (
+                <div
+                  className="comma-chat-dock-section-label"
+                  id={`${popoverId}-active-in-progress-label`}
+                >
+                  <span>{messages.chat_dock_section_in_progress()}</span>
+                  <span className="comma-chat-dock-tabular">
+                    {formatNumber(inProgressTasks.length, locale)}
+                  </span>
                 </div>
               ) : null}
-              <AriaButton
-                aria-label={messages.chat_dock_close()}
-                className="comma-chat-dock-popover-close"
-                data-no-press-feedback
-                onPress={() => setOpenPopover(null)}
-              >
-                <XIcon aria-hidden />
-              </AriaButton>
+              <ChatTaskList
+                arrival="expand"
+                dockedTaskIdsRef={dockedTaskIdsRef}
+                id={`${popoverId}-active-in-progress`}
+                items={inProgressTasks}
+                maxVisibleRows={hasBothActiveGroups ? VISIBLE_ROWS_SPLIT : VISIBLE_ROWS}
+                onArchive={onArchive}
+                onDismiss={onDismiss}
+                onOpen={onOpen}
+                onReveal={handleRevealTask}
+                scrollOffsetRef={inProgressScrollOffsetRef}
+                testId={
+                  hasBothActiveGroups
+                    ? "chat-task-panel-list-in-progress"
+                    : "chat-task-panel-list"
+                }
+              />
             </div>
-          </div>
-          <ChatTaskList
-            arrival="expand"
-            dockedTaskIdsRef={dockedTaskIdsRef}
-            id={`${popoverId}-active`}
-            items={filteredActiveTasks}
-            onArchive={onArchive}
-            onDismiss={onDismiss}
-            onOpen={onOpen}
-            onReveal={handleRevealTask}
-            scrollOffsetRef={activeScrollOffsetRef}
-          />
+          ) : null}
+          {loopTasks.length > 0 ? (
+            <div
+              aria-labelledby={
+                hasBothActiveGroups ? `${popoverId}-active-loops-label` : undefined
+              }
+              className="comma-chat-dock-section"
+              data-testid="chat-dock-active-loops"
+              role={hasBothActiveGroups ? "group" : undefined}
+            >
+              {hasBothActiveGroups ? (
+                <div
+                  className="comma-chat-dock-section-label"
+                  id={`${popoverId}-active-loops-label`}
+                >
+                  <span>{messages.chat_dock_section_loops()}</span>
+                  <span className="comma-chat-dock-tabular">
+                    {formatNumber(loopTasks.length, locale)}
+                  </span>
+                </div>
+              ) : null}
+              <ChatTaskList
+                arrival="expand"
+                dockedTaskIdsRef={dockedTaskIdsRef}
+                id={`${popoverId}-active-loops`}
+                items={loopTasks}
+                maxVisibleRows={hasBothActiveGroups ? VISIBLE_ROWS_SPLIT : VISIBLE_ROWS}
+                onArchive={onArchive}
+                onDismiss={onDismiss}
+                onOpen={onOpen}
+                onReveal={handleRevealTask}
+                scrollOffsetRef={loopsScrollOffsetRef}
+                testId={
+                  hasBothActiveGroups
+                    ? "chat-task-panel-list-loops"
+                    : "chat-task-panel-list"
+                }
+              />
+            </div>
+          ) : null}
         </section>
       ) : null}
 
@@ -765,18 +793,22 @@ function ChatTaskList({
   dockedTaskIdsRef,
   id,
   items,
+  maxVisibleRows = VISIBLE_ROWS,
   onArchive,
   onDismiss,
   onOpen,
   onReveal,
   scrollOffsetRef,
+  testId = "chat-task-panel-list",
 }: ChatTaskActions & {
   arrival: "dock" | "expand";
   dockedTaskIdsRef: RefObject<ReadonlySet<string> | null>;
   id: string;
   items: readonly ChatCreatedTask[];
+  maxVisibleRows?: number | undefined;
   /** Survives the list: folding the popover must not lose the reader's place. */
   scrollOffsetRef: RefObject<number>;
+  testId?: string | undefined;
 }) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const probeRef = useRef<HTMLDivElement>(null);
@@ -819,7 +851,7 @@ function ChatTaskList({
   // The scroller is sized by the same tokens, so its height is known without
   // observing it: the rows on screen, their gaps, and the leading inset.
   const viewportBlock =
-    Math.min(items.length, VISIBLE_ROWS) * (geometry.block + geometry.gap);
+    Math.min(items.length, maxVisibleRows) * (geometry.block + geometry.gap);
   const rectListenerRef = useRef<((rect: Rect) => void) | undefined>(undefined);
   const focusedIndex = useMemo(
     () =>
@@ -883,7 +915,8 @@ function ChatTaskList({
     <div
       className="comma-chat-task-panel-list"
       data-arrival={arrival}
-      data-testid="chat-task-panel-list"
+      data-compact={maxVisibleRows < VISIBLE_ROWS ? "true" : undefined}
+      data-testid={testId}
       id={id}
       onBlurCapture={(event) => {
         if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {

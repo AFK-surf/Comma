@@ -595,6 +595,30 @@ defmodule SalixLlm.AudioChunkerTest do
                max_chunks: 1
              )
 
+    # Explicit `max_duration_seconds` stops ffprobe early without decoding the
+    # rest of a long source, and `max_audio_bytes` refuses oversized inputs
+    # before writing them to disk.
+    assert {:error, {:asr_audio_too_long, actual_seconds, 1}} =
+             AudioChunker.with_mp3_chunks(File.read!(source), "source.ogg", callback,
+               max_duration_seconds: 1
+             )
+
+    assert actual_seconds >= 2
+
+    assert {:error, :asr_audio_too_large} =
+             AudioChunker.with_mp3_chunks(File.read!(source), "source.ogg", callback,
+               max_audio_bytes: 16
+             )
+
+    assert {:error, :asr_audio_too_large} =
+             AudioChunker.with_mp3_chunks_stream(
+               [File.read!(source)],
+               byte_size(File.read!(source)),
+               "source.ogg",
+               callback,
+               max_audio_bytes: 16
+             )
+
     after_dirs = MapSet.new(Path.wildcard(Path.join(System.tmp_dir!(), "salix-meeting-audio-*")))
     assert after_dirs == before_dirs
   end
@@ -740,6 +764,83 @@ defmodule SalixLlm.AudioChunkerTest do
                &{:ok, &1},
                silk_decoder: broken
              )
+  end
+
+  # WeChat sends this framing as "voice.mp3"; ffprobe alone cannot read it.
+  @tag :ffmpeg
+  test "decodes a WeChat OPUS_RAW_V1 voice message" do
+    ffmpeg = System.find_executable("ffmpeg") || flunk("ffmpeg is required for meeting audio")
+
+    dir =
+      Path.join(
+        System.tmp_dir!(),
+        "salix-audio-opus-raw-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+      )
+
+    File.mkdir_p!(dir)
+    on_exit(fn -> File.rm_rf!(dir) end)
+    ogg = Path.join(dir, "speech.ogg")
+
+    {_output, 0} =
+      System.cmd(
+        ffmpeg,
+        [
+          "-hide_banner",
+          "-loglevel",
+          "error",
+          "-f",
+          "lavfi",
+          "-i",
+          "sine=frequency=440:duration=2:sample_rate=48000",
+          "-c:a",
+          "opus",
+          "-strict",
+          "experimental",
+          ogg
+        ],
+        stderr_to_stdout: true
+      )
+
+    [_head, _tags | packets] = ogg_packets(File.read!(ogg))
+    frame = fn bytes -> <<byte_size(bytes)::little-16, bytes::binary>> end
+    header = <<"#!OPUS_RAW_V1", 2, 1, 0>>
+    voice = header <> Enum.map_join(packets, frame)
+    decode = &AudioChunker.with_mp3_chunks(&1, "voice.mp3", fn chunks -> {:ok, chunks} end, &2)
+
+    # A zero length or a truncated last packet ends the stream.
+    for tail <- ["", <<0::little-16, "trailing">>, <<200::little-16, "abc">>] do
+      assert {:ok, [%{source_duration_seconds: 2}]} = decode.(voice <> tail, [])
+    end
+
+    assert {:error, {:asr_audio_too_long, 2, 1}} =
+             decode.(voice, segment_seconds: 1, max_chunks: 1)
+
+    # Code 3 without its frame count byte.
+    assert {:error, :opus_raw_invalid_packet} = decode.(header <> frame.(<<3>>), [])
+    assert {:error, :opus_raw_no_packets} = decode.(header <> <<0::little-16>>, [])
+  end
+
+  defp ogg_packets(data), do: ogg_packets(data, "", [])
+
+  defp ogg_packets("", "", packets), do: Enum.reverse(packets)
+
+  defp ogg_packets(
+         <<"OggS", 0, _flags, _granule::64, _serial::32, _sequence::32, _crc::32, count,
+           rest::binary>>,
+         partial,
+         packets
+       ) do
+    <<lacing::binary-size(^count), body::binary>> = rest
+
+    {partial, packets, rest} =
+      for <<size <- lacing>>, reduce: {partial, packets, body} do
+        {partial, packets, body} ->
+          <<segment::binary-size(^size), body::binary>> = body
+          partial = partial <> segment
+          if size < 255, do: {"", [partial | packets], body}, else: {partial, packets, body}
+      end
+
+    ogg_packets(rest, partial, packets)
   end
 
   defp fake_silk_decoder(dir, name, body) do

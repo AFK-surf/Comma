@@ -24,10 +24,17 @@ defmodule SalixAgent.Tools.Media do
   Params: prompt (required unless input_image_paths is provided), input_image_paths (optional one or two absolute visible file paths), output_path (absolute visible file path; defaults to /artifacts/generated-video-<id>.mp4), resolution, ratio, duration, seed, generate_audio, watermark.
   """
 
+  @router_max_audio_duration_seconds 120
+  @router_max_audio_bytes 25 * 1024 * 1024
+  @router_audio_batch_timeout_ms 45_000
+  @router_audio_dispatch_timeout_ms @router_audio_batch_timeout_ms + 15_000
+
   @audio_transcribe_desc """
   Transcribe an audio or video file from the current agent-visible workspace and save the complete transcript as a text artifact.
 
-  Params: path (required absolute visible file path, workspace or Drive, at most 256 MiB and 4 hours), output_path (optional absolute .txt artifact path), locale (optional app locale of the person the transcript is for, such as zh-CN; chooses the Chinese script).
+  Params: path (required absolute visible file path, workspace or Drive, at most 256 MiB and 4 hours on Workers; on a Router, direct transcription is limited to short voice messages of at most 120 seconds and 25 MiB), output_path (optional absolute .txt artifact path), locale (optional app locale of the person the transcript is for, such as zh-CN; chooses the Chinese script).
+
+  On a Router, call audio.transcribe directly only for short voice messages. For longer audio, recordings, or if direct transcription reports the Router limit was exceeded, delegate transcription to a Salix Worker Task with im_api.internal.task.create (runs_on {"kind":"salix"}), pass the audio path, acknowledge the user, and end the turn so other conversations are not blocked.
 
   For video download and transcription requests, the Router delegates a Task to a Worker. The Worker completes these steps:
   1. Download the media in an authorized execution environment that permits file reads.
@@ -180,8 +187,24 @@ defmodule SalixAgent.Tools.Media do
     end
   end
 
+  @doc false
+  def router_short_audio_only?(ctx) when is_map(ctx) do
+    Map.get(ctx, :role) in ["router", :router] and
+      get_in(ctx, [:tool_disclosure, "guest_policy"]) != "restricted"
+  end
+
+  def router_short_audio_only?(_ctx), do: false
+
+  @doc false
+  def router_audio_dispatch_timeout_ms, do: @router_audio_dispatch_timeout_ms
+
   defp transcribe_audio_source(ctx, path, output, locale) do
-    opts = glossary_opts(ctx) ++ if(locale, do: [locale: locale], else: [])
+    router_limited? = router_short_audio_only?(ctx)
+
+    opts =
+      glossary_opts(ctx) ++
+        if(locale, do: [locale: locale], else: []) ++
+        router_audio_opts(router_limited?)
 
     case AudioTranscriber.transcribe(ctx.agent_id, path, opts) do
       {:ok, %{transcript: transcript, duration_seconds: duration_seconds, chunks: chunks}}
@@ -201,6 +224,14 @@ defmodule SalixAgent.Tools.Media do
       {:error, :asr_audio_empty} ->
         raise "audio file is empty"
 
+      {:error, {:asr_audio_too_long, _actual_seconds, max_seconds}} when router_limited? ->
+        raise router_delegation_message("duration limit (#{max_seconds}s)")
+
+      {:error, :asr_audio_too_large} when router_limited? ->
+        raise router_delegation_message(
+                "size limit (#{div(@router_max_audio_bytes, 1024 * 1024)} MiB)"
+              )
+
       {:error, :asr_audio_too_large} ->
         raise "audio file exceeds the supported size"
 
@@ -215,12 +246,39 @@ defmodule SalixAgent.Tools.Media do
 
       {:error, reason} when reason in [:asr_batch_timeout, :ffmpeg_timeout, :ffprobe_timeout] ->
         log_transcription_failure(ctx, reason)
-        raise "audio transcription timed out"
+
+        if router_limited? do
+          raise router_timeout_delegation_message()
+        else
+          raise "audio transcription timed out"
+        end
 
       {:error, reason} ->
         log_transcription_failure(ctx, reason)
         raise "audio transcription failed"
     end
+  end
+
+  defp router_audio_opts(true) do
+    [
+      max_duration_seconds: @router_max_audio_duration_seconds,
+      max_audio_bytes: @router_max_audio_bytes,
+      batch_timeout_ms: @router_audio_batch_timeout_ms
+    ]
+  end
+
+  defp router_audio_opts(false), do: []
+
+  defp router_delegation_message(limit_label) do
+    ~s[audio exceeds the Router direct transcription #{limit_label} and would block other conversations. ] <>
+      ~s[Delegate transcription to a Worker Task with im_api.internal.task.create (runs_on {"kind":"salix"}) ] <>
+      ~s[passing this file path, acknowledge the user, and end the turn.]
+  end
+
+  defp router_timeout_delegation_message do
+    ~s[audio transcription timed out on the Router. ] <>
+      ~s[Delegate transcription to a Worker Task with im_api.internal.task.create (runs_on {"kind":"salix"}) ] <>
+      ~s[passing this file path so other conversations are not blocked.]
   end
 
   # The Group's glossary spells the team's names in the transcript.

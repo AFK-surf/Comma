@@ -4461,6 +4461,10 @@
     "vercel-ai-gateway": {
      "model": "google/gemini-2.5-flash",
      "protocol": "anthropic"
+    },
+    "cloudflare-ai-gateway": {
+     "model": "google-ai-studio/gemini-2.5-flash",
+     "protocol": "chat_completions"
     }
    },
    "price": {
@@ -4494,6 +4498,10 @@
     "vercel-ai-gateway": {
      "model": "google/gemini-2.5-flash-lite",
      "protocol": "anthropic"
+    },
+    "cloudflare-ai-gateway": {
+     "model": "google-ai-studio/gemini-2.5-flash-lite",
+     "protocol": "chat_completions"
     }
    },
    "price": {
@@ -4527,6 +4535,10 @@
     "vercel-ai-gateway": {
      "model": "google/gemini-2.5-pro",
      "protocol": "anthropic"
+    },
+    "cloudflare-ai-gateway": {
+     "model": "google-ai-studio/gemini-2.5-pro",
+     "protocol": "chat_completions"
     }
    },
    "price": {
@@ -4637,6 +4649,10 @@
     "openrouter": {
      "model": "google/gemini-3-flash-preview",
      "protocol": "chat_completions"
+    },
+    "cloudflare-ai-gateway": {
+     "model": "google-ai-studio/gemini-3-flash-preview",
+     "protocol": "chat_completions"
     }
    },
    "price": {
@@ -4710,6 +4726,10 @@
     "gemini": {
      "model": "gemini-3.1-flash-lite",
      "protocol": "chat_completions"
+    },
+    "cloudflare-ai-gateway": {
+     "model": "google-ai-studio/gemini-3.1-flash-lite",
+     "protocol": "chat_completions"
     }
    },
    "price": {
@@ -4739,6 +4759,10 @@
     },
     "openrouter": {
      "model": "google/gemini-3.1-flash-lite-preview",
+     "protocol": "chat_completions"
+    },
+    "cloudflare-ai-gateway": {
+     "model": "google-ai-studio/gemini-3.1-flash-lite-preview",
      "protocol": "chat_completions"
     }
    },
@@ -4776,6 +4800,10 @@
     },
     "opencode": {
      "model": "gemini-3.1-pro",
+     "protocol": "chat_completions"
+    },
+    "cloudflare-ai-gateway": {
+     "model": "google-ai-studio/gemini-3.1-pro-preview",
      "protocol": "chat_completions"
     }
    },
@@ -4816,6 +4844,10 @@
     },
     "openrouter": {
      "model": "google/gemini-3.1-pro-preview-customtools",
+     "protocol": "chat_completions"
+    },
+    "cloudflare-ai-gateway": {
+     "model": "google-ai-studio/gemini-3.1-pro-preview-customtools",
      "protocol": "chat_completions"
     }
    },
@@ -4870,6 +4902,10 @@
     "github-copilot": {
      "model": "gemini-3.5-flash",
      "protocol": "chat_completions"
+    },
+    "cloudflare-ai-gateway": {
+     "model": "google-ai-studio/gemini-3.5-flash",
+     "protocol": "chat_completions"
     }
    },
    "price": {
@@ -4911,6 +4947,10 @@
     },
     "gemini": {
      "model": "gemini-3.5-flash-lite",
+     "protocol": "chat_completions"
+    },
+    "cloudflare-ai-gateway": {
+     "model": "google-ai-studio/gemini-3.5-flash-lite",
      "protocol": "chat_completions"
     }
    },
@@ -4954,6 +4994,10 @@
     "github-copilot": {
      "model": "gemini-3.6-flash",
      "protocol": "chat_completions"
+    },
+    "cloudflare-ai-gateway": {
+     "model": "google-ai-studio/gemini-3.6-flash",
+     "protocol": "chat_completions"
     }
    },
    "price": {
@@ -4995,6 +5039,10 @@
     "github-copilot": {
      "model": "gemini-3.7-flash",
      "protocol": "chat_completions"
+    },
+    "cloudflare-ai-gateway": {
+     "model": "google-ai-studio/gemini-3.7-flash",
+     "protocol": "chat_completions"
     }
    },
    "price": {
@@ -5035,6 +5083,10 @@
     },
     "github-copilot": {
      "model": "gemini-3.8-flash",
+     "protocol": "chat_completions"
+    },
+    "cloudflare-ai-gateway": {
+     "model": "google-ai-studio/gemini-3.8-flash",
      "protocol": "chat_completions"
     }
    },
@@ -5097,6 +5149,10 @@
     "github-copilot": {
      "model": "gemini-4-argon",
      "protocol": "chat_completions"
+    },
+    "cloudflare-ai-gateway": {
+     "model": "google-ai-studio/gemini-4-argon",
+     "protocol": "chat_completions"
     }
    },
    "price": {
@@ -5147,6 +5203,51 @@
    }
   },
   {
+   "id": "gemini-4-carbon",
+   "name": "Gemini 4 Carbon",
+   "family": "Gemini Carbon",
+   "vendor": "google",
+   "efforts": [
+    "low",
+    "medium",
+    "high"
+   ],
+   "images": true,
+   "context_tokens": 1048576,
+   "max_tokens": 32768,
+   "routes": {
+    "google": {
+     "model": "gemini-4-carbon",
+     "protocol": "chat_completions"
+    },
+    "openrouter": {
+     "model": "google/gemini-4-carbon",
+     "protocol": "chat_completions"
+    },
+    "vercel-ai-gateway": {
+     "model": "google/gemini-4-carbon",
+     "protocol": "anthropic"
+    },
+    "opencode": {
+     "model": "gemini-4-carbon",
+     "protocol": "chat_completions"
+    },
+    "github-copilot": {
+     "model": "gemini-4-carbon",
+     "protocol": "chat_completions"
+    },
+    "cloudflare-ai-gateway": {
+     "model": "google-ai-studio/gemini-4-carbon",
+     "protocol": "chat_completions"
+    }
+   },
+   "price": {
+    "input": 2,
+    "output": 10,
+    "cache_read": 0.1
+   }
+  },
+  {
    "id": "gemini-4-carbon-high",
    "name": "Gemini 4 Carbon (High)",
    "family": "Gemini Carbon",
@@ -5160,6 +5261,52 @@
      "model": "gemini-4-carbon-high",
      "protocol": "chat_completions"
     }
+   }
+  },
+  {
+   "id": "gemini-4-hydrogen",
+   "name": "Gemini 4 Hydrogen",
+   "family": "Gemini Hydrogen",
+   "vendor": "google",
+   "efforts": [
+    "low",
+    "medium",
+    "high",
+    "xhigh"
+   ],
+   "images": true,
+   "context_tokens": 1048576,
+   "max_tokens": 65536,
+   "routes": {
+    "google": {
+     "model": "gemini-4-hydrogen",
+     "protocol": "chat_completions"
+    },
+    "openrouter": {
+     "model": "google/gemini-4-hydrogen",
+     "protocol": "chat_completions"
+    },
+    "vercel-ai-gateway": {
+     "model": "google/gemini-4-hydrogen",
+     "protocol": "anthropic"
+    },
+    "opencode": {
+     "model": "gemini-4-hydrogen",
+     "protocol": "chat_completions"
+    },
+    "github-copilot": {
+     "model": "gemini-4-hydrogen",
+     "protocol": "chat_completions"
+    },
+    "cloudflare-ai-gateway": {
+     "model": "google-ai-studio/gemini-4-hydrogen",
+     "protocol": "chat_completions"
+    }
+   },
+   "price": {
+    "input": 1.5,
+    "output": 7.5,
+    "cache_read": 0.075
    }
   },
   {
@@ -5196,6 +5343,10 @@
     "github-copilot": {
      "model": "gemini-4-neon",
      "protocol": "chat_completions"
+    },
+    "cloudflare-ai-gateway": {
+     "model": "google-ai-studio/gemini-4-neon",
+     "protocol": "chat_completions"
     }
    },
    "price": {
@@ -5225,6 +5376,10 @@
     "openrouter": {
      "model": "~google/gemini-flash-latest",
      "protocol": "chat_completions"
+    },
+    "cloudflare-ai-gateway": {
+     "model": "google-ai-studio/gemini-flash-latest",
+     "protocol": "chat_completions"
     }
    },
    "price": {
@@ -5250,6 +5405,10 @@
    "routes": {
     "google": {
      "model": "gemini-flash-lite-latest",
+     "protocol": "chat_completions"
+    },
+    "cloudflare-ai-gateway": {
+     "model": "google-ai-studio/gemini-flash-lite-latest",
      "protocol": "chat_completions"
     }
    },
@@ -5279,6 +5438,10 @@
     },
     "openrouter": {
      "model": "~google/gemini-pro-latest",
+     "protocol": "chat_completions"
+    },
+    "cloudflare-ai-gateway": {
+     "model": "google-ai-studio/gemini-pro-latest",
      "protocol": "chat_completions"
     }
    },
@@ -5453,6 +5616,10 @@
     },
     "nvidia": {
      "model": "google/gemma-4-31b-it",
+     "protocol": "chat_completions"
+    },
+    "cloudflare-ai-gateway": {
+     "model": "google-ai-studio/gemma-4-31b-it",
      "protocol": "chat_completions"
     }
    },
@@ -9296,12 +9463,12 @@
      "model": "moonshotai/kimi-k2.6",
      "protocol": "chat_completions"
     },
-    "cloudflare-ai-gateway": {
-     "model": "workers-ai/@cf/moonshotai/kimi-k2.6",
-     "protocol": "chat_completions"
-    },
     "baseten": {
      "model": "moonshotai/Kimi-K2.6",
+     "protocol": "chat_completions"
+    },
+    "cloudflare-ai-gateway": {
+     "model": "workers-ai/@cf/moonshotai/kimi-k2.6",
      "protocol": "chat_completions"
     }
    },
@@ -9373,12 +9540,12 @@
      "model": "kimi-k2.7-code",
      "protocol": "chat_completions"
     },
-    "cloudflare-ai-gateway": {
-     "model": "workers-ai/@cf/moonshotai/kimi-k2.7-code",
-     "protocol": "chat_completions"
-    },
     "baseten": {
      "model": "moonshotai/Kimi-K2.7-Code",
+     "protocol": "chat_completions"
+    },
+    "cloudflare-ai-gateway": {
+     "model": "workers-ai/@cf/moonshotai/kimi-k2.7-code",
      "protocol": "chat_completions"
     }
    },

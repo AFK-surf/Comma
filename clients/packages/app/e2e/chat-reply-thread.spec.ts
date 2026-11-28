@@ -33,12 +33,17 @@ test("replying to a message gathers its thread and sends into it", async ({
     await expect(thread).toContainText("Draft the launch email");
     await expect(thread).toContainText("Here is the launch email draft.");
     await expect(composer).toBeFocused();
-    // Let the thread finish gathering before the visual record.
-    await thread.evaluate((element) =>
-      Promise.all(
-        element.getAnimations({ subtree: true }).map((animation) => animation.finished)
-      )
-    );
+    // Let the thread finish gathering before the visual record. Cancelled
+    // transitions inside the subtree reject `finished` with AbortError.
+    await thread.evaluate(async (element) => {
+      for (let pass = 0; pass < 4; pass += 1) {
+        const running = element
+          .getAnimations({ subtree: true })
+          .filter((animation) => animation.playState === "running");
+        if (running.length === 0) break;
+        await Promise.allSettled(running.map((animation) => animation.finished));
+      }
+    });
     await page.screenshot({ path: testInfo.outputPath("reply-thread-open.png") });
 
     // Once Home has a conversation its starter Send gives way to the regular one.

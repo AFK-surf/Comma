@@ -1,3 +1,4 @@
+/* oxlint-disable jsx-a11y/prefer-tag-over-role -- The image preview must remain a canvas for PNG export. */
 import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
 import { uiClock, type CancelUiTimer } from "@comma/ui/clock";
 import { Button } from "@comma/ui/components/Button";
@@ -258,7 +259,8 @@ export function TextShareImageDialog({
               <div className="comma-text-share-stage">
                 <div className="comma-text-share-desk">
                   <canvas
-                    aria-label={messages.chat_share_image_dialog_title()}
+                    aria-label={messages.chat_share_image_preview_label()}
+                    role="img"
                     className="comma-text-share-canvas"
                     data-testid="text-share-image-canvas"
                     ref={previewCanvasRef}

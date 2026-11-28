@@ -103,7 +103,7 @@ class HomePage(private val shell: Shell) : FrameLayout(shell.activity) {
             marginStart = activity.dp(16); marginEnd = activity.dp(16)
         })
         switcher.addOnLayoutChangeListener { v, l, t, r, b, _, _, _, _ ->
-            frost.setFloatingPatch("switcher", if (v.visibility == VISIBLE) android.graphics.Rect(l, t, r, b) else null, (b - t) / 2f, frosted = true)
+            frost.setFloatingPatch("switcher", if (v.visibility == VISIBLE) android.graphics.Rect(l, t, r, b) else null, (b - t) / 2f)
         }
         switcher.onGlassTouch = { frost.trackPress("switcher", it) }
         switcher.select(selectedBucket, animate = false)

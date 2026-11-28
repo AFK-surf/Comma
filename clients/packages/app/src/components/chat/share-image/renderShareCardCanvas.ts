@@ -511,11 +511,10 @@ const HEADER_BASELINE = MARGIN + 8;
 const QR_SIDE = 68;
 const QR_PLATE_PAD = 8;
 const QR_GAP = 8;
-const QR_LABEL_GAP = 14; // QR bottom to label baseline
 /** Free space between the body's fade and the footer: no rule, the fade parts them. */
 const FOOTER_GAP = 17;
 const PLATE_WIDTH = QR_PLATE_PAD * 2 + QR_SIDE * 2 + QR_GAP;
-const PLATE_HEIGHT = QR_PLATE_PAD + QR_SIDE + QR_LABEL_GAP + QR_PLATE_PAD;
+const PLATE_HEIGHT = QR_PLATE_PAD * 2 + QR_SIDE;
 
 const PLATE_RIGHT = MARGIN + CONTENT_WIDTH;
 const PLATE_X = PLATE_RIGHT - PLATE_WIDTH;
@@ -694,10 +693,8 @@ export function renderShareCardToCanvas(
   }
 
   // Footer, on the same paper with no rule: the body's eased fade parts it.
-  // Task title top left, lockup bottom left on the store-code label
-  // baseline; store codes on columns 3–4.
+  // Task title top left, lockup bottom left; store codes on columns 3–4.
   const footerTop = logicalHeight - FOOTER_CHROME + FOOTER_GAP;
-  const labelBaseline = qr.ios.y + QR_SIDE + QR_LABEL_GAP;
 
   const brandWidth = COLUMN * 2 + GUTTER;
   const title = options.sourceTitle.trim();
@@ -713,9 +710,9 @@ export function renderShareCardToCanvas(
   }
 
   const lockupHeight = 16;
-  drawLockup(ctx, MARGIN, labelBaseline - lockupHeight, lockupHeight);
+  drawLockup(ctx, MARGIN, qr.ios.y + QR_SIDE - lockupHeight, lockupHeight);
 
-  // Store codes share one raised plate, as on comma.surf/download.
+  // Store codes share one raised plate.
   roundedRectPath(ctx, PLATE_X, footerTop, PLATE_RIGHT - PLATE_X, PLATE_HEIGHT, 6);
   ctx.fillStyle = PALETTE.plate;
   // oxlint-disable-next-line unicorn/no-array-callback-reference -- CanvasRenderingContext2D.fill(), not Array.prototype.fill
@@ -742,10 +739,6 @@ export function renderShareCardToCanvas(
       color: PALETTE.ink,
     });
   }
-  ctx.fillStyle = PALETTE.ink;
-  ctx.font = `600 9.5px ${sansStack}`;
-  ctx.fillText("iOS", qr.ios.x, labelBaseline);
-  ctx.fillText("Android", qr.android.x, labelBaseline);
 
   ctx.restore();
 

@@ -806,7 +806,10 @@ export function computerUseHelp(mode: string): string {
 }
 
 export function computerUseBackgroundHelp(os: "macos" | "windows" = "macos"): string {
-  const launch = os === "windows" ? 'env.exec "Start-Process <App>"' : 'env.exec "open -a <App>"';
+  const launchRule =
+    os === "windows"
+      ? 'Never activate or bring an already-running app to the foreground. Only when list_apps does not show the app, launch it via env.exec "Start-Process <App>".'
+      : 'Pass target app names in start (args.apps) or get_app_state (args.app): on macOS, Computer Use launches installed apps silently in the background and moves their windows onto an isolated virtual desktop without stealing focus. NEVER bring an app to the foreground or steal focus (never run `open -a <App>` or AppleScript `activate`). Only if get_app_state cannot find an app outside standard Applications folders, launch it in the background with env.exec "open -g -a <App>" (always include `-g`), then call get_app_state.';
   const shortcut = os === "windows" ? '"ctrl+a"' : '"cmd+a"';
   return `ComputerUse background mode
 
@@ -814,7 +817,7 @@ Background mode drives one app window through its accessibility tree. The user k
 
 Rules:
 - Work on one app at a time: the app named in get_app_state. Name the app the task is about; never act on whatever window happens to be in front.
-- Launch or activate the app first (${launch} on this environment) when list_apps does not show it.
+- ${launchRule}
 - Every get_app_state and every action returns the window's new state: its accessibility tree as text and its screenshot. Read that result before the next step; you do not need a separate get_app_state after an action.
 - Check that the state is the target app and window before acting. If it is not, call get_app_state for the target app again instead of acting.
 - Prefer element_index from the latest state over x/y. Use x/y (screenshot pixels of the latest state) only for elements missing from the tree.

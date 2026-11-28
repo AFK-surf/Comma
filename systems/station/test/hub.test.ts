@@ -1206,7 +1206,8 @@ test("the station says a session is using its browser from a browser tool until 
   let changes = 0;
   const stop = r.hub.onBrowsing(() => changes++);
   const browse = (session: ReturnType<typeof r.claude.last>, id: string, tool: string) => session.events({ type: "live", event: { kind: "start", id, step: "tool", tool: `mcp__playwright__${tool}` } });
-  await r.accept(say("<@UBOT> look at the page"));
+  const first = say("<@UBOT> look at the page");
+  await r.accept(first);
   await settle();
   const session = r.claude.last();
   // Another tool opens no browser.
@@ -1221,18 +1222,24 @@ test("the station says a session is using its browser from a browser tool until 
   assert.deepEqual([r.hub.browsing(), changes], [false, 2]);
   browse(session, "t5", "browser_navigate");
   assert.deepEqual([r.hub.browsing(), changes], [true, 3]);
+  // A person steering the running turn with new input clears browsing until the browser is used again.
+  await r.accept(reply(first, "1000.2", "now open a PR"));
+  await settle();
+  assert.deepEqual([r.hub.browsing(), changes], [false, 4]);
+  browse(session, "t5b", "browser_navigate");
+  assert.deepEqual([r.hub.browsing(), changes], [true, 5]);
   // The turn ended: a later turn that uses no browser shows nothing of it.
   session.complete();
   await settle();
-  assert.deepEqual([r.hub.browsing(), changes], [false, 4]);
+  assert.deepEqual([r.hub.browsing(), changes], [false, 6]);
   // The runtime's process went while it used the browser.
   await r.accept(say("<@UBOT> once more"));
   await settle();
   browse(r.claude.last(), "t6", "browser_navigate");
-  assert.deepEqual([r.hub.browsing(), changes], [true, 5]);
+  assert.deepEqual([r.hub.browsing(), changes], [true, 7]);
   r.claude.last().events({ type: "closed", why: "exited" });
   await settle();
-  assert.deepEqual([r.hub.browsing(), changes], [false, 6]);
+  assert.deepEqual([r.hub.browsing(), changes], [false, 8]);
   stop();
   await r.close();
 });

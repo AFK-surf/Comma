@@ -41,10 +41,11 @@ private fun SettingsContext.pluginMark(brand: String): ImageView = ImageView(act
 }
 
 /**
- * Settings > Plugins: connected and available plugins with search. The list follows one catalog topic and the
- * notices the core lets this client claim; returning to the app checks a pending browser authorization.
+ * Plugins, a page of the tab bar's menu (and of Settings where there is no menu): connected and available plugins
+ * with search. The list follows one catalog topic and the notices the core lets this client claim; returning to the
+ * app checks a pending browser authorization.
  */
-internal class PluginsPage(ctx: SettingsContext) : WorkspacePage(ctx, R.string.ds_plugins, KEY) {
+internal class PluginsPage(ctx: SettingsContext, tabRoot: Boolean = false) : WorkspacePage(ctx, R.string.ds_plugins, KEY, tabRoot = tabRoot) {
     private val model = scope?.let(::PluginsModel)
     private var query = ""
     private val search = activity.fieldRow(activity.getString(R.string.ds_plugins_search)) { query = it.trim(); render() }

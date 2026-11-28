@@ -6,6 +6,7 @@ import {
   ClockIcon,
   ColumnWideAddIcon,
   EditBigIcon,
+  ExpandSimpleIcon,
   HomeIcon,
   HomeFilledIcon,
   Folder2Icon,
@@ -50,6 +51,7 @@ export type AppIconName =
   | "column-wide-add"
   | "drive"
   | "edit"
+  | "expand"
   | "home"
   | "inbox"
   | "layout-left"
@@ -79,6 +81,7 @@ const appIcons: Record<AppIconName, CentralAppIcon> = {
   "column-wide-add": ColumnWideAddIcon,
   drive: Folder2Icon,
   edit: EditBigIcon,
+  expand: ExpandSimpleIcon,
   home: HomeIcon,
   inbox: InboxIcon,
   "layout-left": PanelLeftIcon,

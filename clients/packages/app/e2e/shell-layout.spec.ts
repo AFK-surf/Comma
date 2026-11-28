@@ -729,7 +729,7 @@ test("a window drag folds the Task details column in step with the window", asyn
   });
 
   try {
-    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.setViewportSize({ width: 1600, height: 800 });
     await installBrowserTestSession(page, {
       apiBaseUrl: stub.baseUrl,
       email: "window-fold@comma.local",
@@ -744,13 +744,13 @@ test("a window drag folds the Task details column in step with the window", asyn
     // Showing the details reads the Group's label catalog once.
     await expect.poll(() => labelReads).toBeGreaterThan(0);
 
-    // Straddle the column's breakpoint (the route's --container-2xl, 1024px).
+    // Straddle the overlay panel's breakpoint (the route's --container-4xl, 1440px).
     const chrome = await page.evaluate(
       () =>
         window.innerWidth -
         document.querySelector(".comma-chat-route")!.getBoundingClientRect().width
     );
-    const wide = Math.ceil(1024 + chrome) + 8;
+    const wide = Math.ceil(1440 + chrome) + 8;
     const narrow = wide - 16;
     await page.setViewportSize({ width: wide, height: 800 });
     await expect(body).toHaveAttribute("data-panel-open", "true");
@@ -775,18 +775,25 @@ test("a window drag folds the Task details column in step with the window", asyn
       transferMode: "ReportEvents",
     });
     await page.evaluate(() => {
-      const panel = document.querySelector('[data-testid="task-details-panel"]')!;
-      const widths: number[] = [];
+      const route = document.querySelector(".comma-chat-route")!;
+      const main = document.querySelector(".comma-chat-main")!;
+      const deltas: number[] = [];
       let sampling = true;
       const sample = () => {
-        widths.push(Math.round(panel.getBoundingClientRect().width));
+        deltas.push(
+          Math.abs(
+            Math.round(
+              main.getBoundingClientRect().width - route.getBoundingClientRect().width
+            )
+          )
+        );
         if (sampling) requestAnimationFrame(sample);
       };
       requestAnimationFrame(sample);
       (window as Window & { commaTaskPanelSamples?: unknown }).commaTaskPanelSamples = {
         stop: () => {
           sampling = false;
-          return widths;
+          return deltas;
         },
       };
     });
@@ -799,7 +806,7 @@ test("a window drag folds the Task details column in step with the window", asyn
       await expect(body).toHaveAttribute("data-panel-open", "true");
       await page.waitForTimeout(80);
     }
-    const widths = await page.evaluate(() =>
+    const deltas = await page.evaluate(() =>
       (
         window as Window & { commaTaskPanelSamples?: { stop: () => number[] } }
       ).commaTaskPanelSamples!.stop()
@@ -807,13 +814,9 @@ test("a window drag folds the Task details column in step with the window", asyn
     await cdp.send("Tracing.end");
     await tracingDone;
 
-    // The column is either there or folded in every frame: the fold lands in
-    // the frame the window crosses the breakpoint, with no track transition
-    // chasing the edge. Was: a 150ms grid transition played every crossing.
-    const openWidth = widths[0]!;
-    expect(openWidth).toBeGreaterThan(0);
-    expect(widths).toContain(0);
-    expect(widths.filter((width) => width !== 0 && width !== openWidth)).toEqual([]);
+    // The trailing panel is out of flow, so the main conversation column stays
+    // full route width in every frame across breakpoint crossings.
+    expect(deltas.filter((delta) => delta > 1)).toEqual([]);
     // A fold restyles the grid it changes, not the transcript inside it. Was:
     // an inherited custom property flipped on the body restyled every node of
     // the thread in the frame of each crossing.

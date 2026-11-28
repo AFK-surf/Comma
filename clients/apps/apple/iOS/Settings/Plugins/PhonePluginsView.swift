@@ -4,7 +4,10 @@ import CommaCore
 struct PhonePluginsView: View {
     @State var model: PhonePluginsModel
     @State private var query = ""
+    @State private var searching = false
+    @FocusState private var searchFocused: Bool
     @Environment(\.scenePhase) private var phase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         SettingsPage {
@@ -16,8 +19,44 @@ struct PhonePluginsView: View {
                 SettingsSection { SettingsRow(Text("No plugins found")) }
             }
         }
-        .pageTitle("Plugins")
-        .searchable(text: $query, prompt: "Search plugins")
+        .navigationTitle("Plugins")
+        .navigationBarTitleDisplayMode(.inline)
+        .progressiveTopEdge(overlaysMaterial: false)
+        .toolbar {
+            ToolbarItem(placement: .principal) {
+                if searching {
+                    PluginHeaderSearchField(query: $query, focused: $searchFocused)
+                } else {
+                    PageTitleText(text: Text("Plugins"))
+                        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                        .accessibilityAddTraits(.isHeader)
+                        .accessibilityShowsLargeContentViewer()
+                }
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                if searching {
+                    closeSearchButton
+                } else {
+                    Button {
+                        withAnimation(reduceMotion ? nil : CommaMotion.stateChange) { searching = true }
+                    } label: {
+                        CentralIcon("icon-search", size: 22, relativeTo: .body)
+                            .foregroundStyle(CommaTheme.textPrimary)
+                    }
+                    .accessibilityLabel("Search plugins")
+                    .accessibilityIdentifier("pluginsSearchButton")
+                }
+            }
+            .verticalBarPreferred()
+        }
+        .accessibilityAction(.escape) { closeSearch() }
+        .onChange(of: searching) { _, active in
+            if active {
+                DispatchQueue.main.async { searchFocused = true }
+            } else {
+                searchFocused = false
+            }
+        }
         .task { await model.follow() }
         .task { await model.notices() }
         .refreshable { await model.refresh() }
@@ -25,6 +64,30 @@ struct PhonePluginsView: View {
             if phase == .active { Task { await model.checkAuthorization() } }
         }
         .disabled(!model.scope.current)
+    }
+
+    @ViewBuilder private var closeSearchButton: some View {
+        if #available(iOS 26.0, *) {
+            Button(role: .close, action: closeSearch) {
+                Label("Close", image: "icon-close")
+            }
+            .tint(CommaTheme.textPrimary)
+            .accessibilityLabel("Close search")
+            .accessibilityIdentifier("pluginsSearchClose")
+        } else {
+            Button(action: closeSearch) {
+                CentralIcon("icon-close", size: 16, relativeTo: .body)
+                    .foregroundStyle(CommaTheme.textPrimary)
+            }
+            .accessibilityLabel("Close search")
+            .accessibilityIdentifier("pluginsSearchClose")
+        }
+    }
+
+    private func closeSearch() {
+        searchFocused = false
+        query = ""
+        withAnimation(reduceMotion ? nil : CommaMotion.stateChange) { searching = false }
     }
 
     private var filtered: [PhonePlugin] {
@@ -56,6 +119,43 @@ struct PhonePluginsView: View {
                 }
             }
         }
+    }
+}
+
+/// Inline search field hosted inside the native navigation bar's principal slot so the search entry
+/// stays in the top header and never collides with the shell tab bar or Duo vertical rail.
+private struct PluginHeaderSearchField: View {
+    @Binding var query: String
+    var focused: FocusState<Bool>.Binding
+
+    var body: some View {
+        HStack(spacing: 6) {
+            CentralIcon("icon-search", size: 16, relativeTo: .body)
+                .foregroundStyle(CommaTheme.textTertiary)
+            TextField(text: $query, prompt: Text("Search plugins").foregroundStyle(CommaTheme.textPlaceholder)) {
+                Text("Search plugins")
+            }
+            .font(.body)
+            .foregroundStyle(CommaTheme.textPrimary)
+            .tint(CommaTheme.brandSolid)
+            .focused(focused)
+            .submitLabel(.search)
+            .autocorrectionDisabled()
+            .textInputAutocapitalization(.never)
+            .accessibilityIdentifier("pluginsSearchField")
+            if !query.isEmpty {
+                Button { query = "" } label: {
+                    CentralIcon("central-circle-x-fill", size: 18, relativeTo: .body)
+                        .foregroundStyle(CommaTheme.textQuaternary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Clear search")
+                .accessibilityIdentifier("pluginsSearchClear")
+            }
+        }
+        .padding(.horizontal, 12)
+        .frame(minWidth: 160, idealWidth: 260, maxWidth: .infinity, minHeight: 38)
+        .background(GroupedSurface.ink, in: Capsule())
     }
 }
 

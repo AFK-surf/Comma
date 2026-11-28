@@ -93,6 +93,7 @@ import { FocusComputerUseScreen } from "../../remote-screen/WorkerComputerUseScr
 import { CodingScreenInline } from "../tasks/CodingScreenInline";
 import { useCodingScreenLive } from "../tasks/useCodingScreenLive";
 import { ParticipantStatusSlot } from "../thread/activity/ActivityLine";
+import { ShellIconButton } from "../../ShellIconButton";
 import { TaskRunDialog } from "../tasks/TaskRunDialog";
 import { TaskRunSwitchContext } from "../tasks/taskRunSwitch";
 import type { ActivityFocusTask } from "../thread/activity/activityFocus";
@@ -129,7 +130,7 @@ import { stateSwapExitMs, useLeaving } from "../motion/useLeaving";
 import type { TasksFilterLink } from "../../tasks/taskChips";
 import {
   TaskPanelBody,
-  TaskPanelFoldedTrigger,
+  TaskPanelToggle,
   useTaskPanelFold,
 } from "../tasks/TaskPanelFold";
 import { useTaskActivity } from "../tasks/useTaskActivity";
@@ -298,6 +299,7 @@ export const ConversationView = memo(function ConversationView({
   headerTrailing,
   inlineTaskLinkAdapter,
   leadingPanel,
+  onOpenPage,
   live = false,
   state,
   surfaceActive = true,
@@ -324,6 +326,11 @@ export const ConversationView = memo(function ConversationView({
   headerTrailing?: ReactNode;
   inlineTaskLinkAdapter?: InlineTaskLinkAdapter | undefined;
   leadingPanel?: ReactNode;
+  /**
+   * A rail's way to its conversation's own page: the button floats in the
+   * transcript's top-right corner, with the Task details trigger.
+   */
+  onOpenPage?: (() => void) | undefined;
   /**
    * The view shows the core's live data (link previews, the Task panel, label proposals, the agent's browser,
    * attachments). A static view (a share preview) shows only what it was given.
@@ -362,6 +369,7 @@ export const ConversationView = memo(function ConversationView({
   const sidebar = useOptionalChatSidebarActions();
   const router = useRouter({ warn: false });
   const routeRef = useRef<HTMLElement | null>(null);
+  const [chatPane, setChatPane] = useState<HTMLDivElement | null>(null);
   const messages = useCommaMessages();
   const locale = useCommaLocale();
   const announcedCreditFailures = useRef(new Set<string>());
@@ -1901,13 +1909,14 @@ export const ConversationView = memo(function ConversationView({
       showAcceptTaskError,
     ]
   );
-  // The details panel lives on the Task route and in the chat sidebar (rail),
-  // both on the same responsive rule: a second column while the host is wide,
-  // a popover behind a trigger once it folds. Home keeps the header status
-  // badge instead.
+  // The details panel lives on the Task route (Tasks & Inbox) and in the chat
+  // sidebar (rail): docked at the trailing edge out of flow while wide (with a
+  // header toggle to collapse/expand), or folded into a header popover when
+  // narrow. Home keeps the header status badge instead.
   const showTaskPanel =
     isTask && (variant === "route" || variant === "rail") && presentation !== undefined;
-  const taskPanelFold = useTaskPanelFold(routeRef, showTaskPanel);
+  const taskPanelId = useId();
+  const taskPanelFold = useTaskPanelFold(routeRef, showTaskPanel, { overlay: true });
   const taskActivity = useTaskActivity(showTaskPanel ? state.taskActivity : undefined);
   // The Activity reads the Task's whole history; the transcript holds only its latest messages.
   const { readTaskActivity } = actions;
@@ -2365,15 +2374,6 @@ export const ConversationView = memo(function ConversationView({
           onSwitchRun={openRunSwitch}
           workerStarting={taskStarting}
         />
-        {/* The sandbox's screen, live, while something is on it: the Station reports it only while a Session's browser is open in the turn under way. The Worker's message that ends that turn takes the screen away as it appears. */}
-        {codingTarget && threadGroupId && sandboxScreen && screenLive ? (
-          <CodingScreenInline
-            coding={codingTarget}
-            device={sandboxScreen.device}
-            groupId={threadGroupId}
-            owner={sandboxScreen.owner}
-          />
-        ) : null}
         {threadGroupId && state.participantStatus?.state === "active" ? (
           <FocusComputerUseScreen
             conversationId={state.participantStatus.conversationId}
@@ -2394,9 +2394,6 @@ export const ConversationView = memo(function ConversationView({
       workerVendor,
       taskStarting,
       openRunSwitch,
-      codingTarget,
-      sandboxScreen,
-      screenLive,
     ]
   );
   // The newest reply's identity: a Router reply may have filed label
@@ -2627,8 +2624,23 @@ export const ConversationView = memo(function ConversationView({
       <div
         className="comma-chat-drop-zone"
         data-drop-active={conversationDrop.dropActive ? "true" : undefined}
+        ref={setChatPane}
         {...conversationDrop.shellDropProps}
       >
+        {/* The sandbox's live screen floats in the top-right corner of the chat pane (clear of the right-hand Task panel) while something is on it. */}
+        {surfaceActive &&
+        codingTarget &&
+        threadGroupId &&
+        sandboxScreen &&
+        screenLive ? (
+          <CodingScreenInline
+            coding={codingTarget}
+            containment={chatPane}
+            device={sandboxScreen.device}
+            groupId={threadGroupId}
+            owner={sandboxScreen.owner}
+          />
+        ) : null}
         <ChatBanner
           errorKind={state.errorKind}
           inline={hasCanonicalConversation || state.messages.length > 0}
@@ -2970,7 +2982,11 @@ export const ConversationView = memo(function ConversationView({
             {headerTrailing}
             {browserTrigger}
             {variant !== "rail" && taskPanelProps ? (
-              <TaskPanelFoldedTrigger fold={taskPanelFold} panel={taskPanelProps} />
+              <TaskPanelToggle
+                fold={taskPanelFold}
+                panel={taskPanelProps}
+                panelId={taskPanelId}
+              />
             ) : null}
           </ContentHeader>
         )}
@@ -2994,9 +3010,20 @@ export const ConversationView = memo(function ConversationView({
           </HomeLayout>
         ) : taskPanelProps ? (
           <TaskPanelBody
+            floatingActions={
+              variant === "rail" && onOpenPage ? (
+                <ShellIconButton
+                  icon="expand"
+                  label={messages.chat_task_open()}
+                  onClick={onOpenPage}
+                  testId="chat-open-page"
+                />
+              ) : undefined
+            }
             floatingTrigger={variant === "rail"}
             fold={taskPanelFold}
             panel={taskPanelProps}
+            panelId={taskPanelId}
           >
             {conversationContent}
           </TaskPanelBody>

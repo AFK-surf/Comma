@@ -62,6 +62,82 @@ defmodule SalixIM.SlackMarkdownTest do
              )
   end
 
+  test "render_prose_block routes nested ordered lists, non-1 starts, italic, and CJK code bold to rich_text" do
+    nested_plain = "1. First\n   - Sub A\n   - Sub B\n2. Second\n   - Sub C\n3. Third"
+
+    assert %{
+             "type" => "rich_text",
+             "elements" => [
+               %{"type" => "rich_text_list", "style" => "ordered", "elements" => [_]},
+               %{
+                 "type" => "rich_text_list",
+                 "style" => "bullet",
+                 "indent" => 1,
+                 "elements" => [_, _]
+               },
+               %{
+                 "type" => "rich_text_list",
+                 "style" => "ordered",
+                 "offset" => 1,
+                 "elements" => [_]
+               },
+               %{
+                 "type" => "rich_text_list",
+                 "style" => "bullet",
+                 "indent" => 1,
+                 "elements" => [_]
+               },
+               %{
+                 "type" => "rich_text_list",
+                 "style" => "ordered",
+                 "offset" => 2,
+                 "elements" => [_]
+               }
+             ]
+           } = SlackMarkdown.render_prose_block(nested_plain)
+
+    assert %{
+             "type" => "rich_text",
+             "elements" => [
+               %{
+                 "type" => "rich_text_section",
+                 "elements" => [
+                   %{"type" => "text", "text" => "语音"},
+                   %{"type" => "text", "text" => "微信根本没给 ", "style" => %{"bold" => true}},
+                   %{
+                     "type" => "text",
+                     "text" => "voice_item.text",
+                     "style" => %{"bold" => true, "code" => true}
+                   },
+                   %{"type" => "text", "text" => "中文测试"}
+                 ]
+               }
+             ]
+           } = SlackMarkdown.render_prose_block("语音**微信根本没给 `voice_item.text`**中文测试")
+
+    assert %{
+             "type" => "rich_text",
+             "elements" => [
+               %{
+                 "type" => "rich_text_section",
+                 "elements" => [
+                   %{"type" => "text", "text" => "文件头是 "},
+                   %{
+                     "type" => "text",
+                     "text" => "#!OPUS_RAW_V1",
+                     "style" => %{"italic" => true, "code" => true}
+                   },
+                   %{"type" => "text", "text" => "：测试"}
+                 ]
+               }
+             ]
+           } = SlackMarkdown.render_prose_block("文件头是 *`#!OPUS_RAW_V1`*：测试")
+
+    # Simple flat ordered list starting at 1 without emphasis keeps native markdown.
+    assert %{"type" => "markdown", "text" => "1. One\n2. Two"} =
+             SlackMarkdown.render_prose_block("1. One\n2. Two")
+  end
+
   # Each row renders to one Markdown block; only task markers outside code are
   # rewritten, and an H1 that cannot be a plain header stays in the block.
   fenced_source = """

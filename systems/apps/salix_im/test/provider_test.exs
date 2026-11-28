@@ -12332,7 +12332,14 @@ defmodule SalixIM.ProviderTest do
       assert Enum.map(messages_after_update, & &1["message_id"]) ==
                Enum.map(initial_messages, & &1["message_id"]) ++ [message_id]
 
-      assert {:ok, %{"inserted" => true}} =
+      assert {:ok,
+              %{
+                "inserted" => true,
+                "task_status_notice" => %{
+                  "status" => "ready_for_review",
+                  "message" => review_notice
+                }
+              }} =
                call(
                  delegator_id,
                  "internal",
@@ -12344,6 +12351,24 @@ defmodule SalixIM.ProviderTest do
                    "content" => [%{"type" => "text", "text" => "Please add keyboard controls."}]
                  }
                )
+
+      assert review_notice =~ "ready_for_review"
+      assert review_notice =~ "status=completed"
+
+      assert {:ok, worker_review_send} =
+               call(
+                 worker_id,
+                 "internal",
+                 "internal.send_message",
+                 "internal",
+                 %{
+                   "conversation_id" => conversation_id,
+                   "request_id" => "provider-worker-in-review",
+                   "content" => [%{"type" => "text", "text" => "Worker reply while in review."}]
+                 }
+               )
+
+      refute Map.has_key?(worker_review_send, "task_status_notice")
 
       assert {:ok, unchanged_status} =
                Conversations.get_group_conversation(group_id, conversation_id)

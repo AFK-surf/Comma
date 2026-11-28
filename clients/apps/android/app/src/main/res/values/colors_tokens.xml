@@ -80,21 +80,17 @@
     <color name="token_glass_over_page">#EBFAFAFA</color>
     <!-- Glass over a frosted backdrop (the tab bar, the status switcher): the blur shows through it. -->
     <color name="token_glass_frosted">#A6FAFAFA</color>
-    <!-- The experimental glass: its shader's veil over the backdrop, on chrome and on a menu, its lit line and its hairline. Measured from the iOS glass. -->
-    <color name="token_glass_tint">#99F6F6F6</color>
+    <!-- The experimental glass: a tinted control's colours, and the lit line, hairline and veil of the lens a selection lifts into. The glass itself takes no colour from here: its tones are in its shader, measured from the iOS glass. -->
     <color name="token_glass_tint_brand">@color/token_bg_brand_solid</color>
     <color name="token_glass_tint_off">#BFBFBF</color>
     <color name="token_glass_icon_off">#767676</color>
-    <color name="token_glass_tint_frosted">#E0FAFAFA</color>
-    <color name="token_glass_tint_menu">#D6FCFCFC</color>
     <color name="token_glass_rim">#FFFFFFFF</color>
     <color name="token_glass_line">#52000000</color>
-    <color name="token_glass_fall">#26FFFFFF</color>
     <color name="token_glass_tint_lens">#00FFFFFF</color>
-    <color name="token_glass_lens_bar">#FFFFFFFF</color>
-    <color name="token_glass_lens_band">#29000000</color>
-    <!-- The selected segment inside glass: the tab bar's and the status switcher's pill. -->
+    <!-- The selected segment inside glass: the status switcher's pill. -->
     <color name="token_glass_selection">#14000000</color>
+    <!-- The tab bar's selection and its menu's without the experimental glass: a grey over the bar by day, a well sunk into it by night, as the iOS bar's. With the glass, the glass draws them out of itself. -->
+    <color name="token_glass_tab_selection">#14000000</color>
     <!-- A glass control's hairline edge. -->
     <color name="token_glass_border">#14000000</color>
     <!-- A pressed Task row. -->

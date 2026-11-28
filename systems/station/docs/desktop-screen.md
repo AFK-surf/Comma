@@ -210,10 +210,12 @@ client views a screen on the mesh, and there is no other way to it (as in still.
   sandbox runs. That page only looks: it has no Watch or Control, no menu of other screens and no Ask Comma. Each view
   of it asks Salix to show the screen as it opens and again each minute while it is open.
   While the sandbox's station of such a Task says something is on its display (`screen_active`), the owner's
-  conversation shows that screen live under the Worker's activity. It is the same
-  view, in the flow of the messages. It holds a view only while it is in sight, and not while the screen has a tab in
-  the side panel. The Worker's message that ends its turn takes the screen out of the conversation as it appears:
-  the station says `screen_active` ended only when the turn does, which is after that message.
+  conversation floats that screen live in a draggable picture-in-picture card anchored to the top-right corner of the
+  conversation pane (clear of right-hand panels, hidden until its first frame arrives, and closeable). It is the same
+  look-only view. It holds a view only while the surface and page are visible, and not while the screen has a tab in
+  the side panel. Steering a running turn with a person's message clears `screen_active` until the browser is used
+  again, and the Worker's message that ends its turn takes the screen out of the conversation as it appears: the
+  station says `screen_active` ended only when the turn does, which is after that message.
 - The web page does the same through the browser's iroh (relays and Salix only, as a browser has no UDP). Where the
   browser has no `MediaStreamTrackGenerator` (Safari, Firefox), it draws the decoded frames on a canvas and shows that
   canvas's stream.

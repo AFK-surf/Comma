@@ -29,17 +29,23 @@ test("vendor prices join gateway and subscription routes while Codex keeps its o
   assert.deepEqual(catalog.models.find((m) => m.id === "minimax-m2.5").routes.minimax, { model: "MiniMax-M2.5", protocol: "anthropic" });
 });
 
-test("Cloudflare AI Gateway keeps the makers' own ids and relays Workers AI", () => {
+test("Cloudflare AI Gateway keeps the makers' own ids and relays Workers AI and Google AI Studio", () => {
   const snapshot = input();
   const { models } = snapshot.providers["cloudflare-ai-gateway"];
   models["openai/gpt-6.1-terra"] = { ...snapshot.providers.openai.models["gpt-6.1-terra"], id: "openai/gpt-6.1-terra" };
   models["minimax/m3.1-flash"] = { ...models["openai/gpt-6.1-terra"], id: "minimax/m3.1-flash", name: "m3.1-flash" };
   snapshot.providers["cloudflare-workers-ai"].models["@cf/zai-org/glm-5.3"] = { id: "@cf/zai-org/glm-5.3", name: "GLM-5.3", tool_call: true };
-  const { catalog } = buildCatalog(snapshot, {});
+  snapshot.providers.google.models["gemma-5-it"] = { id: "gemma-5-it", name: "Gemma 5", tool_call: true };
+  snapshot.providers["cloudflare-workers-ai"].models["@cf/google/gemma-5-it"] = { id: "@cf/google/gemma-5-it", name: "Gemma 5", tool_call: true };
+  const added = { id: "gemini-9", name: "Gemini 9", family: "Gemini", vendor: "google", efforts: [], images: true, context_tokens: 1000, max_tokens: 100, routes: { google: { model: "gemini-9", protocol: "chat_completions" } } };
+  const { catalog } = buildCatalog(snapshot, { models: [added] });
   const routes = (id) => catalog.models.find((m) => m.id === id)?.routes;
   assert.deepEqual(routes("gpt-6.1-terra")["cloudflare-ai-gateway"], { model: "gpt-6.1-terra", protocol: "responses" });
   assert.deepEqual(routes("glm-5.3")["cloudflare-ai-gateway"], { model: "workers-ai/@cf/zai-org/glm-5.3", protocol: "chat_completions" });
   assert.equal(catalog.models.some((m) => m.routes["cloudflare-ai-gateway"]?.model.includes("m3.1-flash")), false);
+  assert.deepEqual(routes("gemini-9")["cloudflare-ai-gateway"], { model: "google-ai-studio/gemini-9", protocol: "chat_completions" });
+  // A model both relays serve keeps the first relay's route.
+  assert.deepEqual(routes("gemma-5-it")["cloudflare-ai-gateway"], { model: "workers-ai/@cf/google/gemma-5-it", protocol: "chat_completions" });
 });
 
 test("GPT-5.6 and later OpenAI families keep a 200K context window, earlier models their own", () => {

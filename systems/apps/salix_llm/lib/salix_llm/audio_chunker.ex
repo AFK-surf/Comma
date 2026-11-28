@@ -1,4 +1,6 @@
 defmodule SalixLlm.AudioChunker do
+  import Bitwise
+
   require SystemsClock
 
   @moduledoc false
@@ -22,6 +24,20 @@ defmodule SalixLlm.AudioChunker do
   @silk_sample_rate_hz 24_000
   @silk_max_packet_bytes 1_024
   @silk_packets_per_second 50
+  @opus_raw_tag "#!OPUS_RAW_V1"
+  @opus_raw_header_bytes 16
+  @opus_sample_rate_hz 48_000
+  # 48 frames of 1,275 bytes (RFC 6716) fit, and a packet below 255 * 255
+  # bytes fits the 255 lacing values of one Ogg page.
+  @opus_raw_max_packet_bytes 65_024
+  @ogg_crc_table (for byte <- 0..255 do
+                    Enum.reduce(1..8, byte <<< 24, fn _bit, crc ->
+                      if (crc &&& 0x8000_0000) == 0,
+                        do: crc <<< 1 &&& 0xFFFF_FFFF,
+                        else: bxor(crc <<< 1 &&& 0xFFFF_FFFF, 0x04C1_1DB7)
+                    end)
+                  end)
+                 |> List.to_tuple()
   # With `voice: true`, speech is told from silence as live meeting ASR does
   # (`SalixMeetNative.ASR.Segmenter`): a 40 ms frame is voiced when its mean
   # absolute amplitude reaches 180. A chunk then ends at the quietest whole
@@ -51,11 +67,13 @@ defmodule SalixLlm.AudioChunker do
   @spec with_mp3_chunks(binary(), String.t(), ([chunk()] -> term()), keyword()) :: term()
   def with_mp3_chunks(audio, source_filename, callback, opts \\ [])
       when is_binary(audio) and is_binary(source_filename) and is_function(callback, 1) do
+    max_audio_bytes = bounded_max_audio_bytes(opts[:max_audio_bytes])
+
     cond do
       audio == "" ->
         {:error, :asr_audio_empty}
 
-      byte_size(audio) > @max_audio_bytes ->
+      byte_size(audio) > max_audio_bytes ->
         {:error, :asr_audio_too_large}
 
       true ->
@@ -72,6 +90,8 @@ defmodule SalixLlm.AudioChunker do
         ) :: term()
   def with_mp3_chunks_stream(stream, source_size, source_filename, callback, opts \\ [])
       when is_integer(source_size) and is_binary(source_filename) and is_function(callback, 1) do
+    max_audio_bytes = bounded_max_audio_bytes(opts[:max_audio_bytes])
+
     cond do
       source_size == 0 ->
         {:error, :asr_audio_empty}
@@ -79,7 +99,7 @@ defmodule SalixLlm.AudioChunker do
       source_size < 0 ->
         {:error, :asr_audio_size_invalid}
 
-      source_size > @max_audio_bytes ->
+      source_size > max_audio_bytes ->
         {:error, :asr_audio_too_large}
 
       true ->
@@ -95,6 +115,24 @@ defmodule SalixLlm.AudioChunker do
   defp do_with_mp3_chunks(audio_source, source_filename, callback, opts) do
     segment_seconds = positive_integer(opts[:segment_seconds], @segment_seconds)
     max_chunks = positive_integer(opts[:max_chunks], @max_chunks)
+    max_audio_bytes = bounded_max_audio_bytes(opts[:max_audio_bytes])
+    default_max_duration = segment_seconds * max_chunks
+    explicit_max_duration = positive_integer_or_nil(opts[:max_duration_seconds])
+
+    limits = %{
+      max_audio_bytes: max_audio_bytes,
+      max_duration_seconds:
+        if(explicit_max_duration,
+          do: min(explicit_max_duration, default_max_duration),
+          else: default_max_duration
+        ),
+      early_stop_max_seconds:
+        if(explicit_max_duration,
+          do: min(explicit_max_duration, default_max_duration),
+          else: nil
+        )
+    }
+
     timeout_ms = positive_integer(opts[:timeout_ms], @timeout_ms)
     deadline_ms = opts[:deadline_ms]
     voice? = opts[:voice] == true
@@ -116,6 +154,7 @@ defmodule SalixLlm.AudioChunker do
              callback,
              segment_seconds,
              max_chunks,
+             limits,
              timeout_ms,
              deadline_ms,
              voice?
@@ -136,22 +175,35 @@ defmodule SalixLlm.AudioChunker do
          callback,
          segment_seconds,
          max_chunks,
+         limits,
          timeout_ms,
          deadline_ms,
          voice?
        ) do
     try do
       input = Path.join(dir, "source" <> safe_extension(source_filename))
-      max_duration_seconds = segment_seconds * max_chunks
+      max_duration_seconds = limits.max_duration_seconds
 
       with {:ok, input_timeout_ms} <- phase_timeout(timeout_ms, deadline_ms),
-           :ok <- write_audio_input_bounded(input, audio_source, input_timeout_ms),
+           :ok <-
+             write_audio_input_bounded(
+               input,
+               audio_source,
+               input_timeout_ms,
+               limits.max_audio_bytes
+             ),
            {:ok, decode_timeout_ms} <- phase_timeout(timeout_ms, deadline_ms),
            {:ok, input} <-
              decode_silk(silk_decoder, input, dir, max_duration_seconds, decode_timeout_ms),
+           {:ok, input} <- wrap_opus_raw(input, dir, max_duration_seconds),
            {:ok, probe_timeout_ms} <- phase_timeout(timeout_ms, deadline_ms),
            {:ok, source_audio} <-
-             probe_decoded_source_audio(ffprobe, input, probe_timeout_ms),
+             probe_decoded_source_audio(
+               ffprobe,
+               input,
+               probe_timeout_ms,
+               limits.early_stop_max_seconds
+             ),
            duration_seconds = source_audio.duration_seconds,
            :ok <- enforce_duration_limit(duration_seconds, max_duration_seconds),
            {:ok, chunk_input, chunk_plan} <-
@@ -193,8 +245,9 @@ defmodule SalixLlm.AudioChunker do
     end
   end
 
-  defp write_audio_input_bounded(input, audio_source, timeout_ms) do
-    task = SystemsRuntime.Task.async(fn -> write_audio_input(input, audio_source) end)
+  defp write_audio_input_bounded(input, audio_source, timeout_ms, max_audio_bytes) do
+    task =
+      SystemsRuntime.Task.async(fn -> write_audio_input(input, audio_source, max_audio_bytes) end)
 
     case SystemsClock.yield(task, timeout_ms) do
       {:ok, result} ->
@@ -209,9 +262,10 @@ defmodule SalixLlm.AudioChunker do
     end
   end
 
-  defp write_audio_input(input, {:binary, audio}), do: File.write(input, audio, [:binary])
+  defp write_audio_input(input, {:binary, audio}, _max_audio_bytes),
+    do: File.write(input, audio, [:binary])
 
-  defp write_audio_input(input, {:stream, stream, expected_size}) do
+  defp write_audio_input(input, {:stream, stream, expected_size}, max_audio_bytes) do
     case File.open(input, [:write, :binary]) do
       {:ok, device} ->
         try do
@@ -221,7 +275,7 @@ defmodule SalixLlm.AudioChunker do
               next = received + byte_size(chunk)
 
               cond do
-                next > @max_audio_bytes ->
+                next > max_audio_bytes ->
                   {:halt, {:error, :asr_audio_too_large}}
 
                 next > expected_size ->
@@ -372,6 +426,123 @@ defmodule SalixLlm.AudioChunker do
     <<"RIFF", data_size + 36::little-32, "WAVEfmt ", 16::little-32, 1::little-16, 1::little-16,
       @silk_sample_rate_hz::little-32, @silk_sample_rate_hz * 2::little-32, 2::little-16,
       16::little-16, "data", data_size::little-32>>
+  end
+
+  # WeChat also sends voice as "#!OPUS_RAW_V1", whatever `encode_type` it
+  # declares: the tag, three more bytes (02 01 00), then Opus packets of a
+  # little-endian uint16 length and that many bytes. ffmpeg decodes Opus but
+  # has no demuxer for this framing, so the packets go into an Ogg Opus
+  # stream (RFC 7845), one packet a page. No library in the release writes
+  # Ogg pages from packets, and a page is one header and a CRC. As with SILK,
+  # the stream ends at a zero length or a truncated packet, and its duration,
+  # read from each packet's TOC byte, is bounded before ffmpeg sees it.
+  defp wrap_opus_raw(input, dir, max_duration_seconds) do
+    ogg = Path.join(dir, "opus.ogg")
+
+    with {:ok, @opus_raw_tag} <- File.open(input, [:read, :binary], &IO.binread(&1, 13)),
+         {:ok, <<_::binary-size(@opus_raw_header_bytes), packets::binary>>} <- File.read(input),
+         {:ok, [first | _] = packets} <- opus_raw_packets(packets, [], 0, max_duration_seconds),
+         :ok <- File.write(ogg, ogg_opus(packets, opus_channels(first)), [:binary]) do
+      {:ok, ogg}
+    else
+      {:ok, <<@opus_raw_tag, _::binary>>} -> {:error, :opus_raw_no_packets}
+      {:ok, _not_opus_raw} -> {:ok, input}
+      {:error, {:asr_audio_too_long, _, _}} = error -> error
+      {:error, :opus_raw_invalid_packet} = error -> error
+      {:error, :opus_raw_packet_too_large} = error -> error
+      {:error, :opus_raw_no_packets} = error -> error
+      {:error, reason} -> {:error, {:asr_audio_write_failed, reason}}
+    end
+  end
+
+  defp opus_raw_packets(_rest, _acc, samples, max_seconds)
+       when samples > max_seconds * @opus_sample_rate_hz,
+       do: {:error, {:asr_audio_too_long, ceil(samples / @opus_sample_rate_hz), max_seconds}}
+
+  defp opus_raw_packets(<<length::little-16, rest::binary>>, acc, samples, max_seconds)
+       when length in 1..@opus_raw_max_packet_bytes and byte_size(rest) >= length do
+    <<packet::binary-size(^length), rest::binary>> = rest
+
+    case opus_packet_samples(packet) do
+      {:ok, packet_samples} ->
+        granule = samples + packet_samples
+        opus_raw_packets(rest, [{packet, granule} | acc], granule, max_seconds)
+
+      :error ->
+        {:error, :opus_raw_invalid_packet}
+    end
+  end
+
+  defp opus_raw_packets(<<length::little-16, _::binary>>, _acc, _samples, _max)
+       when length > @opus_raw_max_packet_bytes,
+       do: {:error, :opus_raw_packet_too_large}
+
+  defp opus_raw_packets(_end, [], _samples, _max), do: {:error, :opus_raw_no_packets}
+  defp opus_raw_packets(_end, acc, _samples, _max), do: {:ok, Enum.reverse(acc)}
+
+  # RFC 6716 section 3.1: the TOC byte gives the frame size and how many
+  # frames the packet holds; a packet holds at most 120 ms.
+  defp opus_packet_samples(<<config::5, _stereo::1, code::2, rest::binary>>) do
+    frame = opus_frame_samples(config)
+
+    frames =
+      case {code, rest} do
+        {0, _} -> 1
+        {code, _} when code in [1, 2] -> 2
+        {3, <<_vbr::1, _padding::1, count::6, _::binary>>} -> count
+        _ -> 0
+      end
+
+    if frames > 0 and frames * frame <= 5_760, do: {:ok, frames * frame}, else: :error
+  end
+
+  defp opus_packet_samples(_packet), do: :error
+
+  defp opus_frame_samples(config) when config < 12,
+    do: elem({480, 960, 1_920, 2_880}, rem(config, 4))
+
+  defp opus_frame_samples(config) when config < 16, do: elem({480, 960}, rem(config, 2))
+  defp opus_frame_samples(config), do: elem({120, 240, 480, 960}, rem(config, 4))
+
+  defp opus_channels({<<_config::5, 1::1, _code::2, _::binary>>, _granule}), do: 2
+  defp opus_channels(_packet), do: 1
+
+  defp ogg_opus(packets, channels) do
+    head =
+      <<"OpusHead", 1, channels, 0::little-16, @opus_sample_rate_hz::little-32, 0::little-16, 0>>
+
+    last = length(packets) - 1
+
+    pages =
+      packets
+      |> Enum.with_index()
+      |> Enum.map(fn {{packet, granule}, index} ->
+        ogg_page(packet, granule, index + 2, if(index == last, do: 4, else: 0))
+      end)
+
+    [
+      ogg_page(head, 0, 0, 2),
+      ogg_page(<<"OpusTags", 0::little-32, 0::little-32>>, 0, 1, 0) | pages
+    ]
+  end
+
+  defp ogg_page(packet, granule, sequence, flags) do
+    size = byte_size(packet)
+    lacing = :binary.copy(<<255>>, div(size, 255)) <> <<rem(size, 255)>>
+
+    header = fn crc ->
+      <<"OggS", 0, flags, granule::little-signed-64, 1::little-32, sequence::little-32,
+        crc::little-32, byte_size(lacing), lacing::binary>>
+    end
+
+    crc = packet |> ogg_crc(ogg_crc(header.(0), 0))
+    [header.(crc), packet]
+  end
+
+  defp ogg_crc(data, crc) do
+    for <<byte <- data>>, reduce: crc do
+      crc -> bxor(crc <<< 8 &&& 0xFFFF_FFFF, elem(@ogg_crc_table, bxor(crc >>> 24, byte)))
+    end
   end
 
   # Decode and resample once, then trim on the normalized PCM sample grid. Input
@@ -855,29 +1026,45 @@ defmodule SalixLlm.AudioChunker do
     match?({:ok, %{type: :regular, size: size}} when size > 0, File.stat(path))
   end
 
-  defp probe_decoded_source_audio(ffprobe, input, timeout_ms) do
+  defp probe_decoded_source_audio(ffprobe, input, timeout_ms, early_stop_max_seconds) do
     probe_timeout = min(timeout_ms, @probe_timeout_ms)
     deadline = SystemsClock.monotonic_time(:millisecond) + probe_timeout
 
     with {:ok, sample_rate_timeout_ms} <- remaining_probe_timeout(deadline),
          {:ok, sample_rate} <- probe_sample_rate(ffprobe, input, sample_rate_timeout_ms),
-         {:ok, sample_count_timeout_ms} <- remaining_probe_timeout(deadline),
-         {:ok, sample_count} <-
-           probe_decoded_sample_count(ffprobe, input, sample_count_timeout_ms) do
-      target_sample_count =
-        div(
-          sample_count * @chunk_sample_rate_hz + div(sample_rate, 2),
-          sample_rate
-        )
+         max_samples =
+           if(is_integer(early_stop_max_seconds),
+             do:
+               floor(
+                 (early_stop_max_seconds + @duration_boundary_tolerance_seconds) * sample_rate
+               ),
+             else: nil
+           ),
+         {:ok, sample_count_timeout_ms} <- remaining_probe_timeout(deadline) do
+      case probe_decoded_sample_count(ffprobe, input, sample_count_timeout_ms, max_samples) do
+        {:ok, sample_count} ->
+          target_sample_count =
+            div(
+              sample_count * @chunk_sample_rate_hz + div(sample_rate, 2),
+              sample_rate
+            )
 
-      if target_sample_count > 0 do
-        {:ok,
-         %{
-           duration_seconds: sample_count / sample_rate,
-           target_sample_count: target_sample_count
-         }}
-      else
-        {:error, :ffprobe_invalid_duration}
+          if target_sample_count > 0 do
+            {:ok,
+             %{
+               duration_seconds: sample_count / sample_rate,
+               target_sample_count: target_sample_count
+             }}
+          else
+            {:error, :ffprobe_invalid_duration}
+          end
+
+        {:error, {:sample_count_exceeded, sample_count}} ->
+          {:error,
+           {:asr_audio_too_long, ceil(sample_count / sample_rate), early_stop_max_seconds}}
+
+        {:error, _reason} = error ->
+          error
       end
     end
   end
@@ -928,7 +1115,7 @@ defmodule SalixLlm.AudioChunker do
   # reporting each frame's nb_samples, so the sum is the playable ASR payload.
   # Reduce the output as it arrives because a five-minute chunk emits more than
   # the generic executable output cap.
-  defp probe_decoded_sample_count(ffprobe, input, timeout_ms) do
+  defp probe_decoded_sample_count(ffprobe, input, timeout_ms, max_samples \\ nil) do
     probe_timeout = min(timeout_ms, @probe_timeout_ms)
 
     port =
@@ -957,13 +1144,17 @@ defmodule SalixLlm.AudioChunker do
            SystemsClock.monotonic_time(:millisecond) + probe_timeout,
            "",
            0,
-           false
+           false,
+           max_samples
          ) do
       {:ok, sample_count} when sample_count > 0 ->
         {:ok, sample_count}
 
       {:ok, _sample_count} ->
         {:error, :ffprobe_invalid_duration}
+
+      {:error, {:sample_count_exceeded, sample_count}} ->
+        {:error, {:sample_count_exceeded, sample_count}}
 
       {:error, :timeout} ->
         {:error, :ffprobe_timeout}
@@ -978,7 +1169,7 @@ defmodule SalixLlm.AudioChunker do
     error -> {:error, {:ffprobe_start_failed, Exception.message(error)}}
   end
 
-  defp collect_sample_count_port(port, deadline, remainder, total, invalid?) do
+  defp collect_sample_count_port(port, deadline, remainder, total, invalid?, max_samples) do
     remaining = max(deadline - SystemsClock.monotonic_time(:millisecond), 0)
 
     SystemsClock.vreceive do
@@ -986,13 +1177,19 @@ defmodule SalixLlm.AudioChunker do
         {next_remainder, next_total, next_invalid?} =
           reduce_sample_count_data(remainder <> data, total, invalid?)
 
-        collect_sample_count_port(
-          port,
-          deadline,
-          next_remainder,
-          next_total,
-          next_invalid?
-        )
+        if not next_invalid? and is_integer(max_samples) and next_total > max_samples do
+          close_port(port)
+          {:error, {:sample_count_exceeded, next_total}}
+        else
+          collect_sample_count_port(
+            port,
+            deadline,
+            next_remainder,
+            next_total,
+            next_invalid?,
+            max_samples
+          )
+        end
 
       {^port, {:exit_status, 0}} ->
         {_remainder, final_total, final_invalid?} =
@@ -1157,6 +1354,14 @@ defmodule SalixLlm.AudioChunker do
     do: {:ok, value}
 
   defp available_executable(_value, error), do: {:error, error}
+
+  defp bounded_max_audio_bytes(value) when is_integer(value) and value > 0,
+    do: min(value, @max_audio_bytes)
+
+  defp bounded_max_audio_bytes(_value), do: @max_audio_bytes
+
+  defp positive_integer_or_nil(value) when is_integer(value) and value > 0, do: value
+  defp positive_integer_or_nil(_value), do: nil
 
   defp positive_integer(value, _default) when is_integer(value) and value > 0, do: value
   defp positive_integer(_value, default), do: default

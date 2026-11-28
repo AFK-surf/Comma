@@ -1,6 +1,8 @@
+import { defaultCommaClientSettings } from "@comma/native-bridge";
 import { createScriptedCore } from "@comma/test-utils/scripted-core";
 import { advance, flush } from "@comma/test-utils/fake-clock";
-import { render, screen } from "@comma/test-utils/render";
+import { act, cleanup, render, screen, within } from "@comma/test-utils/render";
+import { Toaster, toast } from "@comma/ui/components/toast";
 import {
   RouterProvider,
   createMemoryHistory,
@@ -10,11 +12,16 @@ import {
 } from "@tanstack/react-router";
 import userEvent from "@testing-library/user-event";
 import type { ReactNode } from "react";
-import { expect, it, vi } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
+import { CommaWebClientSettingsProvider } from "../../../commaClientSettings";
 
 /** A user whose waits run on the fake clock. */
 const user = () => userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
 import { NewStationTaskDialog } from "../NewStationTaskDialog";
+
+afterEach(() => {
+  act(() => toast.dismissAll());
+});
 
 const station = (id: string, name: string, state: "online" | "offline") => ({
   id,
@@ -26,7 +33,7 @@ const station = (id: string, name: string, state: "online" | "offline") => ({
   link: { state },
 });
 
-it("makes a Task on the chosen machine with a model of its profiles, and opens it", async () => {
+it("makes a Task on the chosen machine with a model of its profiles, shows its toast, and opens it on press", async () => {
   const sent: [string, unknown][] = [];
   const core = createScriptedCore({
     values: (topic) =>
@@ -76,7 +83,12 @@ it("makes a Task on the chosen machine with a model of its profiles, and opens i
     routeTree: rootRoute.addChildren([page]),
     history: createMemoryHistory({ initialEntries: ["/"] }),
   });
-  render(<RouterProvider router={router} />);
+  render(
+    <>
+      <RouterProvider router={router} />
+      <Toaster />
+    </>
+  );
 
   // The machine reached is chosen; its profiles' models are offered.
   await flush();
@@ -90,10 +102,8 @@ it("makes a Task on the chosen machine with a model of its profiles, and opens i
   );
   await user().click(screen.getByRole("button", { name: "Create task" }));
   await flush();
-  // It opens as any Task does, at its conversation.
-  expect(decodeURIComponent(router.state.location.pathname)).toBe(
-    "/tasks/w1/g1/station:st_studio:100"
-  );
+  // Making it closes the panel and raises a toast without navigating away.
+  expect(router.state.location.pathname).toBe("/");
   expect(sent.find(([name]) => name === "stations.newTask")?.[1]).toMatchObject({
     station: "st_studio",
     workspace: "w1",
@@ -103,6 +113,15 @@ it("makes a Task on the chosen machine with a model of its profiles, and opens i
     text: "fix the build",
   });
   expect(onClose).toHaveBeenCalled();
+
+  const createdToast = await screen.findByTestId("new-task-created-toast");
+  expect(within(createdToast).getByText("Task created")).toBeVisible();
+  expect(within(createdToast).getByText("fix the build")).toBeVisible();
+  await user().click(within(createdToast).getByRole("button", { name: "Open task" }));
+  await flush();
+  expect(decodeURIComponent(router.state.location.pathname)).toBe(
+    "/tasks/w1/g1/station:st_studio:100"
+  );
 });
 
 it("makes the Task in Comma's cloud when no machine is reached, with a model of the workspace's catalog, on ⌘↵", async () => {
@@ -173,7 +192,12 @@ it("makes the Task in Comma's cloud when no machine is reached, with a model of 
     routeTree: rootRoute.addChildren([task]),
     history: createMemoryHistory({ initialEntries: ["/"] }),
   });
-  render(<RouterProvider router={router} />);
+  render(
+    <>
+      <RouterProvider router={router} />
+      <Toaster />
+    </>
+  );
   await flush();
 
   await user().type(
@@ -194,10 +218,14 @@ it("makes the Task in Comma's cloud when no machine is reached, with a model of 
   ]);
   expect(core.sentTo("stations.profiles")).toEqual([]);
 
-  // The Task opens as soon as it is made.
+  // The panel closes and shows a toast without navigating away; clicking Open task opens it.
   await advance(50);
-  expect(router.state.location.pathname).toBe("/tasks/w1/g1/c_task");
+  expect(router.state.location.pathname).toBe("/");
   expect(onClose).toHaveBeenCalled();
+  const createdToast = await screen.findByTestId("new-task-created-toast");
+  await user().click(within(createdToast).getByRole("button", { name: "Open task" }));
+  await flush();
+  expect(router.state.location.pathname).toBe("/tasks/w1/g1/c_task");
 });
 
 it("makes a cloud Task with Comma's built-in model, sent as no model, where no profile serves one", async () => {
@@ -314,10 +342,10 @@ const fileInput = () =>
     .getByTestId("new-station-task")
     .querySelector<HTMLInputElement>("input[type=file]")!;
 
-function renderDialog(core: ReturnType<typeof createScriptedCore>) {
+function renderDialog(core: ReturnType<typeof createScriptedCore>, workspace = "w1") {
   const rootRoute = createRootRoute({
     component: () =>
-      core.wrap(<NewStationTaskDialog onClose={() => {}} workspace="w1" />),
+      core.wrap(<NewStationTaskDialog onClose={() => {}} workspace={workspace} />),
   });
   const page = createRoute({
     getParentRoute: () => rootRoute,
@@ -328,7 +356,12 @@ function renderDialog(core: ReturnType<typeof createScriptedCore>) {
     routeTree: rootRoute.addChildren([page]),
     history: createMemoryHistory({ initialEntries: ["/"] }),
   });
-  render(<RouterProvider router={router} />);
+  render(
+    <>
+      <RouterProvider router={router} />
+      <Toaster />
+    </>
+  );
   return router;
 }
 
@@ -639,7 +672,7 @@ it("turns away a file over a station's 8 MB before reading it, and takes it in t
   expect(screen.queryByText("Upload failed")).toBeNull();
 });
 
-it("starts a coding session in a cloud sandbox with a repository, its base branch and a runtime, and opens its Task", async () => {
+it("starts a coding session in a cloud sandbox with a repository, its base branch and a runtime, and shows its toast", async () => {
   const core = createScriptedCore({
     values: (topic) =>
       topic.topic === "stations"
@@ -670,7 +703,12 @@ it("starts a coding session in a cloud sandbox with a repository, its base branc
     routeTree: rootRoute.addChildren([page]),
     history: createMemoryHistory({ initialEntries: ["/"] }),
   });
-  render(<RouterProvider router={router} />);
+  render(
+    <>
+      <RouterProvider router={router} />
+      <Toaster />
+    </>
+  );
   await flush();
 
   await user().click(screen.getByRole("button", { name: "Machine" }));
@@ -706,8 +744,12 @@ it("starts a coding session in a cloud sandbox with a repository, its base branc
       model: { provider: "claude" },
     },
   ]);
-  expect(router.state.location.pathname).toBe("/tasks/w1/grp_1/cnv_code");
+  expect(router.state.location.pathname).toBe("/");
   expect(onClose).toHaveBeenCalled();
+  const createdToast = await screen.findByTestId("new-task-created-toast");
+  await user().click(within(createdToast).getByRole("button", { name: "Open task" }));
+  await flush();
+  expect(router.state.location.pathname).toBe("/tasks/w1/grp_1/cnv_code");
 });
 
 it("starts a plain sandbox Task, with nothing checked out and no files, where sandboxes are set up", async () => {
@@ -753,7 +795,8 @@ it("starts a plain sandbox Task, with nothing checked out and no files, where sa
       model: { provider: "codex" },
     },
   ]);
-  expect(router.state.location.pathname).toBe("/tasks/w1/grp_1/cnv_box");
+  expect(router.state.location.pathname).toBe("/");
+  expect(await screen.findByTestId("new-task-created-toast")).toBeVisible();
 });
 
 it("uploads a coding session's image as a cloud Task's, and starts the session with it alone", async () => {
@@ -1049,7 +1092,12 @@ it("as a request's card, declines it or accepts it with the chosen model", async
     routeTree: rootRoute.addChildren([page]),
     history: createMemoryHistory({ initialEntries: ["/"] }),
   });
-  render(<RouterProvider router={router} />);
+  render(
+    <>
+      <RouterProvider router={router} />
+      <Toaster />
+    </>
+  );
   await flush();
 
   // A card, not a dialog, opening with the request's words; no files can be added.
@@ -1122,7 +1170,12 @@ it("as a request's card, accepts into Comma's cloud with the built-in Task model
     routeTree: rootRoute.addChildren([page]),
     history: createMemoryHistory({ initialEntries: ["/"] }),
   });
-  render(<RouterProvider router={router} />);
+  render(
+    <>
+      <RouterProvider router={router} />
+      <Toaster />
+    </>
+  );
   await flush();
 
   expect(screen.getByRole("button", { name: "Model" })).toHaveTextContent(
@@ -1299,7 +1352,7 @@ it("keeps the recipient it was opened for when they can take no more today, and 
   expect(screen.getByRole("button", { name: "Send request" })).toBeDisabled();
 });
 
-it("lists Monoid workspaces in the machine picker, runs on workspace default or a reported runtime model, and opens the Task", async () => {
+it("lists Monoid workspaces in the machine picker, runs on workspace default or a reported runtime model, and shows its toast", async () => {
   const path = `/uploads/${"f".repeat(22)}-spec.pdf`;
   const core = createScriptedCore({
     values: (topic) =>
@@ -1373,7 +1426,12 @@ it("lists Monoid workspaces in the machine picker, runs on workspace default or 
     routeTree: rootRoute.addChildren([page]),
     history: createMemoryHistory({ initialEntries: ["/"] }),
   });
-  render(<RouterProvider router={router} />);
+  render(
+    <>
+      <RouterProvider router={router} />
+      <Toaster />
+    </>
+  );
   await flush();
 
   await user().click(screen.getByRole("button", { name: "Machine" }));
@@ -1425,8 +1483,12 @@ it("lists Monoid workspaces in the machine picker, runs on workspace default or 
       uploads: [{ name: "spec.pdf", path }],
     },
   ]);
-  expect(router.state.location.pathname).toBe("/tasks/w1/grp_1/cnv_monoid_1");
+  expect(router.state.location.pathname).toBe("/");
   expect(onClose).toHaveBeenCalled();
+  const createdToast = await screen.findByTestId("new-task-created-toast");
+  await user().click(within(createdToast).getByRole("button", { name: "Open task" }));
+  await flush();
+  expect(router.state.location.pathname).toBe("/tasks/w1/grp_1/cnv_monoid_1");
 });
 
 it("allows submitting on a Monoid workspace with empty taskModels using Workspace default", async () => {
@@ -1483,5 +1545,418 @@ it("allows submitting on a Monoid workspace with empty taskModels using Workspac
       text: "check status",
     },
   ]);
-  expect(router.state.location.pathname).toBe("/tasks/w1/grp_1/cnv_monoid_default");
+  expect(router.state.location.pathname).toBe("/");
+  expect(await screen.findByTestId("new-task-created-toast")).toBeVisible();
+});
+
+it("starts a Task together, closes the panel, shows its toast, and opens it on press", async () => {
+  const core = createScriptedCore({
+    values: (topic) =>
+      topic.topic === "stations"
+        ? { workspace: "w1", loading: false, stations: [] }
+        : topic.topic === "models"
+          ? workspaceModels
+          : topic.topic === "taskRequests"
+            ? {
+                workspace: "w1",
+                incoming: [],
+                grants: [],
+                targets: [],
+                sent: [],
+                links: [],
+                people: [
+                  {
+                    id: "usr_sam",
+                    name: "Sam",
+                    email: "sam@example.com",
+                    avatar: null,
+                  },
+                ],
+                error: false,
+              }
+            : undefined,
+    calls: (name) =>
+      name === "collaborations.start"
+        ? { task: { id: "cnv_together", group_id: "grp_1" } }
+        : null,
+  });
+  const onClose = vi.fn();
+  const rootRoute = createRootRoute({
+    component: () =>
+      core.wrap(
+        <CommaWebClientSettingsProvider
+          initialSettings={{ ...defaultCommaClientSettings, peopleEnabled: true }}
+        >
+          <NewStationTaskDialog onClose={onClose} workspace="w1" />
+        </CommaWebClientSettingsProvider>
+      ),
+  });
+  const page = createRoute({
+    getParentRoute: () => rootRoute,
+    path: "/tasks/$workspaceId/$groupId/$conversationId",
+    component: () => null,
+  });
+  const router = createRouter({
+    routeTree: rootRoute.addChildren([page]),
+    history: createMemoryHistory({ initialEntries: ["/"] }),
+  });
+  render(
+    <>
+      <RouterProvider router={router} />
+      <Toaster />
+    </>
+  );
+  await flush();
+
+  await user().click(screen.getByRole("button", { name: "What to make" }));
+  await user().click(screen.getByRole("menuitemradio", { name: "Collaborate" }));
+  await user().type(
+    screen.getByRole("textbox", { name: "What should it do?" }),
+    "plan launch together"
+  );
+  await user().click(screen.getByRole("button", { name: "Start and invite" }));
+  await flush();
+
+  expect(core.sentTo("collaborations.start")).toEqual([
+    {
+      workspace: "w1",
+      people: ["usr_sam"],
+      content: "plan launch together",
+      key: expect.any(String),
+    },
+  ]);
+  expect(onClose).toHaveBeenCalled();
+  expect(router.state.location.pathname).toBe("/");
+  const createdToast = await screen.findByTestId("new-task-created-toast");
+  await user().click(within(createdToast).getByRole("button", { name: "Open task" }));
+  await flush();
+  expect(router.state.location.pathname).toBe("/tasks/w1/grp_1/cnv_together");
+});
+
+it("calls onCreated and still raises the created toast without navigating", async () => {
+  const core = createScriptedCore({
+    values: (topic) =>
+      topic.topic === "stations"
+        ? { workspace: "w1", loading: false, stations: [] }
+        : topic.topic === "models"
+          ? workspaceModels
+          : undefined,
+    calls: (name) => (name === "chat.startTask" ? cloudTask : null),
+  });
+  const onClose = vi.fn();
+  const onCreated = vi.fn();
+  const rootRoute = createRootRoute({
+    component: () =>
+      core.wrap(
+        <NewStationTaskDialog onClose={onClose} onCreated={onCreated} workspace="w1" />
+      ),
+  });
+  const router = createRouter({
+    routeTree: rootRoute,
+    history: createMemoryHistory({ initialEntries: ["/"] }),
+  });
+  render(
+    <>
+      <RouterProvider router={router} />
+      <Toaster />
+    </>
+  );
+  await flush();
+
+  await user().type(
+    screen.getByRole("textbox", { name: "What should it do?" }),
+    "refresh the feed"
+  );
+  await user().click(screen.getByRole("button", { name: "Create task" }));
+  await flush();
+
+  expect(onClose).toHaveBeenCalled();
+  expect(onCreated).toHaveBeenCalledWith({ conversationId: "c_task", groupId: "g1" });
+  expect(router.state.location.pathname).toBe("/");
+  expect(await screen.findByTestId("new-task-created-toast")).toBeVisible();
+});
+
+it("truncates long toast previews at grapheme boundaries without splitting emoji surrogate pairs", async () => {
+  const boundaryEmoji = `${"a".repeat(159)}😀`;
+  const overLimit = `${boundaryEmoji}tail`;
+  const core = createScriptedCore({
+    values: (topic) =>
+      topic.topic === "stations"
+        ? { workspace: "w1", loading: false, stations: [] }
+        : topic.topic === "models"
+          ? workspaceModels
+          : undefined,
+    calls: (name) => (name === "chat.startTask" ? cloudTask : null),
+  });
+  renderDialog(core);
+  await flush();
+
+  await user().type(
+    screen.getByRole("textbox", { name: "What should it do?" }),
+    overLimit
+  );
+  await user().click(screen.getByRole("button", { name: "Create task" }));
+  await flush();
+
+  const createdToast = await screen.findByTestId("new-task-created-toast");
+  expect(within(createdToast).getByText(`${boundaryEmoji}…`)).toBeVisible();
+});
+
+const monoidTopic = (connected = true) => ({
+  stations: [
+    {
+      id: "dev_monoid_online",
+      name: "Acme · tokyo-mac",
+      connected,
+      connectedAt: "2026-11-25T00:00:00.000Z",
+      workspace: "Acme Engineering",
+      emoji: null,
+      station: "tokyo-mac",
+      stationCount: 2,
+      taskModels: {
+        claude: ["claude-opus-5-5", "claude-sonnet-5-5"],
+        codex: [],
+      },
+    },
+  ],
+  notificationLevel: "action_needed" as const,
+  notificationPending: false,
+  error: null,
+  pending: null,
+});
+
+it("remembers the chosen Monoid workspace and model across reopening the dialog", async () => {
+  const makeCore = (
+    stationsValue:
+      | ReturnType<typeof monoidTopic>
+      | {
+          stations: null;
+          notificationLevel: "action_needed";
+          notificationPending: false;
+          error: null;
+          pending: null;
+        }
+  ) =>
+    createScriptedCore({
+      values: (topic) =>
+        topic.topic === "stations"
+          ? { workspace: topic.workspace, loading: false, stations: [] }
+          : topic.topic === "models"
+            ? workspaceModels
+            : topic.topic === "pluginStations" && topic.plugin === "stillfail"
+              ? stationsValue
+              : undefined,
+      calls: (name) =>
+        name === "chat.startTask"
+          ? { groupId: "grp_1", conversationId: "cnv_monoid_saved" }
+          : null,
+    });
+
+  const firstCore = makeCore(monoidTopic(true));
+  renderDialog(firstCore);
+  await flush();
+
+  await user().click(screen.getByRole("button", { name: "Machine" }));
+  await user().click(screen.getByRole("menuitemradio", { name: "Acme Engineering" }));
+  await user().click(screen.getByRole("button", { name: "Model" }));
+  await user().click(screen.getByRole("menuitemradio", { name: "claude-opus-5-5" }));
+  await flush();
+  cleanup();
+
+  // Reopening waits on pluginStations if stations settles first, then restores Monoid and its model.
+  const secondCore = makeCore({
+    stations: null,
+    notificationLevel: "action_needed",
+    notificationPending: false,
+    error: null,
+    pending: null,
+  });
+  renderDialog(secondCore);
+  await flush();
+  expect(screen.getByRole("button", { name: "Machine" })).toHaveTextContent("Machine");
+
+  secondCore.emit("pluginStations", monoidTopic(true));
+  await flush();
+
+  expect(screen.getByRole("button", { name: "Machine" })).toHaveTextContent(
+    "Acme Engineering"
+  );
+  expect(screen.getByRole("button", { name: "Model" })).toHaveTextContent(
+    "claude-opus-5-5"
+  );
+
+  await user().type(
+    screen.getByRole("textbox", { name: "What should it do?" }),
+    "run again"
+  );
+  await user().click(screen.getByRole("button", { name: "Create task" }));
+  await flush();
+  expect(secondCore.sentTo("chat.startTask")).toEqual([
+    {
+      workspaceId: "w1",
+      key: expect.any(String),
+      stillfail: {
+        deviceId: "dev_monoid_online",
+        provider: "claude",
+        model: "claude-opus-5-5",
+      },
+      text: "run again",
+    },
+  ]);
+  cleanup();
+
+  // Another workspace keeps its own default without reading w1's remembered Monoid choice.
+  renderDialog(makeCore(monoidTopic(true)), "w2");
+  await flush();
+  expect(screen.getByRole("button", { name: "Machine" })).toHaveTextContent(
+    "Comma cloud"
+  );
+});
+
+it("falls back when the remembered Monoid workspace is offline without erasing the preference", async () => {
+  const coreWith = (connected: boolean) =>
+    createScriptedCore({
+      values: (topic) =>
+        topic.topic === "stations"
+          ? { workspace: "w1", loading: false, stations: [] }
+          : topic.topic === "models"
+            ? workspaceModels
+            : topic.topic === "pluginStations" && topic.plugin === "stillfail"
+              ? monoidTopic(connected)
+              : undefined,
+    });
+
+  renderDialog(coreWith(true));
+  await flush();
+  await user().click(screen.getByRole("button", { name: "Machine" }));
+  await user().click(screen.getByRole("menuitemradio", { name: "Acme Engineering" }));
+  await flush();
+  cleanup();
+
+  renderDialog(coreWith(false));
+  await flush();
+  expect(screen.getByRole("button", { name: "Machine" })).toHaveTextContent(
+    "Comma cloud"
+  );
+  cleanup();
+
+  renderDialog(coreWith(true));
+  await flush();
+  expect(screen.getByRole("button", { name: "Machine" })).toHaveTextContent(
+    "Acme Engineering"
+  );
+  expect(screen.getByRole("button", { name: "Model" })).toHaveTextContent(
+    "Workspace default"
+  );
+});
+
+it("remembers Comma cloud or Comma station selections even when another station is online", async () => {
+  const core = createScriptedCore({
+    values: (topic) =>
+      topic.topic === "stations"
+        ? {
+            workspace: "w1",
+            loading: false,
+            stations: [station("st_studio", "Studio", "online")],
+          }
+        : topic.topic === "models"
+          ? {
+              ...workspaceModels,
+              models: [
+                ...workspaceModels.models,
+                {
+                  id: "gpt-5.5",
+                  name: "GPT 5.5",
+                  vendor: "openai",
+                  efforts: [],
+                  serving: ["p1"],
+                },
+              ],
+            }
+          : undefined,
+    calls: (name) =>
+      name === "stations.profiles"
+        ? [
+            {
+              id: "work",
+              name: "Work",
+              runtimes: ["codex"],
+              model: "gpt-5.5",
+              models: ["gpt-5.5", "gpt-5.4"],
+            },
+          ]
+        : null,
+  });
+
+  renderDialog(core);
+  await flush();
+  expect(screen.getByRole("button", { name: "Machine" })).toHaveTextContent("Studio");
+
+  await user().click(screen.getByRole("button", { name: "Machine" }));
+  await user().click(screen.getByRole("menuitemradio", { name: "Comma cloud" }));
+  await user().click(screen.getByRole("button", { name: "Model" }));
+  await user().click(screen.getByRole("menuitemradio", { name: "GPT 5.5" }));
+  await flush();
+  cleanup();
+
+  renderDialog(core);
+  await flush();
+  expect(screen.getByRole("button", { name: "Machine" })).toHaveTextContent(
+    "Comma cloud"
+  );
+  expect(screen.getByRole("button", { name: "Model" })).toHaveTextContent("GPT 5.5");
+});
+
+it("keeps New task preference separate from accepting a Task request", async () => {
+  const core = createScriptedCore({
+    values: (topic) =>
+      topic.topic === "stations"
+        ? {
+            workspace: "w1",
+            loading: false,
+            stations: [station("st_studio", "Studio", "online")],
+          }
+        : topic.topic === "models"
+          ? workspaceModels
+          : topic.topic === "pluginStations" && topic.plugin === "stillfail"
+            ? monoidTopic(true)
+            : undefined,
+  });
+
+  renderDialog(core);
+  await flush();
+  await user().click(screen.getByRole("button", { name: "Machine" }));
+  await user().click(screen.getByRole("menuitemradio", { name: "Acme Engineering" }));
+  await flush();
+  cleanup();
+
+  render(
+    <RouterProvider
+      router={createRouter({
+        routeTree: createRootRoute({
+          component: () =>
+            core.wrap(
+              <NewStationTaskDialog
+                onClose={() => {}}
+                request={{ id: "req_1", title: "Review deck", content: "Please check" }}
+                workspace="w1"
+              />
+            ),
+        }),
+        history: createMemoryHistory({ initialEntries: ["/"] }),
+      })}
+    />
+  );
+  await flush();
+  expect(screen.getByRole("button", { name: "Machine" })).toHaveTextContent("Studio");
+  await user().click(screen.getByRole("button", { name: "Machine" }));
+  await user().click(screen.getByRole("menuitemradio", { name: "Comma cloud" }));
+  await flush();
+  cleanup();
+
+  renderDialog(core);
+  await flush();
+  expect(screen.getByRole("button", { name: "Machine" })).toHaveTextContent(
+    "Acme Engineering"
+  );
 });

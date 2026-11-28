@@ -54,6 +54,11 @@ import {
   useUploadFailureToast,
 } from "../../chat/composer/fileIntake";
 import { openTaskTarget } from "../openTaskTarget";
+import {
+  readNewTaskChoice,
+  updateNewTaskChoice,
+  type NewTaskChoice,
+} from "./newTaskChoice";
 import { useTaskAttachments } from "./useTaskAttachments";
 import { RequestPersonAvatar } from "../RequestPersonAvatar";
 import { useOptionalCommaClientSettings } from "../../commaClientSettings";
@@ -324,11 +329,29 @@ function newKey() {
   return [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
+/** Length of the Task's first message shown in its created toast. */
+const CREATED_TOAST_WORDS = 160;
+
+/** Truncates `text` to `limit` user-perceived characters without splitting surrogate pairs or grapheme clusters. */
+function truncatePreview(text: string, limit: number): string {
+  if (text.length <= limit) return text;
+  if (typeof Intl !== "undefined" && "Segmenter" in Intl) {
+    const segments = Array.from(
+      new Intl.Segmenter(undefined, { granularity: "grapheme" }).segment(text),
+      (item) => item.segment
+    );
+    return segments.length > limit ? `${segments.slice(0, limit).join("")}…` : text;
+  }
+  const points = Array.from(text);
+  return points.length > limit ? `${points.slice(0, limit).join("")}…` : text;
+}
+
 /**
  * Makes a Task on one of the workspace's machines (its station hosts it) or in Comma's cloud: the machine, what runs it
  * (a profile and its model, or a model of the workspace's catalog), and the first message. Only machines this device
- * reaches now can be chosen; with none once the machines are known, the cloud is chosen. Each opens as soon as it is
- * made. Where the person may send requests, it can make a request to another person's workspace instead (`requestTo`).
+ * reaches now can be chosen; with none once the machines are known, the cloud is chosen. Making one closes the panel
+ * and raises a toast with an action to open it. Where the person may send requests, it can make a request to another
+ * person's workspace instead (`requestTo`).
  */
 export function NewStationTaskDialog({
   onAccepted,
@@ -341,7 +364,7 @@ export function NewStationTaskDialog({
   /** With a request: where its Task goes once made, instead of opening it among the Tasks. */
   onAccepted?: ((task: { id: string; group_id: string }) => void) | undefined;
   onClose: () => void;
-  /** Called instead of navigating away when the caller wants to stay in place (e.g. Task Feed). */
+  /** Called once a Task is made (e.g. to refresh Task Feed). */
   onCreated?: ((task: { conversationId: string; groupId: string }) => void) | undefined;
   /**
    * Someone's Task request to this workspace: the window shows as a card (not a dialog) with the request's words, and
@@ -361,7 +384,10 @@ export function NewStationTaskDialog({
   const call = useCall();
   const navigate = useNavigate();
   const stationsTopic = useTopic({ topic: "stations", workspace });
-  const stations = stationsTopic.value?.stations ?? [];
+  const stations = useMemo(
+    () => stationsTopic.value?.stations ?? [],
+    [stationsTopic.value?.stations]
+  );
   const shownModels = useTopic({ topic: "models", prefer: workspace }).value;
   // Opening the window reads the models again, as the Model & API page does: the menu-bar item can hold this topic,
   // which then does not start (and read) as the window opens, and what a sandbox can run follows from the accounts.
@@ -417,14 +443,7 @@ export function NewStationTaskDialog({
         content: body,
         key,
       });
-      onClose();
-      void navigate(
-        openTaskTarget({
-          conversationId: task.id,
-          groupId: task.group_id,
-          workspaceId: workspace,
-        })
-      );
+      created({ conversationId: task.id, groupId: task.group_id });
     } catch (failure) {
       setError(startFailure(failure, messages));
     } finally {
@@ -462,16 +481,17 @@ export function NewStationTaskDialog({
     };
   });
 
-  const reached = stations.filter((s) => s.link.state === "online");
-  // Once the machines are known, the first one reached is chosen, or the cloud with none; it stays chosen until the
-  // person chooses another (none known when they cannot be read). Before then nothing is chosen and nothing goes up.
+  const reached = useMemo(
+    () => stations.filter((s) => s.link.state === "online"),
+    [stations]
+  );
+  // Once the machines are known, the first one reached is chosen (or the person's remembered choice for this
+  // workspace when still available), or the cloud with none; it stays chosen until the person chooses another (none
+  // known when they cannot be read). Before then nothing is chosen and nothing goes up.
   const known =
     (stationsTopic.value !== undefined && !stationsTopic.value.loading) ||
     !!stationsTopic.error;
   const firstReached = reached[0]?.id ?? SALIX;
-  useEffect(() => {
-    if (known) setChosen((current) => current ?? firstReached);
-  }, [firstReached, known]);
   const inCloud = chosen === SALIX;
   const inSandbox = chosen === SANDBOX;
   const inPlainSandbox = chosen === PLAIN_SANDBOX;
@@ -481,7 +501,16 @@ export function NewStationTaskDialog({
       ? null
       : { topic: "pluginStations", workspace, plugin: "stillfail" }
   );
-  const stillfailStations = stillfailTopic.value?.stations ?? [];
+  const stillfailStations = useMemo(
+    () => stillfailTopic.value?.stations ?? [],
+    [stillfailTopic.value?.stations]
+  );
+  const stillfailKnown =
+    (stillfailTopic.value !== undefined &&
+      (stillfailTopic.value.stations !== null ||
+        stillfailTopic.value.error !== null)) ||
+    !!stillfailTopic.error;
+  const modelsKnown = shownModels !== undefined;
   const inStillfail =
     !asking &&
     !together &&
@@ -540,8 +569,12 @@ export function NewStationTaskDialog({
   }, [call, inSandbox, messages, repos, workspace]);
   useEffect(() => {
     setBranches(null);
-    setBase(undefined);
-    if (!inSandbox || !chosenRepo) return undefined;
+    if (!inSandbox || !chosenRepo) {
+      setBase(undefined);
+      return undefined;
+    }
+    const saved = request ? undefined : readNewTaskChoice(workspace);
+    setBase(saved?.repo === repoKey(chosenRepo) ? saved.base : undefined);
     let live = true;
     call("coding.branches", {
       workspaceId: workspace,
@@ -554,8 +587,7 @@ export function NewStationTaskDialog({
     return () => {
       live = false;
     };
-  }, [call, chosenRepo, inSandbox, workspace]);
-  const chosenBase = base ?? chosenRepo?.defaultBranch ?? branches?.[0];
+  }, [call, chosenRepo, inSandbox, request, workspace]);
   // The cloud's models: the workspace's default Task model first, then those of the catalog a profile serves. Comma's
   // built-in model (id null), where the workspace chose it, goes as no model, which the server runs with it.
   const cloudModels = useMemo(() => {
@@ -577,11 +609,64 @@ export function NewStationTaskDialog({
   const [cloudModel, setCloudModel] = useState<string>();
   const chosenCloudModel =
     cloudModels.find((m) => cloudModelKey(m) === cloudModel) ?? cloudModels[0];
+  const restoreSelections = useCallback((machine: string, saved: NewTaskChoice) => {
+    if (machine === SALIX) {
+      setCloudModel(saved.cloudModel);
+    } else if (machine === SANDBOX || machine === PLAIN_SANDBOX) {
+      setSandboxRun(saved.sandboxRun);
+      if (machine === SANDBOX) {
+        setRepo(saved.repo);
+        setBase(saved.repo ? saved.base : undefined);
+      }
+    } else if (machine.startsWith(STILLFAIL_PREFIX)) {
+      setStillfailRun(saved.stillfailRuns?.[machine.slice(STILLFAIL_PREFIX.length)]);
+    } else {
+      setRun(saved.stationRuns?.[machine]);
+    }
+  }, []);
+  useEffect(() => {
+    if (asking || together || chosen !== undefined || !known) return;
+    const saved = request ? undefined : readNewTaskChoice(workspace);
+    const preferred = saved?.machine;
+    let resolved: string;
+    if (!preferred) {
+      resolved = firstReached;
+    } else if (preferred === SALIX || preferred === SANDBOX) {
+      resolved = preferred;
+    } else if (preferred === PLAIN_SANDBOX) {
+      if (!modelsKnown) return;
+      resolved = sandboxes ? PLAIN_SANDBOX : firstReached;
+    } else if (preferred.startsWith(STILLFAIL_PREFIX)) {
+      if (!stillfailKnown) return;
+      const deviceId = preferred.slice(STILLFAIL_PREFIX.length);
+      const stillfailStation = stillfailStations.find((s) => s.id === deviceId);
+      resolved =
+        stillfailStation && stillfailStation.connected && stillfailStation.connectedAt
+          ? preferred
+          : firstReached;
+    } else {
+      resolved = reached.some((s) => s.id === preferred) ? preferred : firstReached;
+    }
+    setChosen(resolved);
+    if (saved && resolved === preferred) restoreSelections(resolved, saved);
+  }, [
+    asking,
+    chosen,
+    firstReached,
+    known,
+    modelsKnown,
+    reached,
+    request,
+    restoreSelections,
+    sandboxes,
+    stillfailKnown,
+    stillfailStations,
+    together,
+    workspace,
+  ]);
   useEffect(() => {
     setProfiles(null);
     setProfilesFailed(undefined);
-    setRun(undefined);
-    setStillfailRun(undefined);
     if (chosen === undefined || inCloud || inAnySandbox || inStillfail)
       return undefined;
     let live = true;
@@ -593,6 +678,92 @@ export function NewStationTaskDialog({
       live = false;
     };
   }, [call, chosen, inCloud, inAnySandbox, inStillfail, workspace]);
+
+  const selectMachine = useCallback(
+    (next: string) => {
+      setChosen(next);
+      if (request) {
+        setRun(undefined);
+        setStillfailRun(undefined);
+        return;
+      }
+      const saved = updateNewTaskChoice(workspace, { machine: next });
+      restoreSelections(next, saved);
+    },
+    [request, restoreSelections, workspace]
+  );
+
+  const selectCloudModel = useCallback(
+    (next: string) => {
+      setCloudModel(next);
+      if (!request)
+        updateNewTaskChoice(workspace, { machine: SALIX, cloudModel: next });
+    },
+    [request, workspace]
+  );
+
+  const selectSandboxRun = useCallback(
+    (next: string) => {
+      setSandboxRun(next);
+      if (!request)
+        updateNewTaskChoice(workspace, {
+          ...(chosen ? { machine: chosen } : {}),
+          sandboxRun: next,
+        });
+    },
+    [chosen, request, workspace]
+  );
+
+  const selectRepo = useCallback(
+    (next: string) => {
+      setRepo(next);
+      setBase(undefined);
+      if (!request)
+        updateNewTaskChoice(workspace, {
+          ...(chosen ? { machine: chosen } : {}),
+          repo: next,
+          base: null,
+        });
+    },
+    [chosen, request, workspace]
+  );
+
+  const selectBase = useCallback(
+    (next: string) => {
+      setBase(next);
+      if (!request)
+        updateNewTaskChoice(workspace, {
+          ...(chosen ? { machine: chosen } : {}),
+          ...(chosenRepo ? { repo: repoKey(chosenRepo) } : {}),
+          base: next,
+        });
+    },
+    [chosen, chosenRepo, request, workspace]
+  );
+
+  const selectStillfailRun = useCallback(
+    (next: string) => {
+      setStillfailRun(next);
+      if (!request && stillfailDeviceId)
+        updateNewTaskChoice(workspace, {
+          machine: stillfailMachineKey(stillfailDeviceId),
+          stillfailRuns: { [stillfailDeviceId]: next },
+        });
+    },
+    [request, stillfailDeviceId, workspace]
+  );
+
+  const selectRun = useCallback(
+    (next: string) => {
+      setRun(next);
+      if (!request && chosen)
+        updateNewTaskChoice(workspace, {
+          machine: chosen,
+          stationRuns: { [chosen]: next },
+        });
+    },
+    [chosen, request, workspace]
+  );
 
   const runs = useMemo(() => runsOf(profiles ?? []), [profiles]);
   const profileCount = new Set(runs.map((r) => r.profile.id)).size;
@@ -657,6 +828,9 @@ export function NewStationTaskDialog({
       [chosenRepo?.defaultBranch, ...(branches ?? [])].filter((b): b is string => !!b)
     ),
   ];
+  const validBase =
+    base && (branches === null || branchNames.includes(base)) ? base : undefined;
+  const chosenBase = validBase ?? chosenRepo?.defaultBranch ?? branches?.[0];
   const branchItems: DropdownItem[] = branchNames.map((b) => ({
     id: b,
     label: messages.coding_from_branch({ branch: b }),
@@ -804,6 +978,32 @@ export function NewStationTaskDialog({
             : !!chosenRun);
   // A file still uploading goes with the Task, which waits for it; a failed one holds it back.
   const hasContent = body !== "" || files.attachments.length > 0;
+  const created = (task: { conversationId: string; groupId: string }) => {
+    onClose();
+    onCreated?.(task);
+    const toastId = `station-task-created:${task.conversationId}`;
+    const previewText = truncatePreview(body, CREATED_TOAST_WORDS);
+    toast.success(messages.station_task_created(), {
+      id: toastId,
+      ...(previewText ? { description: previewText } : {}),
+      testId: "new-task-created-toast",
+      actions: [
+        {
+          label: messages.chat_task_open(),
+          onPress: () => {
+            toast.dismiss(toastId);
+            void navigate(
+              openTaskTarget({
+                conversationId: task.conversationId,
+                groupId: task.groupId,
+                workspaceId: workspace,
+              })
+            );
+          },
+        },
+      ],
+    });
+  };
   const send = async () => {
     if (!chosenTarget || !canSend || body === "" || pending) return;
     setPending(true);
@@ -913,18 +1113,7 @@ export function NewStationTaskDialog({
             ? { accountId: chosenSandboxRun.profile.id }
             : {}),
         });
-        onClose();
-        if (onCreated) {
-          onCreated({ conversationId: made.taskId, groupId: made.groupId });
-          return;
-        }
-        await navigate(
-          openTaskTarget({
-            conversationId: made.taskId,
-            groupId: made.groupId,
-            workspaceId: workspace,
-          })
-        );
+        created({ conversationId: made.taskId, groupId: made.groupId });
         return;
       }
       if (inCloud) {
@@ -939,18 +1128,7 @@ export function NewStationTaskDialog({
             ? { uploads: uploads.map(({ name, path }) => ({ name, path })) }
             : {}),
         });
-        onClose();
-        if (onCreated) {
-          onCreated({ conversationId: made.conversationId, groupId: made.groupId });
-          return;
-        }
-        await navigate(
-          openTaskTarget({
-            conversationId: made.conversationId,
-            groupId: made.groupId,
-            workspaceId: workspace,
-          })
-        );
+        created({ conversationId: made.conversationId, groupId: made.groupId });
         return;
       }
       if (inStillfail) {
@@ -974,14 +1152,7 @@ export function NewStationTaskDialog({
             ? { uploads: uploads.map(({ name, path }) => ({ name, path })) }
             : {}),
         });
-        onClose();
-        await navigate(
-          openTaskTarget({
-            conversationId: made.conversationId,
-            groupId: made.groupId,
-            workspaceId: workspace,
-          })
-        );
+        created({ conversationId: made.conversationId, groupId: made.groupId });
         return;
       }
       if (!chosenRun || chosen === undefined) return;
@@ -995,18 +1166,7 @@ export function NewStationTaskDialog({
         ...(chosenRun.model ? { model: chosenRun.model } : {}),
         ...(uploads.length > 0 ? { attachments: uploads } : {}),
       });
-      onClose();
-      if (onCreated) {
-        onCreated({ conversationId: made.conversationId, groupId: made.groupId });
-        return;
-      }
-      await navigate(
-        openTaskTarget({
-          conversationId: made.conversationId,
-          groupId: made.groupId,
-          workspaceId: workspace,
-        })
-      );
+      created({ conversationId: made.conversationId, groupId: made.groupId });
     } catch (failure) {
       const code = (failure as { code?: string }).code;
       const billingError = request
@@ -1061,8 +1221,8 @@ export function NewStationTaskDialog({
       disabled={pending}
       items={machineItems}
       label={messages.station_task_machine()}
-      loading={!known}
-      onChange={setChosen}
+      loading={!known || chosen === undefined}
+      onChange={selectMachine}
       value={chosen}
     />
   );
@@ -1236,7 +1396,7 @@ export function NewStationTaskDialog({
                         : messages.coding_repo()
                     }
                     loading={repos === null && !reposFailed}
-                    onChange={setRepo}
+                    onChange={selectRepo}
                     raised
                     value={chosenRepo ? repoKey(chosenRepo) : undefined}
                   />
@@ -1245,7 +1405,7 @@ export function NewStationTaskDialog({
                     items={branchItems}
                     label={messages.coding_base_branch()}
                     loading={!!chosenRepo && branches === null}
-                    onChange={setBase}
+                    onChange={selectBase}
                     raised
                     value={chosenBase}
                   />
@@ -1264,12 +1424,12 @@ export function NewStationTaskDialog({
                 }
                 onChange={
                   inAnySandbox
-                    ? setSandboxRun
+                    ? selectSandboxRun
                     : inCloud
-                      ? setCloudModel
+                      ? selectCloudModel
                       : inStillfail
-                        ? setStillfailRun
-                        : setRun
+                        ? selectStillfailRun
+                        : selectRun
                 }
                 raised
                 value={

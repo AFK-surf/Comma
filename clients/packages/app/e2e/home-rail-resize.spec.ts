@@ -573,9 +573,10 @@ test("Home folds preserve content layout and scroll through expansion and revers
     await expect(
       page.getByRole("heading", { name: /^Good (morning|afternoon|evening)/ })
     ).toBeVisible();
-    await expect(page.getByTestId("home-tasks-card-stack").locator("li")).toHaveCount(
-      24
+    const runningCards = page.locator(
+      '[data-testid="home-tasks-group"][data-group="in_progress"] li'
     );
+    await expect(runningCards).toHaveCount(24);
     const settled = () =>
       time.advanceUntil(
         () =>
@@ -685,18 +686,14 @@ test("Home folds preserve content layout and scroll through expansion and revers
     await taskViewport.evaluate((element) => {
       element.scrollTop = 0;
     });
-    // Replacing the status page mounts a fresh stack. Its visibility behavior
-    // must match the initial stack, including cards outside the scrollport.
-    const statuses = taskRail.locator('status-indicator [role="radio"]');
-    // Segment 1 is Needs Review, empty here; segment 0 is In progress.
-    await statuses.nth(1).click();
-    await expect(page.getByTestId("home-tasks-card-stack").locator("li")).toHaveCount(
-      0
-    );
-    await statuses.nth(0).click();
-    await expect(page.getByTestId("home-tasks-card-stack").locator("li")).toHaveCount(
-      24
-    );
+    // Folding the group unmounts its cards; opening it mounts a fresh stack,
+    // whose visibility behavior must match the initial one, including cards
+    // outside the scrollport.
+    const runningGroup = taskRail.getByRole("button", { name: /^In progress/ });
+    await runningGroup.click();
+    await expect(runningCards).toHaveCount(0);
+    await runningGroup.click();
+    await expect(runningCards).toHaveCount(24);
     await settled();
     await expect.poll(() => firstProgress.evaluate(animationState)).toBe("running");
     await expect.poll(() => lastProgress.evaluate(animationState)).toBe("paused");
@@ -902,9 +899,9 @@ test("folding Greet reallocates constrained width to Tasks without remounting co
       "data-folded",
       "false"
     );
-    await expect(page.getByTestId("home-tasks-card-stack").locator("li")).toHaveCount(
-      24
-    );
+    await expect(
+      page.locator('[data-testid="home-tasks-group"][data-group="in_progress"] li')
+    ).toHaveCount(24);
 
     const result = await page.evaluate(async () => {
       const greetRail = document.querySelector<HTMLElement>(
@@ -923,11 +920,11 @@ test("folding Greet reallocates constrained width to Tasks without remounting co
         ".comma-home-rail-surface"
       )!;
       const tasksViewport = tasksRail.querySelector<HTMLElement>(
-        '.comma-home-tasks-panel[data-role="current"] [data-slot="scroll-area-viewport"]'
+        '[data-testid="home-tasks-section"] [data-slot="scroll-area-viewport"]'
       )!;
-      const taskList = tasksRail.querySelector<HTMLElement>(
-        '[data-testid="home-tasks-card-stack"]'
-      )!;
+      const runningList =
+        '[data-testid="home-tasks-group"][data-group="in_progress"] [data-testid="home-tasks-card-stack"]';
+      const taskList = tasksRail.querySelector<HTMLElement>(runningList)!;
       const taskTitles = taskList.querySelectorAll<HTMLElement>(
         '[data-slot="task-card-title"]'
       );
@@ -964,10 +961,9 @@ test("folding Greet reallocates constrained width to Tasks without remounting co
           document.querySelector('[data-testid="home-tasks-rail"]') === tasksRail &&
           tasksRail.querySelector(".comma-home-rail-surface") === tasksSurface &&
           tasksRail.querySelector(
-            '.comma-home-tasks-panel[data-role="current"] [data-slot="scroll-area-viewport"]'
+            '[data-testid="home-tasks-section"] [data-slot="scroll-area-viewport"]'
           ) === tasksViewport &&
-          tasksRail.querySelector('[data-testid="home-tasks-card-stack"]') ===
-            taskList &&
+          tasksRail.querySelector(runningList) === taskList &&
           taskList.querySelectorAll('[data-slot="task-card-title"]')[
             taskTitles.length - 1
           ] === taskTitle,

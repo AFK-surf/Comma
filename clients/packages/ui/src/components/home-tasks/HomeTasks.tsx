@@ -3,58 +3,90 @@ import { useCommaLocale } from "@comma/i18n/react";
 import {
   type CSSProperties,
   useCallback,
+  useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
   useState,
   type ReactNode,
 } from "react";
+import { uiClock } from "../../clock";
 import { isReducedMotionEnabled, motionDuration, motionEasing } from "../../tokens";
-import { PlusSmallIcon } from "../icons";
-import {
-  StatusIndicator,
-  indicatorIdToTaskStatus,
-  taskStatusToIndicatorId,
-  type StatusId,
-} from "../status-indicator";
+import { ChevronDownSmallIcon, PlusSmallIcon } from "../icons";
 import {
   TaskCardReorderItem,
   TaskCardReorderList,
   applyManualOrder,
 } from "../task-board";
 import type { TaskSummaryViewModel } from "../task-workspace/TaskSummaryCard";
-import type { VisibleTaskStatusBucket } from "@comma/i18n";
 import type { TaskStatusBucket } from "../task-workspace/taskStatus";
 import { ScrollArea } from "../scroll-area";
-import { HomeTaskCard } from "./HomeTaskCard";
-import { HOME_TASKS_MAX_NEW_STAGGER } from "./useHomeTasksDisplay";
+import { HomeTaskCard, type HomeTaskOpenOptions } from "./HomeTaskCard";
 import {
   homeTasksAddButton,
   homeTasksAddIcon,
   homeTasksEmpty,
-  homeTasksFooter,
+  homeTasksGroup,
+  homeTasksGroupChevron,
+  homeTasksGroupCount,
+  homeTasksGroupHeader,
   homeTasksHeader,
   homeTasksItem,
   homeTasksList,
   homeTasksPanel,
   homeTasksRoot,
+  homeTasksHeaderActions,
+  homeTasksShowAll,
   homeTasksTitle,
-  homeTasksViewport,
 } from "./styles";
 
-import { useHomeTasksDisplay } from "./useHomeTasksDisplay";
-
 /* Matches the shared list surfaces (e.g. the Inbox): a shallow fade where
-   content scrolls in from the top, a deeper one above the status switcher. */
+   content scrolls in from the top, a deeper one at the foot. */
 const EDGE_MASK = { endSize: 24, startSize: 16 };
+
+/** Cascade cap for cards arriving together; later ones share the last beat. */
+export const HOME_TASKS_MAX_NEW_STAGGER = 8;
+
+/** How many finished Tasks the board keeps in view; the rest live on the Tasks page. */
+export const HOME_TASKS_RECENT_DONE = 8;
+
+/**
+ * The board's groups, top to bottom: what waits for the reader first, then
+ * what runs, what runs on a schedule, and what finished lately.
+ */
+export type HomeTasksGroupId = "needs_review" | "in_progress" | "loops" | "done";
+
+export const HOME_TASKS_GROUP_ORDER: readonly HomeTasksGroupId[] = [
+  "needs_review",
+  "in_progress",
+  "loops",
+  "done",
+];
+
+function groupOf(bucket: TaskStatusBucket): HomeTasksGroupId | undefined {
+  switch (bucket) {
+    case "needs_review":
+    case "in_progress":
+    case "loops":
+      return bucket;
+    case "done":
+    case "cancelled":
+      return "done";
+    case "archived":
+      return undefined;
+  }
+}
+
+/** Which task ids each group shows, in order. */
+type GroupLayout = Record<HomeTasksGroupId, readonly string[]>;
 
 export interface HomeTasksProps<T extends TaskSummaryViewModel = TaskSummaryViewModel> {
   onAddTask?: (() => void) | undefined;
-  onOpenTask: (task: T) => void;
-  onStatusChange: (bucket: VisibleTaskStatusBucket) => void;
+  onOpenTask: (task: T, options: HomeTaskOpenOptions) => void;
+  /** Opens every Task, past the ones the board keeps in view (the Tasks page). */
+  onShowAll?: (() => void) | undefined;
   /** False while the task source is still loading; suppresses entry animations. */
   ready?: boolean;
-  status: VisibleTaskStatusBucket;
   /** Persisted per-bucket card order to layer over the projection. */
   taskOrder?: Partial<Record<TaskStatusBucket, readonly string[]>> | undefined;
   onTaskOrderChange?: ((bucket: TaskStatusBucket, ids: string[]) => void) | undefined;
@@ -63,12 +95,21 @@ export interface HomeTasksProps<T extends TaskSummaryViewModel = TaskSummaryView
   tasks: readonly T[];
 }
 
+/**
+ * Home's Task board: every group of the reader's Tasks at once — waiting for
+ * them, running, automated, recently finished — so a Task that changes status
+ * moves to its new group instead of leaving the view.
+ *
+ * While the pointer is over the board its cards hold their places: a status
+ * change or a new Task updates what the cards say but moves none of them, so
+ * the card under the pointer is the card the reader meant. The board catches
+ * up, gliding, once the pointer leaves.
+ */
 export function HomeTasks<T extends TaskSummaryViewModel>({
   onAddTask,
   onOpenTask,
-  onStatusChange,
+  onShowAll,
   ready = true,
-  status,
   taskOrder,
   onTaskOrderChange,
   tasks,
@@ -76,37 +117,85 @@ export function HomeTasks<T extends TaskSummaryViewModel>({
 }: HomeTasksProps<T>) {
   const locale = useCommaLocale();
   /**
-   * Card order the user set by dragging, per status. Session-local, like the
-   * Tasks board: it layers over the projection's order, and tasks that arrive
-   * later lead the stack until the next drop folds them in.
+   * Card order the user set by dragging, per status. Session-local unless the
+   * caller keeps it: it layers over the projection's order, and tasks that
+   * arrive later lead their group until the next drop folds them in.
    */
   const [internalOrder, setInternalOrder] = useState<
     Partial<Record<TaskStatusBucket, readonly string[]>>
   >({});
   const manualOrder = taskOrder ?? internalOrder;
-  const { current, direction, outgoing } = useHomeTasksDisplay(tasks, status, ready);
-  // Ordering happens at render time so a drop lands in the same frame as its
-  // settle animation — the display hook keeps owning what is new or leaving.
-  const orderedEntries = useMemo(
-    () =>
-      applyManualOrder(
-        current.entries,
-        manualOrder[current.bucket],
-        (entry) => entry.task.id
-      ),
-    [current.bucket, current.entries, manualOrder]
+  const byId = useMemo(() => new Map(tasks.map((task) => [task.id, task])), [tasks]);
+
+  const liveLayout = useMemo<GroupLayout>(() => {
+    const groups: Record<HomeTasksGroupId, T[]> = {
+      needs_review: [],
+      in_progress: [],
+      loops: [],
+      done: [],
+    };
+    for (const task of tasks) {
+      const group = groupOf(task.statusBucket);
+      if (group) groups[group].push(task);
+    }
+    const ordered = (group: Exclude<HomeTasksGroupId, "done">) =>
+      applyManualOrder(groups[group], manualOrder[group]).map((task) => task.id);
+    return {
+      needs_review: ordered("needs_review"),
+      in_progress: ordered("in_progress"),
+      loops: ordered("loops"),
+      done: groups.done
+        .toSorted((a, b) => b.updatedAt - a.updatedAt)
+        .slice(0, HOME_TASKS_RECENT_DONE)
+        .map((task) => task.id),
+    };
+  }, [manualOrder, tasks]);
+
+  // The layout held while the pointer is over the board. A board still
+  // loading, or with no card, holds nothing: there is no card to point at, and
+  // a held empty layout would keep the board empty after Tasks arrive.
+  const [heldLayout, setHeldLayout] = useState<GroupLayout | null>(null);
+  const liveLayoutRef = useRef(liveLayout);
+  liveLayoutRef.current = liveLayout;
+  const readyRef = useRef(ready);
+  readyRef.current = ready;
+  const hold = useCallback(() => {
+    if (!readyRef.current || !hasCards(liveLayoutRef.current)) return;
+    setHeldLayout(liveLayoutRef.current);
+  }, []);
+  const release = useCallback(() => setHeldLayout(null), []);
+  const layout = useMemo<GroupLayout>(() => {
+    if (!heldLayout) return liveLayout;
+    // Held: the same cards in the same places; one gone from the list goes.
+    const keep = (ids: readonly string[]) => ids.filter((id) => byId.has(id));
+    return {
+      needs_review: keep(heldLayout.needs_review),
+      in_progress: keep(heldLayout.in_progress),
+      loops: keep(heldLayout.loops),
+      done: keep(heldLayout.done),
+    };
+  }, [byId, heldLayout, liveLayout]);
+
+  const [collapsed, setCollapsed] = useState<ReadonlySet<HomeTasksGroupId>>(
+    () => new Set()
   );
+  const toggleGroup = useCallback((group: HomeTasksGroupId) => {
+    setCollapsed((current) => {
+      const next = new Set(current);
+      if (!next.delete(group)) next.add(group);
+      return next;
+    });
+  }, []);
+
+  const newIds = useNewTaskIds(tasks, ready);
+
   const itemRefs = useRef(new Map<string, HTMLLIElement>());
   const observedItemsRef = useRef(new Set<HTMLLIElement>());
   const visibilityObserverRef = useRef<IntersectionObserver | null>(null);
   const prevTopsRef = useRef(new Map<string, number>());
+  const listRootRef = useRef<HTMLDivElement>(null);
   /** True for the render right after a drag drop: its settle owns the motion. */
   const reorderSettlingRef = useRef(false);
-  const currentViewportRef = useRef<HTMLDivElement>(null);
-  const indicatorFocusedRef = useRef(false);
-  const previousHasTasksRef = useRef(tasks.length > 0);
-  const titleRef = useRef<HTMLHeadingElement>(null);
-  const hasTasks = tasks.length > 0;
 
   // One observer owns the list's continuous effects. Clipped cards retain
   // their layout and focus targets without advancing their status animation.
@@ -132,60 +221,22 @@ export function HomeTasks<T extends TaskSummaryViewModel>({
     };
   }, []);
 
-  const handleIndicatorChange = useCallback(
-    (id: StatusId) => onStatusChange(indicatorIdToTaskStatus(id)),
-    [onStatusChange]
-  );
-
-  // A controlled status change renders once with the old page still current;
-  // the display hook promotes it to outgoing in a passive effect afterward.
-  // A live update likewise renders before a removed card enters its leaving
-  // phase. Move focus in that pre-transition layout phase so it never enters
-  // hidden content or falls back to the document body after an unmount.
-  useLayoutEffect(() => {
-    const viewport = currentViewportRef.current;
-    if (!viewport) return;
-    const activeElement = viewport.ownerDocument.activeElement;
-    if (!viewport.contains(activeElement)) return;
-
-    if (status === current.bucket) {
-      const focusedItemKey = Array.from(itemRefs.current.entries()).find(
-        ([, element]) => element.contains(activeElement)
-      )?.[0];
-      const nextItemKeys = new Set(
-        tasks
-          .filter((task) => task.statusBucket === current.bucket)
-          .map((task) => itemKey(current.stamp, task.id))
-      );
-      if (focusedItemKey ? nextItemKeys.has(focusedItemKey) : nextItemKeys.size > 0) {
-        return;
-      }
-    }
-
-    titleRef.current?.focus({ preventScroll: true });
-  }, [current.bucket, current.stamp, status, tasks]);
-
-  // Restore focus after the indicator disappears with the last task. Focus
-  // events from its Shadow DOM are retargeted through the footer.
-  useLayoutEffect(() => {
-    const previouslyHadTasks = previousHasTasksRef.current;
-    previousHasTasksRef.current = hasTasks;
-    if (!previouslyHadTasks || hasTasks || !indicatorFocusedRef.current) return;
-
-    indicatorFocusedRef.current = false;
-    titleRef.current?.focus({ preventScroll: true });
-  }, [hasTasks]);
-
-  // FLIP pass: when cards shift because a sibling appeared or left, glide them
-  // from their previous offset instead of letting the layout jump. Reading the
-  // offsets forces a synchronous layout, so it runs only when what the cards
-  // render changes; a parent re-render (the rail pausing while another page
-  // shows) moves no card and must not stall that page's commit.
-  useLayoutEffect(() => {
+  const readTops = useCallback(() => {
     const tops = new Map<string, number>();
-    itemRefs.current.forEach((element, key) => {
-      if (element.isConnected) tops.set(key, element.offsetTop);
+    const rootTop = listRootRef.current?.getBoundingClientRect().top ?? 0;
+    itemRefs.current.forEach((element, id) => {
+      if (element.isConnected)
+        tops.set(id, element.getBoundingClientRect().top - rootTop);
     });
+    return tops;
+  }, []);
+
+  // FLIP pass: when cards shift because a sibling arrived, left or changed
+  // group, glide them from their previous offset instead of letting the layout
+  // jump. Reading offsets forces a layout, so it runs only when the cards'
+  // places change, never on a parent render that moves none.
+  useLayoutEffect(() => {
+    const tops = readTops();
     const previous = prevTopsRef.current;
     prevTopsRef.current = tops;
     // A drag drop settles through the reorder list's own FLIP pass; gliding
@@ -195,17 +246,12 @@ export function HomeTasks<T extends TaskSummaryViewModel>({
       return;
     }
     if (isReducedMotionEnabled()) return;
-
-    for (const entry of current.entries) {
-      // "new" runs its own entrance and "leaving" is fading in place; anything
-      // else with a recorded previous offset glides to its new position.
-      if (entry.state === "new" || entry.state === "leaving") continue;
-      const key = itemKey(current.stamp, entry.task.id);
-      const before = previous.get(key);
-      const after = tops.get(key);
-      if (before === undefined || after === undefined || before === after) continue;
+    tops.forEach((after, id) => {
+      if (newIds.has(id)) return;
+      const before = previous.get(id);
+      if (before === undefined || before === after) return;
       itemRefs.current
-        .get(key)
+        .get(id)
         ?.animate(
           [
             { transform: `translateY(${before - after}px)` },
@@ -216,52 +262,55 @@ export function HomeTasks<T extends TaskSummaryViewModel>({
             easing: motionEasing.surfaceSmoothOut,
           }
         );
-    }
-  }, [current.entries, current.stamp, locale, orderedEntries, renderTaskBadges]);
-
-  // The glide compares each card's offset with the one recorded when the
-  // cards last changed, and the rail renders only when its tasks or status
-  // move. A window resize, or a narrower rail rewrapping card text, shifts
-  // cards without a render, so the recorded offsets are refreshed then —
-  // without animating — or the next arrival would glide cards from where they
-  // stood before the resize.
-  const refreshCardOffsets = useCallback(() => {
-    const tops = new Map<string, number>();
-    itemRefs.current.forEach((element, key) => {
-      if (element.isConnected) tops.set(key, element.offsetTop);
     });
-    prevTopsRef.current = tops;
+  }, [collapsed, layout, locale, newIds, readTops, renderTaskBadges]);
+
+  // A window resize, or a narrower rail rewrapping card text, shifts cards
+  // without a render: the recorded offsets follow, without animating, or the
+  // next change would glide cards from where they stood before the resize.
+  const refreshCardOffsets = useCallback(() => {
+    prevTopsRef.current = readTops();
+  }, [readTops]);
+
+  const registerItem = useCallback((id: string, element: HTMLLIElement) => {
+    itemRefs.current.set(id, element);
+    observedItemsRef.current.add(element);
+    if (visibilityObserverRef.current) {
+      element.dataset.motionVisible = "false";
+      visibilityObserverRef.current.observe(element);
+    }
+    return () => {
+      if (itemRefs.current.get(id) === element) itemRefs.current.delete(id);
+      observedItemsRef.current.delete(element);
+      visibilityObserverRef.current?.unobserve(element);
+    };
   }, []);
 
-  const registerItem = useCallback(
-    (key: string, element: HTMLLIElement, trackLayout: boolean) => {
-      if (trackLayout) itemRefs.current.set(key, element);
-      observedItemsRef.current.add(element);
-      if (visibilityObserverRef.current) {
-        element.dataset.motionVisible = "false";
-        visibilityObserverRef.current.observe(element);
-      }
-      return () => {
-        if (itemRefs.current.get(key) === element) itemRefs.current.delete(key);
-        observedItemsRef.current.delete(element);
-        visibilityObserverRef.current?.unobserve(element);
-      };
-    },
-    []
-  );
-
-  const showEmpty = ready && current.entries.length === 0;
   const handleReorder = useCallback(
-    (ids: string[]) => {
+    (group: Exclude<HomeTasksGroupId, "done">, ids: string[]) => {
       reorderSettlingRef.current = true;
+      // A drop is the reader's own move: the held layout takes it at once.
+      setHeldLayout((held) => (held ? { ...held, [group]: ids } : held));
       if (onTaskOrderChange) {
-        onTaskOrderChange(current.bucket, ids);
+        onTaskOrderChange(group, ids);
         return;
       }
-      setInternalOrder((currentOrder) => ({ ...currentOrder, [current.bucket]: ids }));
+      setInternalOrder((currentOrder) => ({ ...currentOrder, [group]: ids }));
     },
-    [current.bucket, onTaskOrderChange]
+    [onTaskOrderChange]
   );
+
+  const shownGroups = HOME_TASKS_GROUP_ORDER.filter(
+    (group) => layout[group].length > 0
+  );
+  const showEmpty = ready && shownGroups.length === 0;
+  // A hold ends when the board stops loading or loses its last held card: the
+  // empty state replaces the board, so the pointer can no longer leave it.
+  const holdLost = heldLayout !== null && (!ready || shownGroups.length === 0);
+  useLayoutEffect(() => {
+    if (holdLost) setHeldLayout(null);
+  }, [holdLost]);
+  let newIndex = 0;
 
   return (
     <section
@@ -270,172 +319,228 @@ export function HomeTasks<T extends TaskSummaryViewModel>({
       data-testid="home-tasks-section"
     >
       <header className={homeTasksHeader}>
-        <h2 className={homeTasksTitle} ref={titleRef} tabIndex={-1}>
+        <h2 className={homeTasksTitle} tabIndex={-1}>
           {messages.tasks_title(undefined, { locale })}
         </h2>
-        {onAddTask ? (
-          <button
-            aria-label={messages.tasks_create_new(undefined, { locale })}
-            className={homeTasksAddButton}
-            onClick={onAddTask}
-            type="button"
-          >
-            <span aria-hidden className={homeTasksAddIcon}>
-              <PlusSmallIcon />
-            </span>
-          </button>
-        ) : null}
-      </header>
-      <div
-        className={homeTasksViewport}
-        style={{ "--comma-home-tasks-dir": direction } as CSSProperties}
-      >
-        {outgoing ? (
-          <ScrollArea
-            aria-hidden
-            className={homeTasksPanel}
-            data-role="outgoing"
-            edgeEffect="mask"
-            edgeMask={EDGE_MASK}
-            inert
-            key={`panel-${outgoing.stamp}`}
-            orientation="vertical"
-            viewportProps={{ tabIndex: -1 }}
-          >
-            <ul className={homeTasksList}>
-              {applyManualOrder(outgoing.tasks, manualOrder[outgoing.bucket]).map(
-                (task) => (
-                  <HomeTasksItem
-                    itemKey={itemKey(outgoing.stamp, task.id)}
-                    key={itemKey(outgoing.stamp, task.id)}
-                    register={registerItem}
-                    trackLayout={false}
-                  >
-                    <HomeTaskCard
-                      badges={renderTaskBadges?.(task)}
-                      onOpen={onOpenTask}
-                      task={task}
-                    />
-                  </HomeTasksItem>
-                )
-              )}
-            </ul>
-          </ScrollArea>
-        ) : null}
-        {showEmpty ? (
-          // Keep one node across empty buckets so its entry fade only runs
-          // when the empty state actually enters, not on every filter change.
-          // With tasks in other buckets the rail is filtered, not empty, and
-          // must not read as "you have no tasks".
-          <p className={homeTasksEmpty}>
-            {hasTasks
-              ? messages.tasks_empty_status(undefined, { locale })
-              : messages.tasks_empty(undefined, { locale })}
-          </p>
-        ) : (
-          <ScrollArea
-            className={homeTasksPanel}
-            data-animate={current.animate ? "true" : undefined}
-            data-role="current"
-            edgeEffect="mask"
-            edgeMask={EDGE_MASK}
-            key={`panel-${current.stamp}`}
-            orientation="vertical"
-            onContentResize={refreshCardOffsets}
-            onViewportResize={refreshCardOffsets}
-            ref={currentViewportRef}
-            viewportProps={{ tabIndex: current.entries.length === 0 ? -1 : 0 }}
-          >
-            <TaskCardReorderList
-              className="contents"
-              ids={orderedEntries.map((entry) => entry.task.id)}
-              onReorder={handleReorder}
+        <div className={homeTasksHeaderActions}>
+          {onShowAll && tasks.length > 0 ? (
+            <button className={homeTasksShowAll} onClick={onShowAll} type="button">
+              {messages.tasks_all(undefined, { locale })}
+            </button>
+          ) : null}
+          {onAddTask ? (
+            <button
+              aria-label={messages.tasks_create_new(undefined, { locale })}
+              className={homeTasksAddButton}
+              onClick={onAddTask}
+              type="button"
             >
-              <ul className={homeTasksList} data-testid="home-tasks-card-stack">
-                {(() => {
-                  // Cards arriving together cascade in list order.
-                  let newIndex = 0;
-                  return orderedEntries.map((entry) => {
-                    const key = itemKey(current.stamp, entry.task.id);
-                    const style =
-                      entry.state === "new"
-                        ? ({
-                            "--comma-home-tasks-new-index": Math.min(
-                              newIndex++,
-                              HOME_TASKS_MAX_NEW_STAGGER
-                            ),
-                          } as CSSProperties)
-                        : undefined;
-                    return (
-                      <HomeTasksItem
-                        data-state={entry.state}
-                        itemKey={key}
-                        key={key}
-                        register={registerItem}
-                        style={style}
-                      >
-                        <TaskCardReorderItem id={entry.task.id}>
-                          <HomeTaskCard
-                            badges={renderTaskBadges?.(entry.task)}
-                            onOpen={onOpenTask}
-                            task={entry.task}
-                          />
-                        </TaskCardReorderItem>
-                      </HomeTasksItem>
-                    );
-                  });
-                })()}
-              </ul>
-            </TaskCardReorderList>
-          </ScrollArea>
-        )}
-      </div>
-      {hasTasks ? (
-        <footer
-          className={homeTasksFooter}
-          onBlurCapture={(event) => {
-            if (!event.currentTarget.contains(event.relatedTarget)) {
-              indicatorFocusedRef.current = false;
-            }
-          }}
-          onFocusCapture={() => {
-            indicatorFocusedRef.current = true;
-          }}
+              <span aria-hidden className={homeTasksAddIcon}>
+                <PlusSmallIcon />
+              </span>
+            </button>
+          ) : null}
+        </div>
+      </header>
+      {showEmpty ? (
+        <p className={homeTasksEmpty}>{messages.tasks_empty(undefined, { locale })}</p>
+      ) : (
+        <ScrollArea
+          className={homeTasksPanel}
+          edgeEffect="mask"
+          edgeMask={EDGE_MASK}
+          onContentResize={refreshCardOffsets}
+          onViewportResize={refreshCardOffsets}
+          orientation="vertical"
         >
-          <StatusIndicator
-            aria-label={messages.tasks_filter_status(undefined, { locale })}
-            onChange={handleIndicatorChange}
-            value={taskStatusToIndicatorId(status)}
-          />
-        </footer>
-      ) : null}
+          <div
+            className="flex flex-col"
+            data-held={heldLayout ? "true" : undefined}
+            data-testid="home-tasks-board"
+            onPointerEnter={(event) => {
+              if (event.pointerType === "mouse") hold();
+            }}
+            onPointerCancel={release}
+            onPointerLeave={release}
+            ref={listRootRef}
+          >
+            {shownGroups.map((group) => {
+              const ids = layout[group];
+              const open = !collapsed.has(group);
+              const label = groupLabel(group, locale);
+              const listId = `home-tasks-group-${group}`;
+              const cards = ids.flatMap((id) => {
+                const task = byId.get(id);
+                if (!task) return [];
+                const isNew = newIds.has(id);
+                const style = isNew
+                  ? ({
+                      "--comma-home-tasks-new-index": Math.min(
+                        newIndex++,
+                        HOME_TASKS_MAX_NEW_STAGGER
+                      ),
+                    } as CSSProperties)
+                  : undefined;
+                const card = (
+                  <HomeTaskCard
+                    badges={renderTaskBadges?.(task)}
+                    onOpen={onOpenTask}
+                    task={task}
+                  />
+                );
+                return [
+                  <HomeTasksItem
+                    data-state={isNew ? "new" : "settled"}
+                    id={id}
+                    key={id}
+                    register={registerItem}
+                    style={style}
+                  >
+                    {group === "done" ? (
+                      card
+                    ) : (
+                      <TaskCardReorderItem id={id}>{card}</TaskCardReorderItem>
+                    )}
+                  </HomeTasksItem>,
+                ];
+              });
+              const list = (
+                <ul
+                  className={homeTasksList}
+                  data-testid="home-tasks-card-stack"
+                  id={listId}
+                >
+                  {cards}
+                </ul>
+              );
+              return (
+                <section
+                  aria-label={label}
+                  className={homeTasksGroup}
+                  data-group={group}
+                  data-testid="home-tasks-group"
+                  key={group}
+                >
+                  <h3 className="m-0">
+                    <button
+                      aria-controls={listId}
+                      aria-expanded={open}
+                      className={homeTasksGroupHeader}
+                      onClick={() => toggleGroup(group)}
+                      type="button"
+                    >
+                      <span className="min-w-0 truncate">{label}</span>
+                      <span className={homeTasksGroupCount}>{ids.length}</span>
+                      <span
+                        aria-hidden
+                        className={homeTasksGroupChevron}
+                        data-open={open ? "true" : "false"}
+                      >
+                        <ChevronDownSmallIcon />
+                      </span>
+                    </button>
+                  </h3>
+                  {open ? (
+                    group === "done" ? (
+                      list
+                    ) : (
+                      <TaskCardReorderList
+                        className="contents"
+                        ids={[...ids]}
+                        onReorder={(next) => handleReorder(group, next)}
+                      >
+                        {list}
+                      </TaskCardReorderList>
+                    )
+                  ) : null}
+                </section>
+              );
+            })}
+          </div>
+        </ScrollArea>
+      )}
     </section>
   );
 }
 
-function itemKey(stamp: number, id: string): string {
-  return `${stamp}:${id}`;
+function hasCards(layout: GroupLayout) {
+  return HOME_TASKS_GROUP_ORDER.some((group) => layout[group].length > 0);
 }
 
-/** Keep observation attached across task updates and reorder renders. */
+function groupLabel(
+  group: HomeTasksGroupId,
+  locale: ReturnType<typeof useCommaLocale>
+) {
+  switch (group) {
+    case "needs_review":
+      return messages.tasks_needs_review(undefined, { locale });
+    case "in_progress":
+      return messages.tasks_in_progress(undefined, { locale });
+    case "loops":
+      return messages.tasks_status_loops(undefined, { locale });
+    case "done":
+      return messages.home_tasks_recently_done(undefined, { locale });
+  }
+}
+
+/**
+ * Ids of Tasks that arrived live: never in a list the board showed before.
+ * The first list after loading is the page's default state, not an arrival.
+ * Each stays new until its entrance has played.
+ */
+function useNewTaskIds(tasks: readonly TaskSummaryViewModel[], ready: boolean) {
+  const seenRef = useRef<Set<string> | null>(
+    ready ? new Set(tasks.map((task) => task.id)) : null
+  );
+  const [newIds, setNewIds] = useState<ReadonlySet<string>>(() => new Set());
+  useLayoutEffect(() => {
+    if (!ready) {
+      // The source went away (e.g. a workspace switch): what loads next is a
+      // fresh default state, not a burst of arrivals.
+      seenRef.current = null;
+      return;
+    }
+    const seen = seenRef.current;
+    if (seen === null) {
+      seenRef.current = new Set(tasks.map((task) => task.id));
+      return;
+    }
+    const arrived = tasks.filter((task) => !seen.has(task.id)).map((task) => task.id);
+    for (const id of arrived) seen.add(id);
+    if (arrived.length === 0 || isReducedMotionEnabled()) return;
+    setNewIds((current) => new Set([...current, ...arrived]));
+  }, [ready, tasks]);
+  useEffect(() => {
+    if (newIds.size === 0) return undefined;
+    const cascade =
+      Math.min(newIds.size - 1, HOME_TASKS_MAX_NEW_STAGGER) *
+      motionDuration.revealStagger;
+    // Pop delay + duration + batch cascade, plus one extra beat so the
+    // transition has finished before its rules are removed.
+    return uiClock.after(
+      motionDuration.iconSwap + 2 * motionDuration.submenuOpenDelay + cascade,
+      () => setNewIds(new Set())
+    );
+  }, [newIds]);
+  return newIds;
+}
+
+/** Keeps observation attached across task updates and reorder renders. */
 function HomeTasksItem({
   children,
-  itemKey: key,
+  id,
   register,
-  trackLayout = true,
   ...props
 }: {
   children: ReactNode;
   "data-state"?: string;
-  itemKey: string;
-  register: (key: string, element: HTMLLIElement, trackLayout: boolean) => () => void;
+  id: string;
+  register: (id: string, element: HTMLLIElement) => () => void;
   style?: CSSProperties | undefined;
-  trackLayout?: boolean;
 }) {
   const ref = useCallback(
-    (element: HTMLLIElement | null) =>
-      element ? register(key, element, trackLayout) : undefined,
-    [key, register, trackLayout]
+    (element: HTMLLIElement | null) => (element ? register(id, element) : undefined),
+    [id, register]
   );
   return (
     <li {...props} className={homeTasksItem} ref={ref}>

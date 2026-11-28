@@ -335,7 +335,8 @@
       "anthropic": "anthropic"
     },
     "relays": {
-      "cloudflare-workers-ai": "workers-ai/"
+      "cloudflare-workers-ai": "workers-ai/",
+      "google": "google-ai-studio/"
     }
   },
   "azure-openai": {

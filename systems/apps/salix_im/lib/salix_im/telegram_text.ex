@@ -6,7 +6,7 @@ defmodule SalixIM.TelegramText do
   Provider owns authorization, delivery and the one-rejection fallback policy.
   """
 
-  @extensions [table: true, strikethrough: true, tasklist: true]
+  @extensions [table: true, strikethrough: true, tasklist: true, cjk_friendly_emphasis: true]
   @source_bytes 262_144
   @block_nodes [
     MDEx.Paragraph,
@@ -145,13 +145,44 @@ defmodule SalixIM.TelegramText do
     end)
   end
 
-  defp plain_list(%MDEx.List{nodes: nodes, list_type: type, start: start}) do
+  defp plain_list(%MDEx.List{} = list), do: plain_list(list, 0)
+
+  defp plain_list(%MDEx.List{nodes: nodes, list_type: type, start: start}, depth) do
+    pad = String.duplicate("  ", depth)
+
     nodes
     |> Enum.with_index(start)
     |> Enum.map_join("\n", fn {node, index} ->
-      prefix = if type == :ordered, do: "#{index}. ", else: "• "
-      prefix <> plain_document([node])
+      prefix = pad <> if(type == :ordered, do: "#{index}. ", else: "• ")
+      plain_list_item(node, prefix, depth)
     end)
+  end
+
+  defp plain_list_item(%MDEx.TaskItem{nodes: children, checked: checked}, prefix, depth) do
+    marker = if checked, do: "☑ ", else: "☐ "
+    plain_list_item_children(children, prefix <> marker, depth)
+  end
+
+  defp plain_list_item(%MDEx.ListItem{nodes: children}, prefix, depth) do
+    plain_list_item_children(children, prefix, depth)
+  end
+
+  defp plain_list_item(node, prefix, _depth), do: prefix <> plain_document([node])
+
+  defp plain_list_item_children(children, prefix, depth) do
+    {content_nodes, nested_lists} =
+      Enum.split_with(children, &(not match?(%MDEx.List{}, &1)))
+
+    head = prefix <> plain_document(content_nodes)
+
+    case nested_lists do
+      [] ->
+        head
+
+      lists ->
+        nested = Enum.map_join(lists, "\n", &plain_list(&1, depth + 1))
+        head <> "\n" <> nested
+    end
   end
 
   defp validate_shape(nodes) do
@@ -212,14 +243,7 @@ defmodule SalixIM.TelegramText do
 
   defp render(%MDEx.ThematicBreak{}, _), do: "—\n"
 
-  defp render(%MDEx.List{nodes: nodes, list_type: type, start: start}, mode) do
-    nodes
-    |> Enum.with_index(start)
-    |> Enum.map_join(fn {node, index} ->
-      prefix = if type == :ordered, do: "#{index}. ", else: "• "
-      prefix <> String.trim(render(node, mode)) <> "\n"
-    end)
-  end
+  defp render(%MDEx.List{} = list, mode), do: render_list(list, mode, 0)
 
   defp render(%MDEx.ListItem{nodes: nodes}, mode), do: render(nodes, mode)
 
@@ -243,6 +267,39 @@ defmodule SalixIM.TelegramText do
   defp render(%{literal: text}, mode) when is_binary(text), do: literal(text, mode)
   defp render(%{nodes: nodes}, mode), do: render(nodes, mode)
   defp render(_, _), do: ""
+
+  defp render_list(%MDEx.List{nodes: nodes, list_type: type, start: start}, mode, depth) do
+    pad = String.duplicate("  ", depth)
+
+    nodes
+    |> Enum.with_index(start)
+    |> Enum.map_join(fn {node, index} ->
+      prefix = pad <> if(type == :ordered, do: "#{index}. ", else: "• ")
+      render_list_item(node, prefix, mode, depth)
+    end)
+  end
+
+  defp render_list_item(%MDEx.TaskItem{nodes: children, checked: checked}, prefix, mode, depth) do
+    marker = if checked, do: "☑ ", else: "☐ "
+    render_list_item_children(children, prefix <> marker, mode, depth)
+  end
+
+  defp render_list_item(%MDEx.ListItem{nodes: children}, prefix, mode, depth) do
+    render_list_item_children(children, prefix, mode, depth)
+  end
+
+  defp render_list_item(node, prefix, mode, _depth) do
+    prefix <> String.trim(render(node, mode)) <> "\n"
+  end
+
+  defp render_list_item_children(children, prefix, mode, depth) do
+    {content_nodes, nested_lists} =
+      Enum.split_with(children, &(not match?(%MDEx.List{}, &1)))
+
+    head = prefix <> String.trim(render(content_nodes, mode)) <> "\n"
+    nested = Enum.map_join(nested_lists, &render_list(&1, mode, depth + 1))
+    head <> nested
+  end
 
   defp link(nodes, url, mode) do
     # A Markdown badge is a link containing an image. The image becomes label

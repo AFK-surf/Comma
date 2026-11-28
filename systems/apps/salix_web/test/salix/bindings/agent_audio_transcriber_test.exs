@@ -81,6 +81,36 @@ defmodule Salix.Bindings.AgentAudioTranscriberTest do
     refute_received {:transcribed, _, _, _, _}
   end
 
+  test "enforces a caller-supplied max_audio_bytes before reading and forwards audio bounds" do
+    stream_fun = fn _scope, _path -> {:ok, ["audio"], 1_024} end
+
+    assert {:error, :asr_audio_too_large} =
+             AgentAudioTranscriber.transcribe("agent-1", "/wechat/attachments/voice.ogg",
+               config_fun: fn -> {:ok, %{}} end,
+               stream_fun: stream_fun,
+               transcriber: RecordingTranscriber,
+               max_audio_bytes: 512
+             )
+
+    refute_received {:transcribed, _, _, _, _}
+
+    assert {:ok, _} =
+             AgentAudioTranscriber.transcribe("agent-1", "/wechat/attachments/voice.ogg",
+               config_fun: fn -> {:ok, %{}} end,
+               stream_fun: stream_fun,
+               transcriber: RecordingTranscriber,
+               max_audio_bytes: 2_048,
+               max_duration_seconds: 120,
+               batch_timeout_ms: 45_000
+             )
+
+    assert_received {:asked, %{}, opts}
+    assert opts[:voice] == true
+    assert opts[:max_audio_bytes] == 2_048
+    assert opts[:max_duration_seconds] == 120
+    assert opts[:batch_timeout_ms] == 45_000
+  end
+
   # 2026-10-29: the recording ASR wrote "Steel.fall" and "Cloud Code" and took
   # names addressed in speech for speakers.
   test "a meeting recording asks for the meeting's own spellings, and no others" do

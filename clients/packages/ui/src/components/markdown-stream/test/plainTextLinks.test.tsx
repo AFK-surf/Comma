@@ -13,13 +13,46 @@ function check(text: string, hrefs: string[]) {
   return container;
 }
 
+function childTexts(container: HTMLElement) {
+  return Array.from(container.firstElementChild?.childNodes ?? []).map(
+    (node) => node.textContent
+  );
+}
+
 describe("plainTextWithLinks", () => {
   it.each(
     [
       {
-        name: "preserves Chinese paths, queries, fragments and English/CJK punctuation",
-        text: "查看（https://example.com/中文?q=1&b=2#part），再看 https://example.org/a(b).",
-        hrefs: ["https://example.com/中文?q=1&b=2#part", "https://example.org/a(b)"],
+        name: "stops bare URLs before CJK text and punctuation while preserving encoded paths and balanced parentheses",
+        text: "查看（https://example.com/%E4%B8%AD%E6%96%87?q=1&b=2#part），再看 https://example.org/a(b).",
+        hrefs: [
+          "https://example.com/%E4%B8%AD%E6%96%87?q=1&b=2#part",
+          "https://example.org/a(b)",
+        ],
+      },
+      {
+        name: "separates bare URLs adjacent to CJK prose and closing brackets",
+        text: "#5817 (https://github.com/AFK-surf/Cue/pull/5817)已通过全部 CI，查看https://example.org/docs的详情 [https://example.net/a(b)]说明",
+        hrefs: [
+          "https://github.com/AFK-surf/Cue/pull/5817",
+          "https://example.org/docs",
+          "https://example.net/a(b)",
+        ],
+      },
+      {
+        name: "leaves unencoded CJK suffix out of bare URLs while linking only the ASCII prefix",
+        text: "https://example.com/中文?q=1",
+        hrefs: ["https://example.com/"],
+      },
+      {
+        name: "strips complete trailing HTML entities before trailing punctuation",
+        text: "https://x.test/a&gt; https://x.test/b&gt;. (https://x.test/c&quot;), https://x.test/d?x=1&y=2;",
+        hrefs: [
+          "https://x.test/a",
+          "https://x.test/b",
+          "https://x.test/c",
+          "https://x.test/d?x=1&y=2",
+        ],
       },
       {
         name: "recognizes adjacent URLs separated by Chinese punctuation",
@@ -96,6 +129,33 @@ describe("plainTextWithLinks", () => {
   it("keeps ordinary text on the fast path", () => {
     expect(plainTextWithLinks("hello world")).toBeUndefined();
   });
+
+  it.each([
+    {
+      name: "entity followed by period",
+      text: "https://x.test/a&gt;.",
+      hrefs: ["https://x.test/a"],
+      segments: ["https://x.test/a", "&gt;."],
+    },
+    {
+      name: "unencoded CJK suffix after ASCII path",
+      text: "https://example.com/中文?q=1",
+      hrefs: ["https://example.com/"],
+      segments: ["https://example.com/", "中文?q=1"],
+    },
+    {
+      name: "long trailing unbalanced closing parentheses",
+      text: `https://x.test/${")".repeat(20_000)}`,
+      hrefs: ["https://x.test/"],
+      segments: ["https://x.test/", ")".repeat(20_000)],
+    },
+  ])(
+    "preserves exact link text and remaining text for $name",
+    ({ text, hrefs, segments }) => {
+      const container = check(text, hrefs);
+      expect(childTexts(container)).toEqual(segments);
+    }
+  );
 
   it("uses keyboard-focusable anchors with the existing new-tab fallback", async () => {
     check("https://example.com", ["https://example.com"]);

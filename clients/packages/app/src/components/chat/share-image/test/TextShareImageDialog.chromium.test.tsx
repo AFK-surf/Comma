@@ -38,6 +38,11 @@ describe("TextShareImageDialog (Chromium canvas & QR verification)", () => {
     const canvas = (await screen.findByTestId(
       "text-share-image-canvas"
     )) as HTMLCanvasElement;
+    expect(
+      screen.getByRole("img", {
+        name: "分享图片，含下载 iOS 版（左）和 Android 版（右）的二维码",
+      })
+    ).toBe(canvas);
     expect(canvas.width).toBe(1320); // 440pt @ 3x
     expect(canvas.height).toBeGreaterThan(1200);
 

@@ -98,8 +98,14 @@ test(
         },
       ]);
 
-      // It opens as any Task does, read on the station; its details say where it runs, and a person marks it done
-      // there.
+      // Making a Task closes the panel and raises a toast without navigating away; clicking Open task opens it on the
+      // station, where its details say where it runs and a person marks it done.
+      await expect(page.getByTestId("new-station-task")).toBeHidden();
+      await expect(page).toHaveURL(/#\/tasks$/);
+      await expect(page.getByTestId("chat-user-bubble-content")).toHaveCount(0);
+      const createdToast = page.getByTestId("new-task-created-toast");
+      await expect(createdToast).toBeVisible();
+      await createdToast.getByRole("button", { name: "Open task" }).click();
       await expect(page.getByTestId("chat-user-bubble-content")).toHaveText(
         "Run the checkout tests twice."
       );

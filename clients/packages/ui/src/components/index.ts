@@ -743,11 +743,11 @@ export type {
   StatusIndicatorElement,
   StatusIndicatorProps,
 } from "./status-indicator";
-export { HomeTaskCard, HomeTasks, HOME_TASKS_BUCKET_ORDER } from "./home-tasks";
+export { HomeTaskCard, HomeTasks, HOME_TASKS_GROUP_ORDER } from "./home-tasks";
 export type {
   HomeTaskCardProps,
-  HomeTaskEntry,
-  HomeTaskEntryState,
+  HomeTaskOpenOptions,
+  HomeTasksGroupId,
   HomeTasksProps,
 } from "./home-tasks";
 

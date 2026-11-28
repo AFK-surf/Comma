@@ -5,7 +5,7 @@ import {
   startChatSmokeStub,
 } from "../../../e2e/p0/chat-stub";
 
-test.use({ viewport: { width: 1440, height: 900 } });
+test.use({ viewport: { width: 1520, height: 900 } });
 
 const thread = {
   reply_to_message_id: "msg_brief",

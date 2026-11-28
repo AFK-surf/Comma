@@ -2671,8 +2671,51 @@ defmodule SalixIM.ConversationsTest do
     assert [%{content: source_context}] = router_entry.payload.pre_deliveries
     assert source_context =~ ~s(- conversation_title: "Meeting · Nov 24, 10:59 AM")
     assert source_context =~ "- task_kind: desktop_meeting"
+    assert source_context =~ "- task_status: active"
     assert source_context =~ "Process this saved meeting recording in THIS Task."
     refute source_context =~ "excerpt: withheld"
+
+    assert {:ok, _} =
+             ConversationServer.update_group_conversation(group_id, id, %{
+               "status" => "ready_for_review"
+             })
+
+    assert {:ok, %{"message_id" => review_user_msg_id}} =
+             ConversationServer.append_group_conversation_message(group_id, id, %{
+               "actor_type" => "user",
+               "user_id" => "owner-user-1",
+               "content" => "Looks good as is.",
+               "client_request_id" => "meeting-review-close"
+             })
+
+    assert {:ok, review_user_msg} =
+             Conversations.get_group_conversation_message(group_id, id, review_user_msg_id)
+
+    {:ok, review_router_binding} =
+      SalixIM.ConversationSource.binding(router_id, %{
+        group_id: group_id,
+        conversation_id: id,
+        participant_id: router_part["participant_id"]
+      })
+
+    assert {:ok, review_router_entry} =
+             SalixIM.ConversationSource.entry(review_router_binding, review_user_msg)
+
+    assert [%{content: review_source_context}] = review_router_entry.payload.pre_deliveries
+    assert review_source_context =~ "- task_status: ready_for_review"
+
+    {:ok, review_worker_binding} =
+      SalixIM.ConversationSource.binding(worker_id, %{
+        group_id: group_id,
+        conversation_id: id,
+        participant_id: worker_part["participant_id"]
+      })
+
+    assert {:ok, review_worker_entry} =
+             SalixIM.ConversationSource.entry(review_worker_binding, review_user_msg)
+
+    assert [%{content: worker_source_context}] = review_worker_entry.payload.pre_deliveries
+    refute worker_source_context =~ "- task_status:"
 
     # A reply authored by someone outside the target's delivery_filter remains withheld.
     other_sender_context =

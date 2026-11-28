@@ -177,13 +177,13 @@ test("chat bubbles group blocks, keep actions beside messages, and tighten conse
 
     // Every surface uses one content edge even as the details panel folds.
     const inputWidths = new Map<number, number>();
-    for (const width of [1440, 801, 800, 500]) {
+    for (const width of [1600, 801, 800, 500]) {
       await page.setViewportSize({ width, height: 1000 });
       // ResizeObserver commits the panel fold after the viewport resize. Wait
       // for that state before collecting the transition or measuring widths.
       await expect(page.getByTestId("task-conversation-body")).toHaveAttribute(
         "data-panel-open",
-        String(width === 1440)
+        String(width === 1600)
       );
       await page.locator(".comma-chat-body").evaluate(async (body) => {
         await Promise.allSettled(

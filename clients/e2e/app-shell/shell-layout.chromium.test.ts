@@ -9,7 +9,6 @@ import {
   hexToOklch,
   oklchChromaGainFromSample,
 } from "../../packages/ui/src/tokens/colors/oklch";
-import { AI_INPUT_SMALL_TEXTAREA_MIN_HEIGHT_PX } from "../../packages/ui/src/components/ai-input/styles";
 import { iconStrokeWidth } from "../../packages/ui/src/tokens/icons";
 import type { WebAppStubOptions } from "./fixtures/web-app/stub";
 import { waitForSettledMotion } from "./support/motion";
@@ -144,7 +143,7 @@ const stubs: [string | RegExp, WebAppStubOptions["stub"]][] = [
     },
   ],
   [
-    "Home Tasks rail opens on a status that holds Tasks",
+    "Home Tasks board shows a Task waiting for review on arrival",
     {
       includeTaskInInbox: true,
       taskStatus: "ready_for_review",
@@ -207,7 +206,7 @@ const stubs: [string | RegExp, WebAppStubOptions["stub"]][] = [
     },
   ],
   [
-    "the Chat Sidebar folds Home's Tasks rail without squeezing the chat column",
+    "the Chat Sidebar folds Home's Routine rail, keeps Tasks, and does not squeeze the chat column",
     { includeTaskInInbox: true },
   ],
 ];
@@ -2129,9 +2128,13 @@ test("a Worker transcript preserves reading position and mounted message heights
   // messages must retain their height, and that growth must not move the reader.
   await app.open(page, "/");
 
-  // The reported path: the Task card in the Router chat, not a direct URL —
-  // it leaves the Router surface mounted behind the Worker page.
-  await page.locator('[data-slot="task-card"]').first().click();
+  // The reported path: Home's Task card, not a direct URL — it leaves the
+  // Router surface mounted behind the Worker page. A plain click opens the
+  // Task beside the chat; ⌘ opens its page.
+  await page
+    .getByTestId("home-task-card")
+    .first()
+    .click({ modifiers: ["Meta"] });
   await expect(page).toHaveURL(
     new RegExp(
       `#/tasks/${chatSmokeWorkspace.id}/${chatSmokeWorkspace.group_id}/${chatSmokeTaskConversation.id}$`
@@ -2893,10 +2896,11 @@ test("task filters keep intrinsic checkbox geometry and list rows show keyboard 
   await expect(latestTurn).toContainText("Task completed");
 });
 
-test("Home Tasks rail opens on a status that holds Tasks", async ({ page }) => {
-  // The rail's default bucket is "in_progress"; this workspace's only Task
-  // waits for review, so opening on the default would show "No tasks" beside a
-  // status switcher that only appears when Tasks exist.
+test("Home Tasks board shows a Task waiting for review on arrival", async ({
+  page,
+}) => {
+  // This workspace's only Task waits for review: the board shows it in its
+  // group without the reader picking a status.
   await app.open(page, "/");
 
   const tasksRail = page.getByTestId("home-tasks-rail");
@@ -2909,10 +2913,9 @@ test("Home Tasks rail opens on a status that holds Tasks", async ({ page }) => {
     })
   ).toBeVisible();
   await expect(tasksRail.getByText("No tasks", { exact: true })).toHaveCount(0);
-  await expect(tasksRail.locator("status-indicator")).toHaveAttribute(
-    "value",
-    "needs-review"
-  );
+  await expect(
+    tasksRail.locator('[data-testid="home-tasks-group"][data-group="needs_review"]')
+  ).toContainText(chatSmokeTaskConversation.title);
 });
 
 test("the window bar's Recent tasks menu opens the canonical Group route", async ({
@@ -4435,99 +4438,14 @@ test("Home rails collapse by container width and fold in place", async ({ page }
   const greetTrigger = page.getByRole("button", { name: "Show Greet panel" });
   const tasksTrigger = page.getByRole("button", { name: "Show Tasks panel" });
   const composer = page.locator(".comma-home-chat .comma-chat-composer");
-  const indicatorFooter = tasksRail.locator(".comma-home-tasks-footer");
-  const statusIndicator = tasksRail.locator("status-indicator");
-  const readComposerIndicatorGeometry = async () => {
-    const [composerBox, footerBox, indicatorBox] = await Promise.all([
-      composer.boundingBox(),
-      indicatorFooter.boundingBox(),
-      statusIndicator.boundingBox(),
-    ]);
-    if (!composerBox || !footerBox || !indicatorBox) return null;
-    const composerCenter = composerBox.y + composerBox.height / 2;
-    const indicatorCenter = indicatorBox.y + indicatorBox.height / 2;
-    const compactBaseline = await page
-      .locator("html")
-      .evaluate(
-        (root, contentHeight) =>
-          contentHeight +
-          2 *
-            Number.parseFloat(
-              getComputedStyle(root).getPropertyValue("--border-width-default")
-            ),
-        AI_INPUT_SMALL_TEXTAREA_MIN_HEIGHT_PX
-      );
-    return {
-      centerDelta: Math.abs(composerCenter - indicatorCenter),
-      compactBaseline,
-      composerCenter,
-      composerHeight: composerBox.height,
-      footerHeight: footerBox.height,
-      indicatorCenter,
-    };
-  };
+  const tasksBoard = tasksRail.getByTestId("home-tasks-board");
   await expect(homeLayout).toBeVisible();
   await expect(greetRail).toBeVisible();
   await expect(tasksRail).toBeVisible();
   await expect(greetTrigger).toBeHidden();
   await expect(tasksTrigger).toBeHidden();
-  await expect(statusIndicator).toBeVisible();
+  await expect(tasksBoard).toBeVisible();
   await expect(composer).toHaveClass(/ai-input-small-shell-motion/);
-  await expect
-    .poll(async () => (await readComposerIndicatorGeometry())?.centerDelta ?? Infinity)
-    .toBeLessThanOrEqual(1);
-  await expect.poll(readComposerIndicatorGeometry).toMatchObject({
-    compactBaseline: 38,
-    composerHeight: 38,
-    footerHeight: 38,
-  });
-
-  // A status the user picks themselves is theirs to keep, even with tasks
-  // sitting in another bucket — and the empty state then says so.
-  await statusIndicator.getByRole("radio", { name: "Needs Review" }).click();
-  await expect(statusIndicator).toHaveAttribute("value", "needs-review");
-  const emptyTasks = tasksRail.getByText("No tasks in this status");
-  const homeTasksSection = tasksRail.getByTestId("home-tasks-section");
-  await expect(emptyTasks).toBeVisible();
-  await expect
-    .poll(() =>
-      emptyTasks.evaluate((element) => ({
-        animations: element.getAnimations().length,
-        opacity: getComputedStyle(element).opacity,
-      }))
-    )
-    .toEqual({ animations: 0, opacity: "1" });
-  await emptyTasks.evaluate((element) => {
-    const section = element.closest<HTMLElement>('[data-testid="home-tasks-section"]');
-    if (!section) throw new Error("Missing Home Tasks section");
-    element.dataset.e2eEmptyIdentity = "original";
-    section.dataset.e2eEmptyDisconnected = "false";
-    const observer = new MutationObserver(() => {
-      if (element.isConnected) return;
-      section.dataset.e2eEmptyDisconnected = "true";
-      observer.disconnect();
-    });
-    observer.observe(section, { childList: true, subtree: true });
-    Reflect.set(section, "__commaE2eEmptyObserver", observer);
-  });
-  await statusIndicator.evaluate((element) => {
-    const inProgress =
-      element.shadowRoot?.querySelectorAll<HTMLElement>('[role="radio"]')[0];
-    if (!inProgress) throw new Error("Missing In Progress status indicator item");
-    inProgress.click();
-  });
-  await expect(statusIndicator).toHaveAttribute("value", "in-progress");
-  await testClock().advanceFrames(2);
-  await expect(emptyTasks).toHaveAttribute("data-e2e-empty-identity", "original");
-  await expect(homeTasksSection).toHaveAttribute(
-    "data-e2e-empty-disconnected",
-    "false"
-  );
-  await expect(emptyTasks).toHaveCSS("opacity", "1");
-  await homeTasksSection.evaluate((element) => {
-    const observer = Reflect.get(element, "__commaE2eEmptyObserver");
-    if (observer instanceof MutationObserver) observer.disconnect();
-  });
 
   const assistantMessage = page
     .locator(".comma-home-chat .comma-chat-message-assistant")
@@ -4574,41 +4492,6 @@ test("Home rails collapse by container width and fold in place", async ({ page }
       return box ? { height: box.height, width: box.width } : null;
     })
     .toEqual({ height: 20, width: 20 });
-
-  const initialIndicatorGeometry = await readComposerIndicatorGeometry();
-  expect(initialIndicatorGeometry).not.toBeNull();
-  const initialIndicatorCenter = initialIndicatorGeometry!.indicatorCenter;
-  const initialIndicatorFooterHeight = initialIndicatorGeometry!.footerHeight;
-  await prompt.fill(
-    [
-      "Keep the indicator fixed.",
-      "The composer can grow upward.",
-      "This line makes the input taller.",
-      "And this one verifies the stable rail.",
-    ].join("\n")
-  );
-  await expect
-    .poll(async () => (await readComposerIndicatorGeometry())?.composerHeight ?? 0)
-    .toBeGreaterThan(initialIndicatorGeometry!.composerHeight + 20);
-  await expect
-    .poll(async () => {
-      const geometry = await readComposerIndicatorGeometry();
-      return geometry
-        ? Math.abs(geometry.indicatorCenter - initialIndicatorCenter)
-        : Infinity;
-    })
-    .toBeLessThanOrEqual(1);
-  await expect
-    .poll(async () => (await readComposerIndicatorGeometry())?.footerHeight ?? 0)
-    .toBe(initialIndicatorFooterHeight);
-  await expect
-    .poll(async () => {
-      const geometry = await readComposerIndicatorGeometry();
-      return geometry
-        ? Math.abs(geometry.composerCenter - initialIndicatorGeometry!.composerCenter)
-        : 0;
-    })
-    .toBeGreaterThan(10);
 
   // At both 300px preferred widths and the 393px chat floor, all columns fit.
   await page.setViewportSize({ width: 1133, height: 800 });
@@ -4659,7 +4542,7 @@ test("Home rails collapse by container width and fold in place", async ({ page }
     });
   await expect(tasksRail).toBeVisible();
   await expect(tasksRail).toHaveAttribute("data-folded", "false");
-  await expect(statusIndicator).toBeVisible();
+  await expect(tasksBoard).toBeVisible();
   await expect.poll(readRailTracks).toMatchObject({
     chat: 393,
     chatTrackDelta: 0,
@@ -4677,7 +4560,7 @@ test("Home rails collapse by container width and fold in place", async ({ page }
   await expect(tasksRail).toBeHidden();
   await expect(tasksRail).toHaveAttribute("data-folded", "true");
   await expect(greetRail).toHaveAttribute("data-folded", "false");
-  await expect(statusIndicator).toBeHidden();
+  await expect(tasksBoard).toBeHidden();
   await expect.poll(readRailTracks).toMatchObject({
     chat: 534,
     chatTrackDelta: 0,
@@ -5096,7 +4979,7 @@ async function sampleChatColumnAcrossToggle(page: Page, chatSelector: string) {
 test("the Chat Sidebar folds the Task details column without squeezing the thread", async ({
   page,
 }) => {
-  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.setViewportSize({ width: 1560, height: 800 });
   await app.open(
     page,
     `/#/tasks/${chatSmokeWorkspace.id}/${chatSmokeWorkspace.group_id}/${chatSmokeTaskConversation.id}`
@@ -5105,7 +4988,7 @@ test("the Chat Sidebar folds the Task details column without squeezing the threa
   await expect(body).toHaveAttribute("data-panel-open", "true");
   await expect(page.getByText("第 40 条 Worker 记录。").last()).toBeVisible();
 
-  // Opening: 1280 less the rail leaves the route under the panel's 1024px
+  // Opening: 1560 less the rail leaves the route under the panel's 1440px
   // breakpoint once the 440px sidebar is in, so the column folds — in the
   // same layout as the sidebar's width: the thread takes its new width once,
   // never squeezed first.
@@ -5121,7 +5004,7 @@ test("the Chat Sidebar folds the Task details column without squeezing the threa
   expect(new Set(closing)).toEqual(new Set([closing[0], closing.at(-1)]));
 });
 
-test("the Chat Sidebar folds Home's Tasks rail without squeezing the chat column", async ({
+test("the Chat Sidebar folds Home's Routine rail, keeps Tasks, and does not squeeze the chat column", async ({
   page,
 }) => {
   await page.setViewportSize({ width: 1440, height: 800 });
@@ -5171,21 +5054,27 @@ test("the Chat Sidebar folds Home's Tasks rail without squeezing the chat column
       )
     )
     .toBeGreaterThan(0);
-  const foldValue = () =>
-    page.evaluate(() =>
-      Number.parseFloat(
-        getComputedStyle(
-          document.querySelector(".comma-home-layout")!
-        ).getPropertyValue("--comma-home-tasks-fold")
-      )
+  const railFold = (rail: "greet" | "tasks") =>
+    page.evaluate(
+      (name) =>
+        Number.parseFloat(
+          getComputedStyle(
+            document.querySelector(".comma-home-layout")!
+          ).getPropertyValue(`--comma-home-${name}-fold`)
+        ),
+      rail
     );
+  const foldValue = () => railFold("greet");
   expect(await foldValue()).toBe(0);
+  expect(await railFold("tasks")).toBe(0);
 
-  // The Tasks rail folds under the open sidebar in the same layout as the
-  // sidebar's width: the chat column takes its new width once — never
-  // dropped under the still-open rail and sprung back.
+  // The Routine rail folds under the open sidebar in the same layout as the
+  // sidebar's width, and Tasks keeps its column beside a Task opened there:
+  // the chat column takes its new width once — never dropped under the
+  // still-open rail and sprung back.
   const opening = await sampleChatColumnAcrossToggle(page, chatColumn);
   await expect.poll(foldValue).toBe(1);
+  expect(await railFold("tasks")).toBe(0);
   expect(opening.length).toBeGreaterThan(10);
   expect(opening.at(-1)!).toBeLessThan(opening[0]!);
   expect(new Set(opening)).toEqual(new Set([opening[0], opening.at(-1)]));

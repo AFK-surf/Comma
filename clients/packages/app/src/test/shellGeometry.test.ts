@@ -51,6 +51,40 @@ describe("resolveHomeRailFolds", () => {
     ).toEqual(open);
   });
 
+  it("folds Greeting before Tasks while the Chat Sidebar is open", () => {
+    // 1440 window, 68px app rail, 440px Chat Sidebar: a 932px route.
+    expect(resolveHomeRailFolds({ previous: open, routeWidth: 932 })).toEqual({
+      greet: false,
+      tasks: true,
+    });
+    expect(
+      resolveHomeRailFolds({ previous: open, routeWidth: 932, tasksFirst: true })
+    ).toEqual({ greet: true, tasks: false });
+    expect(
+      resolveHomeRailFolds({
+        previous: open,
+        routeWidth: commaHomeTasksFoldWidth,
+        tasksFirst: true,
+      })
+    ).toEqual(open);
+    expect(
+      resolveHomeRailFolds({
+        previous: open,
+        routeWidth: commaHomeGreetFoldWidth - 1,
+        tasksFirst: true,
+      })
+    ).toEqual({ greet: true, tasks: true });
+    // A Tasks rail the reader shut leaves its room to Greeting.
+    expect(
+      resolveHomeRailFolds({
+        previous: open,
+        routeWidth: 900,
+        tasksFirst: true,
+        tasksCollapsed: true,
+      })
+    ).toEqual(open);
+  });
+
   it("keeps the same object when nothing changed", () => {
     const previous = { greet: true, tasks: true };
     expect(resolveHomeRailFolds({ previous, routeWidth: 500 })).toBe(previous);

@@ -29,7 +29,7 @@ internal fun glassMorphRect(start: RectF, end: RectF, wide: Float, tall: Float, 
  * staying round until the end, while the rows sharpen from larger than the shape that clips them. Closing, the drop narrows a
  * little past the control's own width and is drawn back up into the control, which the glass melts it into. The card [list] keeps
  * its final layout: this moves the clip on [rows] and the glass, in the card's own coordinates. The glass draws the shadow from
- * the same shape in the same frame: an elevation shadow lags it and steps.
+ * the same shape in the same frame, wider as the shape grows: an elevation shadow lags it and steps.
  */
 internal class GlassMenuMorph(
     private val list: View,
@@ -101,7 +101,6 @@ internal class GlassMenuMorph(
         val closing = closed != null
         val round = min(shape.width(), shape.height()) / 2f
         corner = min(round + (radius - round) * away * away * away, round)
-        backdrop.setShadow(GlassBackdrop.REST_SHADOW + (GlassBackdrop.CARD_SHADOW - GlassBackdrop.REST_SHADOW) * tall.coerceIn(0f, 1f))
         backdrop.setShape(shape, corner, capsule.takeIf { closing }, BLEND_DP * density)
         val rise = if (closing) (away - ROWS_GONE) / (1f - ROWS_GONE) else (away - ROWS_FROM) / (1f - ROWS_FROM)
         rows.alpha = rise.coerceIn(0f, 1f)

@@ -145,13 +145,21 @@ describe("request mentions", () => {
     expect(result.current.requests.items).toEqual([
       {
         grantId: "trg_cat",
+        userId: "CatsJuice",
         name: "CatsJuice",
         workspace: "Cats",
         full: false,
         email: null,
       },
       // Their day's requests are spent: offered, but it cannot be chosen.
-      { grantId: "trg_bo", name: "Bo", workspace: "Bo's", full: true, email: null },
+      {
+        grantId: "trg_bo",
+        userId: "Bo",
+        name: "Bo",
+        workspace: "Bo's",
+        full: true,
+        email: null,
+      },
     ]);
   });
 });

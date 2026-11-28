@@ -4,6 +4,8 @@
     <string name="shell_tab_home">主页</string>
     <string name="shell_tab_inbox">收件箱</string>
     <string name="shell_tab_settings">设置</string>
+    <string name="shell_tab_more">更多，%s</string>
+    <string name="shell_tab_more_unselected">更多</string>
     <string name="shell_tab_search">搜索任务</string>
     <string name="shell_router">Comma</string>
     <string name="shell_router_hint">打开与 Comma 的聊天</string>

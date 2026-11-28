@@ -121,3 +121,20 @@ it("smoothly folds from the open card's height into its receipt when answered", 
   expect(settledHeight).toBeGreaterThan(30);
   expect(settledHeight).toBeLessThan(openHeight - 60);
 });
+
+it("keeps the Other row's hairline border without a dark inset ring when focused", async () => {
+  const { card, field } = renderInMessage(640);
+  const row = field.closest<HTMLElement>(".comma-choice-list-row")!;
+  const probe = document.createElement("span");
+  probe.style.color = "var(--color-fg-secondary)";
+  card.append(probe);
+  const darkFocusColor = getComputedStyle(probe).color;
+  probe.remove();
+
+  await userEvent.click(field);
+  for (const anim of row.getAnimations()) anim.finish();
+
+  const focusedShadow = getComputedStyle(row).boxShadow;
+  expect(focusedShadow).not.toContain(darkFocusColor);
+  expect(focusedShadow).not.toContain("2px inset");
+});

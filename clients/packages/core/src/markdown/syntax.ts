@@ -13,6 +13,7 @@ import type {
   TokenizerThis,
   Tokens,
 } from "marked";
+import { matchBareUrlAt } from "./bareLinks.ts";
 import { decodeCharacterReferences } from "./entities.ts";
 
 const CJK_PUNCTUATION = /[\u3001-\u303f\uff01-\uff65]/u;
@@ -187,6 +188,26 @@ export const hasKeptSpaces = (text: string) => /[\u00A0\u200B\u202F]/.test(text)
 export const keptSpaces = (value: string) =>
   value.replace(/[\uE002-\uE004]/g, (char) => SPACES[char]!);
 
+// Marked's built-in GFM url rule reads `[^\s<]*` and only backpedals trailing ASCII punctuation, so bare links
+// followed by CJK prose, full-width punctuation, backticks, or `)` before CJK swallow the surrounding text.
+const bareUrl: TokenizerExtension = {
+  name: "bareUrl",
+  level: "inline",
+  start: (source) => /(?:https?|ftp):\/\/|www\./i.exec(source)?.index,
+  tokenizer(this: TokenizerThis, source) {
+    if (this.lexer.state.inLink) return undefined;
+    const matched = matchBareUrlAt(source);
+    if (!matched) return undefined;
+    return {
+      type: "link",
+      raw: matched.raw,
+      text: matched.raw,
+      href: matched.href,
+      tokens: [{ type: "text", raw: matched.raw, text: matched.raw }],
+    };
+  },
+};
+
 type InlineTransform = (tokens: Tokens.Generic[] | undefined) => RootContent[];
 
 /** Builds the syntax tree of Markdown text, as Incremark's parser asks of its builder. */
@@ -203,6 +224,7 @@ export class MarkdownAstBuilder extends MarkedAstBuilder {
           // The builder reads each of these as one tokenizer, though its types name them marked's extensions.
           marked: {
             extensions: [
+              bareUrl,
               inlineMath,
               cjkStrong,
               markSpans,

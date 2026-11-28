@@ -1,5 +1,4 @@
 import type { Meta, StoryObj } from "@storybook/react-vite";
-import type { VisibleTaskStatusBucket } from "@comma/i18n";
 import type { RecommendationEnvelope } from "@comma/recommendation-contract";
 import { GlobeIcon } from "@comma/ui/components/icons";
 import { HomeTasks } from "@comma/ui/components/home-tasks";
@@ -134,7 +133,6 @@ function HomeLayoutStory({ frameWidth, sidebarWidth }: HomeLayoutStoryProps) {
   const toggleCollapsed = useCallback((rail: CommaHomeRailName) => {
     setCollapsed((previous) => ({ ...previous, [rail]: !previous[rail] }));
   }, []);
-  const [taskStatus, setTaskStatus] = useState<VisibleTaskStatusBucket>("in_progress");
   const frameRef = useRef<HTMLDivElement | null>(null);
   const routeRef = useRef<HTMLElement | null>(null);
   const chatRef = useRef<HTMLDivElement | null>(null);
@@ -247,12 +245,7 @@ function HomeLayoutStory({ frameWidth, sidebarWidth }: HomeLayoutStoryProps) {
                 name="tasks"
               />
               <HomeRail id="storybook-home-tasks-panel" label="Tasks" name="tasks">
-                <HomeTasks
-                  onOpenTask={noop}
-                  onStatusChange={setTaskStatus}
-                  status={taskStatus}
-                  tasks={[...tasks]}
-                />
+                <HomeTasks onOpenTask={noop} tasks={[...tasks]} />
               </HomeRail>
             </HomeLayout>
           </HomeRailFoldProvider>

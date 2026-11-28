@@ -646,20 +646,11 @@ enum ComputerUseCore {
         let runningApps = NSWorkspace.shared.runningApplications
             .filter { $0.activationPolicy != .prohibited }
 
-        if let byBundleID = runningApps.first(where: { $0.bundleIdentifier == identifier }) {
-            return byBundleID
-        }
-
-        if let byName = runningApps.first(where: {
-            ($0.localizedName ?? "").localizedCaseInsensitiveCompare(identifier) == .orderedSame
-        }) {
-            return byName
-        }
-
-        if let containsName = runningApps.first(where: {
-            ($0.localizedName ?? "").localizedCaseInsensitiveContains(identifier)
-        }) {
-            return containsName
+        if let index = AppIdentifierMatcher.bestMatchIndex(
+            for: identifier,
+            in: runningApps.map(AppIdentity.init(runningApp:))
+        ) {
+            return runningApps[index]
         }
 
         throw ComputerUseError.appNotRunning(identifier)

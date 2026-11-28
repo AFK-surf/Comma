@@ -102,16 +102,31 @@ export function resolveHomeRailFolds({
   routeWidth,
   greetWidth = commaHomeGreetPreferredMinWidth,
   greetCollapsed = false,
+  tasksCollapsed = false,
+  tasksFirst = false,
 }: {
   greetWidth?: number;
   greetCollapsed?: boolean;
   previous: CommaHomeRailFolds;
   routeWidth: number;
+  tasksCollapsed?: boolean;
+  /**
+   * Tasks keeps its column and Greeting yields first. Set while the Chat
+   * Sidebar is open: a Task opened there sits beside the board it came from.
+   */
+  tasksFirst?: boolean;
 }): CommaHomeRailFolds {
-  const greet = routeWidth < commaHomeGreetFoldWidth;
-  const tasks =
-    routeWidth <
-    commaHomeGreetFoldWidth + (greetCollapsed ? 0 : greetWidth + commaHomeLayoutGutter);
+  const noRailFits = routeWidth < commaHomeGreetFoldWidth;
+  const greet = tasksFirst
+    ? routeWidth <
+      commaHomeGreetFoldWidth +
+        (tasksCollapsed ? 0 : commaHomeTasksPreferredWidth + commaHomeLayoutGutter)
+    : noRailFits;
+  const tasks = tasksFirst
+    ? noRailFits
+    : routeWidth <
+      commaHomeGreetFoldWidth +
+        (greetCollapsed ? 0 : greetWidth + commaHomeLayoutGutter);
   if (greet === previous.greet && tasks === previous.tasks) return previous;
   return { greet, tasks };
 }

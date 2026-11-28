@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   documentNodes,
   draftMarkdown,
+  findBareHttpUrls,
   fromMarkdownTree,
   IncrementalMarkdown,
   isCodeBlockOnly,
@@ -393,6 +394,119 @@ describe("the Markdown syntax", () => {
           ],
         ],
       ],
+    ]);
+  });
+
+  it("stops bare web addresses at CJK text, full-width punctuation, backticks, and unmatched closing brackets", () => {
+    expect(
+      treeOf("#5817 (https://github.com/AFK-surf/Cue/pull/5817)已通过全部 CI 检查")
+    ).toEqual([
+      [
+        "p",
+        [
+          "#5817 (",
+          link("https://github.com/AFK-surf/Cue/pull/5817"),
+          ")已通过全部 CI 检查",
+        ],
+      ],
+    ]);
+    expect(treeOf("（https://x.test/1）已改，再看https://x.test/2(a)的说明。")).toEqual(
+      [
+        [
+          "p",
+          [
+            "（",
+            link("https://x.test/1"),
+            "）已改，再看",
+            link("https://x.test/2(a)"),
+            "的说明。",
+          ],
+        ],
+      ]
+    );
+    expect(
+      treeOf("[https://x.test/1]说明 https://x.test/2`code` www.x.test/3)中文")
+    ).toEqual([
+      [
+        "p",
+        [
+          "[",
+          link("https://x.test/1"),
+          "]说明 ",
+          link("https://x.test/2"),
+          ["code", { code: "code" }],
+          " ",
+          ["a", ["www.x.test/3"], { href: "http://www.x.test/3" }],
+          ")中文",
+        ],
+      ],
+    ]);
+    expect(
+      treeOf(
+        "[中文](https://x.test/中文)和<https://x.test/路径>及[https://x.test/a](https://x.test/b)"
+      )
+    ).toEqual([
+      [
+        "p",
+        [
+          ["a", ["中文"], { href: "https://x.test/%E4%B8%AD%E6%96%87" }],
+          "和",
+          ["a", ["https://x.test/路径"], { href: "https://x.test/%E8%B7%AF%E5%BE%84" }],
+          "及",
+          ["a", ["https://x.test/a"], { href: "https://x.test/b" }],
+        ],
+      ],
+    ]);
+    expect(
+      draftMarkdown(
+        "draft-bare-url",
+        "#5817 (https://github.com/AFK-surf/Cue/pull/5817)已通过全部",
+        false
+      )
+    ).toEqual([
+      [
+        "p",
+        ["#5817 (", link("https://github.com/AFK-surf/Cue/pull/5817"), ")已通过全部"],
+      ],
+    ]);
+    expect(treeOf("https://example.com/中文?q=1")).toEqual([
+      ["p", [link("https://example.com/"), "中文?q=1"]],
+    ]);
+    expect(treeOf("https://x.test/a&gt;")).toEqual([
+      ["p", [link("https://x.test/a"), ">"]],
+    ]);
+    expect(
+      treeOf(
+        "https://x.test/a&gt;. (https://x.test/b&quot;), https://x.test/c&#39;! https://x.test/d?x=1&y=2;"
+      )
+    ).toEqual([
+      [
+        "p",
+        [
+          link("https://x.test/a"),
+          ">. (",
+          link("https://x.test/b"),
+          '"), ',
+          link("https://x.test/c"),
+          "'! ",
+          link("https://x.test/d?x=1&y=2"),
+          ";",
+        ],
+      ],
+    ]);
+    const entityInput = "https://x.test/a&gt;.";
+    expect(findBareHttpUrls(entityInput)).toEqual([
+      { start: 0, end: 16, raw: "https://x.test/a", href: "https://x.test/a" },
+    ]);
+    expect(entityInput.slice(16)).toBe("&gt;.");
+
+    const trailingParens = ")".repeat(20_000);
+    const longTail = `https://x.test/${trailingParens}`;
+    expect(findBareHttpUrls(longTail)).toEqual([
+      { start: 0, end: 15, raw: "https://x.test/", href: "https://x.test/" },
+    ]);
+    expect(treeOf(longTail)).toEqual([
+      ["p", [link("https://x.test/"), trailingParens]],
     ]);
   });
 });

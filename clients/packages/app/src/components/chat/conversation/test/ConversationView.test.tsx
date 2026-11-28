@@ -93,12 +93,15 @@ vi.mock("../../tasks/CodingScreenInline", () => ({
     coding,
     owner,
     device,
+    containment,
   }: {
     coding: { taskId: string };
     owner: string;
     device: string;
+    containment?: HTMLElement | null;
   }) => (
     <div
+      data-containment={containment?.className ?? ""}
       data-task={`${coding.taskId} ${owner} ${device}`}
       data-testid="coding-screen-inline"
     />
@@ -2033,7 +2036,7 @@ describe("ConversationView", () => {
         />
       );
 
-    // Its browser is open and the Worker works: the screen, after the Worker's status.
+    // Its browser is open and the Worker works: the floating screen docks inside the chat pane (not under the status slot).
     const rendered = show({
       participantStatuses: working,
       taskRun: sandboxPlace({ screenActive: true }),
@@ -2043,10 +2046,27 @@ describe("ConversationView", () => {
       "data-task",
       "cnv_task usr_ada dev-sbx-cnv_task"
     );
+    expect(screenInline()).toHaveAttribute("data-containment", "comma-chat-drop-zone");
     expect(
-      slot.compareDocumentPosition(screenInline()!) & Node.DOCUMENT_POSITION_FOLLOWING
-    ).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+      slot.compareDocumentPosition(screenInline()!) & Node.DOCUMENT_POSITION_PRECEDING
+    ).toBe(Node.DOCUMENT_POSITION_PRECEDING);
     rendered.unmount();
+
+    // Retained background surface: does not float a screen over another active route.
+    const hiddenSurface = renderConversation(
+      <ConversationViewWithDraft
+        actions={createActions()}
+        state={task({
+          participantStatuses: working,
+          taskRun: sandboxPlace({ screenActive: true }),
+        })}
+        surfaceActive={false}
+        workspaceId="wsp_1"
+      />
+    );
+    await screen.findByText("Task started");
+    expect(screenInline()).toBeNull();
+    hiddenSurface.unmount();
 
     // A sandbox Worker that reports no activity while its browser is open: the screen still shows.
     const quiet = show({
@@ -8468,6 +8488,82 @@ describe("Composer", () => {
     );
   });
 
+  it("groups Collaborate and Request their Comma under People with a second-level choice per person", () => {
+    const onSend = vi.fn();
+    render(
+      <ComposerHarness
+        mentionSources={{
+          models: { items: [], status: "ready" },
+          shares: {
+            items: [
+              { userId: "usr_cat", name: "CatsJuice", email: "cats@cue.surf" },
+              { userId: "usr_px", name: "Peng Xiao", email: "px@cue.surf" },
+            ],
+            status: "ready",
+          },
+          requests: {
+            items: [
+              {
+                grantId: "trg_px",
+                userId: "usr_px",
+                name: "Peng Xiao",
+                workspace: "Peng's",
+                full: false,
+              },
+              {
+                grantId: "trg_cat",
+                userId: "usr_cat",
+                name: "CatsJuice",
+                workspace: "Cats",
+                full: false,
+              },
+            ],
+            status: "ready",
+          },
+          drive: { items: [], status: "ready" },
+          plugins: { items: [], status: "ready" },
+          routines: { items: [], status: "ready" },
+          tasks: { items: [], status: "ready" },
+        }}
+        onSend={onSend}
+        skills={[]}
+      />
+    );
+    const textbox = screen.getByRole("textbox", { name: "AI prompt" });
+
+    // Both lists collapse into one People section, once per person.
+    typeIntoComposerRichEditor(textbox, "@");
+    expect(screen.getByText("People")).toBeVisible();
+    expect(screen.queryByText("Collaborate")).toBeNull();
+    expect(screen.queryByText("Request their Comma")).toBeNull();
+    expect(screen.getAllByRole("option", { name: "CatsJuice" })).toHaveLength(1);
+    expect(screen.getAllByRole("option", { name: "Peng Xiao" })).toHaveLength(1);
+
+    // Choosing a person opens the second-level Collaborate / Request menu.
+    fireEvent.mouseDown(screen.getByRole("option", { name: "CatsJuice" }));
+    expect(screen.getByRole("combobox", { name: "CatsJuice" })).toHaveFocus();
+    expect(screen.getByRole("option", { name: "Collaborate" })).toBeVisible();
+    expect(screen.getByRole("option", { name: "Request their Comma" })).toBeVisible();
+    fireEvent.mouseDown(screen.getByRole("option", { name: "Collaborate" }));
+    expect(textbox.querySelector("[data-ai-input-token]")).toHaveTextContent(
+      "CatsJuice"
+    );
+    fireEvent.keyDown(textbox, { key: "Enter" });
+    expect(onSend).toHaveBeenLastCalledWith("[CatsJuice](comma:share/usr_cat) ", {
+      skills: [],
+    });
+
+    // Picking Request their Comma from the second level serializes as a request mention.
+    typeIntoComposerRichEditor(textbox, "Ask @peng");
+    fireEvent.keyDown(textbox, { key: "Enter" });
+    expect(screen.getByRole("combobox", { name: "Peng Xiao" })).toHaveFocus();
+    fireEvent.mouseDown(screen.getByRole("option", { name: "Request their Comma" }));
+    fireEvent.keyDown(textbox, { key: "Enter" });
+    expect(onSend).toHaveBeenLastCalledWith("Ask [Peng Xiao](comma:request/trg_px) ", {
+      skills: [],
+    });
+  });
+
   it("mentions a Task through @ and serializes it as an agent-readable link", () => {
     const onSend = vi.fn();
     render(
@@ -8509,6 +8605,71 @@ describe("Composer", () => {
       "Check [Fix login flow](comma:task/cnv1_task123) ",
       { skills: [] }
     );
+  });
+
+  it("caps @ Tasks at 5 rows and opens View more to search and pick older Tasks", async () => {
+    const onSend = vi.fn();
+    const tasks = Array.from({ length: 8 }, (_, index) => ({
+      conversationId: `cnv1_task_${index + 1}`,
+      statusBucket: index < 2 ? ("in_progress" as const) : ("done" as const),
+      title: `Task item ${index + 1}`,
+      updatedAt: 100 - index,
+    }));
+    render(
+      <ComposerHarness
+        mentionSources={{
+          models: { items: [], status: "ready" },
+          requests: { items: [], status: "ready" },
+          drive: { items: [], status: "ready" },
+          plugins: { items: [], status: "ready" },
+          routines: { items: [], status: "ready" },
+          tasks: { items: tasks, status: "ready" },
+        }}
+        onSend={onSend}
+        skills={[]}
+      />
+    );
+    const textbox = screen.getByRole("textbox", { name: "AI prompt" });
+
+    typeIntoComposerRichEditor(textbox, "@");
+    const list = screen.getByRole("listbox", { name: "Mentions" });
+    expect(
+      within(list)
+        .getAllByRole("option")
+        .map((option) => option.textContent)
+    ).toEqual([
+      "Task item 1",
+      "Task item 2",
+      "Task item 3",
+      "Task item 4",
+      "Task item 5",
+      "View more",
+    ]);
+
+    // Typing an unmatched query hides the Tasks section cleanly so No results still shows.
+    typeIntoComposerRichEditor(textbox, "@zzz");
+    expect(screen.getByTestId("ai-input-menu-no-results")).toHaveTextContent(
+      "No results"
+    );
+
+    typeIntoComposerRichEditor(textbox, "@");
+    fireEvent.mouseDown(screen.getByRole("option", { name: "View more" }));
+    const panel = screen.getByRole("dialog", { name: "Tasks" });
+    const search = within(panel).getByRole("combobox", { name: "Tasks" });
+    await waitFor(() => expect(search).toHaveFocus());
+    expect(within(panel).getAllByRole("option")).toHaveLength(8);
+
+    fireEvent.change(search, { target: { value: "item 7" } });
+    await waitFor(() => expect(within(panel).getAllByRole("option")).toHaveLength(1));
+    fireEvent.mouseDown(within(panel).getByRole("option", { name: "Task item 7" }));
+
+    expect(textbox.querySelector("[data-ai-input-token]")).toHaveTextContent(
+      "Task item 7"
+    );
+    fireEvent.keyDown(textbox, { key: "Enter" });
+    expect(onSend).toHaveBeenCalledWith("[Task item 7](comma:task/cnv1_task_7) ", {
+      skills: [],
+    });
   });
 
   it("orders the @ menu Add, Tasks, Routines, Plugins, Drive", () => {

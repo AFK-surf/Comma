@@ -177,16 +177,160 @@ public enum VirtualDesktopRecovery {
             matchedIndicesByPID[record.pid, default: []].insert(matchedPair.offset)
             let targetWindow = matchedPair.element
 
-            var origin = CGPoint(x: record.originX, y: record.originY)
-            var size = CGSize(width: record.width, height: record.height)
-            if let posVal = AXValueCreate(.cgPoint, &origin) {
-                _ = AXUIElementSetAttributeValue(targetWindow, kAXPositionAttribute as CFString, posVal)
-            }
-            if size.width > 50, size.height > 50, let sizeVal = AXValueCreate(.cgSize, &size) {
-                _ = AXUIElementSetAttributeValue(targetWindow, kAXSizeAttribute as CFString, sizeVal)
-            }
+            let backend = LiveAXWindowFrameBackend(appElement: appElement, windowElement: targetWindow)
+            _ = AXWindowFrameApplier.apply(
+                target: record.originalFrame,
+                to: backend
+            )
             restored += 1
         }
         return restored
+    }
+}
+
+/// Narrow, testable Accessibility window-frame mutation surface shared by
+/// `VirtualDesktopManager` (cross-display migration) and `VirtualDesktopRecovery`
+/// (restoration).
+@MainActor
+public protocol AXWindowFrameBackend: AnyObject {
+    func readFrame() -> CGRect?
+    func setPosition(_ origin: CGPoint)
+    func setSize(_ size: CGSize)
+    func isEnhancedUserInterfaceEnabled() -> Bool
+    func setEnhancedUserInterfaceEnabled(_ enabled: Bool)
+}
+
+@MainActor
+public final class LiveAXWindowFrameBackend: AXWindowFrameBackend {
+    private let appElement: AXUIElement
+    private let windowElement: AXUIElement
+    private static let enhancedUserInterfaceAttribute = "AXEnhancedUserInterface" as CFString
+
+    public init(appElement: AXUIElement, windowElement: AXUIElement) {
+        self.appElement = appElement
+        self.windowElement = windowElement
+    }
+
+    public func readFrame() -> CGRect? {
+        var posRef: CFTypeRef?
+        var sizeRef: CFTypeRef?
+        guard
+            AXUIElementCopyAttributeValue(windowElement, kAXPositionAttribute as CFString, &posRef) == .success,
+            AXUIElementCopyAttributeValue(windowElement, kAXSizeAttribute as CFString, &sizeRef) == .success,
+            let posVal = posRef,
+            let sizeVal = sizeRef,
+            CFGetTypeID(posVal) == AXValueGetTypeID(),
+            CFGetTypeID(sizeVal) == AXValueGetTypeID()
+        else { return nil }
+
+        var origin = CGPoint.zero
+        var size = CGSize.zero
+        AXValueGetValue(posVal as! AXValue, .cgPoint, &origin)
+        AXValueGetValue(sizeVal as! AXValue, .cgSize, &size)
+        return CGRect(origin: origin, size: size)
+    }
+
+    public func setPosition(_ origin: CGPoint) {
+        var point = origin
+        if let posVal = AXValueCreate(.cgPoint, &point) {
+            _ = AXUIElementSetAttributeValue(windowElement, kAXPositionAttribute as CFString, posVal)
+        }
+    }
+
+    public func setSize(_ size: CGSize) {
+        guard size.width > 50, size.height > 50 else { return }
+        var mutableSize = size
+        if let sizeVal = AXValueCreate(.cgSize, &mutableSize) {
+            _ = AXUIElementSetAttributeValue(windowElement, kAXSizeAttribute as CFString, sizeVal)
+        }
+    }
+
+    public func isEnhancedUserInterfaceEnabled() -> Bool {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appElement, Self.enhancedUserInterfaceAttribute, &value) == .success else {
+            return false
+        }
+        return (value as? Bool) == true
+    }
+
+    public func setEnhancedUserInterfaceEnabled(_ enabled: Bool) {
+        _ = AXUIElementSetAttributeValue(
+            appElement,
+            Self.enhancedUserInterfaceAttribute,
+            enabled ? kCFBooleanTrue : kCFBooleanFalse
+        )
+    }
+}
+
+/// Applies cross-display AX window frames without letting macOS WindowServer
+/// clamp oversized windows back onto the primary display or letting Chromium's
+/// `AXEnhancedUserInterface` animate/drop the relocation.
+@MainActor
+public enum AXWindowFrameApplier {
+    @discardableResult
+    public static func apply(
+        target: CGRect,
+        to backend: AXWindowFrameBackend,
+        fallbackDisplayBounds: CGRect? = nil,
+        verifyInside: ((CGRect) -> Bool)? = nil,
+        maxRetries: Int = 2
+    ) -> CGRect {
+        let hadEnhancedUI = backend.isEnhancedUserInterfaceEnabled()
+        if hadEnhancedUI {
+            backend.setEnhancedUserInterfaceEnabled(false)
+        }
+        defer {
+            if hadEnhancedUI {
+                backend.setEnhancedUserInterfaceEnabled(true)
+            }
+        }
+
+        let current = backend.readFrame()
+        let needsPreShrink = current.map {
+            $0.width > target.width + 1 || $0.height > target.height + 1
+        } ?? true
+
+        if needsPreShrink, target.width > 50, target.height > 50 {
+            backend.setSize(target.size)
+        }
+        backend.setPosition(target.origin)
+        if target.width > 50, target.height > 50 {
+            backend.setSize(target.size)
+        }
+
+        guard let verifyInside else {
+            return backend.readFrame() ?? target
+        }
+
+        var actual = backend.readFrame()
+        if let frame = actual, verifyInside(frame) {
+            return frame
+        }
+
+        for _ in 0 ..< max(0, maxRetries) {
+            if target.width > 50, target.height > 50 {
+                backend.setSize(target.size)
+            }
+            var retryOrigin = target.origin
+            if let bounds = fallbackDisplayBounds, let frame = actual {
+                let minY = bounds.minY + 28
+                let maxX = max(bounds.minX, bounds.maxX - frame.width)
+                let maxY = max(minY, bounds.maxY - frame.height)
+                retryOrigin = CGPoint(
+                    x: round(min(max(bounds.minX, target.origin.x), maxX)),
+                    y: round(min(max(minY, target.origin.y), maxY))
+                )
+            }
+            backend.setPosition(retryOrigin)
+            if target.width > 50, target.height > 50 {
+                backend.setSize(target.size)
+            }
+            actual = backend.readFrame()
+            if let frame = actual, verifyInside(frame) {
+                return frame
+            }
+        }
+
+        return actual ?? target
     }
 }

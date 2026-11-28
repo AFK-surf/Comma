@@ -1084,6 +1084,20 @@ defmodule SalixIM.Provider.Slack.MessageRenderer do
       ] ->
         [%{"type" => "markdown", "text" => previous <> "\n\n" <> text} | rest]
 
+      %{"type" => "rich_text", "elements" => [%{"type" => "rich_text_list"} | _] = next_elems},
+      [
+        %{"type" => "rich_text", "elements" => prev_elems} | rest
+      ]
+      when prev_elems != [] ->
+        if List.last(prev_elems)["type"] == "rich_text_list" do
+          [%{"type" => "rich_text", "elements" => prev_elems ++ next_elems} | rest]
+        else
+          [
+            %{"type" => "rich_text", "elements" => next_elems},
+            %{"type" => "rich_text", "elements" => prev_elems} | rest
+          ]
+        end
+
       block, acc ->
         [block | acc]
     end)

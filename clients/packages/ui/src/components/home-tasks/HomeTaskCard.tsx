@@ -9,12 +9,17 @@ import {
 } from "../task-workspace/TaskSummaryCard";
 import { homeTaskCardButton } from "./styles";
 
+/** How a card was opened: with ⌘ or Ctrl held, the reader asked for the Task's own page. */
+export interface HomeTaskOpenOptions {
+  newPage: boolean;
+}
+
 export interface HomeTaskCardProps<
   T extends TaskSummaryViewModel = TaskSummaryViewModel,
 > {
   /** Extra badges after the worker badge: the Tasks board's label and platform chips. */
   badges?: ReactNode;
-  onOpen: (task: T) => void;
+  onOpen: (task: T, options: HomeTaskOpenOptions) => void;
   task: T;
 }
 
@@ -44,7 +49,7 @@ function HomeTaskCardImpl<T extends TaskSummaryViewModel>({
         aria-label={task.title}
         className={homeTaskCardButton}
         data-testid="home-task-card"
-        onClick={() => onOpen(task)}
+        onClick={(event) => onOpen(task, { newPage: event.metaKey || event.ctrlKey })}
         type="button"
       >
         <TaskSummaryCard

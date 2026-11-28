@@ -1,3 +1,4 @@
+import { useCommaMessages } from "@comma/i18n/react";
 import {
   useEffect,
   useLayoutEffect,
@@ -9,45 +10,81 @@ import {
   type RefObject,
 } from "react";
 import { useChatSidebarOpen } from "../../chat-sidebar/ChatSidebarContext";
+import { ShellIconButton } from "../../ShellIconButton";
 import { TaskDetailsPanel } from "./TaskDetailsPanel";
 import { TaskDetailsPopover, type TaskDetailsPopoverProps } from "./TaskDetailsPopover";
+import {
+  readTaskPanelCollapsed,
+  subscribeTaskPanelCollapsed,
+  toggleTaskPanelCollapsed,
+} from "./taskPanelCollapse";
 
-/** Fallback when the theme does not expose the breakpoint token. */
+/** Fallback when the theme does not expose `--container-2xl` (in-flow column layout). */
 const TASK_PANEL_COLLAPSE_FALLBACK_PX = 1024;
+/**
+ * Fallback when the theme does not expose `--container-4xl` (out-of-flow overlay layout):
+ * centered 744px chat column + mirrored 332px trailing panel + 16px clearance on each side.
+ */
+const TASK_PANEL_OVERLAY_COLLAPSE_FALLBACK_PX = 1440;
 
 /**
- * Whether the Task details sit in their own column (`true`) or have folded
- * behind the header trigger. A window drag crosses the breakpoint mid-drag,
- * so the decision lives outside the route's React state: a fold re-renders
- * only its three readers (the body grid, the column, the folded trigger), not
- * the conversation that owns it.
+ * Whether the Task details sit in their trailing panel (`open === true`) or are
+ * collapsed/folded behind the header toggle. A window drag crosses the
+ * breakpoint mid-drag, so the decision lives outside the route's React state:
+ * a fold or toggle re-renders only its readers (the body, the panel, the
+ * header toggle), not the conversation that owns it.
  */
 export interface TaskPanelFold {
+  readonly overlay: boolean;
+  getFitsSnapshot: () => boolean;
   getSnapshot: () => boolean;
   subscribe: (listener: () => void) => () => void;
+  toggle: () => void;
 }
 
-function createTaskPanelFold(): TaskPanelFold & { set: (open: boolean) => void } {
-  let open = true;
+function createTaskPanelFold(overlay: boolean): TaskPanelFold & {
+  setCollapsed: (collapsed: boolean) => void;
+  setFits: (fits: boolean) => void;
+} {
+  let fits = true;
+  let collapsed = overlay ? readTaskPanelCollapsed() : false;
   const listeners = new Set<() => void>();
+  const notify = () => {
+    for (const listener of listeners) listener();
+  };
   return {
-    getSnapshot: () => open,
-    set: (next) => {
-      if (next === open) return;
-      open = next;
-      for (const listener of listeners) listener();
+    overlay,
+    getFitsSnapshot: () => fits,
+    getSnapshot: () => fits && !collapsed,
+    setCollapsed: (next) => {
+      if (next === collapsed) return;
+      collapsed = next;
+      notify();
+    },
+    setFits: (next) => {
+      if (next === fits) return;
+      fits = next;
+      notify();
     },
     subscribe: (listener) => {
       listeners.add(listener);
       return () => listeners.delete(listener);
     },
+    toggle: () => {
+      if (!overlay) return;
+      toggleTaskPanelCollapsed();
+    },
   };
 }
 
 /**
- * Folds the column below the `--container-2xl` breakpoint of its host. Width
- * is the only input: a folded route offers the details through the header
- * popover instead, so nothing here needs a manual override.
+ * Folds the details panel below the host's breakpoint (`--container-4xl` for
+ * the out-of-flow Task overlay so it never covers the centered thread or
+ * composer; `--container-2xl` for legacy in-flow callers).
+ *
+ * When `overlay` is enabled, the reader can also collapse/expand the panel at
+ * wide widths from the header toggle; narrowing below the breakpoint folds it
+ * into the header popover without losing that preference.
  *
  * The Chat Sidebar beside it takes its width in one step, so the fold is
  * decided in the commit that opens or closes it, and the thread lays out once
@@ -55,10 +92,20 @@ function createTaskPanelFold(): TaskPanelFold & { set: (open: boolean) => void }
  */
 export function useTaskPanelFold(
   hostRef: RefObject<HTMLElement | null>,
-  enabled: boolean
+  enabled: boolean,
+  options?: { overlay?: boolean }
 ): TaskPanelFold {
-  const [fold] = useState(createTaskPanelFold);
+  const overlay = options?.overlay === true;
+  const [fold] = useState(() => createTaskPanelFold(overlay));
   const trailingOpen = useChatSidebarOpen();
+
+  // Keep persisted manual collapse state synchronized before paint and across windows.
+  useLayoutEffect(() => {
+    if (!enabled || !overlay) return undefined;
+    const syncCollapsed = () => fold.setCollapsed(readTaskPanelCollapsed());
+    syncCollapsed();
+    return subscribeTaskPanelCollapsed(syncCollapsed);
+  }, [enabled, fold, overlay]);
 
   // A layout effect, and keyed on the sidebar's open state: the fold has to
   // be decided in the commit that opens or closes the sidebar, before it
@@ -68,17 +115,19 @@ export function useTaskPanelFold(
     const host = hostRef.current;
     if (!host || typeof ResizeObserver === "undefined") return undefined;
 
+    const token = overlay ? "--container-4xl" : "--container-2xl";
+    const fallback = overlay
+      ? TASK_PANEL_OVERLAY_COLLAPSE_FALLBACK_PX
+      : TASK_PANEL_COLLAPSE_FALLBACK_PX;
     const threshold = () => {
-      const raw = getComputedStyle(host).getPropertyValue("--container-2xl");
+      const raw = getComputedStyle(host).getPropertyValue(token);
       const parsed = Number.parseFloat(raw);
-      return Number.isFinite(parsed) && parsed > 0
-        ? parsed
-        : TASK_PANEL_COLLAPSE_FALLBACK_PX;
+      return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
     };
     // A host that has not been laid out yet (or is display:none) measures 0;
     // that is "unknown", not "narrow", so it never folds the panel.
     const measure = (width: number) => {
-      if (width > 0) fold.set(width >= threshold());
+      if (width > 0) fold.setFits(width >= threshold());
     };
 
     measure(host.getBoundingClientRect().width);
@@ -88,7 +137,7 @@ export function useTaskPanelFold(
     });
     observer.observe(host);
     return () => observer.disconnect();
-  }, [enabled, fold, hostRef, trailingOpen]);
+  }, [enabled, fold, hostRef, overlay, trailingOpen]);
 
   return fold;
 }
@@ -127,17 +176,36 @@ export function useTaskPanelOpen(fold: TaskPanelFold): boolean {
   return open;
 }
 
+export function useTaskPanelFits(fold: TaskPanelFold): boolean {
+  const fits = useSyncExternalStore(
+    fold.subscribe,
+    fold.getFitsSnapshot,
+    fold.getFitsSnapshot
+  );
+  useFoldDecisionInCommit(fold);
+  return fits;
+}
+
 /**
- * The Task body: the thread beside the details column. `children` is the
- * owner's element, so a fold reconciles this grid and the column only.
+ * The Task body: the centered thread/composer and the trailing overlay details
+ * panel. `children` is the owner's element, so a fold or collapse reconciles
+ * this wrapper and the panel only, leaving the conversation layout untouched.
  */
 export function TaskPanelBody({
   children,
+  floatingActions,
   fold,
   floatingTrigger,
   panel,
+  panelId,
 }: {
   children: ReactNode;
+  /**
+   * With `floatingTrigger`, controls that float before the trigger, as one
+   * group in the transcript's top-right corner; they stay while the panel is
+   * open.
+   */
+  floatingActions?: ReactNode;
   fold: TaskPanelFold;
   /**
    * The rail has no header row to hold the trigger, so once folded it floats
@@ -145,32 +213,67 @@ export function TaskPanelBody({
    */
   floatingTrigger: boolean;
   panel: TaskDetailsPopoverProps;
+  panelId?: string | undefined;
 }) {
+  const fits = useTaskPanelFits(fold);
   const open = useTaskPanelOpen(fold);
   return (
     <div
       className="comma-chat-body"
       data-panel-open={open ? "true" : "false"}
+      data-panel-overlay={fold.overlay ? "true" : undefined}
       data-testid="task-conversation-body"
     >
       <div className="comma-chat-main">{children}</div>
-      <TaskDetailsPanel {...panel} key={panel.conversation.id} open={open} />
-      {floatingTrigger && !open ? (
+      <TaskDetailsPanel
+        {...panel}
+        id={panelId}
+        key={panel.conversation.id}
+        open={open}
+      />
+      {floatingTrigger && (floatingActions || !open) ? (
         <div className="comma-task-panel-float">
-          <TaskDetailsPopover {...panel} />
+          {floatingActions}
+          {!fits ? (
+            <TaskDetailsPopover {...panel} />
+          ) : !open ? (
+            <TaskPanelToggle fold={fold} panel={panel} panelId={panelId} />
+          ) : null}
         </div>
       ) : null}
     </div>
   );
 }
 
-/** The header's details trigger, present only while the column is folded. */
-export function TaskPanelFoldedTrigger({
+/**
+ * The header's details toggle button.
+ *
+ * When wide (`fits === true`), toggles the trailing out-of-flow details panel
+ * open/collapsed with active/inactive styling. When narrow (`fits === false`),
+ * opens the details in the anchored popover instead.
+ */
+export function TaskPanelToggle({
   fold,
   panel,
+  panelId,
 }: {
   fold: TaskPanelFold;
   panel: TaskDetailsPopoverProps;
+  panelId?: string | undefined;
 }) {
-  return useTaskPanelOpen(fold) ? null : <TaskDetailsPopover {...panel} />;
+  const messages = useCommaMessages();
+  const fits = useTaskPanelFits(fold);
+  const open = useTaskPanelOpen(fold);
+  if (!fits) return <TaskDetailsPopover {...panel} />;
+  return (
+    <ShellIconButton
+      className="comma-task-panel-toggle"
+      {...(open && panelId ? { controls: panelId } : {})}
+      expanded={open}
+      icon="list-bullets"
+      label={open ? messages.task_panel_hide() : messages.task_panel_toggle()}
+      onClick={fold.toggle}
+      testId="task-panel-toggle"
+    />
+  );
 }

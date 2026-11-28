@@ -94,6 +94,8 @@ export interface AiInputMenuBrowse {
   compact?: boolean | undefined;
   /** The panel opens unfiltered, as a row's own second level does: the query found the row. */
   startsUnfiltered?: boolean | undefined;
+  /** Only append the trailing browse row when matched items exceed `group.limit`. */
+  whenOverflow?: boolean | undefined;
   onQueryChange?: ((query: string | null) => void) | undefined;
   /** The next page, asked for as the reader scrolls or arrows past the end. */
   onLoadMore?: (() => void) | undefined;
@@ -233,15 +235,23 @@ export function filterAiInputMenuGroups(
       return group.status === "loading" ? [{ ...group, items: [] }] : [];
     }
 
-    const items = (
-      group.prefiltered ? group.items : filterAiInputMenuItems(group.items, query)
-    ).slice(0, Math.min(remaining, group.limit ?? Number.POSITIVE_INFINITY));
+    const matched = group.prefiltered
+      ? group.items
+      : filterAiInputMenuItems(group.items, query);
+    const cap = Math.min(remaining, group.limit ?? Number.POSITIVE_INFINITY);
+    const items = matched.slice(0, cap);
     remaining -= items.length;
 
     // The browse row is the door to the whole source, so it stays once the
     // source has settled, matches or not: a query that finds nothing in the
     // short list can still open the panel and carry on searching there.
-    if (group.browse && group.status !== "loading") {
+    // Groups whose whole source already lives in `items` set `whenOverflow`
+    // so the door appears only when matches were truncated.
+    if (
+      group.browse &&
+      group.status !== "loading" &&
+      (!group.browse.whenOverflow || matched.length > cap)
+    ) {
       items.push(browseMenuItem(group.id, group.browse));
       remaining -= 1;
     }

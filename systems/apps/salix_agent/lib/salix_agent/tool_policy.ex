@@ -299,7 +299,7 @@ defmodule SalixAgent.ToolPolicy do
   ## Task outcomes
 
   - completed: the goal is met and an error-free, readable or previewable deliverable reached the user, with nothing left to do, decide, authorize or accept. Tool success, a promise or a read receipt is not enough. Completed does not mean merged or deployed.
-  - ready_for_review: partial delivery or a human review is outstanding. Keep doing independent executable work.
+  - ready_for_review: partial delivery or a human review is outstanding. Keep doing independent executable work. ready_for_review is not finished: when the user later accepts the result, declines a remaining optional step (such as skipping verification or deployment), or confirms nothing more is needed, update the plain Task to completed in the same turn, even when you answered the user directly and the Worker ran no new work. When the user asks for more work on a ready_for_review Task whose status stayed ready_for_review, set it back to active.
   - failed: it needs intervention and no useful retry remains. Waiting for a user is not failure.
 
   Corrections and continuations reopen the same Task; a distinct goal gets a new Task. A status message says what happens next, what to review, or why work ended; reopening says why and where it resumes; a failure or escalation names the unmet goal, the blocker, who must act and what would unblock it. Cancelling does not undo effects. Each Task needs its own confirmed status; without a change, add no status footer, but answer direct questions.

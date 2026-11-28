@@ -216,12 +216,14 @@ export function HomeRailFolds({
   active,
   greetWidth = commaHomeGreetPreferredMinWidth,
   greetCollapsed = false,
+  tasksCollapsed = false,
   onStateChange,
   routeRef,
 }: {
   active: boolean;
   greetWidth?: number;
   greetCollapsed?: boolean;
+  tasksCollapsed?: boolean;
   onStateChange: (folds: CommaHomeRailFolds) => void;
   routeRef: RefObject<HTMLElement | null>;
 }) {
@@ -241,12 +243,14 @@ export function HomeRailFolds({
         routeWidth,
         greetWidth: preferredGreetWidth,
         greetCollapsed,
+        tasksCollapsed,
+        tasksFirst: trailingOpen,
       });
       if (folds === publishedRef.current) return;
       publishedRef.current = folds;
       onStateChangeRef.current(folds);
     },
-    [greetWidth, greetCollapsed]
+    [greetWidth, greetCollapsed, tasksCollapsed, trailingOpen]
   );
 
   // The fold has to land while a drag runs, at the threshold, not as a

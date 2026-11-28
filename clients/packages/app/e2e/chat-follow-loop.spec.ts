@@ -153,7 +153,10 @@ test("following the newest turn rescans nothing while it grows", async ({ page }
     });
     await page.goto("/");
 
-    await page.locator('[data-slot="task-card"]').first().click();
+    await page
+      .getByTestId("home-task-card")
+      .first()
+      .click({ modifiers: ["Meta"] });
     await expect(page).toHaveURL(
       new RegExp(
         `#/tasks/${chatSmokeWorkspace.id}/${chatSmokeWorkspace.group_id}/${chatSmokeTaskConversation.id}$`
@@ -262,7 +265,10 @@ test("a wheel over a code block leaves the tail and stays away", async ({ page }
     });
     await page.goto("/");
 
-    await page.locator('[data-slot="task-card"]').first().click();
+    await page
+      .getByTestId("home-task-card")
+      .first()
+      .click({ modifiers: ["Meta"] });
     const content = page.getByRole("region", { name: "Content" });
     const viewport = content.locator(".comma-chat-scroll-viewport:visible");
     await expect(content.getByText("第 30 条 Worker 记录。").last()).toBeVisible();
@@ -322,7 +328,10 @@ test("back-to-bottom is available without new messages after scrolling and resiz
       token: "comma_sess_back_bottom",
     });
     await page.goto("/");
-    await page.locator('[data-slot="task-card"]').first().click();
+    await page
+      .getByTestId("home-task-card")
+      .first()
+      .click({ modifiers: ["Meta"] });
     const content = page.getByRole("region", { name: "Content" });
     const viewport = content.locator(".comma-chat-scroll-viewport:visible");
     await expect(viewport).toHaveCount(1);

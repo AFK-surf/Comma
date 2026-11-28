@@ -234,6 +234,29 @@ defmodule SalixIM.SlackMessageRendererTest do
     assert rendered =~ "<@U012ABCDEF>"
   end
 
+  test "loose ordered lists with nested bullets preserve numbering even without bold text" do
+    markdown = """
+    1. First item
+       - Sub A
+
+    2. Second item
+       - Sub B
+
+    3. Third item
+    """
+
+    assert {:ok, %{blocks: [%{"type" => "rich_text", "elements" => elements}]}} =
+             SlackMessageRenderer.render(markdown)
+
+    assert [
+             %{"type" => "rich_text_list", "style" => "ordered"},
+             %{"type" => "rich_text_list", "style" => "bullet", "indent" => 1},
+             %{"type" => "rich_text_list", "style" => "ordered", "offset" => 1},
+             %{"type" => "rich_text_list", "style" => "bullet", "indent" => 1},
+             %{"type" => "rich_text_list", "style" => "ordered", "offset" => 2}
+           ] = elements
+  end
+
   test "a message above Slack's cumulative markdown limit fails instead of truncating" do
     assert {:error, :markdown_too_long} =
              SlackMessageRenderer.render(String.duplicate("a", 12_001))

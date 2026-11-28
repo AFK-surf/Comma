@@ -1,7 +1,12 @@
 import type { ChatInlineTask } from "@comma/chat-contract";
 import type { ChatMessage } from "@comma/core/chat";
 import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
-import { TaskSummaryCard, taskStatusBucket } from "@comma/ui/components/task-workspace";
+import { TaskCard } from "@comma/ui/components/task-board";
+import {
+  TaskSummaryCard,
+  taskStatusBucket,
+  taskStatusIcon,
+} from "@comma/ui/components/task-workspace";
 import { TaskArchiveMenu } from "@comma/ui/components/task-workspace/TaskArchiveMenu";
 import { cx } from "@comma/ui/components/utils";
 import {
@@ -37,7 +42,9 @@ const noSubscription = () => () => undefined;
  * addition to the Task's inline chip, or a person's Quick Chat). The card is
  * the Tasks board's own card, so a Task reads the same in the chat as in
  * Tasks. A message that names several new Tasks keeps its inline chips only
- * (chatTaskCards.ts).
+ * (chatTaskCards.ts). Once the person has written twice since, a finished or
+ * cancelled Task's card shrinks to its status and title on one line, so the
+ * chat's history does not stack full cards of work that is over.
  */
 export const MessageTaskCards = memo(function MessageTaskCards({
   groupId,
@@ -66,6 +73,7 @@ export const MessageTaskCards = memo(function MessageTaskCards({
       <MessageTaskCard
         cards={cards}
         groupId={groupId}
+        messageId={message.messageId}
         task={task}
         workspaceId={workspaceId}
       />
@@ -76,11 +84,13 @@ export const MessageTaskCards = memo(function MessageTaskCards({
 function MessageTaskCard({
   cards,
   groupId,
+  messageId,
   task,
   workspaceId,
 }: {
   cards: ChatTaskCards;
   groupId: string;
+  messageId: string;
   task: ChatInlineTask;
   workspaceId: string;
 }) {
@@ -117,6 +127,9 @@ function MessageTaskCard({
   const follows = useSyncExternalStore(cards.subscribe, () =>
     cards.follows(conversationId)
   );
+  const settled = useSyncExternalStore(cards.subscribe, () =>
+    cards.isSettled(messageId)
+  );
   const [step, setStep] = useState<string>();
 
   if (summary.statusBucket === "archived") return null;
@@ -136,14 +149,26 @@ function MessageTaskCard({
     workspaceId,
   });
   const interactive = link.type !== "span";
+  const compact =
+    settled &&
+    (summary.statusBucket === "done" || summary.statusBucket === "cancelled");
   return (
     <TaskArchiveMenu action={archiveAction} overlay="task-card">
       {cloneElement(
         link as ReactElement<{ className?: string }>,
         {
           className: cx("comma-chat-task-card", link.props.className),
+          "data-compact": compact ? "true" : undefined,
           "data-testid": `chat-task-card-${conversationId}`,
-          children: (
+          children: compact ? (
+            <TaskCard
+              icon={taskStatusIcon(summary.statusBucket)}
+              interactive={interactive}
+              title={title}
+              titleClassName="line-clamp-1"
+              titleIdentity={summary.title ? conversationId : undefined}
+            />
+          ) : (
             <>
               {follows ? (
                 <TaskWorkerStep

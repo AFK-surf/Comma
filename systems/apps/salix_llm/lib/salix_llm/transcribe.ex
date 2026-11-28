@@ -144,6 +144,8 @@ defmodule SalixLlm.Transcribe do
       Keyword.take(opts, [
         :segment_seconds,
         :max_chunks,
+        :max_audio_bytes,
+        :max_duration_seconds,
         :timeout_ms,
         :deadline_ms,
         :ffmpeg,

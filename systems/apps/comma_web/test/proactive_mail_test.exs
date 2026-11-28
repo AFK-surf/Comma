@@ -2774,6 +2774,23 @@ defmodule CommaWeb.ProactiveMailTest do
              "data" => Base.encode64(part)
            }}
 
+        {:ok, bytes, opts} when is_binary(bytes) and is_list(opts) ->
+          if offset == 0 and is_integer(opts[:advance_ms]) do
+            SystemsClock.advance(opts[:advance_ms])
+          end
+
+          size = Keyword.get(opts, :reported_size, byte_size(bytes))
+          chunk_size = Keyword.get(opts, :chunk_size, 4)
+          part = binary_part(bytes, offset, min(chunk_size, max(byte_size(bytes) - offset, 0)))
+
+          {:ok,
+           %{
+             "name" => file,
+             "size" => size,
+             "offset" => offset,
+             "data" => Base.encode64(part)
+           }}
+
         :missing ->
           {:ok, %{"missing" => "no such file"}}
       end
@@ -4386,7 +4403,10 @@ defmodule CommaWeb.ProactiveMailTest do
         else: SystemsRuntime.put_env(:salix_im, :station_hosted_tasks_mod, previous_mod)
 
       :persistent_term.erase({DirectCardFakeStation, "img-preview"})
-      :persistent_term.erase({DirectCardFakeStation, {:file, "img-preview", 7, "win-flat-simple.png"}})
+
+      :persistent_term.erase(
+        {DirectCardFakeStation, {:file, "img-preview", 7, "win-flat-simple.png"}}
+      )
     end)
 
     now = SystemsClock.system_time(:millisecond)
@@ -4428,7 +4448,12 @@ defmodule CommaWeb.ProactiveMailTest do
            "author_kind" => "agent",
            "text" => "Preview attached:\n\n![](win-flat-simple.png)\n\n![](missing.png)",
            "files" => [
-             %{"name" => "win-flat-simple.png", "size" => img_size, "width" => 64, "height" => 64},
+             %{
+               "name" => "win-flat-simple.png",
+               "size" => img_size,
+               "width" => 64,
+               "height" => 64
+             },
              %{"name" => "missing.png", "size" => 128},
              %{"name" => "notes.txt", "size" => 32}
            ],
@@ -4499,6 +4524,233 @@ defmodule CommaWeb.ProactiveMailTest do
 
     assert {:ok, %{filename: "win-flat-simple.png", body: ^img_bytes}} =
              SalixIM.ConversationAttachments.fetch(f.ctx.group_id, home, msg["message_id"], 1)
+  end
+
+  defp run_stillfail_card_image_case(f, thread, seq, files_meta, file_entries) do
+    previous_mod = SystemsRuntime.get_env(:salix_im, :station_hosted_tasks_mod)
+    SystemsRuntime.put_env(:salix_im, :station_hosted_tasks_mod, DirectCardFakeStation)
+
+    on_exit(fn ->
+      if is_nil(previous_mod),
+        do: SystemsRuntime.delete_env(:salix_im, :station_hosted_tasks_mod),
+        else: SystemsRuntime.put_env(:salix_im, :station_hosted_tasks_mod, previous_mod)
+
+      :persistent_term.erase({DirectCardFakeStation, thread})
+
+      for {name, _entry} <- file_entries do
+        :persistent_term.erase({DirectCardFakeStation, {:file, thread, seq, name}})
+      end
+    end)
+
+    now = SystemsClock.system_time(:millisecond)
+
+    {:ok, token} =
+      SalixEnv.ConnectorTokens.create_group_connector_token(f.ctx.group_id, f.ctx.tenant_id, %{
+        "meta" => %{"surface" => "comma", "device_kind" => "stillfail"}
+      })
+
+    {:ok, _transport, _device} =
+      SalixEnv.Registry.connect(
+        to_string(node()),
+        %{
+          "tenant_id" => f.ctx.tenant_id,
+          "group_id" => f.ctx.group_id,
+          "device_id" => token["device_id"],
+          "connector_id" => token["connector_id"],
+          "capabilities" => %{
+            "tasks" => 2,
+            "task_say_cas" => 1,
+            "task_read_file" => 1,
+            "stillfail_owner_email" => f.user["email"]
+          }
+        },
+        connection_generation: 0,
+        credential_generation: token["credential_generation"],
+        transport_id: "stillfail-#{thread}-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+      )
+
+    {:ok, station} =
+      SalixStore.StillfailStations.ensure(f.ctx.tenant_id, f.ctx.group_id, token["device_id"])
+
+    markdown = Enum.map_join(files_meta, "\n\n", &"![](#{&1["name"]})")
+
+    :persistent_term.put(
+      {DirectCardFakeStation, thread},
+      {:ok,
+       [
+         %{
+           "seq" => seq,
+           "author_kind" => "agent",
+           "text" => "Before / After:\n\n" <> markdown,
+           "files" => files_meta,
+           "card" => %{
+             "type" => "options",
+             "options" => [%{"label" => "Confirm", "recommended" => true}]
+           }
+         }
+       ]}
+    )
+
+    for {name, entry} <- file_entries do
+      :persistent_term.put({DirectCardFakeStation, {:file, thread, seq, name}}, entry)
+    end
+
+    assert {:ok, _} =
+             SalixStore.StationTaskIndex.apply_page(station, token["device_id"], %{
+               "epoch" => "e1",
+               "since" => 0,
+               "reset" => true,
+               "rows" => [
+                 %{
+                   "thread" => thread,
+                   "rev" => 1,
+                   "title" => "Card images",
+                   "status" => "needs_review",
+                   "created_by" => f.user["email"],
+                   "created_at" => 1_000,
+                   "last_activity_at" => now - 10_000,
+                   "attention" => "need",
+                   "waits_for" => [f.user["email"]],
+                   "labels" => ["card:options"],
+                   "note" => "Review images",
+                   "url" => "https://still.fail/c/#{thread}"
+                 }
+               ]
+             })
+
+    {:ok, _, ctx, home} = CommaWeb.HomeMail.context(f.user, %{}, f.ctx.group_id)
+    assert :ok = CommaWeb.ProactiveStationTask.reconcile(ctx, home, f.user["id"])
+
+    {:ok, %{"messages" => home_messages}} =
+      SalixIM.Conversations.list_group_conversation_message_page(f.ctx.group_id, home, limit: 10)
+
+    ref = SalixIM.Ports.StationHostedTasks.ref(station.id, thread)
+
+    msg =
+      Enum.find(home_messages, fn m ->
+        get_in(m, ["metadata", "station_task_question", "conversation_id"]) == ref
+      end)
+
+    assert is_map(msg)
+
+    [%{"type" => "text", "text" => text} | rest] = msg["content"]
+    file_blocks = Enum.filter(rest, &(&1["type"] == "file"))
+    tail_blocks = Enum.reject(rest, &(&1["type"] == "file"))
+
+    assert [
+             %{"type" => "question", "independent" => true},
+             %{"type" => "text", "fallback_for" => "question"}
+           ] = tail_blocks
+
+    {text, file_blocks}
+  end
+
+  test "still.fail options stop stages at most 10 image attachments and keeps [Image: ...] for the 11th",
+       f do
+    img_bytes = <<137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3, 4>>
+    img_size = byte_size(img_bytes)
+    names = for i <- 1..11, do: "shot-#{i}.png"
+
+    files_meta =
+      Enum.map(names, fn name ->
+        %{"name" => name, "size" => img_size, "width" => 64, "height" => 64}
+      end)
+
+    file_entries = Enum.map(names, &{&1, {:ok, img_bytes}})
+
+    {text, file_blocks} =
+      run_stillfail_card_image_case(f, "img-eleven", 9, files_meta, file_entries)
+
+    kept_names = Enum.take(names, 10)
+    assert length(file_blocks) == 10
+    assert Enum.map(file_blocks, & &1["file_name"]) == kept_names
+
+    for name <- kept_names do
+      refute text =~ name
+    end
+
+    assert text =~ "[Image: shot-11.png]"
+  end
+
+  test "still.fail options stop enforces 30MB card byte budget across declared sizes", f do
+    size_9mb = 9_000_000
+    png_9mb = <<137, 80, 78, 71, 13, 10, 26, 10>> <> :binary.copy(<<0>>, size_9mb - 8)
+    names = for i <- 1..4, do: "big-#{i}.png"
+
+    files_meta =
+      Enum.map(names, fn name ->
+        %{"name" => name, "size" => size_9mb, "width" => 64, "height" => 64}
+      end)
+
+    file_entries = Enum.map(names, &{&1, {:ok, png_9mb, [chunk_size: size_9mb]}})
+
+    {text, file_blocks} =
+      run_stillfail_card_image_case(f, "img-budget-30mb", 10, files_meta, file_entries)
+
+    assert Enum.map(file_blocks, & &1["file_name"]) == ["big-1.png", "big-2.png", "big-3.png"]
+
+    for name <- ["big-1.png", "big-2.png", "big-3.png"] do
+      refute text =~ name
+    end
+
+    assert text =~ "[Image: big-4.png]"
+  end
+
+  test "still.fail options stop caps pull_station_file expected size by remaining card byte budget",
+       f do
+    size_95mb = 9_500_000
+    png_95mb = <<137, 80, 78, 71, 13, 10, 26, 10>> <> :binary.copy(<<0>>, size_95mb - 8)
+    sneaky_bytes = <<137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3, 4>>
+
+    files_meta = [
+      %{"name" => "used-1.png", "size" => size_95mb},
+      %{"name" => "used-2.png", "size" => size_95mb},
+      %{"name" => "used-3.png", "size" => size_95mb},
+      # Declares 100 bytes (< 1.5MB remaining), but read_file reports 2MB (> remaining budget).
+      %{"name" => "sneaky-4.png", "size" => 100}
+    ]
+
+    file_entries = [
+      {"used-1.png", {:ok, png_95mb, [chunk_size: size_95mb]}},
+      {"used-2.png", {:ok, png_95mb, [chunk_size: size_95mb]}},
+      {"used-3.png", {:ok, png_95mb, [chunk_size: size_95mb]}},
+      {"sneaky-4.png", {:ok, sneaky_bytes, [reported_size: 2_000_000, chunk_size: 12]}}
+    ]
+
+    {text, file_blocks} =
+      run_stillfail_card_image_case(f, "img-budget-runtime", 11, files_meta, file_entries)
+
+    assert Enum.map(file_blocks, & &1["file_name"]) == ["used-1.png", "used-2.png", "used-3.png"]
+    assert text =~ "[Image: sneaky-4.png]"
+  end
+
+  test "still.fail options stop halts fail-open when the card staging wall-clock budget expires",
+       f do
+    SystemsClock.manual()
+    on_exit(fn -> SystemsClock.reset() end)
+
+    img_bytes = <<137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3, 4>>
+    img_size = byte_size(img_bytes)
+
+    files_meta = [
+      %{"name" => "slow-1.png", "size" => img_size},
+      %{"name" => "slow-2.png", "size" => img_size},
+      %{"name" => "slow-3.png", "size" => img_size}
+    ]
+
+    file_entries = [
+      {"slow-1.png", {:ok, img_bytes, [advance_ms: 4_500, chunk_size: img_size]}},
+      {"slow-2.png", {:ok, img_bytes, [advance_ms: 4_500, chunk_size: img_size]}},
+      {"slow-3.png", {:ok, img_bytes, [chunk_size: img_size]}}
+    ]
+
+    {text, file_blocks} =
+      run_stillfail_card_image_case(f, "img-wallclock", 12, files_meta, file_entries)
+
+    assert Enum.map(file_blocks, & &1["file_name"]) == ["slow-1.png", "slow-2.png"]
+    refute text =~ "slow-1.png"
+    refute text =~ "slow-2.png"
+    assert text =~ "[Image: slow-3.png]"
   end
 
   # The toolkit's one consent receipt, or nil.

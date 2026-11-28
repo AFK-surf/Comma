@@ -191,3 +191,53 @@ it("stretches the left task focus bubble full width and keeps inline actions ins
   expect(getComputedStyle(pill).borderTopColor).toBe(pillBorderAtRest);
   expect(getComputedStyle(pill).boxShadow).toBe(pillShadowAtRest);
 });
+
+it("stacks active popover sections in order and stays within the viewport when both lists overflow", async () => {
+  initializeCommaI18n(["en"]);
+  await page.viewport(800, 600);
+  const runningTasks: ChatCreatedTask[] = Array.from({ length: 6 }, (_, i) => ({
+    ...task(i + 1),
+    statusBucket: "in_progress",
+    title: `Running task ${i + 1}`,
+  }));
+  const loopTasks: ChatCreatedTask[] = Array.from({ length: 6 }, (_, i) => ({
+    ...task(i + 101),
+    loopStanding: { kind: "scheduled", text: "Every day at 8:00 AM" },
+    statusBucket: "loops",
+    title: `Daily loop ${i + 1}`,
+  }));
+  const view = render(
+    <div style={{ paddingTop: 440, width: 640 }}>
+      <ChatTaskPanel
+        defaultOpenPopover="active"
+        items={[...loopTasks, ...runningTasks]}
+        onArchive={vi.fn(async () => {})}
+        onDismiss={vi.fn()}
+        onOpen={vi.fn()}
+        onReveal={vi.fn()}
+      />
+    </div>
+  );
+
+  const popover = view.container.querySelector<HTMLElement>(
+    '[data-testid="chat-dock-active-popover"]'
+  )!;
+  const head = popover.querySelector<HTMLElement>(".comma-chat-dock-popover-head")!;
+  const inProgressSection = popover.querySelector<HTMLElement>(
+    '[data-testid="chat-dock-active-in-progress"]'
+  )!;
+  const loopsSection = popover.querySelector<HTMLElement>(
+    '[data-testid="chat-dock-active-loops"]'
+  )!;
+
+  expect(head.querySelectorAll("button")).toHaveLength(1);
+
+  const popoverRect = popover.getBoundingClientRect();
+  const inProgressRect = inProgressSection.getBoundingClientRect();
+  const loopsRect = loopsSection.getBoundingClientRect();
+  expect(popoverRect.top).toBeGreaterThanOrEqual(0);
+  expect(inProgressRect.bottom).toBeLessThanOrEqual(loopsRect.top);
+  expect(inProgressRect.left).toBeGreaterThanOrEqual(popoverRect.left);
+  expect(loopsRect.right).toBeLessThanOrEqual(popoverRect.right);
+  expect(loopsRect.bottom).toBeLessThanOrEqual(popoverRect.bottom);
+});

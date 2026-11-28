@@ -836,6 +836,288 @@ struct VirtualDesktopTests {
         #expect(clamped == CGPoint(x: 1510, y: 400))
     }
 
+    @Test
+    func virtualDesktopIsFrameRejectsWindowBleedingOntoMainDisplay() {
+        let virtualBounds = CGRect(x: 1512, y: 0, width: 1440, height: 900)
+
+        // Fully inside virtual display.
+        #expect(VirtualDesktopLayout.isFrame(CGRect(x: 1532, y: 48, width: 1200, height: 800), inside: virtualBounds))
+        // Center is inside virtual display (midX = 1600 >= 1512), but 512pt still bleeds onto main display.
+        #expect(!VirtualDesktopLayout.isFrame(CGRect(x: 1000, y: 48, width: 1200, height: 800), inside: virtualBounds))
+        // Entirely on main display.
+        #expect(!VirtualDesktopLayout.isFrame(CGRect(x: 100, y: 100, width: 1200, height: 800), inside: virtualBounds))
+    }
+
+    @Test @MainActor
+    func axFrameApplierShrinksBeforeMovingSuspendsEnhancedUIAndRetriesWhenClamped() {
+        let virtualBounds = CGRect(x: 1512, y: 0, width: 1440, height: 900)
+        let target = VirtualDesktopLayout.targetFrame(
+            for: CGSize(width: 1512, height: 950),
+            in: virtualBounds
+        )
+
+        // Simulate macOS WindowServer clamping any position write while window is oversized,
+        // and Chromium having AXEnhancedUserInterface enabled.
+        let backend = FakeAXWindowFrameBackend(
+            initialFrame: CGRect(x: 0, y: 32, width: 1512, height: 950),
+            enhancedUI: true,
+            virtualBounds: virtualBounds,
+            clampFirstMove: true
+        )
+
+        let applied = AXWindowFrameApplier.apply(
+            target: target,
+            to: backend,
+            fallbackDisplayBounds: virtualBounds,
+            verifyInside: { VirtualDesktopLayout.isFrame($0, inside: virtualBounds) }
+        )
+
+        // Must shrink BEFORE first setPosition, suspend AXEnhancedUserInterface during writes,
+        // restore it afterwards, and retry until the frame lands inside virtualBounds.
+        #expect(backend.ops.first == "enhancedUI(false)")
+        #expect(backend.ops.last == "enhancedUI(true)")
+        let firstSizeIdx = backend.ops.firstIndex(where: { $0.hasPrefix("size(") })
+        let firstPosIdx = backend.ops.firstIndex(where: { $0.hasPrefix("pos(") })
+        #expect(firstSizeIdx != nil && firstPosIdx != nil && firstSizeIdx! < firstPosIdx!)
+        #expect(backend.enhancedUI == true)
+        #expect(VirtualDesktopLayout.isFrame(applied, inside: virtualBounds))
+    }
+
+    @Test
+    func appIdentifierMatcherHandlesLocalizedNamesBundleStemsAndAppSuffix() {
+        let candidates = [
+            AppIdentity(bundleIdentifier: "com.apple.Notes", localizedName: "备忘录", bundleName: "Notes"),
+            AppIdentity(bundleIdentifier: "com.tencent.xinWeChat", localizedName: "微信", bundleName: "WeChat"),
+            AppIdentity(bundleIdentifier: "com.google.Chrome", localizedName: "Google Chrome", bundleName: "Google Chrome"),
+        ]
+
+        #expect(AppIdentifierMatcher.bestMatchIndex(for: "com.apple.Notes", in: candidates) == 0)
+        #expect(AppIdentifierMatcher.bestMatchIndex(for: "Notes", in: candidates) == 0)
+        #expect(AppIdentifierMatcher.bestMatchIndex(for: "Notes.app", in: candidates) == 0)
+        #expect(AppIdentifierMatcher.bestMatchIndex(for: "备忘录", in: candidates) == 0)
+        #expect(AppIdentifierMatcher.bestMatchIndex(for: "WeChat", in: candidates) == 1)
+        #expect(AppIdentifierMatcher.bestMatchIndex(for: "微信", in: candidates) == 1)
+        #expect(AppIdentifierMatcher.bestMatchIndex(for: "Chrome", in: candidates) == 2)
+        #expect(AppIdentifierMatcher.bestMatchIndex(for: "Nonexistent", in: candidates) == nil)
+    }
+
+    @Test
+    func windowSelectorSkipsMinimizedAndTinyHelpersAndPrefersMainOrTitle() {
+        let candidates = [
+            VirtualDesktopWindowCandidate(title: "Status", subrole: "AXFloatingWindow", frame: CGRect(x: 0, y: 0, width: 24, height: 24)),
+            VirtualDesktopWindowCandidate(title: "Minimized Doc", subrole: "AXStandardWindow", isMain: true, isMinimized: true, frame: CGRect(x: 0, y: 0, width: 1000, height: 700)),
+            VirtualDesktopWindowCandidate(title: "Secondary", subrole: "AXStandardWindow", frame: CGRect(x: 50, y: 50, width: 600, height: 400)),
+            VirtualDesktopWindowCandidate(title: "Primary Workspace", subrole: "AXStandardWindow", isMain: true, frame: CGRect(x: 100, y: 100, width: 1200, height: 800)),
+        ]
+
+        #expect(VirtualDesktopWindowSelector.selectIndex(from: candidates, preferredTitle: nil) == 3)
+        #expect(VirtualDesktopWindowSelector.selectIndex(from: candidates, preferredTitle: "secondary") == 2)
+    }
+
+    @Test
+    func focusGuardRestoresOnlyWhenTargetAppStoleFocusFromAnotherApp() {
+        // User was in Cursor (100), launched/migrated Notes (200), Notes stole focus -> restore.
+        #expect(VirtualDesktopFocusGuard.shouldRestoreFrontmost(previousPID: 100, targetPID: 200, currentFrontmostPID: 200))
+        // User was already in Notes (200) -> do not fight focus.
+        #expect(!VirtualDesktopFocusGuard.shouldRestoreFrontmost(previousPID: 200, targetPID: 200, currentFrontmostPID: 200))
+        // User stayed in Cursor (100) -> nothing to restore.
+        #expect(!VirtualDesktopFocusGuard.shouldRestoreFrontmost(previousPID: 100, targetPID: 200, currentFrontmostPID: 100))
+        // User intentionally switched to Slack (300) mid-launch -> never yank back to Cursor.
+        #expect(!VirtualDesktopFocusGuard.shouldRestoreFrontmost(previousPID: 100, targetPID: 200, currentFrontmostPID: 300))
+    }
+
+    @Test @MainActor
+    func appResolverFindsInstalledBundleByNameOrIDAndExcludesSelf() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cu-app-resolver-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        func makeFakeApp(folder: String, bundleID: String, displayName: String) throws -> URL {
+            let appURL = dir.appendingPathComponent("\(folder).app", isDirectory: true)
+            let contentsURL = appURL.appendingPathComponent("Contents", isDirectory: true)
+            try FileManager.default.createDirectory(at: contentsURL, withIntermediateDirectories: true)
+            let plist: [String: Any] = [
+                "CFBundleIdentifier": bundleID,
+                "CFBundleDisplayName": displayName,
+                "CFBundleName": displayName,
+            ]
+            let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+            try data.write(to: contentsURL.appendingPathComponent("Info.plist"))
+            return appURL
+        }
+
+        let notesURL = try makeFakeApp(folder: "Notes", bundleID: "com.apple.Notes", displayName: "备忘录")
+        _ = try makeFakeApp(folder: "Comma Computer Use", bundleID: "surf.comma.CommaComputerUse", displayName: "Comma Computer Use")
+
+        let expectedPath = notesURL.resolvingSymlinksInPath().standardizedFileURL.path
+        #expect(
+            VirtualDesktopAppResolver.resolveAppBundleURL(
+                matching: "Notes",
+                searchDirectories: [dir],
+                selfBundleID: "surf.comma.CommaComputerUse",
+                allowLaunchServicesLookup: false
+            )?.resolvingSymlinksInPath().standardizedFileURL.path == expectedPath
+        )
+        #expect(
+            VirtualDesktopAppResolver.resolveAppBundleURL(
+                matching: "备忘录",
+                searchDirectories: [dir],
+                selfBundleID: "surf.comma.CommaComputerUse",
+                allowLaunchServicesLookup: false
+            )?.resolvingSymlinksInPath().standardizedFileURL.path == expectedPath
+        )
+        #expect(
+            VirtualDesktopAppResolver.resolveAppBundleURL(
+                matching: "com.apple.Notes",
+                searchDirectories: [dir],
+                selfBundleID: "surf.comma.CommaComputerUse",
+                allowLaunchServicesLookup: false
+            )?.resolvingSymlinksInPath().standardizedFileURL.path == expectedPath
+        )
+        // Must never resolve self.
+        #expect(
+            VirtualDesktopAppResolver.resolveAppBundleURL(
+                matching: "Comma Computer Use",
+                searchDirectories: [dir],
+                selfBundleID: "surf.comma.CommaComputerUse",
+                allowLaunchServicesLookup: false
+            ) == nil
+        )
+    }
+
+    @Test
+    func appLaunchPolicyDoesNotReopenRunningAppWithOffSpaceCGWindow() {
+        // Not running -> launch when allowed, skip when disallowed.
+        #expect(
+            VirtualDesktopAppLaunchPolicy.shouldLaunchOrReopen(
+                isRunning: false,
+                hasVisibleAXWindow: false,
+                hasAnyLayerZeroCGWindow: false,
+                allowLaunch: true
+            )
+        )
+        #expect(
+            !VirtualDesktopAppLaunchPolicy.shouldLaunchOrReopen(
+                isRunning: false,
+                hasVisibleAXWindow: false,
+                hasAnyLayerZeroCGWindow: false,
+                allowLaunch: false
+            )
+        )
+
+        // Running with visible AX window on current Space -> never launch/reopen.
+        #expect(
+            !VirtualDesktopAppLaunchPolicy.shouldLaunchOrReopen(
+                isRunning: true,
+                hasVisibleAXWindow: true,
+                hasAnyLayerZeroCGWindow: true,
+                allowLaunch: true
+            )
+        )
+
+        // Running with NO AX window on current Space, but has a layer-0 CGWindow on
+        // another Mission Control Space or Full-Screen Space -> MUST NOT reopen
+        // (calling openApplication would swipe Spaces or pop a foreground window).
+        #expect(
+            !VirtualDesktopAppLaunchPolicy.shouldLaunchOrReopen(
+                isRunning: true,
+                hasVisibleAXWindow: false,
+                hasAnyLayerZeroCGWindow: true,
+                allowLaunch: true
+            )
+        )
+
+        // Running with zero windows anywhere (e.g. after Cmd+W) -> safe to reopen in background.
+        #expect(
+            VirtualDesktopAppLaunchPolicy.shouldLaunchOrReopen(
+                isRunning: true,
+                hasVisibleAXWindow: false,
+                hasAnyLayerZeroCGWindow: false,
+                allowLaunch: true
+            )
+        )
+    }
+
+    @Test
+    func appIdentifierMatcherPrefersShortestSubstringDeterministicallyRegardlessOfOrder() {
+        let canaryFirst = [
+            AppIdentity(bundleIdentifier: "com.google.Chrome.canary", localizedName: "Google Chrome Canary", bundleName: "Google Chrome Canary"),
+            AppIdentity(bundleIdentifier: "com.google.Chrome", localizedName: "Google Chrome", bundleName: "Google Chrome"),
+        ]
+        let chromeFirst = Array(canaryFirst.reversed())
+
+        #expect(AppIdentifierMatcher.bestMatchIndex(for: "Chrome", in: canaryFirst) == 1)
+        #expect(AppIdentifierMatcher.bestMatchIndex(for: "Chrome", in: chromeFirst) == 0)
+    }
+
+    @Test @MainActor
+    func appResolverDeterministicallyPrefersShorterSubstringMatchOverCanary() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cu-app-resolver-order-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        func makeFakeApp(folder: String, bundleID: String, displayName: String) throws -> URL {
+            let appURL = dir.appendingPathComponent("\(folder).app", isDirectory: true)
+            let contentsURL = appURL.appendingPathComponent("Contents", isDirectory: true)
+            try FileManager.default.createDirectory(at: contentsURL, withIntermediateDirectories: true)
+            let plist: [String: Any] = [
+                "CFBundleIdentifier": bundleID,
+                "CFBundleDisplayName": displayName,
+                "CFBundleName": displayName,
+            ]
+            let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+            try data.write(to: contentsURL.appendingPathComponent("Info.plist"))
+            return appURL
+        }
+
+        _ = try makeFakeApp(folder: "Google Chrome Canary", bundleID: "com.google.Chrome.canary", displayName: "Google Chrome Canary")
+        let chromeURL = try makeFakeApp(folder: "Google Chrome", bundleID: "com.google.Chrome", displayName: "Google Chrome")
+
+        #expect(
+            VirtualDesktopAppResolver.resolveAppBundleURL(
+                matching: "Chrome",
+                searchDirectories: [dir],
+                selfBundleID: "surf.comma.CommaComputerUse",
+                allowLaunchServicesLookup: false
+            )?.resolvingSymlinksInPath().standardizedFileURL.path
+                == chromeURL.resolvingSymlinksInPath().standardizedFileURL.path
+        )
+    }
+
+    @Test
+    func windowSelectorSkipsFullScreenWhenMovableExistsAndSelectsPreferredMinimizedWindow() {
+        let mixed = [
+            VirtualDesktopWindowCandidate(
+                title: "Full Screen Workspace",
+                subrole: "AXStandardWindow",
+                isMain: true,
+                isFullScreen: true,
+                frame: CGRect(x: 0, y: 0, width: 1512, height: 982)
+            ),
+            VirtualDesktopWindowCandidate(
+                title: "Movable Window",
+                subrole: "AXStandardWindow",
+                frame: CGRect(x: 100, y: 100, width: 900, height: 600)
+            ),
+        ]
+        #expect(VirtualDesktopWindowSelector.selectIndex(from: mixed, preferredTitle: nil) == 1)
+
+        let onlyMinimized = [
+            VirtualDesktopWindowCandidate(title: "Alpha", subrole: "AXStandardWindow", isMinimized: true, frame: CGRect(x: 0, y: 0, width: 800, height: 600)),
+            VirtualDesktopWindowCandidate(title: "Target Notes", subrole: "AXStandardWindow", isMinimized: true, frame: CGRect(x: 0, y: 0, width: 800, height: 600)),
+        ]
+        #expect(VirtualDesktopWindowSelector.selectIndex(from: onlyMinimized, preferredTitle: "Target") == 1)
+    }
+
+    @Test
+    func virtualDesktopLayoutDidFrameChangeIgnoresSubToleranceJitter() {
+        let original = CGRect(x: 100, y: 120, width: 1200, height: 800)
+        #expect(!VirtualDesktopLayout.didFrameChange(from: original, to: original))
+        #expect(!VirtualDesktopLayout.didFrameChange(from: original, to: CGRect(x: 101, y: 121, width: 1201, height: 799)))
+        #expect(VirtualDesktopLayout.didFrameChange(from: original, to: CGRect(x: 1532, y: 120, width: 1200, height: 800)))
+        #expect(VirtualDesktopLayout.didFrameChange(from: original, to: CGRect(x: 100, y: 120, width: 1180, height: 800)))
+    }
+
     private static let notchedAnchor = NotchAnchorMetrics(
         screenFrame: CGRect(x: 0, y: 0, width: 1512, height: 982),
         hasHardwareNotch: true,
@@ -902,5 +1184,55 @@ private final class SuspendingRuntime: ModeRuntime {
 
     func dispatch(args _: [String]) async -> DaemonResponse {
         .success("ok")
+    }
+}
+
+@MainActor
+private final class FakeAXWindowFrameBackend: AXWindowFrameBackend {
+    var frame: CGRect
+    var enhancedUI: Bool
+    let virtualBounds: CGRect
+    var clampNextMove: Bool
+    var ops: [String] = []
+
+    init(initialFrame: CGRect, enhancedUI: Bool, virtualBounds: CGRect, clampFirstMove: Bool) {
+        self.frame = initialFrame
+        self.enhancedUI = enhancedUI
+        self.virtualBounds = virtualBounds
+        self.clampNextMove = clampFirstMove
+    }
+
+    func readFrame() -> CGRect? {
+        frame
+    }
+
+    func setPosition(_ origin: CGPoint) {
+        ops.append("pos(\(Int(origin.x)),\(Int(origin.y)))")
+        if frame.width > virtualBounds.width || frame.height > virtualBounds.height {
+            // Oversized window cannot cross onto the smaller virtual display; WindowServer clamps it on main.
+            frame.origin = CGPoint(x: min(origin.x, 120), y: max(32, origin.y))
+            return
+        }
+        if clampNextMove {
+            // Simulate a first cross-display write partially clamped across the boundary.
+            clampNextMove = false
+            frame.origin = CGPoint(x: virtualBounds.minX - 400, y: origin.y)
+            return
+        }
+        frame.origin = origin
+    }
+
+    func setSize(_ size: CGSize) {
+        ops.append("size(\(Int(size.width)),\(Int(size.height)))")
+        frame.size = size
+    }
+
+    func isEnhancedUserInterfaceEnabled() -> Bool {
+        enhancedUI
+    }
+
+    func setEnhancedUserInterfaceEnabled(_ enabled: Bool) {
+        ops.append("enhancedUI(\(enabled))")
+        enhancedUI = enabled
     }
 }

@@ -112,6 +112,7 @@ export function Code({ lang, text }: { lang: string; text: string }) {
   return (
     <MarkdownStream
       className="text-xs"
+      codeBlockEdgeEffect="mask"
       content={fence(lang, text)}
       final
       showCodeBlockCopy={false}
@@ -1905,8 +1906,16 @@ function StepBody({ step }: { step: Extract<CodingStep, { kind: "tool" }> }) {
           {body.lines ? ` (${body.lines})` : ""}
         </span>
       );
-    default:
-      return <Code lang="json" text={body.text} />;
+    default: {
+      const trimmed = body.text.trimStart();
+      const lang =
+        trimmed.startsWith("{") || trimmed.startsWith("[")
+          ? "json"
+          : step.tool === "exec"
+            ? "js"
+            : "text";
+      return <Code lang={lang} text={body.text} />;
+    }
   }
 }
 

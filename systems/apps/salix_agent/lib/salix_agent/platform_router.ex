@@ -97,12 +97,42 @@ defmodule SalixAgent.PlatformRouter do
   def put(_tenant, _attrs), do: {:error, :invalid_platform_router}
 
   @doc """
-  Remove the Tenant's platform Router. Marked Routers keep their choice and
-  are then served by the Tenant's subscriptions, and its API keys only when
-  the stored choice allows pay-per-use.
+  Remove the Tenant's platform Router record only. A Router that still holds
+  the marked choice is then served by the Tenant's subscriptions, and its API
+  keys only when the stored choice allows pay-per-use. The admin's Clear uses
+  `clear/1`.
   """
   @spec delete(String.t()) :: :ok
   def delete(tenant) when is_binary(tenant), do: TenantConfigs.delete(tenant, @name)
+
+  @doc """
+  The admin's Clear. Every Router of the Tenant that still holds the marked
+  choice moves to the platform model of its role
+  (`AgentControl.clear_platform_model/2`): the Tenant's own Profiles may not
+  serve the marked model, so keeping it could leave the Router without a
+  model. A Router whose admin chose another model keeps it. The record is
+  removed only once no Router holds the mark, so a failed run keeps it and
+  Clear can run again; a Router created meanwhile moves after the removal.
+  Answers how many Routers moved. Reads at most #{@max_pages} pages of
+  #{@page} Agents per pass.
+  """
+  @spec clear(String.t()) :: {:ok, non_neg_integer()} | {:error, term()}
+  def clear(tenant) when is_binary(tenant) do
+    move = fn record ->
+      ModelChoice.platform?(record["model"]) and
+        match?({:ok, _}, AgentControl.clear_platform_model(record["agent_id"], tenant))
+    end
+
+    with {:ok, moved} <- each_router(tenant, move),
+         {:ok, 0} <- each_router(tenant, &ModelChoice.platform?(&1["model"])),
+         :ok <- delete(tenant),
+         {:ok, late} <- each_router(tenant, move) do
+      {:ok, moved + late}
+    else
+      {:ok, marked} -> {:error, {:routers_still_marked, marked}}
+      {:error, _} = error -> error
+    end
+  end
 
   @doc """
   The marked Model Choice of the Tenant's platform Router, or nil. It carries
@@ -185,25 +215,29 @@ defmodule SalixAgent.PlatformRouter do
   def apply(tenant) when is_binary(tenant) do
     case choice(tenant) do
       nil -> {:error, :not_found}
-      choice -> apply_pages(tenant, choice, nil, 0, 0)
+      choice -> each_router(tenant, &(mark(&1, tenant, choice) == :ok))
     end
   end
 
-  defp apply_pages(_tenant, _choice, _cursor, count, @max_pages), do: {:ok, count}
+  # Counts the Routers of the Tenant (guest Routers excluded) for which `fun`
+  # answers true.
+  defp each_router(tenant, fun), do: router_pages(tenant, fun, nil, 0, 0)
 
-  defp apply_pages(tenant, choice, cursor, count, page) do
+  defp router_pages(_tenant, _fun, _cursor, count, @max_pages), do: {:ok, count}
+
+  defp router_pages(tenant, fun, cursor, count, page) do
     case AgentPGStore.page_configs(%{tenant_id: tenant}, limit: @page, cursor: cursor) do
       {:ok, %{items: records, next: next}} ->
         count =
           Enum.reduce(records, count, fn record, count ->
-            if router?(tenant, record) and mark(record, tenant, choice) == :ok,
+            if router?(tenant, record) and fun.(record),
               do: count + 1,
               else: count
           end)
 
         if is_nil(next),
           do: {:ok, count},
-          else: apply_pages(tenant, choice, next, count, page + 1)
+          else: router_pages(tenant, fun, next, count, page + 1)
 
       {:error, _} = error ->
         error

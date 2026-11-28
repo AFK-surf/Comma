@@ -8,7 +8,6 @@ import { Button } from "@comma/ui/components/Button";
 import {
   BranchIcon,
   ConsoleSimpleIcon,
-  ExpandSimpleIcon,
   GlobeIcon,
   MacbookIcon,
   PhoneDynamicIslandIcon,
@@ -22,7 +21,6 @@ import { taskStatusBucket, taskStatusIcon } from "@comma/ui/components/task-work
 import {
   RightSidebar,
   RightSidebarBrowserToolbar,
-  RightSidebarToolbarButton,
   type RightSidebarTab,
 } from "@comma/ui/components/right-sidebar";
 import { FileTypeIcon } from "@comma/ui/components/file-type-icon";
@@ -748,16 +746,6 @@ export function ChatSidebarSurface({
       activeTab={activeTab}
       ariaLabel="Chat sidebar"
       data-testid="chat-sidebar"
-      headerActions={
-        activeSurface === "chat" && activeChat ? (
-          <RightSidebarToolbarButton
-            aria-label={messages.chat_task_open()}
-            onClick={expandChat}
-          >
-            <ExpandSimpleIcon className="size-4" />
-          </RightSidebarToolbarButton>
-        ) : null
-      }
       onAddTab={
         displayedHost
           ? () => {
@@ -1036,6 +1024,7 @@ export function ChatSidebarSurface({
           {activeSurface === "chat" && activeChat ? (
             <ChatSidebarConversation
               key={chatSidebarHostKey(activeChat)}
+              onOpenPage={expandChat}
               onOpenBrowser={(url) => {
                 if (isStillfailChatLink(url)) {
                   openStillfailPreview(displayedHost, {
@@ -1130,10 +1119,13 @@ function ChatSidebarConversation({
   onOpenTasksFilter,
   onOpenBrowser,
   onOpenConversationRef,
+  onOpenPage,
   surfaceActive,
   target,
 }: {
   onOpenTasksFilter?: ((filter: TasksFilterLink) => void) | undefined;
+  /** Opens the Task on its own page, leaving the sidebar. */
+  onOpenPage: () => void;
   onOpenBrowser: (url: string) => void;
   onOpenConversationRef: (conversationRef: ChatConversationRef) => void;
   surfaceActive: boolean;
@@ -1222,6 +1214,7 @@ function ChatSidebarConversation({
         draftSource={conversation.draftSource}
         onOpenConversationRef={onOpenConversationRef}
         onOpenInCommaBrowser={onOpenBrowser}
+        onOpenPage={onOpenPage}
         onOpenTasksFilter={onOpenTasksFilter}
         skills={skills}
         state={conversation.state}

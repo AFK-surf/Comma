@@ -1,5 +1,6 @@
 import { commaProductMarkPathData } from "@comma/config";
 import { modelMentionMenu } from "./modelMentionMenu";
+import { peopleMentionMenu } from "./peopleMentionMenu";
 import { slackMentionMenu as buildSlackMentionMenu } from "./slackMentionMenu";
 import { uiClock } from "@comma/ui/clock";
 import { useApplicationMenu } from "../../application-menu/useApplicationMenu";
@@ -54,12 +55,7 @@ import {
 import { deriveMentionedSkills } from "./mentions";
 import { toolCommand, toolCommands } from "./toolCommands";
 import { RequestPersonAvatar } from "../../tasks/RequestPersonAvatar";
-import {
-  linkMentionPlainText,
-  requestMentionPlainText,
-  shareMentionPlainText,
-  taskMentionPlainText,
-} from "@comma/core/chat";
+import { linkMentionPlainText, taskMentionPlainText } from "@comma/core/chat";
 import {
   MENTION_MENU_ID,
   projectMentionTokens,
@@ -99,6 +95,9 @@ import {
 
 // The compact composer uses the small layout; collapsed height comes from it.
 const COMPACT_TEXTAREA_MIN_HEIGHT = AI_INPUT_SMALL_TEXTAREA_MIN_HEIGHT_PX;
+
+/** Tasks the "@" panel's Tasks section lists before its "View more" row. */
+const TASK_MENU_LIMIT = 5;
 
 /** Files the "@" panel's Drive section lists before its "View more" row. */
 const DRIVE_MENU_LIMIT = 5;
@@ -727,9 +726,13 @@ export const Composer = memo(function Composer({
   const addGroupLabel = messages.chat_menu_add_group();
   const addFilesLabel = messages.chat_menu_add_files_or_folders();
   const tasksGroupLabel = messages.chat_menu_tasks_group();
+  const tasksViewMoreLabel = messages.chat_menu_tasks_view_more();
+  const tasksSearchLabel = messages.chat_menu_tasks_search();
+  const tasksEmptyLabel = messages.chat_menu_tasks_empty();
   const routinesGroupLabel = messages.chat_menu_routines_group();
   const pluginsGroupLabel = messages.chat_plugin_menu_group();
   const modelsGroupLabel = messages.chat_menu_models_group();
+  const peopleGroupLabel = messages.nav_people();
   const requestsGroupLabel = messages.chat_menu_requests_group();
   const sharesGroupLabel = messages.chat_menu_shares_group();
   const workerGroupLabel = messages.chat_menu_worker_group();
@@ -832,7 +835,7 @@ export const Composer = memo(function Composer({
     });
 
     const mentionGroups: AiInputMenuGroup[] = [];
-    // Menu order is this push order: Add, Models, Tasks, Routines, Plugins, Drive.
+    // Menu order is this push order: Add, Models, People, Tasks, Routines, Plugins, Drive.
     if (canAttach) {
       mentionGroups.push({
         id: "add",
@@ -888,70 +891,37 @@ export const Composer = memo(function Composer({
         status: mentionSources.models.status,
       });
     }
-    // In the Router chat, people of the account's People named here start one shared task with the rest of the
-    // message; a person named in the next group gets it as a Task request instead.
-    if (
-      mentionSources?.shares?.items.length ||
-      mentionSources?.shares?.status === "loading"
-    ) {
-      mentionGroups.push({
-        id: "shares",
-        label: sharesGroupLabel,
-        status: mentionSources.shares.status,
-        items: mentionSources.shares.items.map((person) => ({
-          id: `share:${person.userId}`,
-          label: person.name,
-          icon: (
-            <RequestPersonAvatar
-              email={person.email}
-              name={person.name}
-              source={person.avatar ?? undefined}
-            />
-          ),
-          keywords: person.email ? [person.email] : [],
-          plainText: shareMentionPlainText(person.name, person.userId),
-          data: { kind: "share", userId: person.userId },
-        })),
-      });
-    }
-    // In the Router chat, a person named gets the rest of the message as a Task request.
-    if (
-      mentionSources?.requests.items.length ||
-      mentionSources?.requests.status === "loading"
-    ) {
-      mentionGroups.push({
-        id: "requests",
-        label: requestsGroupLabel,
-        status: mentionSources.requests.status,
-        items: mentionSources.requests.items.map((person, _i, all) => ({
-          id: `request:${person.grantId}`,
-          label: person.name,
-          // Two people of one name are told apart by their workspace.
-          ...(person.workspace &&
-          all.some((other) => other !== person && other.name === person.name)
-            ? { description: person.workspace }
-            : {}),
-          icon: (
-            <RequestPersonAvatar
-              email={person.email}
-              name={person.name}
-              source={
-                person.avatarRevision
-                  ? {
-                      source: "target-avatar",
-                      grant: person.grantId,
-                      revision: person.avatarRevision,
-                    }
-                  : undefined
-              }
-            />
-          ),
-          keywords: [person.workspace],
-          disabled: person.full,
-          plainText: requestMentionPlainText(person.name, person.grantId),
-          data: { kind: "request", grantId: person.grantId },
-        })),
-      });
+    // In the Router chat, People collapses collaboration and Task requests into one row per person;
+    // picking someone with both opens a second level to choose Collaborate or Request their Comma.
+    if (mentionSources) {
+      const peopleStatus =
+        mentionSources.shares?.status === "loading" ||
+        mentionSources.requests.status === "loading"
+          ? "loading"
+          : "ready";
+      const peopleGroup = peopleMentionMenu(
+        mentionSources.shares?.items ?? [],
+        mentionSources.requests.items,
+        {
+          peopleGroupLabel,
+          collaborateLabel: sharesGroupLabel,
+          requestLabel: requestsGroupLabel,
+          noResultsLabel,
+        },
+        (person) => (
+          <RequestPersonAvatar
+            email={person.email}
+            name={person.name}
+            source={person.avatar}
+          />
+        )
+      );
+      if (peopleGroup.items.length > 0 || peopleStatus === "loading") {
+        mentionGroups.push({
+          ...peopleGroup,
+          status: peopleStatus,
+        });
+      }
     }
     const slackMenu =
       mentionSources?.slack &&
@@ -988,20 +958,33 @@ export const Composer = memo(function Composer({
     // A shared task's "@" names its Worker alone: the account's own Tasks, Routines, Plugins and Drive are no one
     // else's there.
     if (mentionSources && !workerMention) {
+      const taskMenuItems: AiInputMenuItem[] = mentionSources.tasks.items.map(
+        (task) => ({
+          id: `task:${task.conversationId}`,
+          label: task.title,
+          // The menu names each Task's status; only the Task's own views turn.
+          icon: taskStatusIcon(task.statusBucket, { spins: false }),
+          tokenLabel: task.title,
+          plainText: taskMentionPlainText(task.title, task.conversationId),
+          data: { kind: "task", conversationId: task.conversationId },
+        })
+      );
       mentionGroups.push(
         {
           id: "tasks",
           label: tasksGroupLabel,
           status: mentionSources.tasks.status,
-          items: mentionSources.tasks.items.map((task) => ({
-            id: `task:${task.conversationId}`,
-            label: task.title,
-            // The menu names each Task's status; only the Task's own views turn.
-            icon: taskStatusIcon(task.statusBucket, { spins: false }),
-            tokenLabel: task.title,
-            plainText: taskMentionPlainText(task.title, task.conversationId),
-            data: { kind: "task", conversationId: task.conversationId },
-          })),
+          limit: TASK_MENU_LIMIT,
+          items: taskMenuItems,
+          browse: {
+            whenOverflow: true,
+            label: tasksViewMoreLabel,
+            title: tasksGroupLabel,
+            searchPlaceholder: tasksSearchLabel,
+            emptyLabel: tasksEmptyLabel,
+            noResultsLabel,
+            groups: [{ id: "tasks/all", items: taskMenuItems }],
+          },
         },
         {
           id: "routines",
@@ -1153,6 +1136,7 @@ export const Composer = memo(function Composer({
     slackDmsLabel,
     slackSearchLabel,
     modelsGroupLabel,
+    peopleGroupLabel,
     requestsGroupLabel,
     sharesGroupLabel,
     workerGroupLabel,
@@ -1166,7 +1150,10 @@ export const Composer = memo(function Composer({
     skillMenuGroupLabel,
     skillMenuLabel,
     skills,
+    tasksEmptyLabel,
     tasksGroupLabel,
+    tasksSearchLabel,
+    tasksViewMoreLabel,
   ]);
 
   return (

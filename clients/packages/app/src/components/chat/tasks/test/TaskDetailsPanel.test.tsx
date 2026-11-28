@@ -181,7 +181,7 @@ describe("TaskDetailsPanel labels", () => {
       screen.getByRole("button", { name: "Codex default model · Switch model" })
     );
     expect(onSwitchRun).toHaveBeenCalledOnce();
-    // A run that names no model still offers one.
+    // A run that names no model shows Default model while still offering a switch.
     rerender(
       <TaskDetailsPanel
         conversation={conversation}
@@ -191,7 +191,12 @@ describe("TaskDetailsPanel labels", () => {
         run={{ place: { kind: "station", deviceId: "dev_studio" } }}
       />
     );
-    await userEvent.click(screen.getByRole("button", { name: "Switch model" }));
+    const fallbackSwitch = screen.getByRole("button", {
+      name: "Default model · Switch model",
+    });
+    expect(fallbackSwitch).toHaveTextContent("Default model");
+    expect(fallbackSwitch.querySelector(".comma-worker-model-mark")).not.toBeNull();
+    await userEvent.click(fallbackSwitch);
     expect(onSwitchRun).toHaveBeenCalledTimes(2);
     // A viewer who cannot switch it sees the model alone.
     rerender(
@@ -399,8 +404,11 @@ describe("TaskDetailsPanel labels", () => {
         onSetLabels={setLabels}
       />
     );
-    await user.click(screen.getByTestId("task-panel-toggle"));
+    const toggle = screen.getByTestId("task-panel-toggle");
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    await user.click(toggle);
     await flush();
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
     await user.click(screen.getByRole("button", { name: "Add label" }));
     await flush();
     const search = screen.getByPlaceholderText("Change or add labels…");
@@ -420,6 +428,7 @@ describe("TaskDetailsPanel labels", () => {
     await user.keyboard("{Escape}");
     await flush();
     expect(screen.queryByTestId("task-panel-popover")).toBeNull();
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
   });
 
   it("adds a label without carrying a deleted label's id into the write", async () => {

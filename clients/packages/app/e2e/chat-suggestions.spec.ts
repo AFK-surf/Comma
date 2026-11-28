@@ -1,6 +1,11 @@
 import { expect, test } from "@playwright/test";
 import { installBrowserTestSession } from "../../../e2e/helpers/browser-auth";
-import { startChatSmokeStub } from "../../../e2e/p0/chat-stub";
+import {
+  chatSmokeTaskConversation,
+  chatSmokeWorkspace,
+  startChatSmokeStub,
+  type ChatSmokeTranscriptMessage,
+} from "../../../e2e/p0/chat-stub";
 
 const suggestions = [
   { id: "sug_1", label: "发到项目群", prompt: "把纪要发到项目群。" },
@@ -598,3 +603,257 @@ for (const scenario of [
     }
   });
 }
+
+function scrollableTaskTranscript(): ChatSmokeTranscriptMessage[] {
+  const transcript: ChatSmokeTranscriptMessage[] = [];
+  for (let turn = 1; turn <= 6; turn += 1) {
+    transcript.push(
+      {
+        actor_type: "user",
+        kind: "message",
+        message_id: `msg_task_scroll_u_${turn}`,
+        created_at: 1_720_000_000 + turn * 2,
+        content: [
+          {
+            type: "text",
+            text: `Turn ${turn}: check the current task progress and summarize what changed in the latest revision.`,
+          },
+        ],
+      },
+      {
+        actor_type: "agent",
+        kind: "message",
+        message_id: `msg_task_scroll_a_${turn}`,
+        created_at: 1_720_000_001 + turn * 2,
+        content: [
+          {
+            type: "text",
+            text: `Turn ${turn} complete: updated the implementation, verified the output, and prepared the follow-up summary for review.`,
+          },
+        ],
+      }
+    );
+  }
+  return transcript;
+}
+
+test("accepted suggestion motion survives sibling transcript scroll in a scrollable task chat", async ({
+  page,
+}) => {
+  const stub = await startChatSmokeStub({
+    includeTaskInInbox: true,
+    taskTranscript: scrollableTaskTranscript(),
+  });
+  const text = "请检查修改并补充测试。";
+  try {
+    await page.route("**/suggestions*", (route) =>
+      route.fulfill({
+        contentType: "application/json",
+        body: JSON.stringify({
+          data: [
+            { id: "sug_1", label: "检查测试", prompt: text },
+            { id: "sug_2", label: "继续梳理", prompt: "把剩余风险也列出来。" },
+          ],
+        }),
+      })
+    );
+    await installBrowserTestSession(page, {
+      apiBaseUrl: stub.baseUrl,
+      email: "comma-task-scroll-motion@comma.local",
+      token: "comma_sess_task_scroll_motion",
+    });
+    await page.goto(
+      `/#/tasks/${chatSmokeWorkspace.id}/${chatSmokeWorkspace.group_id}/${chatSmokeTaskConversation.id}`
+    );
+
+    const outlet = page.getByTestId("comma-route-outlet");
+    const prompt = outlet.locator('.comma-chat-composer [role="textbox"]');
+    await expect(prompt).toHaveAttribute("data-placeholder", text);
+    await expect(page.getByTestId("chat-suggestions")).toBeVisible();
+
+    const overflowing = await page.evaluate(async () => {
+      const viewport = document.querySelector<HTMLElement>(
+        ".comma-chat-scroll-viewport"
+      );
+      if (!viewport) return false;
+      const targetTop = viewport.scrollHeight - viewport.clientHeight;
+      if (targetTop <= 0) return false;
+      if (Math.abs(viewport.scrollTop - targetTop) > 1) {
+        await new Promise<void>((resolve) => {
+          viewport.addEventListener(
+            "scroll",
+            () => {
+              const channel = new MessageChannel();
+              channel.port1.addEventListener(
+                "message",
+                () => {
+                  channel.port1.close();
+                  channel.port2.close();
+                  resolve();
+                },
+                { once: true }
+              );
+              channel.port1.start();
+              channel.port2.postMessage(undefined);
+            },
+            { once: true }
+          );
+          viewport.scrollTop = targetTop;
+        });
+      }
+      return viewport.scrollHeight > viewport.clientHeight && viewport.scrollTop > 0;
+    });
+    expect(overflowing).toBe(true);
+
+    const probe = await page.evaluateHandle(() => {
+      const viewport = document.querySelector<HTMLElement>(
+        ".comma-chat-scroll-viewport"
+      )!;
+      let overlay: HTMLElement | undefined;
+      let animations: Animation[] = [];
+      let completions: Promise<string>[] = [];
+      const scrolled = Promise.withResolvers<void>();
+      const onScroll = (event: Event) => {
+        if (event.target !== viewport || !event.isTrusted || !overlay) return;
+        document.removeEventListener("scroll", onScroll, true);
+        // Native event dispatch can run microtasks between listeners. A new
+        // task via MessageChannel observes the result after production's
+        // scroll handler ran without arming a real timer.
+        const channel = new MessageChannel();
+        channel.port1.addEventListener(
+          "message",
+          () => {
+            channel.port1.close();
+            channel.port2.close();
+            scrolled.resolve();
+          },
+          { once: true }
+        );
+        channel.port1.start();
+        channel.port2.postMessage(undefined);
+      };
+      document.addEventListener("scroll", onScroll, true);
+      const observer = new MutationObserver((records) => {
+        for (const record of records) {
+          for (const node of record.addedNodes) {
+            if (
+              node instanceof HTMLElement &&
+              node.classList.contains("comma-suggestion-acceptance")
+            ) {
+              overlay = node;
+              animations = node.getAnimations({ subtree: true });
+              animations.forEach((animation) => animation.pause());
+              completions = animations.map((animation) =>
+                animation.finished.then(
+                  () => "finished",
+                  () => "cancelled"
+                )
+              );
+              observer.disconnect();
+              // Change the real overflowing transcript's position. This queues
+              // a native scroll even if chip removal did not clamp scrollTop.
+              viewport.scrollTop = viewport.scrollTop > 0 ? 0 : viewport.scrollHeight;
+            }
+          }
+        }
+      });
+      observer.observe(document.body, { subtree: true, childList: true });
+      return {
+        scrolled: scrolled.promise,
+        snapshot: () => ({
+          connected: overlay?.isConnected ?? false,
+          animationStates: animations.map((animation) => animation.playState),
+        }),
+        resume: () => {
+          animations.forEach((animation) => animation.play());
+          return Promise.all(completions);
+        },
+      };
+    });
+
+    await prompt.focus();
+    await prompt.press("Tab");
+    await expect(prompt).toHaveText(text);
+    await expect(prompt).toBeFocused();
+    await expect(page.getByTestId("chat-suggestions")).toHaveCount(0);
+    await probe.evaluate((state) => state.scrolled);
+    const snapshot = await probe.evaluate((state) => state.snapshot());
+    expect(snapshot.connected, "same overlay survives native transcript scroll").toBe(
+      true
+    );
+    expect(snapshot.animationStates.length).toBeGreaterThan(0);
+    expect(
+      snapshot.animationStates,
+      "original animations remain paused after all scroll listeners"
+    ).toEqual(snapshot.animationStates.map(() => "paused"));
+    const completions = await probe.evaluate((state) => state.resume());
+    expect(
+      completions,
+      "every original animation finishes without cancellation"
+    ).toEqual(snapshot.animationStates.map(() => "finished"));
+    await expect(page.locator(".comma-suggestion-acceptance")).toHaveCount(0);
+  } finally {
+    await stub.close();
+  }
+});
+
+test("scrolling the editor itself still cancels accepted suggestion motion", async ({
+  page,
+}) => {
+  const stub = await startChatSmokeStub({
+    includeTaskInInbox: true,
+    taskTranscript: scrollableTaskTranscript(),
+  });
+  const text = "请检查修改并补充测试。";
+  try {
+    await page.route("**/suggestions*", (route) =>
+      route.fulfill({
+        contentType: "application/json",
+        body: JSON.stringify({
+          data: [{ id: "sug_1", label: "检查测试", prompt: text }],
+        }),
+      })
+    );
+    await installBrowserTestSession(page, {
+      apiBaseUrl: stub.baseUrl,
+      email: "comma-editor-scroll-cancel@comma.local",
+      token: "comma_sess_editor_scroll_cancel",
+    });
+    await page.goto(
+      `/#/tasks/${chatSmokeWorkspace.id}/${chatSmokeWorkspace.group_id}/${chatSmokeTaskConversation.id}`
+    );
+
+    const outlet = page.getByTestId("comma-route-outlet");
+    const prompt = outlet.locator('.comma-chat-composer [role="textbox"]');
+    await expect(prompt).toHaveAttribute("data-placeholder", text);
+
+    await page.evaluate(() => {
+      new MutationObserver((records) => {
+        for (const record of records) {
+          for (const node of record.addedNodes) {
+            if (
+              node instanceof HTMLElement &&
+              node.classList.contains("comma-suggestion-acceptance")
+            ) {
+              node
+                .getAnimations({ subtree: true })
+                .forEach((animation) => animation.pause());
+            }
+          }
+        }
+      }).observe(document.body, { subtree: true, childList: true });
+    });
+
+    await prompt.focus();
+    await prompt.press("Tab");
+    const visual = page.locator(".comma-suggestion-acceptance");
+    await expect(visual).toBeVisible();
+
+    await prompt.evaluate((editor) => {
+      editor.dispatchEvent(new Event("scroll"));
+    });
+    await expect(visual).toHaveCount(0);
+  } finally {
+    await stub.close();
+  }
+});

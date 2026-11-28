@@ -283,6 +283,15 @@ theorem wireCallsRun_ok : ∀ (cs : List Term) {ids ids' : WireIds} {renamed ren
 
 /-! ### One message -/
 
+theorem withWireCallExtras_spec (m : Term) (renamed : CallMap Term) :
+    SameRole m (withWireCallExtras m renamed) ∧
+    Provider.field (withWireCallExtras m renamed) "tool_calls" = Provider.field m "tool_calls" := by
+  unfold withWireCallExtras
+  dsimp only
+  split
+  · exact ⟨SameRole.putField _ _ (by decide), field_putField_other _ _ (by decide)⟩
+  · exact ⟨SameRole.refl _, rfl⟩
+
 theorem withWireCalls_spec (m : Term) (calls : List Term) (renamed : CallMap Term) :
     SameRole m (withWireCalls m calls renamed) ∧
     (calls ≠ [] → Provider.field (withWireCalls m calls renamed) "tool_calls" = list calls) ∧
@@ -296,10 +305,14 @@ theorem withWireCalls_spec (m : Term) (calls : List Term) (renamed : CallMap Ter
     have ne : calls ≠ [] := by simpa using hne
     dsimp only
     split
-    · exact ⟨SameRole.putField _ _ (by decide), fun _ => field_putField_same _ _ _, fun h => absurd h ne⟩
-    · refine ⟨(SameRole.putField _ _ (by decide)).trans (SameRole.putField _ _ (by decide)), fun _ => ?_,
-        fun h => absurd h ne⟩
-      rw [field_putField_other _ _ (by decide), field_putField_same]
+    · obtain ⟨role, toolCalls⟩ := withWireCallExtras_spec (putField m "tool_calls" (list calls)) renamed
+      exact ⟨(SameRole.putField _ _ (by decide)).trans role,
+        fun _ => toolCalls.trans (field_putField_same _ _ _), fun h => absurd h ne⟩
+    · obtain ⟨role, toolCalls⟩ := withWireCallExtras_spec (putField (putField m "tool_calls" (list calls))
+        "provider_meta" _) renamed
+      refine ⟨((SameRole.putField _ _ (by decide)).trans (SameRole.putField _ _ (by decide))).trans role,
+        fun _ => ?_, fun h => absurd h ne⟩
+      rw [toolCalls, field_putField_other _ _ (by decide), field_putField_same]
 
 theorem zip_callField : ∀ (cs ws : List Term), ws.length = cs.length → (∀ w ∈ ws, WireShape w) →
     ((cs.zip ws).map (fun p => putField p.1 "id" p.2)).map (callField · "id") = ws

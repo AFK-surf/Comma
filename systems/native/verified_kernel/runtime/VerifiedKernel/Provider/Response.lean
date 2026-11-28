@@ -39,6 +39,16 @@ def chatDeltaMetadata (deltas : List Term) : KernelM Term := do
       extra := extra.put (b key) value
   return if extra == empty then empty else obj [("chat_message_extra", extra)]
 
+/-- `metadata` with the `extra_content` of each call that has one, by call id
+(`Messages.callExtraKey`). -/
+def withCallExtras (metadata : Term) (extras : List (Term × Term)) : Term :=
+  if extras.isEmpty then metadata else metadata.put (b Messages.callExtraKey) (.map extras)
+
+/-- The `extra_content` of a Chat Completions tool call, when it is an object. -/
+def callExtra (c : Term) : Term :=
+  let extra := get c "extra_content"
+  if extra.isMap && extra != empty then extra else nil
+
 def args (v : Term) : Option Term :=
   let decoded := if v.isMap then some v else if v == nil || v == b "" then some empty else decode v
   match decoded with | some m => if m.isMap then some m else none | none => none
@@ -48,11 +58,15 @@ def chat (resp : Term) : KernelM Term := do
   let m := get choice "message"
   let text ← str (coalesce [get m "content", b ""])
   let mut calls := []
+  let mut extras := []
   for c in items (get m "tool_calls") do
     let f := get c "function"
     let some value := args (get f "arguments") | return Error.permanent "openai_chat" "invalid_tool_arguments"
     calls := host [("id", get c "id"), ("name", get f "name"), ("args", value)] :: calls
-  return result text calls.reverse (chatMetadata m) (get choice "finish_reason" == b "tool_calls")
+    let extra := callExtra c
+    if extra != nil && (get c "id").isBinary then extras := (get c "id", extra) :: extras
+  return result text calls.reverse (withCallExtras (chatMetadata m) extras.reverse)
+    (get choice "finish_reason" == b "tool_calls")
 
 def anthropic (resp model : Term) : KernelM Term := do
   let content := items (get resp "content")

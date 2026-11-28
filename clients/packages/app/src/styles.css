@@ -644,6 +644,7 @@ body[data-comma-window-role="browser-inspection-composer"] #root {
   }
 
   .comma-home-chat .comma-chat-thread,
+  .comma-home-chat .comma-chat-reply-thread-content,
   .comma-home-chat .comma-chat-composer-zone {
     padding-inline: var(--spacing-xl);
   }
@@ -675,7 +676,8 @@ body[data-comma-window-role="browser-inspection-composer"] #root {
    narrow. It keeps the Home rule above: one 16px edge on each side, and the
    avatar gutter only beside a reply that paints identity chrome. */
 @container comma-content (width < 560px) {
-  .comma-share-task .comma-chat-thread {
+  .comma-share-task .comma-chat-thread,
+  .comma-share-task .comma-chat-reply-thread-content {
     padding-inline: var(--spacing-xl);
   }
 
@@ -705,6 +707,7 @@ body[data-comma-window-role="browser-inspection-composer"] #root {
    avatar gutter stays, as each person's face sits in it. */
 @container comma-content (width < 560px) {
   .comma-collab-guest .comma-chat-thread,
+  .comma-collab-guest .comma-chat-reply-thread-content,
   .comma-collab-guest .comma-chat-composer-zone {
     padding-inline: var(--spacing-xl);
   }
@@ -2007,6 +2010,30 @@ button.comma-recommendation-task-card {
   column-gap: 0px;
 }
 
+/* Task & Inbox-opened Task: the details panel sits flush at the pane's trailing
+   edge out of layout flow, so the thread and composer stay centered and never
+   shift when the panel opens or collapses. */
+.comma-chat-body[data-panel-overlay="true"],
+.comma-chat-body[data-panel-overlay="true"][data-panel-open="false"] {
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  column-gap: 0;
+}
+
+.comma-chat-body[data-panel-overlay="true"] > .comma-task-panel[data-layout="column"] {
+  position: absolute;
+  inset-block: 0;
+  inset-inline-end: 0;
+  z-index: 2;
+  width: calc(var(--container-xxs) + var(--spacing-lg));
+  max-width: 100%;
+}
+
+.comma-chat-body[data-panel-overlay="true"][data-panel-open="false"]
+  > .comma-task-panel[data-layout="column"] {
+  pointer-events: none;
+}
+
 .comma-chat-main {
   display: flex;
   min-width: 0;
@@ -2074,6 +2101,17 @@ button.comma-recommendation-task-card {
     filter 0s linear var(--motion-duration-panel-exit);
 }
 
+.comma-chat-body[data-panel-overlay="true"][data-panel-open="false"]
+  > .comma-task-panel[data-layout="column"]
+  .comma-task-panel-inner {
+  visibility: hidden;
+  transition:
+    opacity var(--motion-duration-panel-exit) var(--motion-easing-surface-smooth-out),
+    visibility 0s linear var(--motion-duration-panel-exit),
+    transform 0s linear var(--motion-duration-panel-exit),
+    filter 0s linear var(--motion-duration-panel-exit);
+}
+
 /* A window drag moves the breakpoint under the pointer: the fold lands in the
    frame the window crosses it, with no reveal. A Chat Sidebar toggle still
    plays the reveal. */
@@ -2081,9 +2119,20 @@ body.comma-window-is-resizing .comma-chat-body .comma-task-panel-inner {
   transition: none;
 }
 
-/* The header trigger lands immediately as the column folds in one layout step,
-   popping in on the reveal clock without a dead-air gap. */
-.comma-task-panel-toggle {
+/* Header details toggle: inactive is the resting muted icon; active (panel
+   expanded or popover open) wears a quaternary tile and primary ink. */
+.comma-task-panel-toggle[aria-expanded="true"] {
+  background: var(--color-bg-quaternary);
+  color: var(--color-text-primary);
+}
+
+.comma-task-panel-toggle[aria-expanded="true"]:hover {
+  background: var(--color-sidebar-bg-item);
+  color: var(--color-text-primary);
+}
+
+/* Floating trigger in a narrow rail pops in when it appears. */
+.comma-task-panel-float .comma-task-panel-toggle {
   animation: comma-task-panel-toggle-reveal var(--motion-duration-reveal-item)
     var(--motion-easing-surface-smooth-out) both;
 }
@@ -2106,6 +2155,7 @@ body.comma-window-is-resizing .comma-chat-body .comma-task-panel-inner {
    column drops the route insets and scrolls inside the surface. */
 .comma-task-panel[data-layout="popover"] {
   width: var(--container-xxs);
+  max-width: calc(100vw - 2 * var(--spacing-xl));
   max-height: var(--container-md);
 }
 
@@ -2122,6 +2172,13 @@ body.comma-window-is-resizing .comma-chat-body .comma-task-panel-inner {
 .comma-task-panel[data-layout="column"] .comma-task-panel-inner {
   width: calc(var(--container-xxs) + var(--spacing-lg));
   padding-inline-start: var(--spacing-lg);
+}
+
+.comma-chat-body[data-panel-overlay="true"]
+  > .comma-task-panel[data-layout="column"]
+  .comma-task-panel-inner {
+  padding-inline-end: var(--spacing-xl);
+  background: var(--color-main-panel-bg);
 }
 
 /* The same Task properties inside a chat-hosted Comma Web page. */
@@ -2556,6 +2613,16 @@ body.comma-window-is-resizing .comma-chat-body .comma-task-panel-inner {
     transition: opacity var(--motion-duration-state-change) linear;
   }
 
+  .comma-chat-body[data-panel-overlay="true"][data-panel-open="false"]
+    > .comma-task-panel[data-layout="column"]
+    .comma-task-panel-inner {
+    transform: none;
+    filter: none;
+    transition:
+      opacity var(--motion-duration-state-change) linear,
+      visibility 0s linear var(--motion-duration-state-change);
+  }
+
   @starting-style {
     .comma-chat-body[data-panel-open="true"] .comma-task-panel-inner {
       transform: none;
@@ -2566,12 +2633,22 @@ body.comma-window-is-resizing .comma-chat-body .comma-task-panel-inner {
 
 /* Folded in the rail: the popover trigger floats over the transcript's top
    right corner instead of taking a header row. The right inset is the window
-   bar's, so the trigger shares the Chat Sidebar toggle's column. */
+   bar's, so the trigger shares the Chat Sidebar toggle's column. Messages
+   scroll under it, so it sits in a capsule like the back-to-bottom pill; the
+   insets give back the capsule's padding to keep the icons in that column. */
 .comma-task-panel-float {
   position: absolute;
-  top: var(--spacing-md);
-  right: var(--spacing-lg);
+  top: calc(var(--spacing-md) - var(--spacing-xxs));
+  right: calc(var(--spacing-lg) - var(--spacing-xxs));
   z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-xs);
+  padding: var(--spacing-xxs);
+  border: 1px solid var(--color-border-primary);
+  border-radius: var(--radius-full);
+  background: var(--color-bg-primary);
+  box-shadow: var(--shadow-sm);
 }
 
 .comma-task-panel-section {
@@ -2817,6 +2894,7 @@ button.comma-task-panel-pill:focus-visible {
 .comma-task-activity-group:not(:last-child)::before,
 .comma-task-activity-item:not(:last-child)::after {
   position: absolute;
+  z-index: 0;
   inset-block: calc(var(--spacing-xs) + var(--text-xs--line-height))
     calc(-1 * var(--spacing-xs));
   border-inline-start: var(--border-width-default) solid var(--color-border-primary);
@@ -2836,6 +2914,8 @@ button.comma-task-panel-pill:focus-visible {
    its glyph lines up with what sits above it and the hover fill reaches
    past it. The fill is as wide as the row's content, up to the column. */
 .comma-task-activity-row {
+  position: relative;
+  z-index: 1;
   display: flex;
   width: fit-content;
   max-width: calc(100% + var(--spacing-md));
@@ -3082,29 +3162,66 @@ button.comma-task-panel-pill:focus-visible .comma-task-coding-affordance {
   text-wrap: pretty;
 }
 
-/* What a row opens: the diff, command or output, on the section's surface. */
+/* What a row opens: the diff, command or output, aligned with the step's text
+   column so the timeline hairline stays clear in the glyph gutter. */
 .comma-task-coding-detail {
   display: flex;
+  min-width: 0;
   flex-direction: column;
-  gap: var(--spacing-xs);
-  margin: var(--spacing-xs) 0 var(--spacing-sm);
-  padding: var(--spacing-xs) 0;
+  margin: var(--spacing-xs) 0 var(--spacing-sm)
+    calc(var(--spacing-xl) + var(--spacing-md));
   overflow: hidden;
+  border: var(--border-width-default) solid var(--color-border-secondary);
   border-radius: var(--radius-md);
   background: var(--color-bg-secondary);
 }
 
+.comma-task-coding-detail .markdown-stream .markdown-stream-code-block,
+.comma-task-coding-detail .markdown-stream .markdown-stream-code-body {
+  border-radius: 0;
+  background: transparent;
+}
+
+.comma-task-coding-detail .markdown-stream .markdown-stream-code-body pre,
+.comma-task-coding-detail .markdown-stream .markdown-stream-code-body .shiki,
+.comma-task-coding-detail .markdown-stream .markdown-stream-code-body .shiki-fallback {
+  padding: var(--spacing-md) var(--spacing-lg) !important;
+  font-size: var(--text-xs) !important;
+  line-height: var(--text-xs--line-height) !important;
+}
+
 .comma-task-coding-detail-label {
-  padding-inline: var(--spacing-lg);
+  padding: var(--spacing-sm) var(--spacing-lg);
   color: var(--color-text-tertiary);
   font-size: var(--text-xs);
   line-height: var(--text-xs--line-height);
   overflow-wrap: anywhere;
 }
 
+.comma-task-coding-detail
+  > :not(.comma-task-coding-detail-label)
+  + .comma-task-coding-detail-label,
+.comma-task-coding-detail-label + .comma-task-coding-detail-label {
+  border-top: var(--border-width-default) solid var(--color-border-secondary);
+  padding-block: var(--spacing-sm) var(--spacing-xxs);
+}
+
+.comma-task-coding-detail-label + .markdown-stream .markdown-stream-code-body pre,
+.comma-task-coding-detail-label + .markdown-stream .markdown-stream-code-body .shiki,
+.comma-task-coding-detail-label
+  + .markdown-stream
+  .markdown-stream-code-body
+  .shiki-fallback {
+  padding-top: var(--spacing-xs) !important;
+}
+
+.comma-task-coding-detail-label + .comma-diff {
+  border-top: var(--border-width-default) solid var(--color-border-secondary);
+}
+
 .comma-task-coding-thinking {
   margin: 0;
-  padding-inline: var(--spacing-lg);
+  padding: var(--spacing-md) var(--spacing-lg);
   color: var(--color-text-tertiary);
   font-size: var(--text-xs);
   line-height: var(--text-xs--line-height);
@@ -5911,7 +6028,7 @@ button.comma-chat-user-bubble-toggle:focus-visible {
   max-width: min(var(--comma-chat-agent-bubble-max-width), 100%);
 }
 
-.comma-chat-thread .markdown-stream-bubble {
+:is(.comma-chat-thread, .comma-chat-reply-thread) .markdown-stream-bubble {
   width: fit-content;
   min-width: 50px;
   max-width: 100%;
@@ -5927,13 +6044,13 @@ button.comma-chat-user-bubble-toggle:focus-visible {
    assistant's material, on the left. A reply's tail goes on the bubble of its
    last slot, which the renderer marks: no `:has()` re-checked every slot for
    each node streamed into the reply. */
-:is(.comma-chat-thread, .comma-onboarding-thread)
+:is(.comma-chat-thread, .comma-chat-reply-thread, .comma-onboarding-thread)
   [data-bubble-tail="right"]
   .comma-chat-user-bubble:not([data-outgoing-presentation="flying"]),
 .comma-onboarding-thread
   [data-bubble-tail="left"]
   .comma-chat-user-bubble:not([data-outgoing-presentation="flying"]),
-.comma-chat-thread
+:is(.comma-chat-thread, .comma-chat-reply-thread)
   [data-bubble-tail="left"]
   .node-slot
   > .node-content
@@ -5945,13 +6062,13 @@ button.comma-chat-user-bubble-toggle:focus-visible {
   backdrop-filter: none;
 }
 
-:is(.comma-chat-thread, .comma-onboarding-thread)
+:is(.comma-chat-thread, .comma-chat-reply-thread, .comma-onboarding-thread)
   [data-bubble-tail="right"]
   .comma-chat-user-bubble:not([data-outgoing-presentation="flying"])::before,
 .comma-onboarding-thread
   [data-bubble-tail="left"]
   .comma-chat-user-bubble:not([data-outgoing-presentation="flying"])::before,
-.comma-chat-thread
+:is(.comma-chat-thread, .comma-chat-reply-thread)
   [data-bubble-tail="left"]
   .node-slot
   > .node-content
@@ -5983,7 +6100,7 @@ button.comma-chat-user-bubble-toggle:focus-visible {
 .comma-onboarding-thread
   [data-bubble-tail="left"]
   .comma-chat-user-bubble:not([data-outgoing-presentation="flying"])::before,
-.comma-chat-thread
+:is(.comma-chat-thread, .comma-chat-reply-thread)
   [data-bubble-tail="left"]
   .node-slot
   > .node-content
@@ -5991,7 +6108,7 @@ button.comma-chat-user-bubble-toggle:focus-visible {
   transform: scaleX(-1);
 }
 
-.comma-chat-thread
+:is(.comma-chat-thread, .comma-chat-reply-thread)
   [data-bubble-tail="left"]
   .markdown-stream-bubble:is([data-kind="code_block"], [data-kind="table"]) {
   --comma-chat-tail-background: var(--color-markdown-bg-table);
@@ -6004,17 +6121,18 @@ button.comma-chat-user-bubble-toggle:focus-visible {
   width: 100%;
 }
 
-.comma-chat-thread .markdown-stream-bubble:has(.markdown-stream-image-preview) {
+:is(.comma-chat-thread, .comma-chat-reply-thread)
+  .markdown-stream-bubble:has(.markdown-stream-image-preview) {
   width: 100%;
 }
 
-.comma-chat-thread
+:is(.comma-chat-thread, .comma-chat-reply-thread)
   .markdown-stream-bubble:is([data-kind="code_block"], [data-kind="table"]) {
   width: 100%;
   padding: 0;
 }
 
-.comma-chat-thread
+:is(.comma-chat-thread, .comma-chat-reply-thread)
   .markdown-stream-bubble
   > .markdown-stream-bubble-block:only-child[data-node-type="paragraph"]:not(
     :has(.markdown-stream-image-preview)
@@ -6030,12 +6148,14 @@ button.comma-chat-user-bubble-toggle:focus-visible {
  * vanish into, so the pill steps up to fg-senary at rest and fg-quinary on
  * hover/press.
  */
-.comma-chat-thread .markdown-stream-bubble .comma-inline-task {
+:is(.comma-chat-thread, .comma-chat-reply-thread)
+  .markdown-stream-bubble
+  .comma-inline-task {
   background-color: var(--color-fg-senary);
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .comma-chat-thread
+  :is(.comma-chat-thread, .comma-chat-reply-thread)
     .markdown-stream-bubble
     .comma-inline-task:not(.comma-inline-task--unavailable):not(
       .comma-inline-task--archived
@@ -6044,7 +6164,7 @@ button.comma-chat-user-bubble-toggle:focus-visible {
   }
 }
 
-.comma-chat-thread
+:is(.comma-chat-thread, .comma-chat-reply-thread)
   .markdown-stream-bubble
   .comma-inline-task:not(.comma-inline-task--unavailable):not(
     .comma-inline-task--archived
@@ -6056,28 +6176,32 @@ button.comma-chat-user-bubble-toggle:focus-visible {
  * Inline code needs a separate fill from the agent bubble. Light mode uses
  * utility-gray-300; dark mode uses the darker shared inline-code background.
  */
-.comma-chat-thread .markdown-stream-bubble .markdown-stream-inline-code {
+:is(.comma-chat-thread, .comma-chat-reply-thread)
+  .markdown-stream-bubble
+  .markdown-stream-inline-code {
   background-color: var(--color-utility-gray-300);
 }
 
 :is(.dark, [data-theme="Dark mode"])
-  .comma-chat-thread
+  :is(.comma-chat-thread, .comma-chat-reply-thread)
   .markdown-stream-bubble
   .markdown-stream-inline-code {
   background-color: var(--color-markdown-bg-inline-code);
 }
 
-.comma-chat-thread .markdown-stream-bubble-block + .markdown-stream-bubble-block {
+:is(.comma-chat-thread, .comma-chat-reply-thread)
+  .markdown-stream-bubble-block
+  + .markdown-stream-bubble-block {
   margin-top: var(--spacing-lg);
 }
 
-.comma-chat-thread
+:is(.comma-chat-thread, .comma-chat-reply-thread)
   .markdown-stream-bubble-block
   + .markdown-stream-bubble-block[data-node-type="heading"] {
   margin-top: var(--spacing-2xl);
 }
 
-.comma-chat-thread
+:is(.comma-chat-thread, .comma-chat-reply-thread)
   .markdown-stream-bubble
   > .markdown-stream-bubble-block
   > .markdown-stream-surface {
@@ -7346,40 +7470,6 @@ button.comma-chat-attachment-pill:hover {
   color: var(--color-yellow-500);
 }
 
-.comma-chat-dock-popover-head-right {
-  display: flex;
-  align-items: center;
-  gap: var(--spacing-sm);
-}
-
-.comma-chat-dock-filter-group {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--spacing-xxs);
-  padding: var(--spacing-xxs);
-  border-radius: var(--radius-full);
-  background: var(--color-bg-tertiary);
-}
-
-.comma-chat-dock-filter-btn {
-  border: 0;
-  border-radius: var(--radius-full);
-  background: transparent;
-  padding-block: var(--spacing-xxs);
-  padding-inline: var(--spacing-md);
-  color: var(--color-text-tertiary);
-  font-size: var(--text-micro);
-  font-weight: var(--font-weight-medium);
-  line-height: var(--text-micro--line-height);
-  cursor: pointer;
-}
-
-.comma-chat-dock-filter-btn[data-active="true"] {
-  background: var(--color-bg-primary);
-  color: var(--color-text-primary);
-  box-shadow: var(--shadow-xs);
-}
-
 .comma-chat-dock-popover-close {
   display: inline-flex;
   align-items: center;
@@ -7486,6 +7576,10 @@ button.comma-chat-attachment-pill:hover {
   overflow-y: auto;
   overscroll-behavior: contain;
   scrollbar-width: none;
+}
+
+.comma-chat-task-panel-list[data-compact="true"] {
+  max-block-size: calc(4 * (var(--comma-chat-task-row-block) + var(--spacing-xxs)));
 }
 
 .comma-chat-task-panel-list::-webkit-scrollbar {
@@ -8117,9 +8211,15 @@ button.comma-chat-attachment-pill:hover {
 .comma-remote-screen {
   --comma-remote-screen-glass: color-mix(
     in oklch,
-    var(--color-bg-popup-primary) 72%,
+    var(--color-bg-popup-primary) 78%,
     transparent
   );
+  --comma-remote-screen-ring: color-mix(
+    in oklch,
+    var(--color-fg-primary) 11%,
+    transparent
+  );
+  --comma-remote-screen-specular: rgb(255 255 255 / 0.6);
   position: fixed;
   z-index: var(--z-index-picture-in-picture);
   top: 0;
@@ -8127,17 +8227,41 @@ button.comma-chat-attachment-pill:hover {
   width: min(var(--container-xs), calc(100vw - 2 * var(--spacing-xl)));
   aspect-ratio: clamp(calc(3 / 4), var(--comma-remote-screen-ratio), calc(21 / 9));
   overflow: hidden;
-  border-radius: var(--radius-xl);
+  border-radius: var(--radius-2xl);
   background: var(--color-bg-secondary);
-  border: var(--border-width-default) solid var(--color-border-primary);
-  box-shadow: var(--shadow-3xl);
+  border: 0;
+  box-shadow:
+    0 0 0 var(--border-width-0-5) var(--comma-remote-screen-ring),
+    inset 0 0.5px 0 0 var(--comma-remote-screen-specular),
+    0 20px 44px -12px rgb(16 24 40 / 0.22),
+    0 4px 14px -2px rgb(16 24 40 / 0.08);
   cursor: grab;
   touch-action: none;
   user-select: none;
   -webkit-app-region: no-drag;
   /* It arrives out of the corner it rests in and leaves back into it; script
-     draws both on a spring (ScreenStreamWindow). */
+     draws both on a spring (ScreenStreamWindow). Only lift/elevation eases here;
+     `translate` is never transitioned so 1:1 drag stays glued to the pointer. */
   transform-origin: top right;
+  transition:
+    scale var(--motion-duration-feedback-out) var(--motion-easing-surface-smooth-out),
+    box-shadow var(--motion-duration-feedback-out)
+      var(--motion-easing-surface-smooth-out);
+}
+
+:is(.dark, [data-theme="Dark mode"]) .comma-remote-screen {
+  --comma-remote-screen-glass: color-mix(
+    in oklch,
+    var(--color-bg-popup-primary) 72%,
+    transparent
+  );
+  --comma-remote-screen-ring: rgb(255 255 255 / 0.14);
+  --comma-remote-screen-specular: rgb(255 255 255 / 0.16);
+  box-shadow:
+    0 0 0 var(--border-width-0-5) var(--comma-remote-screen-ring),
+    inset 0 0.5px 0 0 var(--comma-remote-screen-specular),
+    0 24px 52px -12px rgb(0 0 0 / 0.62),
+    0 6px 18px -4px rgb(0 0 0 / 0.36);
 }
 
 /* Still connecting: it is not shown, and nothing reaches it. */
@@ -8146,11 +8270,25 @@ button.comma-chat-attachment-pill:hover {
   pointer-events: none;
 }
 
-/* Held, it lifts a little. Script moves the deck (screenDeck.ts): the place
-   is never eased here, so a card is under the pointer at once. */
+/* Held, it lifts slightly off the surface. Script moves the deck (screenDeck.ts):
+   the place is never eased here, so a card stays under the pointer 1:1. */
 .comma-remote-screen[data-dragging="true"]:not([data-depth]) {
-  scale: 1.01;
+  scale: 1.018;
+  box-shadow:
+    0 0 0 var(--border-width-0-5) var(--comma-remote-screen-ring),
+    inset 0 0.5px 0 0 var(--comma-remote-screen-specular),
+    0 28px 56px -12px rgb(16 24 40 / 0.28),
+    0 8px 20px -4px rgb(16 24 40 / 0.12);
   will-change: translate;
+}
+
+:is(.dark, [data-theme="Dark mode"])
+  .comma-remote-screen[data-dragging="true"]:not([data-depth]) {
+  box-shadow:
+    0 0 0 var(--border-width-0-5) var(--comma-remote-screen-ring),
+    inset 0 0.5px 0 0 var(--comma-remote-screen-specular),
+    0 32px 64px -12px rgb(0 0 0 / 0.72),
+    0 10px 24px -4px rgb(0 0 0 / 0.44);
 }
 
 /* The copy that leaves (leaveAsStill) is drawn by script alone. */
@@ -8216,6 +8354,7 @@ button.comma-chat-attachment-pill:hover {
   }
 
   .comma-remote-screen[data-dragging="true"]:not([data-depth]),
+  .comma-remote-screen-actions,
   .comma-remote-screen-action[data-pointer-pressed="true"] {
     scale: 1;
   }
@@ -9342,12 +9481,23 @@ button.comma-chat-attachment-pill:hover {
 .comma-remote-screen-name,
 .comma-remote-screen-action {
   background: var(--comma-remote-screen-glass);
-  -webkit-backdrop-filter: blur(var(--blur-md));
-  backdrop-filter: blur(var(--blur-md));
+  -webkit-backdrop-filter: blur(var(--blur-md)) saturate(180%);
+  backdrop-filter: blur(var(--blur-md)) saturate(180%);
   box-shadow:
-    0 0 0 var(--border-width-0-5) var(--color-border-primary),
+    0 0 0 var(--border-width-0-5)
+      var(--comma-remote-screen-ring, var(--color-border-primary)),
+    inset 0 0.5px 0 0 var(--comma-remote-screen-specular, transparent),
     var(--shadow-sm);
   color: var(--color-text-primary);
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .comma-remote-screen-name,
+  .comma-remote-screen-action {
+    background: var(--color-bg-popup-primary);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
 }
 
 .comma-remote-screen-name {
@@ -9368,6 +9518,7 @@ button.comma-chat-attachment-pill:hover {
 .comma-remote-screen-name strong {
   overflow: hidden;
   font-weight: var(--font-weight-medium);
+  letter-spacing: -0.005em;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -9392,6 +9543,8 @@ button.comma-chat-attachment-pill:hover {
 
 [data-state="live"] > .comma-remote-screen-name .comma-remote-screen-dot {
   background: var(--color-bg-success-solid);
+  box-shadow: 0 0 0 2px
+    color-mix(in oklch, var(--color-bg-success-solid) 24%, transparent);
 }
 
 [data-state="failed"] > .comma-remote-screen-name .comma-remote-screen-dot {
@@ -9405,13 +9558,24 @@ button.comma-chat-attachment-pill:hover {
   display: flex;
   gap: var(--spacing-xs);
   opacity: 0;
-  transition: opacity var(--motion-duration-state-change)
-    var(--motion-easing-surface-smooth-out);
+  scale: 0.96;
+  transform-origin: top right;
+  transition:
+    opacity var(--motion-duration-state-change) var(--motion-easing-surface-smooth-out),
+    scale var(--motion-duration-state-change) var(--motion-easing-surface-smooth-out);
 }
 
 .comma-remote-screen:hover .comma-remote-screen-actions,
 .comma-remote-screen-actions:focus-within {
   opacity: 1;
+  scale: 1;
+}
+
+@media (hover: none) {
+  .comma-remote-screen-actions {
+    opacity: 1;
+    scale: 1;
+  }
 }
 
 .comma-remote-screen-action {
@@ -9942,29 +10106,6 @@ button.comma-chat-attachment-pill:hover {
   color: var(--color-text-tertiary);
   font-size: var(--text-sm);
   line-height: var(--text-sm--line-height);
-}
-
-/* A coding Task's sandbox's screen, live, in the conversation under what its
-   Worker is doing (CodingScreenInline). In the flow, in the display's shape
-   from the first paint: the conversation does not move as its frames come. */
-.comma-task-screen-inline {
-  --comma-remote-screen-glass: color-mix(
-    in oklch,
-    var(--color-bg-popup-primary) 72%,
-    transparent
-  );
-  position: relative;
-  width: min(100%, var(--container-md));
-  aspect-ratio: 16 / 9;
-  margin-block: var(--spacing-md);
-  overflow: hidden;
-  border-radius: var(--radius-xl);
-  background: var(--color-bg-secondary);
-  box-shadow: 0 0 0 var(--border-width-0-5) var(--color-border-primary);
-}
-
-.comma-task-screen-inline:hover .comma-remote-screen-actions {
-  opacity: 1;
 }
 
 /* A link to a screen in a message: a file's card, the screen live over its words where it can be. */

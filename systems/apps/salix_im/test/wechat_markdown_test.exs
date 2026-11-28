@@ -45,4 +45,12 @@ defmodule SalixIM.WeChatMarkdownTest do
     assert {:ok, text} = WeChatMarkdown.render(markdown)
     assert text =~ "x"
   end
+
+  test "handles CJK emphasis around punctuation and inline code" do
+    markdown = "这次那两条中文语音**微信根本没给 `voice_item.text`**（以及*中文（注）*测试）。"
+    assert {:ok, text} = WeChatMarkdown.render(markdown)
+    assert text =~ "**微信根本没给 `voice_item.text`**"
+    assert text =~ "以及中文（注）测试"
+    refute text =~ "*中文"
+  end
 end

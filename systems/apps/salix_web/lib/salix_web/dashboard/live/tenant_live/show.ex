@@ -124,15 +124,25 @@ defmodule SalixWeb.Dashboard.TenantLive.Show do
   end
 
   def handle_event("clear-router", _params, socket) do
-    :ok = SalixAgent.PlatformRouter.delete(socket.assigns.tenant_id)
+    case SalixAgent.PlatformRouter.clear(socket.assigns.tenant_id) do
+      {:ok, count} ->
+        {:noreply,
+         socket
+         |> put_flash(
+           :info,
+           "Platform Router cleared. #{count} Router(s) now follow the platform Router model."
+         )
+         |> load_platform_router()}
 
-    {:noreply,
-     socket
-     |> put_flash(
-       :info,
-       "Platform Router cleared. Its Routers now use the tenant's subscriptions, and its API keys only when their choice allows pay-per-use."
-     )
-     |> load_platform_router()}
+      {:error, reason} ->
+        {:noreply,
+         socket
+         |> put_flash(
+           :error,
+           "Platform Router not cleared: #{inspect(reason)}. Its Routers keep it; clear again."
+         )
+         |> load_platform_router()}
+    end
   end
 
   def handle_event("save-signal", %{"number" => number}, socket) do

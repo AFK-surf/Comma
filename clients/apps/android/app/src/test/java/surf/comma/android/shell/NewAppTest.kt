@@ -71,12 +71,10 @@ class NewAppTest {
             controller.start().resume().visible()
             try {
                 settle(30)
-                // A signed-in launch opens the router chat; the member goes back to the tabs and on to Settings › Apps.
+                // A signed-in launch opens the router chat; the member goes back to the tabs and on to Apps.
                 activity.onBackPressedDispatcher.onBackPressed()
                 settle(40)
-                activity.findViewById<View>(R.id.tab_settings).performClick()
-                settle(40)
-                activity.findViewById<View>(R.id.settings_apps).performClick()
+                activity.findViewById<View>(R.id.tab_apps).performClick()
                 settle(40)
                 val frames = Frames(shell)
                 frames.hold(20)

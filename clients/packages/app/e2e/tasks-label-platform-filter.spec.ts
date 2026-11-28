@@ -171,6 +171,7 @@ test("tasks page filters by label and platform and chips link through", async ({
     await expect(filter).toHaveAttribute("data-filtered", "true");
     await expect(card).toBeVisible();
 
+    await page.setViewportSize({ width: 1520, height: 800 });
     await page.goto(
       `/#/tasks/${chatSmokeWorkspace.id}/${chatSmokeWorkspace.group_id}/${chatSmokeTaskConversation.id}`
     );
@@ -225,6 +226,8 @@ for (const trigger of ["Work", "Add label", "folded Add label"]) {
       if (folded) {
         await page.setViewportSize({ width: 641, height: 800 });
         await page.getByTestId("task-panel-toggle").click();
+      } else {
+        await page.setViewportSize({ width: 1520, height: 800 });
       }
       const panel = page.getByTestId("task-panel-labels");
       await panel

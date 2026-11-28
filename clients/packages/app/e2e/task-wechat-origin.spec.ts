@@ -43,6 +43,7 @@ test("WeChat task chips render the brand mark and retain platform navigation", a
     await expect(page).toHaveURL(/platform=wechat/);
     await expectWechatMark(chip);
 
+    await page.setViewportSize({ width: 1520, height: 800 });
     await page.goto(
       `/#/tasks/${chatSmokeWorkspace.id}/${chatSmokeWorkspace.group_id}/${chatSmokeTaskConversation.id}`
     );

@@ -7214,6 +7214,21 @@
         "postgres.index/salix_task_feed_entries_group_attention_idx=valid",
         "postgres.index/salix_task_feed_entries_conversation_idx=valid"
       ]
+    },
+    {
+      "id": "billing-20261128000101",
+      "owner": "billing_core",
+      "store": "postgres",
+      "version": 20261128000101,
+      "source": "systems/apps/billing_core/priv/repo/migrations/20261128000101_seed_gemini_4_pricing.exs",
+      "checksum": "sha256:921f95baed66e677938330eca38fabeffa05368cec000b4b4696c403ffa887e0",
+      "execution": {
+        "idempotent": true
+      },
+      "postconditions": [
+        "billing_core.meter_pricing_catalog/gemini:gemini-4=argon-carbon-hydrogen-neon-prices-seeded",
+        "billing_core.meter_pricing_catalog/cloudflare-ai-gateway:google-ai-studio/gemini-4=argon-carbon-hydrogen-neon-prices-seeded"
+      ]
     }
   ],
   "orderingConstraints": [

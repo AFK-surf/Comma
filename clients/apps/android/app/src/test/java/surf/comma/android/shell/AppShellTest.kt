@@ -139,11 +139,13 @@ class AppShellTest {
         place()
         layout.list.scrollBy(0, Int.MAX_VALUE)
         place()
-        val tabBar = AppShell::class.java.getDeclaredField("tabBar").apply { isAccessible = true }.get(shell) as android.view.View
+        val tabBar = AppShell::class.java.getDeclaredField("tabBar").apply { isAccessible = true }.get(shell) as ShellTabBar
+        // The bar lies along the bottom of its view, which fills the app so its menu can grow up over the page.
+        val barTop = tabBar.top + tabBar.barBounds().top.toInt()
         val cancel = layout.sections.firstNotNullOf { it.findViewById<android.view.View>(R.id.devices_add_secondary) }
         val bounds = android.graphics.Rect(0, 0, cancel.width, cancel.height)
         shell.offsetDescendantRectToMyCoords(cancel, bounds)
-        assertTrue("cancel $bounds clears bar at ${tabBar.top}", bounds.bottom <= tabBar.top)
+        assertTrue("cancel $bounds clears bar at $barTop", bounds.bottom <= barTop)
         assertTrue("cancel is visible", bounds.top >= layout.bar.bottom)
         fun rows(view: android.view.View): List<surf.comma.android.settings.SettingsRow> = when (view) {
             is surf.comma.android.settings.SettingsRow -> listOf(view)
@@ -153,7 +155,7 @@ class AppShellTest {
         val last = layout.sections.flatMap(::rows).last { it.title.text.toString() == "Wi-Fi 30" }
         bounds.set(0, 0, last.width, last.height)
         shell.offsetDescendantRectToMyCoords(last, bounds)
-        assertTrue("last network $bounds clears bar at ${tabBar.top}", bounds.bottom <= tabBar.top)
+        assertTrue("last network $bounds clears bar at $barTop", bounds.bottom <= barTop)
         assertTrue("last network is visible", bounds.top >= layout.bar.bottom)
         settings.host.clear()
     }
@@ -268,9 +270,9 @@ class AppShellTest {
             animateFromHere()
             activity.onBackPressedDispatcher.onBackPressed()
             assertTrue("still on its way out", chat.root.isShown)
-            tap(shell, activity.findViewById(R.id.tab_settings))
+            tap(shell, activity.findViewById(R.id.tab_people))
             frames(100)
-            assertTrue("the tab under the closing chat took the tap", activity.findViewById<View>(R.id.tab_settings).isSelected)
+            assertTrue("the tab under the closing chat took the tap", activity.findViewById<View>(R.id.tab_people).isSelected)
         }
 
     @Test fun `tapping the circle while the chat closes opens it again, and it stays open`() =

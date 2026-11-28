@@ -1,7 +1,6 @@
 package surf.comma.android.shell
 
 import android.annotation.SuppressLint
-import android.view.Gravity
 import android.view.View
 import android.widget.FrameLayout
 import androidx.activity.BackEventCompat
@@ -42,10 +41,11 @@ import surf.comma.android.workspace.WorkspaceStore
 import kotlin.math.roundToInt
 
 /**
- * The signed-in app, as the iOS app's shell: Home, Inbox and Settings under the floating tab bar, task search over
- * the tabs, the router chat ("Comma") as a layer that grows out of its circle beside the tabs ([RouterLayer]), and an open Task in a
- * bottom dock that minimizes to a bar at the foot of the app. The router chat and the Task keep their own
- * conversations, so neither reloads.
+ * The signed-in app, as the iOS app's shell: Home, Inbox and People under the floating tab bar, with Apps, Drive,
+ * Plugins and Settings in the menu the bar's last slot grows into; task search over the tabs, the router chat
+ * ("Comma") as a layer that grows out of its circle beside the tabs ([RouterLayer]), and an open Task in a bottom dock
+ * that minimizes to a bar at the foot of the app. The router chat and the Task keep their own conversations, so
+ * neither reloads.
  */
 @SuppressLint("ViewConstructor")
 class AppShell(
@@ -71,10 +71,11 @@ class AppShell(
         links = surf.comma.android.settings.SettingsLinks(
             openRouter = { openRouter() },
             attachToRouter = { name, bytes -> routerRepository.attach(name, bytes) != null },
-            openApps = { apps.openList() },
         ))
     private val people = surf.comma.android.people.PeopleTab(settings, store)
-    private val apps: surf.comma.android.miniapps.MiniApps = surf.comma.android.miniapps.MiniApps(settings, store)
+    private val apps = surf.comma.android.miniapps.MiniAppsTab(activity, store)
+    private val drive = surf.comma.android.settings.MenuTab(settings) { surf.comma.android.settings.desktop.DrivePage(it, tabRoot = true) }
+    private val plugins = surf.comma.android.settings.MenuTab(settings) { surf.comma.android.settings.desktop.PluginsPage(it, tabRoot = true) }
     private val tabBar = ShellTabBar(activity)
     private val routerLayer = RouterLayer(activity, router, ::routerCircle, ::routerCorners).apply { visibility = GONE; isClickable = true }
     private val dock = TaskDock(this) { open, raised -> dockChanged(open, raised) }
@@ -111,12 +112,21 @@ class AppShell(
         override fun handleOnBackPressed() = closeRouter(routerLayer.backReleased())
         override fun handleOnBackCancelled() = routerLayer.backCancelled()
     }
+    /** The tab bar's height the pages' room was last worked out for. */
+    private var barThickness = 0
+    /** Back folds the tab bar's open menu away before anything under it. */
+    private val menuBack = object : OnBackPressedCallback(false) {
+        override fun handleOnBackPressed() = tabBar.closeMenu()
+    }
 
     init {
         setBackgroundColor(android.graphics.Color.BLACK)
         pages.addView(home, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         pages.addView(inbox, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         pages.addView(people.host, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        pages.addView(apps.host, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        pages.addView(drive.host, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        pages.addView(plugins.host, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         pages.addView(settings.host, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         surf.comma.android.miniapps.MiniAppRuntimes.start(activity)
         surf.comma.android.miniapps.MiniAppRuntimes.draftTarget = ::insertIntoRouter
@@ -130,9 +140,9 @@ class AppShell(
         // activity with Settings showing.
         settings.restore(RootPage(settings))
         card.addView(pages, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
-        card.addView(tabBar, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.BOTTOM).apply {
-            marginStart = activity.dp(BAR_SIDE_DP); marginEnd = activity.dp(BAR_SIDE_DP)
-        })
+        // The bar fills the card down to its own bottom edge: its menu grows up over the page, and a touch off its
+        // glass goes through to the page.
+        card.addView(tabBar, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         card.addView(routerLayer, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         addView(card, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         addView(dock, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
@@ -165,17 +175,24 @@ class AppShell(
         tabBar.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
             frostUnderTabBar()
             routerLayer.circleMoved()
+            // Held sideways the bar is slimmer, and the pages keep less room clear under them.
+            if (tabBar.thickness != barThickness) post { layoutInsets() }
         }
         tabBar.onGlassTouch = { pages.trackPress("tabs", it) }
+        tabBar.onGlassChanged = ::frostUnderTabBar
+        tabBar.onMenuOpen = { open -> menuBack.isEnabled = open }
         tabBar.backdrop = { canvas ->
             canvas.save()
             canvas.translate((pages.left - tabBar.left).toFloat(), (pages.top - tabBar.top).toFloat())
             pages.drawContent(canvas)
+            // The bar's own glass over the page, with its selection: what the lens lifts out of.
+            pages.drawFloating("tabs", canvas)
             canvas.restore()
         }
         tabBar.onSelect = ::select
         tabBar.onRouter = { openRouter() }
         activity.onBackPressedDispatcher.addCallback(activity, routerBack)
+        activity.onBackPressedDispatcher.addCallback(activity, menuBack)
         ViewCompat.setOnApplyWindowInsetsListener(this) { _, insets ->
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
             safeTop = bars.top
@@ -259,15 +276,21 @@ class AppShell(
         return { select(AppTab.SETTINGS) }
     }
 
-    /** The tab bar's glass shows the page blurred under its capsule and its circle. */
+    /** The tab bar's glass shows the page blurred under its capsule and its circle, with the selection lying in it. */
     private fun frostUnderTabBar() {
-        val shapes = if (tabBar.visibility == VISIBLE) tabBar.frostShapes() else emptyList()
-        shapes.forEach { it.bounds.offset(tabBar.left - pages.left, tabBar.top - pages.top) }
+        val shown = tabBar.visibility == VISIBLE
+        val shapes = if (shown) tabBar.frostShapes() else emptyList()
+        val dx = tabBar.left - pages.left
+        val dy = tabBar.top - pages.top
+        shapes.forEach { it.bounds.offset(dx, dy) }
         val density = resources.displayMetrics.density
-        pages.setFloatingGroup("tabs", shapes, LiquidGlass.BLEND_DP * density)
-        val capsule = shapes.firstOrNull()?.bounds
-        pages.setGroupPress("tabs", ((capsule?.width() ?: 0) * ShellTabBar.LENS_BAR_SCALE / 2f).toInt(),
-            ((capsule?.height() ?: 0) * ShellTabBar.LENS_BAR_SCALE / 2f).toInt(), ShellTabBar.LENS_BLEND_DP * density,
+        // On its way to the menu and back the bar's glass grows into a panel's by its own size: more blur, another tone.
+        pages.setFloatingGroup("tabs", shapes, 0f)
+        pages.setFloatingMarks("tabs", if (shown) tabBar.glassMarks().onEach { it.bounds.offset(dx.toFloat(), dy.toFloat()) } else emptyList())
+        // A press grows the bar as it lies at rest, whatever shape its glass has on the way to the menu.
+        val bar = tabBar.barBounds()
+        pages.setGroupPress("tabs", (bar.width() * ShellTabBar.LENS_BAR_SCALE / 2f).toInt(),
+            (bar.height() * ShellTabBar.LENS_BAR_SCALE / 2f).toInt(), ShellTabBar.LENS_BLEND_DP * density,
             if (resources.configuration.isNightModeActive) ShellTabBar.LENS_VEIL_DARK else ShellTabBar.LENS_VEIL)
     }
 
@@ -279,6 +302,9 @@ class AppShell(
                 AppTab.HOME -> home.reselected()
                 AppTab.INBOX -> inbox.reselected()
                 AppTab.PEOPLE -> people.reselected()
+                AppTab.APPS -> apps.reselected()
+                AppTab.DRIVE -> drive.reselected()
+                AppTab.PLUGINS -> plugins.reselected()
                 AppTab.SETTINGS -> settings.host.popToRoot()
             }
             return
@@ -293,6 +319,12 @@ class AppShell(
         inbox.isVisible = next == AppTab.INBOX
         people.host.isVisible = next == AppTab.PEOPLE
         people.active = next == AppTab.PEOPLE
+        apps.host.isVisible = next == AppTab.APPS
+        apps.active = next == AppTab.APPS
+        drive.host.isVisible = next == AppTab.DRIVE
+        drive.active = next == AppTab.DRIVE
+        plugins.host.isVisible = next == AppTab.PLUGINS
+        plugins.active = next == AppTab.PLUGINS
         settings.host.isVisible = next == AppTab.SETTINGS
         settings.active = next == AppTab.SETTINGS
         if (next == AppTab.HOME) home.shown()
@@ -320,11 +352,15 @@ class AppShell(
         val barBottom = tabBarBottom(docked)
         (tabBar.layoutParams as LayoutParams).bottomMargin = barBottom
         tabBar.requestLayout()
-        val reserve = barBottom + activity.dp(ShellTabBar.HEIGHT_DP)
+        barThickness = tabBar.thickness
+        val reserve = barBottom + barThickness
         home.setInsets(safeTop, reserve)
         inbox.setInsets(safeTop, reserve)
         settings.bottomReserve = reserve + activity.dp(8) - safeBottom
         people.bottomReserve = reserve + activity.dp(8) - safeBottom
+        apps.bottomReserve = reserve + activity.dp(8) - safeBottom
+        drive.bottomReserve = reserve + activity.dp(8) - safeBottom
+        plugins.bottomReserve = reserve + activity.dp(8) - safeBottom
         val dockReserve = if (docked) TaskDock.reserve(activity, safeBottom) else 0
         (card.layoutParams as LayoutParams).bottomMargin = dockReserve
         card.requestLayout()
@@ -390,7 +426,10 @@ class AppShell(
     private fun dockChanged(open: Boolean, raised: Boolean) {
         dockMinimized = open && !raised
         dockRaised = open && raised
-        if (raised) router.dismissInput()
+        if (raised) {
+            router.dismissInput()
+            tabBar.dismissMenu()
+        }
         applyForeground()
         updateBack()
         layoutInsets()
@@ -453,6 +492,7 @@ class AppShell(
 
     override fun openSearch() {
         if (search != null) return
+        tabBar.dismissMenu()
         if (routerOpen) closeRouter()
         val layer = SearchLayer(this) {
             val current = search ?: return@SearchLayer
@@ -479,6 +519,7 @@ class AppShell(
             return
         }
         search?.dismiss()
+        tabBar.dismissMenu()
         if (animate && dock.isOpen) dock.minimize()
         routerOpen = true
         focusAfterOpening = focus
@@ -604,12 +645,12 @@ class AppShell(
         }
     }
 
-    /** A shared app link: Settings opens its page over the Apps list, above the router chat. */
+    /** A shared app link: Apps opens its page over its list, above the router chat. */
     fun openMiniAppLink(token: String) {
         closeRouter()
         search?.dismiss()
         if (dock.isOpen) dock.minimize()
-        showTab(AppTab.SETTINGS)
+        showTab(AppTab.APPS)
         apps.openShared(token)
     }
 
@@ -620,7 +661,6 @@ class AppShell(
     }
 
     companion object {
-        const val BAR_SIDE_DP = 20
         const val BAR_GAP_DP = 4
         private const val STATE_TAB = "shell.tab"
         private const val STATE_DOCK_MINIMIZED = "shell.dockMinimized"

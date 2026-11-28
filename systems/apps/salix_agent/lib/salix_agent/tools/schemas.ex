@@ -1707,7 +1707,7 @@ defmodule SalixAgent.Tools.Schemas do
         "path" => %{
           "type" => "string",
           "description" =>
-            "Absolute path to an audio or video file of at most 256 MiB and 4 hours in the current Agent workspace or its Drive. For a Task attachment, use the reader-local path returned by im_api.internal.read_conversation."
+            "Absolute path to an audio or video file of at most 256 MiB and 4 hours in the current Agent workspace or its Drive (on a Router, direct calls are limited to short voice clips of at most 120 seconds and 25 MiB; delegate longer audio to a Salix Worker Task). For a Task attachment, use the reader-local path returned by im_api.internal.read_conversation."
         },
         "output_path" => %{
           "type" => "string",

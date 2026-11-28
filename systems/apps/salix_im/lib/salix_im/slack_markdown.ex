@@ -191,7 +191,7 @@ defmodule SalixIM.SlackMarkdown do
   # schema requires one `rich_text` entity. Parse CommonMark once with the
   # already-used MDEx dependency, then adapt the same AST to rich_text or
   # legacy mrkdwn without provider-side regular-expression parsers.
-  @markdown_extensions [strikethrough: true, tasklist: true]
+  @markdown_extensions [strikethrough: true, tasklist: true, cjk_friendly_emphasis: true]
   @language ~r/^[A-Za-z0-9_+.-]{1,64}$/u
   @literal_marker ~r/[*_~`]+/u
   @literal_marker_only ~r/\A[*_~`]+\z/u
@@ -207,14 +207,19 @@ defmodule SalixIM.SlackMarkdown do
     %{"type" => "rich_text", "elements" => text |> render_rich_elements() |> public_elements()}
   end
 
-  @doc "Render bold prose deterministically, retaining native Markdown for other blocks."
+  @doc """
+  Render prose deterministically, retaining native Markdown for other blocks.
+  """
   def render_prose_block(text) when is_binary(text) do
     %MDEx.Document{nodes: nodes} = MDEx.parse_document!(text, extension: @markdown_extensions)
 
-    # Slack's native Markdown parser can leave strong delimiters literal around
-    # links and percentages next to CJK punctuation. Send explicit styles instead.
-    # Keep document-only constructs on the native path (notably headings/tables).
-    if Enum.all?(nodes, &rich_prose_node?/1) and contains_strong?(nodes) do
+    # Slack's native Markdown parser can leave emphasis delimiters literal around
+    # inline code, links, and punctuation next to CJK characters, and resets
+    # resumed ordered lists to `1.` whenever nested sub-lists, loose items, or
+    # non-1 starts appear (omitting `offset` on sibling `rich_text_list` nodes).
+    # Send explicit `rich_text` blocks in those cases while keeping headings and
+    # tables on the native path.
+    if Enum.all?(nodes, &rich_prose_node?/1) and requires_rich_text?(nodes) do
       render_rich_text(text)
     else
       %{"type" => "markdown", "text" => text}
@@ -225,18 +230,43 @@ defmodule SalixIM.SlackMarkdown do
   defp rich_prose_node?(%MDEx.CodeBlock{}), do: true
 
   defp rich_prose_node?(%{__struct__: type, nodes: nodes})
-       when type in [MDEx.List, MDEx.ListItem, MDEx.BlockQuote],
+       when type in [MDEx.List, MDEx.ListItem, MDEx.TaskItem, MDEx.BlockQuote],
        do: Enum.all?(nodes, &rich_prose_node?/1)
 
   defp rich_prose_node?(_node), do: false
 
-  defp contains_strong?(nodes) do
+  defp requires_rich_text?(nodes) do
     Enum.any?(nodes, fn
-      %MDEx.Strong{} -> true
-      %{nodes: children} -> contains_strong?(children)
-      _node -> false
+      %MDEx.Strong{} ->
+        true
+
+      %MDEx.Emph{} ->
+        true
+
+      %MDEx.List{list_type: :ordered} = list ->
+        affected_ordered_list?(list) or requires_rich_text?(list.nodes)
+
+      %{nodes: children} when is_list(children) ->
+        requires_rich_text?(children)
+
+      _node ->
+        false
     end)
   end
+
+  defp affected_ordered_list?(%MDEx.List{list_type: :ordered} = list) do
+    (list.start || 1) != 1 or not list.tight or
+      Enum.any?(list.nodes, &list_item_has_nested_list?/1)
+  end
+
+  defp list_item_has_nested_list?(%{nodes: children}) when is_list(children) do
+    Enum.any?(children, fn
+      %MDEx.List{} -> true
+      _other -> false
+    end)
+  end
+
+  defp list_item_has_nested_list?(_node), do: false
 
   defp render_rich_elements(text) do
     source = text |> normalize_newlines() |> String.trim()

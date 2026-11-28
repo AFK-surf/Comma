@@ -1,12 +1,7 @@
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import { useCallback, useRef, useState } from "react";
-import { expect, fn, userEvent, waitFor, within } from "storybook/test";
-import type { VisibleTaskStatusBucket } from "@comma/i18n";
+import { expect, fn, userEvent, within } from "storybook/test";
 import type { TaskSummaryViewModel } from "../task-workspace";
-import {
-  loadStatusIndicatorElement,
-  type StatusIndicatorElement,
-} from "../status-indicator";
 import { HomeTasks } from "./HomeTasks";
 
 const storyTasks: TaskSummaryViewModel[] = [
@@ -41,6 +36,14 @@ const storyTasks: TaskSummaryViewModel[] = [
     worker: "codex",
   },
   {
+    activityStatus: "idle",
+    id: "task-loop",
+    loopStanding: { kind: "scheduled", text: "Every day at 9:00 AM" },
+    statusBucket: "loops",
+    title: "Daily AI radar",
+    updatedAt: 1_777_766_400,
+  },
+  {
     activityStatus: "done",
     id: "task-done",
     statusBucket: "done",
@@ -49,6 +52,7 @@ const storyTasks: TaskSummaryViewModel[] = [
   },
 ];
 
+/** The board with controls that make a Task arrive or move on, to preview the motion. */
 function HomeTasksPlayground({
   onOpenTask,
   tasks: initialTasks,
@@ -56,247 +60,75 @@ function HomeTasksPlayground({
   onOpenTask: (task: TaskSummaryViewModel) => void;
   tasks: TaskSummaryViewModel[];
 }) {
-  const [status, setStatus] = useState<VisibleTaskStatusBucket>("in_progress");
   const [tasks, setTasks] = useState(initialTasks);
-
+  const nextId = useRef(0);
   const addTask = useCallback(() => {
+    nextId.current += 1;
     setTasks((current) => [
       {
-        activityStatus: "queued",
-        id: `task-new-${current.length}`,
-        statusBucket: status,
-        title: "Draft a follow-up plan for the workspace review",
-        updatedAt: 1_778_198_400 + current.length,
+        activityStatus: "running",
+        id: `task-new-${nextId.current}`,
+        statusBucket: "in_progress",
+        title: `New task ${nextId.current}`,
+        updatedAt: 1_778_200_000 + nextId.current,
       },
       ...current,
     ]);
-  }, [status]);
-
+  }, []);
+  const finishFirstRunning = useCallback(() => {
+    setTasks((current) => {
+      const index = current.findIndex((task) => task.statusBucket === "in_progress");
+      if (index < 0) return current;
+      const next = [...current];
+      next[index] = {
+        ...next[index]!,
+        activityStatus: "ready_for_review",
+        statusBucket: "needs_review",
+      };
+      return next;
+    });
+  }, []);
   return (
-    <div style={{ blockSize: 640, inlineSize: 320 }}>
-      <HomeTasks
-        onAddTask={addTask}
-        onOpenTask={onOpenTask}
-        onStatusChange={setStatus}
-        status={status}
-        tasks={tasks}
-      />
+    <div className="flex h-[640px] w-[340px] flex-col gap-md">
+      <div className="flex gap-sm text-xs">
+        <button onClick={addTask} type="button">
+          +1 task
+        </button>
+        <button onClick={finishFirstRunning} type="button">
+          Finish a running task
+        </button>
+      </div>
+      <HomeTasks onAddTask={addTask} onOpenTask={onOpenTask} tasks={tasks} />
     </div>
   );
 }
 
 const meta = {
   title: "App components/Home Tasks",
-  component: HomeTasks,
-  loaders: [loadStatusIndicatorElement],
+  component: HomeTasksPlayground,
   parameters: {
     layout: "centered",
     docs: {
       description: {
         component:
-          "Comma home Tasks rail section (Figma Comma-App 1036:28913): status-bound task cards switched by the Status Indicator, with animated card entrances. The plus button in this story appends a task to the active status so the new-card motion can be previewed.",
+          "Comma home Task board: every group of the reader's Tasks at once — waiting for them, running, automated, recently done. A Task that changes status glides to its new group; while the pointer is over the board, cards hold their places.",
       },
     },
   },
-} satisfies Meta<typeof HomeTasks>;
+  args: { onOpenTask: fn(), tasks: storyTasks },
+} satisfies Meta<typeof HomeTasksPlayground>;
 
 export default meta;
 type Story = StoryObj<typeof meta>;
 
 export const Default: Story = {
-  args: {
-    onOpenTask: fn(),
-    onStatusChange: fn(),
-    status: "in_progress",
-    tasks: storyTasks,
-  },
-  render: (args) => (
-    <HomeTasksPlayground onOpenTask={args.onOpenTask} tasks={storyTasks} />
-  ),
-};
-
-export const SwitchesCardsWithIndicator: Story = {
-  args: {
-    onOpenTask: fn(),
-    onStatusChange: fn(),
-    status: "in_progress",
-    tasks: storyTasks,
-  },
-  render: (args) => (
-    <HomeTasksPlayground onOpenTask={args.onOpenTask} tasks={storyTasks} />
-  ),
-  play: async ({ canvasElement }) => {
+  play: async ({ args, canvasElement }) => {
     const canvas = within(canvasElement);
-    await waitFor(() => {
-      expect(canvas.getAllByTestId("home-task-card")).toHaveLength(2);
-    });
-
-    await waitFor(() => {
-      expect(canvasElement.querySelector("status-indicator")).not.toBeNull();
-    });
-    const indicator =
-      canvasElement.querySelector<StatusIndicatorElement>("status-indicator");
-    indicator!.value = "needs-review";
-    indicator!.dispatchEvent(
-      new CustomEvent("change", {
-        bubbles: true,
-        composed: true,
-        detail: { index: 1, label: "Needs Review", value: "needs-review" },
-      })
-    );
-
-    await waitFor(() => {
-      const cards = canvas.getAllByTestId("home-task-card");
-      expect(cards).toHaveLength(2);
-      expect(cards[0]).toHaveTextContent("Start on refraction UI library");
-    });
+    await userEvent.click(canvas.getByRole("button", { name: storyTasks[2]!.title }));
+    await expect(args.onOpenTask).toHaveBeenCalled();
   },
 };
 
-const LIVE_TITLES = [
-  "Draft a follow-up plan for the workspace review",
-  "Summarize this week's incident reports",
-  "Prepare talking points for the roadmap sync",
-  "Collect customer quotes for the launch page",
-  "Verify the migration checklist on staging",
-];
-
-function NewCardPlayground({
-  onOpenTask,
-}: {
-  onOpenTask: (task: TaskSummaryViewModel) => void;
-}) {
-  const [status, setStatus] = useState<VisibleTaskStatusBucket>("in_progress");
-  const [tasks, setTasks] = useState(storyTasks);
-  const counterRef = useRef(0);
-
-  const addTasks = useCallback(
-    (count: number) => {
-      const base = counterRef.current;
-      counterRef.current += count;
-      const created = Array.from({ length: count }, (_, index) => ({
-        activityStatus: "running",
-        id: `task-live-${base + index}`,
-        statusBucket: status,
-        title: LIVE_TITLES[(base + index) % LIVE_TITLES.length]!,
-        updatedAt: 1_778_200_000 + base + index,
-      }));
-      setTasks((current) => [...created, ...current]);
-    },
-    [status]
-  );
-
-  return (
-    <div style={{ blockSize: 640, inlineSize: 320 }}>
-      <div
-        style={{
-          display: "flex",
-          gap: "var(--spacing-md)",
-          justifyContent: "flex-end",
-          paddingBlockEnd: "var(--spacing-lg)",
-        }}
-      >
-        <button onClick={() => addTasks(1)} type="button">
-          +1 task
-        </button>
-        <button onClick={() => addTasks(3)} type="button">
-          +3 tasks
-        </button>
-      </div>
-      <div style={{ blockSize: 560 }}>
-        <HomeTasks
-          onOpenTask={onOpenTask}
-          onStatusChange={setStatus}
-          status={status}
-          tasks={tasks}
-        />
-      </div>
-    </div>
-  );
-}
-
-export const NewCardArrival: Story = {
-  globals: { motionPreference: "full" },
-  args: {
-    onOpenTask: fn(),
-    onStatusChange: fn(),
-    status: "in_progress",
-    tasks: storyTasks,
-  },
-  parameters: {
-    docs: {
-      description: {
-        story:
-          'The new-card moment: siblings glide aside (FLIP), then after an intent beat the card materializes — fade, 8px drop, 0.97 scale, blur dissolve. Cards arriving together cascade with one reveal-stagger beat each; the displacement happens once for the whole batch. Use "+1 task" / "+3 tasks" to trigger arrivals into the selected status.',
-      },
-    },
-  },
-  render: (args) => <NewCardPlayground onOpenTask={args.onOpenTask} />,
-  play: async ({ canvasElement }) => {
-    const canvas = within(canvasElement);
-    await userEvent.click(canvas.getByRole("button", { name: "+3 tasks" }));
-
-    await waitFor(() => {
-      const fresh = canvasElement.querySelectorAll('[data-state="new"]');
-      expect(fresh).toHaveLength(3);
-    });
-    const fresh = [
-      ...canvasElement.querySelectorAll<HTMLElement>('[data-state="new"]'),
-    ];
-    expect(
-      fresh.map((item) => item.style.getPropertyValue("--comma-home-tasks-new-index"))
-    ).toEqual(["0", "1", "2"]);
-
-    // The batch settles after its cascade so the cards rejoin the FLIP flow.
-    await waitFor(
-      () => {
-        expect(canvasElement.querySelector('[data-state="new"]')).toBeNull();
-      },
-      { timeout: 2_000 }
-    );
-  },
-};
-
-/** The selected status is empty while Tasks sit in other buckets: filtered,
-    not empty, and the copy says so. HomeTasks renders whatever status it is
-    given; on Home it is HomeTasksRail that keeps an unattended rail off an
-    empty bucket. */
 export const Empty: Story = {
-  args: {
-    onOpenTask: fn(),
-    onStatusChange: fn(),
-    status: "cancelled",
-    tasks: storyTasks,
-  },
-  render: (args) => {
-    return (
-      <div style={{ blockSize: 640, inlineSize: 320 }}>
-        <HomeTasks
-          onOpenTask={args.onOpenTask}
-          onStatusChange={args.onStatusChange}
-          status="cancelled"
-          tasks={storyTasks}
-        />
-      </div>
-    );
-  },
-};
-
-export const NoTasks: Story = {
-  args: {
-    onOpenTask: fn(),
-    onStatusChange: fn(),
-    status: "in_progress",
-    tasks: [],
-  },
-  render: (args) => (
-    <div style={{ blockSize: 640, inlineSize: 320 }}>
-      <HomeTasks
-        onOpenTask={args.onOpenTask}
-        onStatusChange={args.onStatusChange}
-        status="in_progress"
-        tasks={[]}
-      />
-    </div>
-  ),
+  args: { tasks: [] },
 };

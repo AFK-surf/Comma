@@ -53,7 +53,7 @@ import kotlin.math.roundToInt
  * last reply rests in the bottom band's ramp, so that band rises from under the chrome with the
  * content going under it instead of switching on at the first pixel.
  *
- * [Mode.GLASS] draws the same bands, and turns each patch into [GlassLens] glass: a patch is then always shown, as
+ * [Mode.GLASS] draws the same bands, and turns each patch into [GlassSheet] glass: a patch is then always shown, as
  * its rim shows over a flat page too, and the bands' tint goes under it instead of over it.
  */
 class BackdropBlurLayout @JvmOverloads constructor(
@@ -120,12 +120,12 @@ class BackdropBlurLayout @JvmOverloads constructor(
      * Frosts [bounds] with corners of [radiusPx] under a piece of floating chrome named [key], such as a tab bar or
      * a status switcher, whatever is scrolled. Null bounds remove it.
      */
-    fun setFloatingPatch(key: String, bounds: Rect?, radiusPx: Float, frosted: Boolean = false) {
+    fun setFloatingPatch(key: String, bounds: Rect?, radiusPx: Float) {
         if (bounds == null || bounds.isEmpty) {
             if (floating.remove(key) != null) invalidate()
             return
         }
-        place(floating.getOrPut(key) { Patch("floating-$key", frosted) }, listOf(GlassShape(Rect(bounds), radiusPx)), 0f)
+        place(floating.getOrPut(key) { Patch("floating-$key") }, listOf(GlassShape(Rect(bounds), radiusPx)), 0f)
     }
 
     /** Fades the floating patch [key], for chrome that fades in and out. */
@@ -147,6 +147,22 @@ class BackdropBlurLayout @JvmOverloads constructor(
             val shape = shapes.getOrNull(index).takeUnless { glass }
             setFloatingPatch("$key-$index", shape?.bounds, shape?.radius ?: 0f)
         }
+    }
+
+    /**
+     * The selections that lie in the glass of the floating patch or group [key], in this layout's coordinates: as glass
+     * they are drawn out of the glass under them, as the system bar draws its own.
+     */
+    fun setFloatingMarks(key: String, marks: List<GlassMark>) {
+        floating[key]?.setMarks(marks)
+    }
+
+    /**
+     * Draws the glass of the floating patch or group [key] as it shows now, in this layout's coordinates: for a view
+     * that lies over it and draws through it, after [drawContent].
+     */
+    fun drawFloating(key: String, canvas: Canvas) {
+        if (mode == Mode.GLASS) floating[key]?.draw(canvas)
     }
 
     private fun place(patch: Patch, shapes: List<GlassShape>, blendPx: Float) {
@@ -283,8 +299,12 @@ class BackdropBlurLayout @JvmOverloads constructor(
             RenderEffect.createColorFilterEffect(desaturate, blurred)
         } else null
 
-    private inner class Patch(key: String, private val frosted: Boolean = false) {
+    private inner class Patch(key: String) {
         private val node = RenderNode("backdrop-patch-$key")
+        /** As glass: the blurred copies under the node's picture, and the selections that lie in it. */
+        private val layers = GlassLayers(resources.displayMetrics.density)
+        private var marks: List<GlassMark> = emptyList()
+        private val selections = ArrayList<GlassSelection>()
         var shapes: List<GlassShape> = emptyList()
             private set
         var blendPx = 0f
@@ -292,7 +312,7 @@ class BackdropBlurLayout @JvmOverloads constructor(
         /** What the node shows, in this layout's coordinates. */
         private val source = Rect()
         private var recorded = false
-        private var lens: GlassLens? = null
+        private var sheet: GlassSheet? = null
         private var pressed = 0f
         private var pressX = 0f
         private var pressY = 0f
@@ -313,12 +333,18 @@ class BackdropBlurLayout @JvmOverloads constructor(
             recorded = false
             if (shapes.isEmpty()) return
             if (mode == Mode.GLASS) {
-                source.set(glassSource(shapes, (LiquidGlass.SOURCE_PAD_DP * resources.displayMetrics.density).toInt()))
-                node.setPosition(0, 0, source.width(), source.height())
+                // A shape that has grown into a panel holds more of the page round it, and keeps blurred copies a control
+                // has no use for. What it holds stops at this layout's edge: past it the blurs repeat that edge.
+                val density = resources.displayMetrics.density
+                val side = shapes.maxOf { minOf(it.bounds.width(), it.bounds.height()) / density }
+                val panel = GlassOptics.panel(side)
+                source.set(glassSource(shapes, (GlassOptics.pad(side) * density).toInt()))
+                if (width > 0 && height > 0 && !source.intersect(0, 0, width, height)) source.set(glassSource(shapes, 0))
+                node.setPosition(0, 0, source.width(), layers.layout(source.width(), source.height(), panel, side))
                 node.clipToOutline = false
-                val glass = lens ?: (if (frosted) GlassLens(context, R.color.token_glass_tint_frosted, LiquidGlass.FROSTED_BLUR_DP, falls = false)
-                    else GlassLens(context)).also { lens = it }
+                val glass = sheet ?: GlassSheet(context).also { sheet = it }
                 glass.setShapes(shapes[0], shapes.getOrNull(1), source.left, source.top, blendPx)
+                glass.setLayers(source.width(), source.height(), layers)
                 applyPress(glass)
             } else {
                 val shape = shapes.first()
@@ -330,19 +356,42 @@ class BackdropBlurLayout @JvmOverloads constructor(
             }
         }
 
+        fun setMarks(next: List<GlassMark>) {
+            if (next == marks) return
+            marks = next
+            this@BackdropBlurLayout.invalidate()
+        }
+
         fun setPressShape(growX: Int, growY: Int, blend: Float, veil: Float) {
             pressGrowX = growX
             pressGrowY = growY
             pressBlendPx = blend
-            lens?.setPressVeil(veil)
+            sheet?.setPressVeil(veil)
         }
 
         fun draw(canvas: Canvas) {
             if (!recorded || !node.hasDisplayList()) {
-                recordShifted(node, source.left, source.top, source.width(), source.height())
+                if (mode == Mode.GLASS) recordGlass() else recordShifted(node, source.left, source.top, source.width(), source.height())
                 recorded = true
             }
             canvas.withTranslation(source.left.toFloat(), source.top.toFloat()) { drawRenderNode(node) }
+            if (mode == Mode.GLASS) marks.forEachIndexed { index, mark ->
+                while (selections.size <= index) selections += GlassSelection(context)
+                selections[index].draw(canvas, mark, node, source.left, source.top)
+            }
+        }
+
+        /** The page under the glass, and under that picture its blurred copies. */
+        private fun recordGlass() {
+            val recording = node.beginRecording()
+            try { layers.record(recording, source.width(), source.height(), ::under) } finally { node.endRecording() }
+        }
+
+        private fun under(canvas: Canvas) {
+            // The page colour first, so every copy is opaque to its edge.
+            canvas.drawColor(pageColor)
+            canvas.translate(-source.left.toFloat(), -source.top.toFloat())
+            canvas.drawRenderNode(content)
         }
 
         fun track(event: MotionEvent) {
@@ -362,7 +411,7 @@ class BackdropBlurLayout @JvmOverloads constructor(
         }
 
         fun lightNearFinger() {
-            lens?.followFinger(context, whole = false)
+            sheet?.followFinger(context, whole = false)
         }
 
         fun trackControl(view: android.view.View, event: MotionEvent) {
@@ -371,7 +420,7 @@ class BackdropBlurLayout @JvmOverloads constructor(
             }.also {
                 control = it
                 controlView = view
-                lens?.followFinger(context)
+                sheet?.followFinger(context)
             }
             press.track(event)
         }
@@ -386,7 +435,7 @@ class BackdropBlurLayout @JvmOverloads constructor(
         }
 
         private fun followControl(view: android.view.View, amount: Float, rawX: Float, rawY: Float) {
-            val glass = lens ?: return
+            val glass = sheet ?: return
             val shape = shapes.firstOrNull() ?: return
             val moved = controlShape(view) ?: return
             glass.setShapes(GlassShape(moved, shape.radius * minOf(view.scaleX, view.scaleY)), null, source.left, source.top, 0f)
@@ -399,13 +448,14 @@ class BackdropBlurLayout @JvmOverloads constructor(
 
         fun setPressed(value: Float) {
             pressed = value
-            lens?.let(::applyPress)
+            sheet?.let(::applyPress)
             this@BackdropBlurLayout.invalidate()
         }
 
         fun pressedAmount() = pressed
 
-        private fun applyPress(glass: GlassLens) {
+        private fun applyPress(glass: GlassSheet) {
+            if (shapes.isEmpty()) return
             val amount = pressed.coerceIn(0f, 1f)
             if (pressGrowX > 0 && shapes.size > 1) {
                 val first = shapes[0]

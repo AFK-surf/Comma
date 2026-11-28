@@ -558,6 +558,9 @@ export class SessionActor {
       // So it is read now, not when a long command ends; what it waited on goes on.
       if (this.deps.backgroundOnMessage(this.key)) await agent.backgroundTools();
       if (await agent.steer(text)) {
+        // New instructions from a person steering the running turn: clear any browser
+        // from earlier work until the steered work opens or uses the browser again.
+        if (pending.some((m: any) => m.message.authorKind === "person")) this.setBrowsing(false);
         this.workFor(pending);
         this.delivered(pending, widgets);
         this.steered.push(...pending.map((m: any): [number, number] => [m.message.thread, m.message.n]));
@@ -825,6 +828,7 @@ export class SessionActor {
       }
       // The runtime may have started a turn on its own (late input became a turn); join it.
       if (agent.busy() && (await agent.steer(prompt))) {
+        if (kind === "input") this.setBrowsing(false);
         this.startFailures = 0;
         return;
       }

@@ -36,6 +36,9 @@ defmodule SalixAgent.ToolsMediaTest do
     end
 
     defp transcribe_result("/uploads/silence.mp4"), do: {:error, :asr_empty_transcript}
+    defp transcribe_result("/uploads/long.m4a"), do: {:error, {:asr_audio_too_long, 300, 120}}
+    defp transcribe_result("/uploads/huge.wav"), do: {:error, :asr_audio_too_large}
+    defp transcribe_result("/uploads/slow.m4a"), do: {:error, :asr_batch_timeout}
 
     defp transcribe_result("/uploads/looping.m4a"),
       do:
@@ -328,6 +331,74 @@ defmodule SalixAgent.ToolsMediaTest do
       refute log =~ "provider text"
       refute log =~ "looping.m4a"
       assert_received {:asr_failed, %{operation: "audio_transcribe", reason: "provider_5xx"}}
+    end
+
+    test "caps Router direct transcription to short audio and directs long audio to a Worker Task",
+         %{ctx: ctx} do
+      owner = SystemsRuntime.Proc.self()
+      id = {__MODULE__, SystemsRuntime.Proc.make_ref()}
+
+      :ok =
+        SystemsRuntime.Telemetry.attach(
+          id,
+          [:salix, :asr, :failure],
+          fn _event, _measurements, metadata, _ ->
+            if SystemsRuntime.Proc.self() == owner,
+              do: SystemsRuntime.Proc.send(owner, {:asr_failed, metadata})
+          end,
+          nil
+        )
+
+      on_exit(fn -> SystemsRuntime.Telemetry.detach(id) end)
+
+      router_ctx = Map.put(ctx, :role, "router")
+      worker_ctx = Map.put(ctx, :role, "worker")
+
+      guest_router_ctx =
+        Map.merge(ctx, %{role: "router", tool_disclosure: %{"guest_policy" => "restricted"}})
+
+      assert Tools.tool_timeout_ms("audio.transcribe", %{}, router_ctx) ==
+               Media.router_audio_dispatch_timeout_ms()
+
+      assert Tools.tool_timeout_ms("audio.transcribe", %{}, worker_ctx) == 615_000
+      assert Tools.tool_timeout_ms("audio.transcribe", %{}, guest_router_ctx) == 615_000
+
+      assert {_content, [_event]} =
+               Media.transcribe_audio(%{"path" => "/uploads/short.ogg"}, router_ctx)
+
+      assert_received {:audio_transcribe_opts, router_opts}
+      assert router_opts[:max_duration_seconds] == 120
+      assert router_opts[:max_audio_bytes] == 25 * 1024 * 1024
+      assert router_opts[:batch_timeout_ms] == 45_000
+
+      # A guest trial Router has no Workers and keeps the uncapped path.
+      assert {_content, [_event]} =
+               Media.transcribe_audio(%{"path" => "/uploads/short.ogg"}, guest_router_ctx)
+
+      refute_received {:audio_transcribe_opts, _}
+
+      # Intentional Router short-audio guardrails guide delegation without
+      # firing ASR-failure telemetry.
+      assert_raise RuntimeError, ~r/im_api\.internal\.task\.create.*salix/s, fn ->
+        Media.transcribe_audio(%{"path" => "/uploads/long.m4a"}, router_ctx)
+      end
+
+      refute_received {:asr_failed, _}
+
+      assert_raise RuntimeError, ~r/im_api\.internal\.task\.create.*salix/s, fn ->
+        Media.transcribe_audio(%{"path" => "/uploads/huge.wav"}, router_ctx)
+      end
+
+      refute_received {:asr_failed, _}
+
+      # Router timeout still emits telemetry and guides delegation to a Worker Task.
+      assert_raise RuntimeError,
+                   ~r/timed out on the Router.*im_api\.internal\.task\.create/s,
+                   fn ->
+                     Media.transcribe_audio(%{"path" => "/uploads/slow.m4a"}, router_ctx)
+                   end
+
+      assert_received {:asr_failed, %{operation: "audio_transcribe", reason: "timeout"}}
     end
   end
 end

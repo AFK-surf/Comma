@@ -1,13 +1,10 @@
+import { findBareHttpUrls } from "@comma/core/markdown";
 import type { ReactNode } from "react";
 import { getMarkdown } from "stream-markdown-parser";
 
-// Recognize URLs (linkify-it) in plain text, without rendering Markdown or HTML.
+// Block lexer only (for fenced/indented code boundaries in plain text).
 const markdown = getMarkdown("comma-plain-text-links");
 type Range = { start: number; end: number };
-// The parser exposes plugin fields as unknown. This is linkify-it's match API.
-const linkify = markdown.linkify as {
-  match(text: string): { index: number; lastIndex: number; raw: string }[] | null;
-};
 
 function literalRanges(text: string): Range[] {
   const ranges: Range[] = [];
@@ -54,23 +51,17 @@ function literalRanges(text: string): Range[] {
 /** Add links only. Preserve every source character, including Markdown syntax. */
 export function plainTextWithLinks(text: string): ReactNode | undefined {
   if (!/https?:\/\//i.test(text)) return undefined;
-  // Treat literal CJK punctuation as prose boundaries before recognition. Replacing
-  // each character with one space preserves source offsets and adjacent URLs.
-  const prose = text.replace(/[，。！？；：、（）【】《》「」『』“”‘’]/gu, " ");
-  const matches = linkify
-    .match(prose)
-    ?.filter((match) => /^https?:\/\//i.test(match.raw));
-  if (!matches?.length) return undefined;
+  const matches = findBareHttpUrls(text);
+  if (matches.length === 0) return undefined;
   const ranges = literalRanges(text);
   const content: ReactNode[] = [];
   let offset = 0;
   let rangeIndex = 0;
   for (const match of matches) {
-    while (rangeIndex < ranges.length && ranges[rangeIndex]!.end <= match.index)
+    while (rangeIndex < ranges.length && ranges[rangeIndex]!.end <= match.start)
       rangeIndex++;
-    if (ranges[rangeIndex] && ranges[rangeIndex]!.start < match.lastIndex) continue;
-    const href = text.slice(match.index, match.lastIndex);
-    const end = match.lastIndex;
+    if (ranges[rangeIndex] && ranges[rangeIndex]!.start < match.end) continue;
+    const href = match.href;
     // URL recognition is not the navigation authority. Permit only HTTP(S), and
     // render a React anchor so message text can never create HTML or handlers.
     try {
@@ -79,19 +70,19 @@ export function plainTextWithLinks(text: string): ReactNode | undefined {
     } catch {
       continue;
     }
-    content.push(text.slice(offset, match.index));
+    content.push(text.slice(offset, match.start));
     content.push(
       <a
         className="markdown-stream-link font-medium text-markdown-text-link"
         href={href}
-        key={match.index}
+        key={match.start}
         rel="noopener noreferrer"
         target="_blank"
       >
-        {text.slice(match.index, end)}
+        {match.raw}
       </a>
     );
-    offset = end;
+    offset = match.end;
   }
   if (offset === 0) return undefined;
   content.push(text.slice(offset));

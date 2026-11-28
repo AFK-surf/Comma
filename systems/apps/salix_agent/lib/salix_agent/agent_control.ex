@@ -579,6 +579,32 @@ defmodule SalixAgent.AgentControl do
     end
   end
 
+  @doc """
+  Move a Router that still holds the platform Router's marked choice to the
+  platform model of its role (`{"kind" => "platform", "tier" => "router"}`).
+  A Router whose admin chose another model has no mark and stays as it is.
+  """
+  @spec clear_platform_model(String.t(), String.t()) ::
+          {:ok, map()} | {:error, term()}
+  def clear_platform_model(agent_id, tenant_id) do
+    if Ids.valid_agent_id?(agent_id) do
+      update_record(agent_id, fn
+        %{"tenant_id" => ^tenant_id, "role" => "router"} = record ->
+          if ModelChoice.platform?(record["model"]) do
+            choice = %{"kind" => "platform", "tier" => "router"}
+            Map.merge(record, put_model_provider(%{"model" => choice}, record))
+          else
+            {:unchanged, record}
+          end
+
+        _other ->
+          {:error, :not_found}
+      end)
+    else
+      {:error, :invalid_model_configuration}
+    end
+  end
+
   # Legacy wire entry point. Its final CAS rejects transferred configuration.
   def update(agent_id, attrs), do: configure_record(agent_id, attrs, :legacy)
 

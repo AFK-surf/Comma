@@ -591,6 +591,7 @@ function CommaContent({ frameElement }: { frameElement: HTMLElement | null }) {
                 active={homeVisible}
                 greetWidth={railWidths.greet}
                 greetCollapsed={railCollapsed.greet}
+                tasksCollapsed={railCollapsed.tasks}
                 onStateChange={setRailFolds}
                 routeRef={homeSurfaceRef}
               />

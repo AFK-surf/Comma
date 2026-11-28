@@ -4,6 +4,8 @@
     <string name="shell_tab_home">Home</string>
     <string name="shell_tab_inbox">Inbox</string>
     <string name="shell_tab_settings">Settings</string>
+    <string name="shell_tab_more">More, %s</string>
+    <string name="shell_tab_more_unselected">More</string>
     <string name="shell_tab_search">Search tasks</string>
     <string name="shell_router">Comma</string>
     <string name="shell_router_hint">Opens your chat with Comma</string>

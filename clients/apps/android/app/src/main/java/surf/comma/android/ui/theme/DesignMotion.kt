@@ -44,6 +44,14 @@ object DesignMotion {
             }
             return value.toFloat()
         }
+
+        companion object {
+            /** A spring given as the other clients give theirs: its response in seconds and its damping ratio. */
+            fun response(seconds: Float, dampingRatio: Float): SpringToken {
+                val omega = 2.0 * Math.PI / seconds
+                return SpringToken((omega * omega).toFloat(), dampingRatio)
+            }
+        }
     }
 
     val springSpatial = SpringToken(275f, 0.90f)
@@ -65,6 +73,14 @@ object DesignMotion {
     val zoomReleaseScale = SpringToken(210f, 0.80f)
     /** A pull or back gesture let go to close: its proportions, corners and crossfade. */
     val zoomReleaseShape = SpringToken(240f, 0.99f)
+    /** The tab bar's glass growing into its menu, and folding back into the bar. */
+    val tabMenuOpen = SpringToken.response(0.35f, 0.72f)
+    val tabMenuClose = SpringToken.response(0.28f, 0.94f)
+    /** The pinch along the bar that goes with each: struck, never driven, so it only draws in and lets out. */
+    val tabMenuPinchOpen = SpringToken.response(0.50f, 1.00f)
+    val tabMenuPinchClose = SpringToken.response(0.36f, 1.00f)
+    /** A menu row rising into its place as the menu opens. */
+    val tabMenuRow = SpringToken.response(0.38f, 0.58f)
     // Provisional values awaiting device tuning.
     val springScale = SpringToken(600f, 0.70f)
     val springRotation = SpringToken(400f, 0.80f)

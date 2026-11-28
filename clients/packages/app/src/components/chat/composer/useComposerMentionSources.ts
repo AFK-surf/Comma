@@ -59,6 +59,8 @@ export interface ComposerShareMentionItem {
 
 export interface ComposerRequestMentionItem {
   grantId: string;
+  /** The workspace owner's user id, matching `ComposerShareMentionItem.userId` when they are one of People. */
+  userId?: string | null | undefined;
   name: string;
   /** Their workspace, by its name: tells two people of one name apart. */
   workspace: string;
@@ -411,6 +413,9 @@ export function useComposerMentionSources({
           ? {
               items: shownRequests.targets.map((target) => ({
                 grantId: target.grant_id,
+                ...(target.workspace.owner?.id
+                  ? { userId: target.workspace.owner.id }
+                  : {}),
                 name:
                   target.workspace.owner?.name ||
                   target.workspace.owner?.email ||

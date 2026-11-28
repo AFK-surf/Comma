@@ -272,4 +272,29 @@ enum FixtureData {
           {"kind":"markdown","text":" fail and suggest a fix"}],
          "action":{"type":"open_task_form","label":"Ask Comma","prompt":"Find why the checks on alex/notes-sync#29 fail and suggest a fix","requiresConfirmation":false}}]}]}}
     """#
+
+    static let plugins = #"""
+    {"data":[
+      {"id":"github","name":"GitHub","brand":"github","summary":"Work with repositories, issues and pull requests",
+       "description":"Connect GitHub so Comma can work with your repositories, review changes and manage issues.",
+       "category":"Developer Tools","installed":true,"locked":false,"toolGroups":true,
+       "mcps":[{"id":"github","name":"GitHub"}],"skills":[{"id":"review","name":"Code review"}]},
+      {"id":"slack","name":"Slack","brand":"slack","summary":"Read channels, threads and send updates",
+       "description":"Connect Slack to follow channels and answer team threads.",
+       "category":"Communication","installed":true,"locked":false,"toolGroups":false,
+       "mcps":[{"id":"slack","name":"Slack"}],"skills":[]},
+      {"id":"google-workspace","name":"Google Workspace","brand":"google-workspace","summary":"Use your mail, calendar and files",
+       "description":"Connect your Google account to work with mail, calendar and files.",
+       "category":"Productivity","installed":false,"locked":false,"toolGroups":true,
+       "mcps":[{"id":"gmail","name":"Gmail"}],"skills":[]},
+      {"id":"linear","name":"Linear","brand":"linear","summary":"Track issues, cycles and project roadmaps",
+       "description":"Connect Linear to triage issues and follow sprint progress.",
+       "category":"Project Management","installed":false,"locked":false,"toolGroups":false,
+       "mcps":[{"id":"linear","name":"Linear"}],"skills":[]},
+      {"id":"notion","name":"Notion","brand":"notion","summary":"Search docs, wikis and workspace databases",
+       "description":"Connect Notion to read and update team documentation.",
+       "category":"Productivity","installed":false,"locked":false,"toolGroups":false,
+       "mcps":[{"id":"notion","name":"Notion"}],"skills":[]}
+    ]}
+    """#
 }

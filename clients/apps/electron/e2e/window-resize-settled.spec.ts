@@ -218,8 +218,10 @@ test(
         )
         .toBe(0);
 
-      // Derive a resting window in Greeting's reflow interval from the current
-      // layout, so changes to the rail floor do not invalidate this scenario.
+      // Derive a resting window in Tasks' reflow interval from the current
+      // layout (with the Chat Sidebar open, Greeting folds first and Tasks
+      // stays beside the chat), so changes to the rail floor do not invalidate
+      // this scenario.
       const initialWidth = await appWindow.evaluate(() => {
         const layout = document.querySelector<HTMLElement>(".comma-home-layout")!;
         const style = getComputedStyle(layout);
@@ -227,7 +229,7 @@ test(
           style.getPropertyValue("--comma-home-rail-min")
         );
         const railPreferred = Number.parseFloat(
-          style.getPropertyValue("--comma-home-greet-preferred")
+          style.getPropertyValue("--comma-home-tasks-preferred")
         );
         const chatMinimum = Number.parseFloat(
           style.getPropertyValue("--comma-home-chat-min")
@@ -247,11 +249,11 @@ test(
       await resizeMainWindow(app, initialWidth, 900);
       await expect(content.getByTestId("home-greet-rail")).toHaveAttribute(
         "data-folded",
-        "false"
+        "true"
       );
       await expect(content.getByTestId("home-tasks-rail")).toHaveAttribute(
         "data-folded",
-        "true"
+        "false"
       );
       await expect
         .poll(() =>

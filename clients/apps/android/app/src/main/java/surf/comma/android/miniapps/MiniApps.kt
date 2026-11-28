@@ -13,6 +13,8 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.activity.ComponentActivity
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.isVisible
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
@@ -25,7 +27,7 @@ import surf.comma.android.auth.AuthGraph
 import surf.comma.android.auth.AuthState
 import surf.comma.android.auth.Workspace
 import surf.comma.android.core.CoreApi
-import surf.comma.android.settings.SettingsHost
+import surf.comma.android.settings.PageHost
 import surf.comma.android.settings.SettingsPage
 import surf.comma.android.settings.SettingsPageLayout
 import surf.comma.android.settings.SettingsSection
@@ -55,57 +57,93 @@ internal interface MiniAppsContext {
 }
 
 /**
- * Apps, a page of Settings › Comma: the current Workspace's own, shared and installed apps, their details, and shared
- * links, on Settings' own stack. The list follows its core topic only while it is on that stack. Another account or
- * Workspace takes the Apps pages off the stack: they belong to the Workspace they opened in.
+ * The Apps page of the tab bar's menu: the current Workspace's own, shared and installed apps, their details, and
+ * shared links, on a stack of its own. The list follows its core topic only while the page is the one shown. Another
+ * account or Workspace starts it again from its list.
  */
-internal class MiniApps(private val settings: SettingsHost, override val store: WorkspaceStore) : MiniAppsContext {
-    override val activity: ComponentActivity = settings.activity
+internal class MiniAppsTab(override val activity: ComponentActivity, override val store: WorkspaceStore) : MiniAppsContext {
     override val core: CoreApi? = AuthGraph.core(activity)
-    private val auth = AuthGraph.get(activity)
+    val host = PageHost(activity) {}.apply { keepsRoot = true; splits = false }
+    private var insetTop = 0
+    private var insetBottom = 0
+    private var root: MiniAppsListPage? = null
     private var shownScope: Any? = null
-    /** A shared link that arrived before there was a Workspace to open it in. */
+    /** A shared link that arrived before the page could show it. */
     private var pendingToken: String? = null
 
+    var bottomReserve = 0
+        set(value) {
+            field = value
+            host.pages().forEach(::inset)
+        }
+
+    /** Whether Apps is the page shown; the list follows its topic only then. */
+    var active: Boolean
+        get() = host.active
+        set(value) {
+            host.active = value
+            root?.setFollowing(value)
+        }
+
     init {
+        ViewCompat.setOnApplyWindowInsetsListener(host) { _, insets ->
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
+            insetTop = bars.top
+            insetBottom = bars.bottom
+            host.pages().forEach(::inset)
+            insets
+        }
+        activity.onBackPressedDispatcher.addCallback(activity, host.backCallback)
+        val auth = AuthGraph.get(activity)
         activity.lifecycleScope.launch {
-            combine(auth.state, auth.conversationScope) { _, scope -> scope }.collect { scope ->
-                if (scope !== shownScope) {
+            activity.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                combine(auth.state, auth.conversationScope) { state, scope -> state to scope }.collect { (state, scope) ->
+                    // The scope can arrive before the session is connected: the list starts again once the
+                    // Workspace is known, and again for another scope or Workspace.
+                    val workspace = (state as? AuthState.Connected)?.selection?.workspace
+                    if (scope === shownScope && workspace == root?.workspace && root != null) return@collect
                     shownScope = scope
-                    if (settings.host.pages().any(::isAppsPage)) settings.host.popToRoot()
-                }
-                pendingToken?.takeIf { workspace() != null }?.let {
-                    pendingToken = null
-                    openShared(it)
+                    rebuild(workspace)
                 }
             }
         }
     }
 
-    private fun isAppsPage(page: SettingsPage) =
-        page is MiniAppsListPage || page is MiniAppDetailPage || page is MiniAppSharedPage
-
-    private fun workspace(): Workspace? = (auth.state.value as? AuthState.Connected)?.selection?.workspace
-
-    /** Settings › Comma › Apps: the list, beside Settings' list in columns. */
-    fun openList() {
-        settings.openFromList(MiniAppsListPage(this, workspace()).also { it.setFollowing(true) })
+    private fun rebuild(workspace: Workspace?) {
+        host.clear()
+        root = MiniAppsListPage(this, workspace).also {
+            inset(it)
+            host.push(it, animate = false)
+            it.setFollowing(active)
+        }
+        pendingToken?.takeIf { workspace != null }?.let {
+            pendingToken = null
+            openShared(it)
+        }
     }
 
-    /** A shared link: its page over the Apps list. */
+    /** A second press on Apps returns to the list and clears its search. */
+    fun reselected() {
+        host.popToRoot()
+        root?.reset()
+    }
+
+    /** A shared link: its page over the list. */
     fun openShared(token: String) {
-        if (workspace() == null) {
+        if (root?.workspace == null) {
             pendingToken = token
             return
         }
-        settings.host.popToRoot()
-        openList()
+        host.popToRoot()
         open(MiniAppSharedPage(this, token))
     }
 
-    override fun open(page: SettingsPage) = settings.open(page)
+    override fun open(page: SettingsPage) {
+        inset(page)
+        host.push(page)
+    }
 
-    override fun back() = settings.back()
+    override fun back() = host.pop()
 
     override fun toast(text: String, failure: Boolean) = store.showToast(text, failure)
 
@@ -113,13 +151,17 @@ internal class MiniApps(private val settings: SettingsHost, override val store: 
     var onNewApp: (String) -> Unit = {}
 
     override fun newApp(prompt: String) = onNewApp(prompt)
+
+    private fun inset(page: SettingsPage) {
+        (page.view as? SettingsPageLayout)?.applyInsets(insetTop, insetBottom + bottomReserve)
+    }
 }
 
 /** Current Workspace apps. The page follows one core topic and makes no request per row. */
 internal class MiniAppsListPage(private val ctx: MiniAppsContext, val workspace: Workspace?) : SettingsPage {
     override val key = KEY
     private val activity = ctx.activity
-    private val layout = SettingsPageLayout(activity, activity.getString(R.string.mini_apps_title), showBack = true) { ctx.back() }
+    private val layout = SettingsPageLayout(activity, activity.getString(R.string.mini_apps_title), showBack = false) {}
     override val view: View = layout
     private val model = workspace?.let { ctx.core?.let { core -> MiniAppsModel(activity, core, it, MiniAppRuntimes.currentScope()) } }
     private val search = searchField()
@@ -158,6 +200,12 @@ internal class MiniAppsListPage(private val ctx: MiniAppsContext, val workspace:
         watching = activity.lifecycleScope.launch {
             combine(model.state, MiniAppRuntimes.changes) { _, _ -> }.collect { render() }
         }
+    }
+
+    /** The list as it first shows: at its top, with nothing searched for. */
+    fun reset() {
+        search.findViewById<EditText>(R.id.mini_app_search).setText("")
+        layout.list.scrollToPosition(0)
     }
 
     override fun onRemoved() = setFollowing(false)

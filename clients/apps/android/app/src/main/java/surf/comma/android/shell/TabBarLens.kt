@@ -3,6 +3,7 @@ package surf.comma.android.shell
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Rect
+import android.graphics.RectF
 import android.graphics.RenderNode
 import android.view.View
 import androidx.core.graphics.withTranslation
@@ -13,28 +14,24 @@ import surf.comma.android.ui.theme.DesignSpring
 import surf.comma.android.ui.widget.GlassLens
 import surf.comma.android.ui.widget.GlassShape
 import kotlin.math.abs
+import kotlin.math.ceil
+import kotlin.math.floor
 import kotlin.math.roundToInt
-
-/** The tab under [x], in a bar of [count] tabs each [itemWidth] wide. */
-internal fun tabAt(x: Float, itemWidth: Int, count: Int): Int =
-    if (itemWidth <= 0) 0 else (x / itemWidth).toInt().coerceIn(0, count - 1)
 
 /** The lens grows from the [rest] size to the [lifted] size as [lift] goes from 0 to 1, and lands where it starts. */
 internal fun lensSize(rest: Float, lifted: Float, lift: Float): Float = rest + (lifted - rest) * lift
 
-/** Where a finger that has stopped at [x] lets the lens rest: on a tab close by, otherwise right where it is. */
-internal fun lensRest(x: Float, itemWidth: Int, count: Int): Float {
-    val center = (tabAt(x, itemWidth, count) + 0.5f) * itemWidth
-    val away = center - x
-    return if (abs(away) < itemWidth * TabBarLens.SNAP_REACH) center else x
+/**
+ * Where a finger that has stopped at [x] lets the lens rest: on the slot it is close to, otherwise right where it
+ * is. [centers] are the slots' middles, [stride] apart.
+ */
+internal fun lensRest(x: Float, centers: List<Float>, stride: Float): Float {
+    val nearest = centers.minByOrNull { abs(it - x) } ?: return x
+    return if (abs(nearest - x) < stride * TabBarLens.SNAP_REACH) nearest else x
 }
 
 /** How long after a release on its own tab the lens starts to land: at once, unless a tap has barely shown it lifted. */
 internal fun lensLandDelay(upMs: Long): Long = (TabBarLens.MIN_UP_MS - upMs).coerceAtLeast(0L)
-
-/** The lifted lens's width: as on iOS for its height, but no wider against a tab than iOS's, so it clears the screen edge. */
-internal fun lensLiftedWidth(height: Float, itemWidth: Float): Float =
-    minOf(height * TabBarLens.LIFTED_ASPECT, itemWidth * TabBarLens.LIFTED_TAB_SHARE)
 
 /** The lens's width as a share of its own for a [stretch] along the drag. */
 internal fun lensWidthShare(stretch: Float): Float = 1f + stretch
@@ -43,22 +40,41 @@ internal fun lensWidthShare(stretch: Float): Float = 1f + stretch
 internal fun lensHeightShare(stretch: Float): Float = if (stretch > 0f) 1f - 1.4f * stretch else 1f - 0.5f * stretch
 
 /**
- * The clear glass the tab bar's indicator lifts into under a finger, with its motion measured frame by frame from the
- * iOS tab bar. It lifts out of the indicator in about 100 ms, follows the finger with no snapping, stretches along its
+ * How much of a bar's end the lens's outer rim still overlaps, 1 while overhanging the bar and easing to 0 once the
+ * lens edge is [clearPx] past the bar edge: keeps the bar's rounded end from warping as the lens leaves it.
+ */
+internal fun lensEndShare(pastBarEdgePx: Float, clearPx: Float): Float =
+    if (clearPx <= 0f) 0f else ((clearPx - pastBarEdgePx) / clearPx).coerceIn(0f, 1f)
+
+/**
+ * The clear glass the tab bar's selection lifts into under a finger, with its motion measured frame by frame from the
+ * iOS tab bar. It lifts out of the selection in about 100 ms, follows the finger with no snapping, stretches along its
  * way while it moves and rebounds narrow and tall as it arrives, and rests on a tab only once the finger stops. A finger
  * that lets go does not land it: it flies on to its tab still lifted, overshooting a little, and lands there, shrinking
- * into the indicator as the indicator fades in. [record] draws what lies under it, in this view's coordinates.
+ * into the selection as the selection fades in. It magnifies nothing itself: the bar zooms each glyph in place as the
+ * lens comes over it, and the lens bends what lies under its rim. [record] draws what lies under it, in this view's
+ * coordinates.
+ *
+ * The lens and the selection are one thing, as the system bar's are. From the moment it lifts the lens covers the
+ * selection whole, drawing the selection's own material inside itself ([record] draws it), and what makes it glass,
+ * its bending, its edge and its shadow, comes in with its lift ([GlassLens.setStrength]): flat, it is the selection
+ * to the pixel. Landed, it stays as flat as that until its owner takes it away ([dismiss]), once the selection under
+ * it shows whole again.
  */
 internal class TabBarLens(context: Context, private val record: (Canvas) -> Unit) : View(context) {
     private val density = resources.displayMetrics.density
     private val pad = (PAD_DP * density).roundToInt()
     private val page = context.getColor(R.color.token_bg_primary)
     private val node = RenderNode("tab-bar-lens")
-    private val lens = GlassLens(context, R.color.token_glass_tint_lens, shadow = SHADOW, dispersion = DISPERSION, falls = false, highlightDp = 4f, clearEdge = true,
-        blurs = false, depthShare = RIM_REACH, sideShare = SIDE_REACH, ringShare = RING, bandShare = 1.2f, flare = FLARE, paleFringe = 0.55f, iridescence = 0.018f, dims = false, innerShadow = INNER_SHADOW, inset = 0f,
+    private val lens = GlassLens(context, R.color.token_glass_tint_lens, shadow = SHADOW, dispersion = DISPERSION, highlightDp = 4f, clearEdge = true,
+        depthShare = RIM_REACH, sideShare = SIDE_REACH, ringShare = RING, bandShare = 1.2f, flare = FLARE, paleFringe = 0.55f, iridescence = 0.018f, innerShadow = INNER_SHADOW, inset = 0f,
         shadowReachDp = 20f, shadowDropDp = 7f)
-    private var center = 0f
-    private var lift = 0f
+    /** The lens's middle along the bar, as the bar lies at rest. */
+    var center = 0f
+        private set
+    /** How far up it is, 0 landed and 1 lifted; a little past either while its spring settles. */
+    var lift = 0f
+        private set
     private var liftTarget = 0f
     private var stretch = 0f
     private var lastMoveNanos = 0L
@@ -78,6 +94,8 @@ internal class TabBarLens(context: Context, private val record: (Canvas) -> Unit
     private val jelly = DesignSpring(this, STRETCH, JELLY, 0.001f)
 
     private var liftNanos = 0L
+    /** It has landed and lies flat on the selection, until its owner takes it away. */
+    private var resting = false
     /** Where it is flying to after a release, if it has not got there yet. */
     private var flyingTo = Float.NaN
     private val land = Runnable {
@@ -86,18 +104,31 @@ internal class TabBarLens(context: Context, private val record: (Canvas) -> Unit
         rise.animateTo(0f)
         onLanding?.invoke()
     }
+    /** Where and how clear it is drawn while something else carries it, as the menu's indicator does on its way out of it. */
+    private val carried = RectF()
+    private var carriedAlpha = -1f
+    private var carriedStrength = 1f
 
-    /** Runs as the lens lifts or lands, with how far up it is; and once it has landed. */
-    var onLift: ((Float) -> Unit)? = null
-    /** Runs with the lens's centre as it moves, so the indicator can ride inside it. */
-    var onMoved: ((Float) -> Unit)? = null
-    /** Runs as the lens starts to come down. */
+    /** Runs whenever the lens moves, lifts, lands or stretches, so what rides in it can follow. */
+    var onChanged: (() -> Unit)? = null
+    /** Runs as the lens starts to come down, and once it has landed. */
     var onLanding: (() -> Unit)? = null
     var onLanded: (() -> Unit)? = null
 
-    /** The bar under the lens, in this view's coordinates. */
-    var barLeft = 0f
-    var barRight = 0f
+    /** The bar under the lens, at rest, in this view's coordinates. */
+    val bar = RectF()
+    /** How much larger the bar goes as the lens lifts: the lens lies in the bar and grows with it. */
+    var growth = 0f
+
+    val isUp: Boolean get() = visibility == VISIBLE
+    /** Whether it is on its way down, or flying on to where it will come down. */
+    val isLanding: Boolean get() = isUp && (liftTarget == 0f || !flyingTo.isNaN())
+    /** Whether it is coming down, or has. */
+    val isDescending: Boolean get() = isUp && liftTarget == 0f
+    /** Whether it has landed: as flat as the selection, though it may still be gliding the last of the way to it. */
+    val isLanded: Boolean get() = isUp && resting
+    /** Whether it has landed and come to rest: on the selection to the pixel, where its owner can take it away unseen. */
+    val isSettled: Boolean get() = isLanded && !move.isRunning
 
     init {
         visibility = GONE
@@ -112,27 +143,30 @@ internal class TabBarLens(context: Context, private val record: (Canvas) -> Unit
         liftedHeight = liftedHeightPx
     }
 
-    /** Lifts at [from], where the indicator rests. */
+    /** Lifts at [from], where the selection rests. */
     fun lift(from: Float) {
         removeCallbacks(land)
         flyingTo = Float.NaN
+        carriedAlpha = -1f
+        resting = false
         // A press while it is still coming down picks it up where it is.
         if (visibility != VISIBLE) {
             move.cancel()
             center = from
-            onMoved?.invoke(from)
         }
         lastMoveNanos = 0L
         liftNanos = System.nanoTime()
         visibility = VISIBLE
         liftTarget = 1f
         rise.animateTo(1f)
+        onChanged?.invoke()
     }
 
     fun moveTo(x: Float) = move.animateTo(x)
 
-    /** Lands at [x], where the indicator will rest, once it has got there. */
+    /** Lands at [x], where the selection will rest, once it has got there. */
     fun drop(x: Float) {
+        if (visibility != VISIBLE) return
         move.animateTo(x)
         removeCallbacks(land)
         val distance = abs(x - center) / density
@@ -144,6 +178,80 @@ internal class TabBarLens(context: Context, private val record: (Canvas) -> Unit
             flyingTo = Float.NaN
             postDelayed(land, lensLandDelay((System.nanoTime() - liftNanos) / 1_000_000))
         }
+    }
+
+    /** Lands where it is, at once: after a tap that only touched the selection it lifted from. */
+    fun landNow() {
+        if (visibility != VISIBLE || resting) return
+        removeCallbacks(land)
+        land.run()
+    }
+
+    /** Takes it away at once, wherever it is. */
+    fun dismiss() {
+        removeCallbacks(land)
+        removeCallbacks(rebound)
+        move.cancel()
+        rise.cancel()
+        jelly.cancel()
+        flyingTo = Float.NaN
+        liftTarget = 0f
+        lift = 0f
+        stretch = 0f
+        peakStretch = 0f
+        rebounding = false
+        resting = false
+        carriedAlpha = -1f
+        if (visibility == VISIBLE) {
+            visibility = GONE
+            onChanged?.invoke()
+        }
+    }
+
+    /**
+     * Lets go of its own motion and draws it at [shape], [alpha] clear: the menu's indicator starts as the lens and
+     * carries it along while it turns grey. An [alpha] of 0 takes it away.
+     */
+    fun carry(shape: RectF, alpha: Float) {
+        if (visibility != VISIBLE) return
+        if (carriedAlpha < 0f) {
+            removeCallbacks(land)
+            removeCallbacks(rebound)
+            move.cancel()
+            rise.cancel()
+            jelly.cancel()
+            flyingTo = Float.NaN
+            carriedStrength = formed(lift)
+        }
+        if (alpha <= 0.01f) {
+            dismiss()
+            return
+        }
+        carried.set(shape)
+        carriedAlpha = alpha.coerceAtMost(1f)
+        invalidate()
+    }
+
+    /** The lens as it lies in the bar at rest, before the bar's own growth: what rides in it is laid out there. */
+    fun frame(out: RectF) {
+        val up = lift.coerceIn(0f, 1f)
+        val width = lensSize(restWidth, liftedWidth, lift) * (1f + (lensWidthShare(stretch) - 1f) * up)
+        val height = lensSize(restHeight, liftedHeight, lift) * (1f + (lensHeightShare(stretch) - 1f) * up)
+        val middle = bar.centerY()
+        out.set(center - width / 2f, middle - height / 2f, center + width / 2f, middle + height / 2f)
+    }
+
+    /** The lens on screen: [frame] grown about the bar's middle with the bar. */
+    fun shape(out: RectF) {
+        if (carriedAlpha >= 0f) {
+            out.set(carried)
+            return
+        }
+        frame(out)
+        val grown = 1f + growth * lift.coerceIn(0f, 1f)
+        val x = bar.centerX()
+        val y = bar.centerY()
+        out.set(x + (out.left - x) * grown, y + (out.top - y) * grown, x + (out.right - x) * grown, y + (out.bottom - y) * grown)
     }
 
     private fun setCenter(value: Float) {
@@ -168,7 +276,7 @@ internal class TabBarLens(context: Context, private val record: (Canvas) -> Unit
         }
         lastMoveNanos = now
         center = value
-        onMoved?.invoke(value)
+        onChanged?.invoke()
         if (!flyingTo.isNaN() && abs(value - flyingTo) / density <= ARRIVED_DP) {
             removeCallbacks(land)
             land.run()
@@ -177,79 +285,84 @@ internal class TabBarLens(context: Context, private val record: (Canvas) -> Unit
     }
 
     private fun setLift(value: Float) {
-        lift = value
-        // The spring runs on a little after the lens has gone: the indicator is on its own by then.
-        if (visibility != VISIBLE) return
-        // On the node, not the view: a view fading through a layer would clip the lens and its shadow to its bounds.
-        node.alpha = (value / FADE_SHARE).coerceIn(0f, 1f)
-        onLift?.invoke(value.coerceIn(0f, 1f))
+        // The spring runs on a little after the lens has landed or gone: it stays as flat as the selection.
+        if (visibility != VISIBLE || resting) return
         if (liftTarget == 0f && value <= LANDED) {
-            visibility = GONE
+            lift = 0f
             stretch = 0f
             peakStretch = 0f
             rebounding = false
             removeCallbacks(rebound)
+            resting = true
+            invalidate()
+            onChanged?.invoke()
             onLanded?.invoke()
+            return
         }
+        lift = value
+        onChanged?.invoke()
         invalidate()
     }
 
     private fun setStretch(value: Float) {
+        if (resting) return
         stretch = value
+        onChanged?.invoke()
         invalidate()
     }
 
+    /** How much of a glass it is at [lift]: formed by half its lift, and flat again over the same on its way down. */
+    private fun formed(lift: Float): Float = (lift / FORMED_BY).coerceIn(0f, 1f)
+
+    private val drawn = RectF()
+
     override fun onDraw(canvas: Canvas) {
         if (!canvas.isHardwareAccelerated || width == 0) return
-        val up = lift.coerceIn(0f, 1f)
-        val shapeWidth = lensSize(restWidth, liftedWidth, lift) * (1f + (lensWidthShare(stretch) - 1f) * up)
-        val shapeHeight = lensSize(restHeight, liftedHeight, lift) * (1f + (lensHeightShare(stretch) - 1f) * up)
-        val middle = height / 2f
-        val shape = Rect(
-            (center - shapeWidth / 2f).roundToInt(), (middle - shapeHeight / 2f).roundToInt(),
-            (center + shapeWidth / 2f).roundToInt(), (middle + shapeHeight / 2f).roundToInt(),
-        )
-        // Recorded larger by as much as the lens magnifies, so what it magnifies stays sharp.
-        node.setPosition(0, 0, ((width + pad * 2) * ZOOM).roundToInt(), ((height + pad * 2) * ZOOM).roundToInt())
+        shape(drawn)
+        if (drawn.isEmpty) return
+        // Only what lies round the lens is recorded, with room for its shadow.
+        val left = floor(drawn.left).toInt() - pad
+        val top = floor(drawn.top).toInt() - pad
+        val right = ceil(drawn.right).toInt() + pad
+        val bottom = ceil(drawn.bottom).toInt() + pad
+        node.setPosition(0, 0, right - left, bottom - top)
+        // Only a lens that is carried fades, and on the node, not the view: a view fading through a layer would clip
+        // the lens and its shadow to its bounds.
+        node.alpha = if (carriedAlpha >= 0f) carriedAlpha else 1f
+        val strength = if (carriedAlpha >= 0f) carriedStrength else formed(lift)
+        lens.setStrength(strength)
         val recording = node.beginRecording()
         try {
             // The page first: the rim reaches past what is recorded otherwise, and splits transparency into colour.
             recording.drawColor(page)
-            recording.scale(ZOOM, ZOOM)
-            recording.translate(pad.toFloat(), pad.toFloat())
+            recording.translate(-left.toFloat(), -top.toFloat())
             record(recording)
         } finally { node.endRecording() }
-        val recorded = Rect(((shape.left + pad) * ZOOM).roundToInt(), ((shape.top + pad) * ZOOM).roundToInt(),
-            ((shape.right + pad) * ZOOM).roundToInt(), ((shape.bottom + pad) * ZOOM).roundToInt())
-        lens.setShapes(GlassShape(recorded, recorded.height() / 2f), null, 0, 0, 0f)
-        val reach = END_REACH_DP * density
-        lens.setEnds(((barLeft - shape.left) / reach).coerceIn(0f, 1f), ((shape.right - barRight) / reach).coerceIn(0f, 1f))
-        lens.setZoom(1f + (ZOOM - 1f) * up, (center + pad) * ZOOM, (middle + pad) * ZOOM)
+        val local = Rect((drawn.left - left).roundToInt(), (drawn.top - top).roundToInt(),
+            (drawn.right - left).roundToInt(), (drawn.bottom - top).roundToInt())
+        lens.setShapes(GlassShape(local, local.height() / 2f), null, 0, 0, 0f)
+        val clear = END_CLEAR_DP * density
+        val grown = 1f + growth * lift.coerceIn(0f, 1f)
+        val barLeft = bar.centerX() - bar.width() / 2f * grown
+        val barRight = bar.centerX() + bar.width() / 2f * grown
+        lens.setEnds(lensEndShare(drawn.left - barLeft, clear), lensEndShare(barRight - drawn.right, clear))
+        lens.setZoom(1f + (OPTICAL_ZOOM - 1f) * strength, local.exactCenterX(), local.exactCenterY())
         node.setRenderEffect(lens.effect())
-        canvas.withTranslation(-pad.toFloat(), -pad.toFloat()) {
-            scale(1f / ZOOM, 1f / ZOOM)
-            drawRenderNode(node)
-        }
+        canvas.withTranslation(left.toFloat(), top.toFloat()) { drawRenderNode(node) }
     }
 
     companion object {
-        /** Taller than the bar, wider than a tab, as on iOS. */
-        const val LIFTED_HEIGHT_RATIO = 1.17f
-        const val LIFTED_ASPECT = 1.45f
-        const val LIFTED_TAB_SHARE = 1.45f
-        /** What lies in the lens's flat middle shows this much larger. */
-        const val ZOOM = 1.13f
-        /** How close a stopped finger must be to a tab, as a share of the tab, for the lens to rest on it. */
+        /** How close a stopped finger must be to a slot's middle, as a share of the slots' spacing, for the lens to rest on it. */
         const val SNAP_REACH = 0.15f
         /** How far from its tab counts as there, the longest a flight may take, and the least a tap shows it lifted. */
         const val ARRIVED_DP = 8f
         const val MAX_FLIGHT_MS = 320L
         const val MIN_UP_MS = 120L
         const val MAX_STRETCH = 0.15f
-        /** How far past the bar's end the lens must hang for that end to show the bar's edge in full. */
-        private const val END_REACH_DP = 2f
-        /** The lens fades over the last of its landing, as the indicator fades in under it. */
-        const val FADE_SHARE = 0.5f
+        /** How far inside the bar's end the lens edge moves before its rim switches from shrinking the edge to refracting icons. */
+        const val END_CLEAR_DP = 16f
+        /** The lens is all glass by this much of its lift. */
+        const val FORMED_BY = 0.5f
         private const val FULL_STRETCH_SPEED_DP = 800f
         private const val MIN_REBOUND = 0.04f
         private const val BRAKING = 0.35f
@@ -259,16 +372,18 @@ internal class TabBarLens(context: Context, private val record: (Canvas) -> Unit
         /** A clear ball, not a clear disc: it darkens towards its rim. */
         private const val INNER_SHADOW = 0.05f
         /**
-         * How far past the flat middle the rim looks: the bar's own outline comes inside the lens as a ring, about 88 % of
-         * its height, as on iOS.
+         * How far past the flat middle the rim looks: a gentle outward shrink along the bar's outline without denting
+         * the bar container itself.
          */
         private const val RIM_REACH = -0.32f
-        private const val RING = 0.25f
-        /** How far in the round ends look at the rim, on top of the magnification: with it, about 20 dp. */
+        private const val RING = 0.20f
+        /** Optical magnification inside the lifted lens, on top of the glyph's own in-place zoom. */
+        private const val OPTICAL_ZOOM = 1.08f
+        /** How far in the round ends look at the rim: about 20 dp. */
         private const val SIDE_REACH = 0.5f
         private const val FLARE = 0f
         private const val DISPERSION = 0.09f
-        private const val LANDED = 0.02f
+        private const val LANDED = 0.002f
         private const val PAD_DP = 32f
         /** Reaches a jump in about 240 ms and only just overshoots, as the iOS lens does. */
         private val FOLLOW = DesignMotion.SpringToken(400f, 0.86f)

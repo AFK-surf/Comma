@@ -212,4 +212,44 @@ describe("AI input rich-text helpers", () => {
       "a",
     ]);
   });
+
+  it("hides an overflow-only browse row once every matching item fits inside limit", () => {
+    const tasks = [
+      { id: "t1", label: "Fix login" },
+      { id: "t2", label: "Audit billing" },
+      { id: "t3", label: "Audit logs" },
+    ];
+    const registration: AiInputMenuRegistration = {
+      id: "mentions",
+      trigger: "@",
+      label: "Mentions",
+      maxItems: Number.POSITIVE_INFINITY,
+      groups: [
+        {
+          id: "tasks",
+          label: "Tasks",
+          items: tasks,
+          limit: 2,
+          status: "ready",
+          browse: {
+            whenOverflow: true,
+            label: "View more",
+            title: "Tasks",
+            searchPlaceholder: "Search tasks",
+            emptyLabel: "No tasks",
+            noResultsLabel: "No results",
+            groups: [{ id: "tasks/all", items: tasks }],
+          },
+        },
+      ],
+    };
+
+    expect(
+      filterAiInputMenuGroups(registration, "")[0]?.items.map((item) => item.id)
+    ).toEqual(["t1", "t2", "tasks:browse"]);
+    expect(
+      filterAiInputMenuGroups(registration, "audit")[0]?.items.map((item) => item.id)
+    ).toEqual(["t2", "t3"]);
+    expect(filterAiInputMenuGroups(registration, "zzz")).toEqual([]);
+  });
 });

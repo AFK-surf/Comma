@@ -1,15 +1,13 @@
 import type { CoreClient } from "@comma/core-client";
 import { CoreProvider } from "@comma/core-client";
 import { delegateScriptedCore } from "@comma/test-utils/scripted-core";
-import { advance, flush } from "@comma/test-utils/fake-clock";
+import { flush } from "@comma/test-utils/fake-clock";
 import { labelCatalog, labelsCore } from "./labelsCore";
 import userEvent from "@testing-library/user-event";
 import { initializeCommaI18n } from "@comma/i18n";
 import type { ProductInboxItem, ProductInboxListResult } from "@comma/core-client";
 import { installNativeBridgeMock } from "@comma/test-utils/native-bridge";
-import { act, render, within } from "@comma/test-utils/render";
-import { loadStatusIndicatorElement } from "@comma/ui/components/status-indicator";
-import { motionDuration } from "@comma/ui/tokens";
+import { act, fireEvent, render, within } from "@comma/test-utils/render";
 import {
   Outlet,
   RouterProvider,
@@ -18,18 +16,15 @@ import {
   createRoute,
   createRouter,
 } from "@tanstack/react-router";
-import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { CommaAuthContext } from "../components/auth-context";
 import { ChatProvider } from "../components/chat/ChatProvider";
 import { HomeTasksRail } from "../components/home/HomeTasksRail";
+import type { TaskViewModel } from "../components/tasks/useWorkspaceTasks";
 import {
   createProductInboxProjectionHarness,
   createTestCommaAuthValue,
 } from "./productInboxProjectionHarness";
-
-// The status indicator registers its element on a dynamic import: real I/O
-// that the test clock does not move. The tests load it first, as the stories do.
-beforeAll(() => loadStatusIndicatorElement());
 
 describe("HomeTasksRail", () => {
   afterEach(() => {
@@ -126,9 +121,7 @@ describe("HomeTasksRail", () => {
 
     await flush();
     const cards = [
-      ...document.querySelectorAll<HTMLElement>(
-        '[data-role="current"] [data-testid="home-task-card"]'
-      ),
+      ...document.querySelectorAll<HTMLElement>('[data-testid="home-task-card"]'),
     ];
     expect(cards).toHaveLength(4);
     expect(
@@ -197,126 +190,85 @@ describe("HomeTasksRail", () => {
     }
   );
 
-  // The first list a rail receives is a baseline, not an arrival, so nothing
-  // follows it. Home opens on a status that holds work rather than the empty
-  // default bucket (In progress), and the freshest Task is often the one that
-  // just finished: opening on "done" would hide the one still waiting.
-  it.each([
-    {
-      name: "opens on a status that holds tasks instead of the default bucket",
-      items: () => [taskItem("review", 1, "ready_for_review")],
-    },
-    {
-      name: "prefers a bucket that is still working over the archive",
-      items: () => [
-        taskItem("finished", 9, "completed"),
-        taskItem("review", 2, "ready_for_review"),
-      ],
-    },
-  ])("$name", async ({ items }) => {
-    const projection = createProductInboxProjectionHarness({
-      initial: liveResult(items()),
-    });
-    installNativeBridgeMock({ platform: "electron" });
-    renderHomeTasksRail(projection.controller);
-
-    await flush();
-    expect(currentCard()).toHaveTextContent("Task review");
-  });
-
-  it("keeps a status the user picked, and takes the rail back on the next arrival", async () => {
-    vi.setSystemTime(1_700_000_000_000);
+  it("keeps a Task on the board as its status moves on, in its new group", async () => {
     const finished = taskItem("finished", 1, "completed");
     const projection = createProductInboxProjectionHarness({
-      initial: liveResult([finished]),
+      initial: liveResult([taskItem("created", 2, "active"), finished]),
     });
     installNativeBridgeMock({ platform: "electron" });
     renderHomeTasksRail(projection.controller);
 
     await flush();
-    expect(currentCard()).toHaveTextContent("Task finished");
+    expect(readGroups()).toEqual([
+      ["in_progress", "Task created"],
+      ["done", "Task finished"],
+    ]);
 
-    const indicator = document.querySelector("status-indicator");
-    expect(indicator).not.toBeNull();
-    act(() => {
-      indicator!.dispatchEvent(
-        new CustomEvent("change", { detail: { value: "cancel" } })
-      );
-    });
-    await flush();
-
-    // The user asked for an empty bucket. The rail says so and stays put, even
-    // as the list underneath it changes.
-    expect(document.body).toHaveTextContent("No tasks in this status");
-    act(() => {
-      projection.emit(liveResult([taskItem("finished", 4, "completed")]));
-    });
-    await flush();
-    expect(currentCard()).toBeNull();
-
-    // Past the manual hold, a live arrival is the rail's own signal again — and
-    // hands the empty-bucket follow back with it.
-    vi.setSystemTime(1_700_000_009_000);
-    act(() => {
-      projection.emit(liveResult([taskItem("created", 5, "active"), finished]));
-    });
-    await flush();
-    expect(currentCard()).toHaveTextContent("Task created");
-
-    act(() => {
-      projection.emit(
-        liveResult([taskItem("created", 6, "ready_for_review"), finished])
-      );
-    });
-    // Past the leaving card's fade.
-    await advance(motionDuration.feedbackOut);
-    expect(
-      document.querySelectorAll('[data-role="current"] [data-state="leaving"]')
-    ).toHaveLength(0);
-    expect(currentCard()).toHaveTextContent("Task created");
-  });
-
-  it("follows a task whose status leaves the visible bucket", async () => {
-    const finished = taskItem("finished", 1, "completed");
-    const projection = createProductInboxProjectionHarness({
-      initial: liveResult([finished]),
-    });
-    installNativeBridgeMock({ platform: "electron" });
-    renderHomeTasksRail(projection.controller);
-
-    await flush();
-    expect(currentCard()).toHaveTextContent("Task finished");
-
-    // A Task created from the Comma assistant arrives active; the rail follows it.
-    act(() => {
-      projection.emit(liveResult([taskItem("created", 2, "active"), finished]));
-    });
-    await flush();
-    expect(currentCard()).toHaveTextContent("Task created");
-
-    // Minutes later the same Task moves on. Its id is not new, so nothing
-    // follows it, and the bucket it left is empty. Wait past the leaving
-    // card's fade, or the assertion passes on a card that is on its way out.
+    // Minutes later the Task asks for review: it moves up, it does not leave.
     act(() => {
       projection.emit(
         liveResult([taskItem("created", 3, "ready_for_review"), finished])
       );
     });
-    await advance(motionDuration.feedbackOut);
-    expect(
-      document.querySelectorAll('[data-role="current"] [data-state="leaving"]')
-    ).toHaveLength(0);
-    expect(currentCard()).toHaveTextContent("Task created");
+    await flush();
+    expect(readGroups()).toEqual([
+      ["needs_review", "Task created"],
+      ["done", "Task finished"],
+    ]);
+  });
+
+  it("opens a Task beside Home's chat, and on its own page with ⌘ held", async () => {
+    const projection = createProductInboxProjectionHarness({
+      initial: liveResult([taskItem("created", 2, "active")]),
+    });
+    installNativeBridgeMock({ platform: "electron" });
+    const onOpenBeside = vi.fn<(task: TaskViewModel) => void>();
+    const { router } = renderHomeTasksRail(projection.controller, labelsCore(), {
+      onOpenBeside,
+    });
+    await flush();
+
+    fireEvent.click(currentCard()!);
+    expect(onOpenBeside).toHaveBeenCalledWith(
+      expect.objectContaining({
+        conversationId: "conversation-created",
+        groupId: "grp_test",
+      })
+    );
+    expect(router.state.location.pathname).toBe("/");
+
+    fireEvent.click(currentCard()!, { metaKey: true });
+    await flush();
+    expect(onOpenBeside).toHaveBeenCalledTimes(1);
+    expect(router.state.location.pathname).toBe(
+      "/tasks/workspace-1/grp_test/conversation-created"
+    );
   });
 });
 
-/** The card in the live panel; null while the rail shows an empty state. */
+/** Each group the board shows, with the titles of its cards. */
+function readGroups() {
+  return [
+    ...document.querySelectorAll<HTMLElement>('[data-testid="home-tasks-group"]'),
+  ].map((group) => [
+    group.dataset.group,
+    ...within(group)
+      .queryAllByTestId("home-task-card")
+      .map((card) => card.getAttribute("aria-label")),
+  ]);
+}
+
+/** The board's first card; null while it shows an empty state. */
 function currentCard() {
-  return document.querySelector('[data-role="current"] [data-testid="home-task-card"]');
+  return document.querySelector<HTMLElement>('[data-testid="home-task-card"]');
 }
 
 /** The rail over the scripted task list, its labels from `labels` (by default a catalog the core has not read). */
-function renderHomeTasksRail(controller: CoreClient, labels = labelsCore()) {
+function renderHomeTasksRail(
+  controller: CoreClient,
+  labels = labelsCore(),
+  props: { onOpenBeside?: (task: TaskViewModel) => void } = {}
+) {
   delegateScriptedCore(controller, labels.client);
   const auth = createTestCommaAuthValue();
   const rootRoute = createRootRoute({
@@ -333,7 +285,7 @@ function renderHomeTasksRail(controller: CoreClient, labels = labelsCore()) {
   const homeRoute = createRoute({
     getParentRoute: () => rootRoute,
     path: "/",
-    component: HomeTasksRail,
+    component: () => <HomeTasksRail {...props} />,
   });
   const tasksRoute = createRoute({
     getParentRoute: () => rootRoute,

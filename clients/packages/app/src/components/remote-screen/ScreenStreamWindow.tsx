@@ -24,6 +24,7 @@ import {
   ScreenStreamStage,
   useFullscreen,
   type ScreenStreamSource,
+  type ScreenStreamTarget,
 } from "./ScreenStreamStage";
 import { useScreenQuality } from "./screenQuality";
 import {
@@ -39,41 +40,55 @@ import type { ScreenStreamState } from "./meshScreenStream";
 /**
  * A small floating card that shows a computer's screen live: one app's
  * windows, or the whole desktop. The picture fills it; its name sits on the
- * picture and its actions show on hover. It drags anywhere and only shows:
+ * picture (unless `hideName` is true) and its actions show on hover. It drags anywhere and only shows:
  * the computer is controlled from the big screen, which is the side panel
- * (`onExpand`) or this card filling the screen.
+ * (`onExpand`) or this card filling the screen (unless `looks` is true, in
+ * which case it only looks).
  *
  * It opens in the top end corner of `containment`, clear of the reading
- * column and the composer, like the video that keeps playing in a corner. That
- * video keeps clear of it.
+ * column, right-side panels, and the composer, like the video that keeps
+ * playing in a corner. That video keeps clear of it.
  */
 export function ScreenStreamWindow({
   appName,
+  deviceName,
   source,
   containment,
   deckKey,
+  initialTarget,
+  looks = false,
+  hideName = false,
   onExpand,
   onClose,
 }: {
   /** The streamed app's name, when the Agent named one. */
   appName: string | undefined;
+  /** Fixed title for the card (e.g. a Task's sandbox screen). */
+  deviceName?: string | undefined;
   source: ScreenStreamSource;
   /** This card's identity in the deck of cards (screenDeck.ts). */
   deckKey: string;
   /** The area the card rests in; the whole window when absent. */
   containment?: HTMLElement | null | undefined;
+  /** What it shows first: an app's windows, unless asked for the whole display. */
+  initialTarget?: ScreenStreamTarget | undefined;
+  /** Only looks (a Task's sandbox): no target toggle and never driven even in fullscreen. */
+  looks?: boolean | undefined;
+  /** Hides the corner name pill over the picture while keeping `aria-label`. */
+  hideName?: boolean | undefined;
   /** Opens the screen in the side panel; absent where there is none. */
   onExpand?: (() => void) | undefined;
   onClose(): void;
 }) {
   const messages = useCommaMessages();
-  const [target, pickTarget] = useScreenStreamTarget(source.key);
+  const [target, pickTarget] = useScreenStreamTarget(source.key, initialTarget);
   const [wantsControl, setWantsControl] = useState(false);
   // The side panel's 画质: the same stream when it moves between them.
   const [quality] = useScreenQuality();
   const { locked, title, notice, canControl, forget, stage } = useScreenStreamShows({
     target,
     appName,
+    deviceName,
     dropControl: () => setWantsControl(false),
   });
   const toggleTarget = () => {
@@ -90,34 +105,43 @@ export function ScreenStreamWindow({
   // The picture's shape, once it has one: the card takes it.
   const [ratio, setRatio] = useState(16 / 10);
   const card = useRef<HTMLElement>(null);
-  const [full, toggleFull] = useFullscreen(card, wantsControl);
-  const control = full && wantsControl;
+  const [full, toggleFull] = useFullscreen(card, !looks && wantsControl);
+  const control = !looks && full && wantsControl;
   const watchHint = useScreenWatchHint({
     control,
-    canControl,
+    canControl: !looks && canControl,
     notice,
     showing: `${source.key}\n${target}`,
   });
-  // The corner it rests in: the containment's top end corner, as the area resizes.
+  // The corner it rests in: the containment's top end corner, as the area moves or resizes.
   const [corner, setCorner] = useState({ x: 0, y: 0 });
   useLayoutEffect(() => {
     const element = card.current;
     if (!element) return undefined;
     const rest = () => {
       const area = containment?.getBoundingClientRect() ?? {
+        left: 0,
         top: 0,
         right: document.documentElement.clientWidth,
       };
       const inset =
         Number.parseFloat(getComputedStyle(element).getPropertyValue("--spacing-xl")) ||
         16;
-      setCorner({ x: area.right - inset - element.offsetWidth, y: area.top + inset });
+      setCorner({
+        x: Math.max(area.left + inset, area.right - inset - element.offsetWidth),
+        y: area.top + inset,
+      });
     };
     rest();
     const observer = new ResizeObserver(rest);
-    observer.observe(containment ?? document.documentElement);
+    if (containment) observer.observe(containment);
+    observer.observe(document.documentElement);
     observer.observe(element);
-    return () => observer.disconnect();
+    window.addEventListener("resize", rest);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", rest);
+    };
   }, [behind, containment, duplicate]);
   useLayoutEffect(
     () => (card.current && ready ? registerKeepClearElement(card.current) : undefined),
@@ -169,18 +193,20 @@ export function ScreenStreamWindow({
     handle.addEventListener("pointercancel", onUp);
   };
 
-  // It arrives out of the corner it rests in, on a spring with no overshoot,
-  // and leaves the same way back as a still of its last frame: closed by the
-  // person, or because the Agent's session ended.
+  // Arrives out of its resting corner on a crisp Apple PiP spring (scale + subtle
+  // spatial travel + optical blur materialization) and leaves along the exact
+  // inverse path back into its nearest corner as a still of its last frame.
+  const containmentRef = useRef(containment);
+  containmentRef.current = containment;
   const cancelExit = useRef<(() => void) | undefined>(undefined);
   useLayoutEffect(() => {
     const element = card.current;
     cancelExit.current?.();
     cancelExit.current = undefined;
     if (!element || behind || !ready) return undefined;
-    arrive(element);
+    arrive(element, containmentRef.current);
     return () => {
-      cancelExit.current = leaveAsStill(element);
+      cancelExit.current = leaveAsStill(element, containmentRef.current);
     };
   }, [behind, duplicate, ready]);
 
@@ -234,23 +260,27 @@ export function ScreenStreamWindow({
         state={state}
         target={target}
         // (not filling the screen, a press on the card moves it)
-        watching={full ? watchHint.watching : undefined}
+        watching={!looks && full ? watchHint.watching : undefined}
       />
-      <ScreenStreamName count={count} title={notice ?? title} />
+      {hideName ? null : <ScreenStreamName count={count} title={notice ?? title} />}
       <div className="comma-remote-screen-actions">
-        <ScreenStreamTargetAction onToggle={toggleTarget} target={target} />
+        {looks ? null : (
+          <ScreenStreamTargetAction onToggle={toggleTarget} target={target} />
+        )}
         {full ? (
-          <ScreenStreamAction
-            attention={watchHint.attention}
-            disabled={!wantsControl && !canControl}
-            icon={<Cursor1Icon aria-hidden />}
-            label={messages.remote_screen_control()}
-            onClick={() => {
-              if (!wantsControl) watchHint.asked();
-              setWantsControl(!wantsControl);
-            }}
-            pressed={wantsControl}
-          />
+          looks ? null : (
+            <ScreenStreamAction
+              attention={watchHint.attention}
+              disabled={!wantsControl && !canControl}
+              icon={<Cursor1Icon aria-hidden />}
+              label={messages.remote_screen_control()}
+              onClick={() => {
+                if (!wantsControl) watchHint.asked();
+                setWantsControl(!wantsControl);
+              }}
+              pressed={wantsControl}
+            />
+          )
         ) : onExpand ? (
           <ScreenStreamAction
             icon={<PanelRightIcon aria-hidden />}
@@ -298,17 +328,80 @@ function dragRoom(
   };
 }
 
-// Arriving and leaving are one path, both ways: out of the resting corner and
-// back into it. Springs without overshoot: nothing was thrown.
-const ARRIVE = springFrames(0.36, 1);
-const LEAVE = springFrames(0.26, 1);
-// How small it is at the corner end of the path.
+// Apple-design fluid PiP transitions:
+// - Symmetric spatial path anchored to the card's nearest corner inside its container.
+// - Arrival: responsive spring (0.32s, damping 0.94) that emerges smoothly from its
+//   corner with a subtle micro-travel and optical blur clearing as it lands.
+// - Exit: brisk critically-damped spring (0.22s, damping 1.0) receding back along the
+//   inverse path from the card's live presentation state (interruptible mid-flight).
+const ARRIVE = springFrames(0.32, 0.94);
+const LEAVE = springFrames(0.22, 1);
 const SMALL = 0.86;
+const TUCK_X = 10;
+const TUCK_Y = 8;
+const ARRIVE_BLUR = 6;
+const LEAVE_BLUR = 4;
 
 const mix = (from: number, to: number, at: number) => from + (to - from) * at;
 
-function arrive(element: HTMLElement) {
+/**
+ * Picks the corner of `containment` the card currently rests nearest so enter
+ * and exit always move symmetrically out of / back into that corner.
+ */
+function anchorCorner(
+  element: HTMLElement,
+  containment: HTMLElement | null | undefined
+): { origin: string; dx: number; dy: number } {
+  if (element.dataset.full === "true") {
+    return { origin: "center", dx: 0, dy: 0 };
+  }
+  const area = containment?.getBoundingClientRect() ?? {
+    left: 0,
+    top: 0,
+    right: document.documentElement.clientWidth,
+    bottom: document.documentElement.clientHeight,
+  };
+  const rect = element.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0 || area.right <= area.left) {
+    return { origin: "right top", dx: TUCK_X, dy: -TUCK_Y };
+  }
+  const onLeft = rect.left + rect.width / 2 < (area.left + area.right) / 2;
+  const onBottom = rect.top + rect.height / 2 > (area.top + area.bottom) / 2;
+  return {
+    origin: `${onLeft ? "left" : "right"} ${onBottom ? "bottom" : "top"}`,
+    dx: onLeft ? -TUCK_X : TUCK_X,
+    dy: onBottom ? TUCK_Y : -TUCK_Y,
+  };
+}
+
+function livePresentation(root: HTMLElement) {
+  const look = getComputedStyle(root);
+  const scale = Number.parseFloat(look.scale) || 1;
+  const opacity = Number.parseFloat(look.opacity) || 1;
+  let tx = 0;
+  let ty = 0;
+  if (
+    look.transform &&
+    look.transform !== "none" &&
+    typeof DOMMatrixReadOnly === "function"
+  ) {
+    try {
+      const m = new DOMMatrixReadOnly(look.transform);
+      tx = m.m41;
+      ty = m.m42;
+    } catch {
+      // ignore unparseable transform
+    }
+  }
+  const blurMatch = look.filter?.match(/blur\(([0-9.]+)px\)/);
+  const blur = blurMatch ? Number.parseFloat(blurMatch[1]!) || 0 : 0;
+  return { scale, opacity, tx, ty, blur };
+}
+
+function arrive(element: HTMLElement, containment: HTMLElement | null | undefined) {
   if (typeof element.animate !== "function") return;
+  const anchor = anchorCorner(element, containment);
+  element.style.transformOrigin = anchor.origin;
   if (isReducedMotionEnabled()) {
     element.animate([{ opacity: 0 }, { opacity: 1 }], {
       duration: motionDuration.stateChange,
@@ -316,11 +409,16 @@ function arrive(element: HTMLElement) {
     return;
   }
   element.animate(
-    ARRIVE.values.map((at) => ({
-      scale: String(mix(SMALL, 1, at)),
-      // It is there before it has stopped growing.
-      opacity: Math.min(1, at * 2.5),
-    })),
+    ARRIVE.values.map((at) => {
+      const blur = Math.max(0, 1 - at * 1.65) * ARRIVE_BLUR;
+      return {
+        scale: String(mix(SMALL, 1, at)),
+        transform: `translate3d(${mix(anchor.dx, 0, at).toFixed(2)}px, ${mix(anchor.dy, 0, at).toFixed(2)}px, 0)`,
+        filter: blur > 0.05 ? `blur(${blur.toFixed(2)}px)` : "blur(0px)",
+        // Materializes into full opacity well before settling so content stays crisp.
+        opacity: Math.min(1, Math.max(0, at * 2.8)),
+      };
+    }),
     { duration: ARRIVE.duration, easing: "linear" }
   );
 }
@@ -328,23 +426,21 @@ function arrive(element: HTMLElement) {
 /**
  * Draws the card's exit over the page after it has left the document: a copy
  * with the picture's last frame goes back the way the card came. It starts
- * from how the card looked at that moment, so one that leaves while it still
- * arrives turns round without a jump. Returns a cancel for StrictMode's
- * replayed setup, which runs before the queued exit.
+ * from the card's live presentation state (scale, offset, blur, opacity), so
+ * one that leaves while it still arrives turns round without a jump. Returns a
+ * cancel for StrictMode's replayed setup, which runs before the queued exit.
  */
-function leaveAsStill(root: HTMLElement) {
+function leaveAsStill(root: HTMLElement, containment: HTMLElement | null | undefined) {
   if (typeof root.animate !== "function") return undefined;
   const parent = root.parentNode;
   const frame = root.querySelector("video");
-  const look = getComputedStyle(root);
-  const from = {
-    scale: Number.parseFloat(look.scale) || 1,
-    opacity: Number.parseFloat(look.opacity) || 1,
-  };
+  const from = livePresentation(root);
+  const anchor = anchorCorner(root, containment);
   const still = root.cloneNode(true) as HTMLElement;
   still.setAttribute("aria-hidden", "true");
   still.inert = true;
   still.dataset.leaving = "true";
+  still.style.transformOrigin = anchor.origin;
   delete still.dataset.testid;
   const copy = still.querySelector("video");
   // (a picture hidden while it says locked stays hidden on the way out)
@@ -376,10 +472,15 @@ function leaveAsStill(root: HTMLElement) {
           fill: "forwards",
         })
       : still.animate(
-          LEAVE.values.map((at) => ({
-            scale: String(mix(from.scale, SMALL, at)),
-            opacity: mix(from.opacity, 0, Math.min(1, at * 1.4)),
-          })),
+          LEAVE.values.map((at) => {
+            const blur = mix(from.blur, LEAVE_BLUR, Math.min(1, at * 1.25));
+            return {
+              scale: String(mix(from.scale, SMALL, at)),
+              transform: `translate3d(${mix(from.tx, anchor.dx, at).toFixed(2)}px, ${mix(from.ty, anchor.dy, at).toFixed(2)}px, 0)`,
+              filter: `blur(${blur.toFixed(2)}px)`,
+              opacity: mix(from.opacity, 0, Math.min(1, at * 1.12)),
+            };
+          }),
           { duration: LEAVE.duration, easing: "linear", fill: "forwards" }
         );
     void exit.finished.then(() => still.remove()).catch(() => still.remove());

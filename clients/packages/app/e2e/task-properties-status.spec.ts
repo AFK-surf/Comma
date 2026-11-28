@@ -14,7 +14,7 @@ import {
 
 // The stub's Loop runs in Asia/Shanghai. On a UTC page, its rule always names
 // that zone as an offset, whatever zone the machine uses.
-test.use({ timezoneId: "UTC", viewport: { width: 1600, height: 1000 } });
+test.use({ timezoneId: "UTC", viewport: { width: 1840, height: 1000 } });
 
 /** What a status icon paints: its glyph paths and resolved color. */
 const glyph = (icon: Locator) =>

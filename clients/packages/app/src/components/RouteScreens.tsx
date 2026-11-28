@@ -21,6 +21,7 @@ import {
 import { toast } from "@comma/ui/components/toast";
 import type { CommaConversation, CommaSkill } from "@comma/core/api-schemas";
 import { HomeTasksRail, HomeTasksRailLoading } from "./home/HomeTasksRail";
+import type { TaskViewModel } from "./tasks/useWorkspaceTasks";
 import { useHomeRailFolded } from "./home/HomeRailFolds";
 import { HomeRailCollapseHandle } from "./home/HomeRailHandle";
 import { AppIcon, type AppIconName } from "./icons";
@@ -716,6 +717,24 @@ function HomeConversation({
       workspaceId,
     ]
   );
+  // A Task opened from the board opens beside this chat, as its chips in the
+  // transcript do; the board and the chat stay in view.
+  const handleOpenTaskBeside = useCallback(
+    (task: TaskViewModel) => {
+      if (!conversationId || !groupId || !workspaceId) return;
+      openChat(
+        { conversationId, groupId, workspaceId },
+        {
+          conversationId: task.conversationId,
+          groupId: task.groupId,
+          kind: "agent_task",
+          title: task.title,
+          workspaceId: task.workspaceId,
+        }
+      );
+    },
+    [conversationId, groupId, openChat, workspaceId]
+  );
   const tasksRailLoading =
     workspaceState.status === "hidden" || workspaceState.status === "unauthorized";
   const tasksContent = useMemo(
@@ -723,9 +742,12 @@ function HomeConversation({
       guest ? undefined : tasksRailLoading ? (
         <HomeTasksRailLoading />
       ) : (
-        <HomeTasksRail enabled={surfaceActive} />
+        <HomeTasksRail
+          enabled={surfaceActive}
+          onOpenBeside={isBound ? handleOpenTaskBeside : undefined}
+        />
       ),
-    [guest, surfaceActive, tasksRailLoading]
+    [guest, handleOpenTaskBeside, isBound, surfaceActive, tasksRailLoading]
   );
 
   return (

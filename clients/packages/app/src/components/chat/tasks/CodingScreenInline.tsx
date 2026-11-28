@@ -1,50 +1,65 @@
 import { useTopic } from "@comma/core-client";
 import { useCommaMessages } from "@comma/i18n/react";
-import { PanelRightIcon } from "@comma/ui/components/icons";
-import { memo, useRef, useState } from "react";
+import { memo, useEffect, useState } from "react";
 import {
   screenPageId,
   useOptionalChatSidebar,
 } from "../../chat-sidebar/ChatSidebarContext";
-import { ScreenStreamAction } from "../../remote-screen/ScreenStreamChrome";
-import { useShown } from "../../remote-screen/ScreenLink";
-import { ScreenStreamStage } from "../../remote-screen/ScreenStreamStage";
-import type { ScreenStreamState } from "../../remote-screen/meshScreenStream";
-import { useScreenQuality } from "../../remote-screen/screenQuality";
+import { ScreenStreamWindow } from "../../remote-screen/ScreenStreamWindow";
 import { useDeviceScreenSource } from "../../remote-screen/useDeviceScreenSource";
 import { useScreenDevicesEnabled } from "../../remote-screen/useScreenListing";
-import { useScreenStreamShows } from "../../remote-screen/useScreenStreamShows";
 import type { CodingPanelTarget } from "./CodingSession";
 
+function useDocumentVisible(): boolean {
+  const [visible, setVisible] = useState(
+    () => typeof document === "undefined" || document.visibilityState === "visible"
+  );
+  useEffect(() => {
+    if (typeof document === "undefined") return undefined;
+    const onChange = () => setVisible(document.visibilityState === "visible");
+    onChange();
+    document.addEventListener("visibilitychange", onChange);
+    return () => document.removeEventListener("visibilitychange", onChange);
+  }, []);
+  return visible;
+}
+
 /**
- * A coding Task's sandbox's screen, live, in the conversation under what its Worker is doing: for the Task's owner
- * (`owner`, the sandbox's `place.screenOwner`), mounted while something is on that screen
- * (`place.screenActive`: a Session is using its browser on it). `device` is the Device the sandbox runs as
- * (`place.screenDevice`). It only looks; its action opens the screen in the side panel, and while the screen has a tab
- * there it shows there alone (a screen shows in one place at a time).
+ * A coding Task's sandbox's screen, live, floating in the top-right corner of
+ * the conversation pane: for the Task's owner (`owner`, the sandbox's
+ * `place.screenOwner`), mounted while something is on that screen
+ * (`place.screenActive`: a Session is using its browser on it). `device` is the
+ * Device the sandbox runs as (`place.screenDevice`). It only looks; it stays
+ * hidden until its first frame arrives, can be dragged or closed, opens in the
+ * side panel on expand, and hides while the screen already has a tab there.
  *
- * It asks nothing by itself. The picture holds a view only while it is on the screen of a shown page, and that view
- * asks the sandbox to show its screen as it opens and while it is open (`devices.openScreenView` with `task`): one ask
- * for each view that opens, and at most one view for each such conversation in sight. A view the server refuses says
- * so in the picture's place.
+ * It asks nothing by itself. It holds a view only while the page is visible,
+ * and that view asks the sandbox to show its screen as it opens and while it is
+ * open (`devices.openScreenView` with `task`).
  */
 export const CodingScreenInline = memo(function CodingScreenInline({
   coding,
   owner,
   device,
   groupId,
+  containment,
 }: {
   coding: CodingPanelTarget;
   owner: string;
   device: string;
   groupId: string;
+  /** The conversation pane the floating card docks inside (clear of right-hand panels). */
+  containment?: HTMLElement | null | undefined;
 }) {
   const enabled = useScreenDevicesEnabled();
   const sidebar = useOptionalChatSidebar();
+  const visible = useDocumentVisible();
   const { value: session } = useTopic({ topic: "session" });
   const mine = session?.phase === "signed_in" && session.userId === owner;
   const { workspaceId, taskId } = coding;
-  if (!enabled || !mine) return null;
+  const key = `${taskId}\n${device}`;
+  const [closedKey, setClosedKey] = useState<string>();
+  if (!enabled || !mine || !visible || closedKey === key) return null;
   const page = { device, apps: [], target: "display" as const };
   const inPanel =
     sidebar?.isOpen === true &&
@@ -53,8 +68,10 @@ export const CodingScreenInline = memo(function CodingScreenInline({
     ) === true;
   if (inPanel) return null;
   return (
-    <CodingScreenPicture
+    <CodingScreenFloating
+      containment={containment}
       device={device}
+      onClose={() => setClosedKey(key)}
       onExpand={
         sidebar
           ? () =>
@@ -74,57 +91,35 @@ export const CodingScreenInline = memo(function CodingScreenInline({
   );
 });
 
-function CodingScreenPicture({
+function CodingScreenFloating({
   workspace,
   device,
   task,
+  containment,
   onExpand,
+  onClose,
 }: {
   workspace: string;
   device: string;
   task: string;
+  containment: HTMLElement | null | undefined;
   onExpand: (() => void) | undefined;
+  onClose(): void;
 }) {
   const messages = useCommaMessages();
-  const box = useRef<HTMLElement>(null);
-  const shown = useShown(box);
   const source = useDeviceScreenSource(workspace, device, [], undefined, task);
-  const [quality] = useScreenQuality();
-  const [state, setState] = useState<ScreenStreamState>("connecting");
-  const { stage } = useScreenStreamShows({
-    target: "display",
-    appName: undefined,
-    dropControl: () => undefined,
-  });
   return (
-    // Its shape is the sandbox's display's from the first paint, so the conversation does not move as frames come.
-    <section
-      aria-label={messages.coding_screen_live()}
-      className="comma-task-screen-inline"
-      data-state={state}
-      data-testid="task-screen-inline"
-      ref={box}
-    >
-      {shown ? (
-        <ScreenStreamStage
-          {...stage}
-          control={false}
-          onState={setState}
-          quality={quality}
-          source={source}
-          state={state}
-          target="display"
-        />
-      ) : null}
-      {onExpand ? (
-        <div className="comma-remote-screen-actions">
-          <ScreenStreamAction
-            icon={<PanelRightIcon aria-hidden />}
-            label={messages.remote_screen_expand()}
-            onClick={onExpand}
-          />
-        </div>
-      ) : null}
-    </section>
+    <ScreenStreamWindow
+      appName={undefined}
+      containment={containment}
+      deckKey={`sandbox\n${task}\n${device}`}
+      deviceName={messages.coding_screen_live()}
+      hideName
+      initialTarget="display"
+      looks
+      onClose={onClose}
+      onExpand={onExpand}
+      source={source}
+    />
   );
 }

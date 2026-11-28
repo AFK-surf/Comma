@@ -19,7 +19,7 @@ import {
 import { ChatTaskCards, ChatTaskCardsContext } from "../chatTaskCards";
 import { MessageTaskCards } from "../MessageTaskCards";
 
-function taskMessage(titles: readonly string[]): ChatMessage {
+function taskMessage(titles: readonly string[], status = "in_progress"): ChatMessage {
   return {
     attachments: [],
     blocksKey: undefined,
@@ -33,7 +33,7 @@ function taskMessage(titles: readonly string[]): ChatMessage {
       kind: "inline-task",
       task: {
         conversationId: `cnv_${index}`,
-        status: "in_progress",
+        status,
         title,
         unavailable: false,
       },
@@ -46,10 +46,14 @@ function taskMessage(titles: readonly string[]): ChatMessage {
   };
 }
 
-async function renderCards(message: ChatMessage) {
+function personMessage(messageId: string): ChatMessage {
+  return { ...taskMessage([]), messageId, role: "user" };
+}
+
+async function renderCards(message: ChatMessage, later: readonly ChatMessage[] = []) {
   const core = createScriptedCore();
   const cards = new ChatTaskCards();
-  cards.update([message], true);
+  cards.update([message, ...later], true);
   renderWithRouter(
     core.wrap(
       <ChatTaskCardsContext.Provider value={cards}>
@@ -66,6 +70,29 @@ it("shows the Task card under a reply that created one Task", async () => {
   const card = screen.getByTestId("chat-task-card-cnv_0");
   expect(card).toHaveTextContent("Deploy report");
   expect(card).toHaveAttribute("href", "/tasks/wsp_1/grp_1/cnv_0");
+});
+
+it("shrinks a finished Task's card to one line once the person has written twice since", async () => {
+  await renderCards(taskMessage(["Deploy report"], "completed"), [
+    personMessage("ask-1"),
+    personMessage("ask-2"),
+  ]);
+
+  const card = screen.getByTestId("chat-task-card-cnv_0");
+  expect(card).toHaveAttribute("data-compact", "true");
+  expect(card).toHaveTextContent(/^Deploy report$/);
+  expect(card).toHaveAttribute("href", "/tasks/wsp_1/grp_1/cnv_0");
+});
+
+it("keeps a running Task's full card however far the chat moves on", async () => {
+  await renderCards(taskMessage(["Deploy report"]), [
+    personMessage("ask-1"),
+    personMessage("ask-2"),
+  ]);
+
+  expect(screen.getByTestId("chat-task-card-cnv_0")).not.toHaveAttribute(
+    "data-compact"
+  );
 });
 
 it("keeps a reply that names several Tasks to its inline chips", async () => {

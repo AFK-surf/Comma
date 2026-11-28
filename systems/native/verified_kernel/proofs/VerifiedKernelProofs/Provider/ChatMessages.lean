@@ -131,11 +131,23 @@ theorem callField_obj_id (v : Term) (rest : List (String × Term)) (h : v.truthy
   rw [obj_get_atom, get_obj_cons_same]
   exact coalesce_pair_nil h
 
-theorem chat_calls_ids : ∀ {xs ys : List Term} {j k : List Term},
+/-- The call extra that `chatMessage` adds to a wire call leaves its id alone. -/
+theorem putOptional_extra_id (o v : Term) :
+    Provider.get (putOptional o "extra_content" v) "id" = Provider.get o "id" ∧
+      callField (putOptional o "extra_content" v) "id" = callField o "id" := by
+  unfold putOptional
+  split
+  · exact ⟨rfl, rfl⟩
+  · refine ⟨pget_put_other _ _ (by decide), ?_⟩
+    unfold callField
+    rw [pget_put_other _ _ (by decide), atom_get_put_text]
+
+theorem chat_calls_ids {ex : Term → Term} : ∀ {xs ys : List Term} {j k : List Term},
     (List.mapM (m := KernelM) (fun c => do
         let __do_lift ← encode (coalesce [callField c "args", empty])
-        pure (obj [("id", callField c "id"), ("type", b "function"),
-          ("function", obj [("name", callField c "name"), ("arguments", __do_lift)])])) xs) j = .ok (ys, k) →
+        pure (putOptional (obj [("id", callField c "id"), ("type", b "function"),
+          ("function", obj [("name", callField c "name"), ("arguments", __do_lift)])])
+          "extra_content" (ex c))) xs) j = .ok (ys, k) →
       ys.map (callField · "id") = xs.map (callField · "id") ∧ ys.map (get · "id") = xs.map (callField · "id")
   | [], ys, j, k, h => by
     rw [List.mapM_nil] at h
@@ -149,7 +161,10 @@ theorem chat_calls_ids : ∀ {xs ys : List Term} {j k : List Term},
     rw [h.1]
     obtain ⟨ih₁, ih₂⟩ := chat_calls_ids hys
     exec_walk hy
-    simp only [List.map_cons, ih₁, ih₂, get_obj_cons_same, List.cons.injEq, and_true]
+    obtain ⟨hget, hfield⟩ := putOptional_extra_id
+      (obj [("id", callField x "id"), ("type", b "function"),
+        ("function", obj [("name", callField x "name"), ("arguments", ‹Term›)])]) (ex x)
+    simp only [List.map_cons, ih₁, ih₂, hget, hfield, get_obj_cons_same, List.cons.injEq, and_true]
     exact callField_obj_id _ _ (coalesce_cases _)
 
 /-- A chat message that neither calls a tool nor carries a result. -/

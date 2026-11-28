@@ -1270,46 +1270,39 @@ defmodule SalixAgent.Tools.Peers do
 
   defp computer_use_mode_overview do
     String.trim("""
-    env.computer_use modes
+    env.computer_use (background mode)
 
-    background (default)
-    - Accessibility-tree driven, per-window automation. The user keeps their
-      screen, pointer and keyboard; other apps are not touched.
+    Background mode drives one app window through its accessibility tree.
+    On macOS, target app windows run on an isolated virtual desktop so the
+    user keeps their primary screen, pointer, and keyboard free.
     - get_app_state names one app and returns a snapshot_id, the window's
-      accessibility tree and its screenshot. Actions address elements by
+      accessibility tree, and its screenshot. Actions address elements by
       snapshot_id + element_index, and each returns the window's new state.
-
-    foreground
-    - Direct manipulation with raw screenshot-space coordinates.
-    - Non-target apps are hidden, a dim HUD and repositioned cursor indicate
-      the agent is driving. The user can pause by moving the mouse or pressing
-      a key; the agent resumes once they stop.
-    - Use it only when the app exposes no usable accessibility tree, or for
-      drag-and-drop across windows.
 
     Workflow
     1. Use device.list to discover devices, then device.get to select an environment
        with capabilities.computer_use_tool=true. Reuse known device_id/environment ids.
-    2. For app-specific tasks, call env.computer_use(device_id=..., environment=...,
-       action="list-apps") and verify the target app appears. Use env.exec
-       on that same environment to launch or activate it; if it was missing
-       before, re-run list-applications and copy the exact listed name into
-       args.apps.
-    3. Call env.computer_use(device_id=..., environment=..., action="permissions-status") before
-       starting. If any required permission is missing, call
-       env.computer_use(device_id=..., environment=..., action="open-permission-flow") and wait for
-       the user to grant it. These actions do not start a env.computer_use session.
+    2. Call env.computer_use(device_id=..., environment=..., action="permissions-status")
+       before starting. If any required permission is missing, call
+       env.computer_use(device_id=..., environment=..., action="open-permission-flow")
+       and wait for the user to grant it. These actions do not start a session.
+    3. Optional: call action="list-apps" to see already-running app names and bundle ids.
+       Do NOT activate or bring target apps to the foreground via env.exec (never run
+       `open -a` or AppleScript `activate`, which pulls windows onto the user's screen).
+       On macOS, passing the app name or bundle id in start's args.apps or get_app_state
+       launches installed apps silently in the background onto the virtual desktop.
+       Only if a manual shell launch is unavoidable on macOS, use `open -g -a <App>`
+       (always with `-g`).
     4. env.computer_use(device_id=..., environment=..., action="start",
-       args={mode?: "background"|"foreground", apps?: [string]}). Mode defaults
-       to background. Response includes {mode, help, message}; "help" is the
-       authoritative (action, args) reference and rules for that mode, and your
-       subsequent calls follow it verbatim.
+       args={mode: "background", apps?: [string], title?: string}).
+       Response includes {mode, help, message}; "help" is the authoritative
+       (action, args) reference and rules, and your subsequent calls follow it verbatim.
     5. For each step: env.computer_use(device_id=..., environment=..., action=<name>,
        thinking="<short immediate next step>", args={...}). Pass thinking in the
        same tool call as the action so connector UIs can show progress before
        running it. Screenshots return as temporary device images for model input.
-    6. env.computer_use(device_id=..., environment=..., action="end") when done to tear the session
-       down and restore hidden apps / overlays.
+    6. env.computer_use(device_id=..., environment=..., action="end") when done to tear
+       the session down and restore windows from the virtual desktop.
 
     The tool schema on this surface is intentionally free-form: don't try to
     infer arg shapes from this overview. Use the help returned from start.

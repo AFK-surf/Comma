@@ -13,6 +13,10 @@
     <item name="routines_refresh" type="id" />
     <item name="routines_cleared" type="id" />
     <item name="tab_settings" type="id" />
+    <item name="tab_more" type="id" />
+    <item name="tab_apps" type="id" />
+    <item name="tab_drive" type="id" />
+    <item name="tab_plugins" type="id" />
     <item name="tab_router" type="id" />
     <item name="shell_root" type="id" />
     <item name="home_list" type="id" />

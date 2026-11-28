@@ -1,5 +1,6 @@
-// The sandbox's screen in the conversation: the Task's owner alone has it, it holds a view of the sandbox's Device only
-// while it is in sight, only looks, and leaves the picture to the side panel while the screen has a tab there.
+// The sandbox's screen in the conversation: the Task's owner alone has it, it floats in a look-only ScreenStreamWindow
+// docked inside the conversation pane, holds a view only while the page is visible, can be dismissed, and leaves the
+// picture to the side panel while the screen has a tab there.
 import { createScriptedCore } from "@comma/test-utils/scripted-core";
 import { flush } from "@comma/test-utils/fake-clock";
 import { cleanup, render, screen } from "@comma/test-utils/render";
@@ -12,20 +13,33 @@ import {
 import { useDeviceScreenSource } from "../../../remote-screen/useDeviceScreenSource";
 import { CodingScreenInline } from "../CodingScreenInline";
 
-const sight = vi.hoisted(() => ({ shown: true }));
-const staged = vi.hoisted(() => ({ props: [] as Record<string, unknown>[] }));
+const windowed = vi.hoisted(() => ({ props: [] as Record<string, unknown>[] }));
 vi.mock("../../../chat-sidebar/ChatSidebarContext", async (original) => ({
   ...(await original<typeof import("../../../chat-sidebar/ChatSidebarContext")>()),
   useOptionalChatSidebar: vi.fn(),
 }));
-vi.mock("../../../remote-screen/ScreenLink", () => ({ useShown: () => sight.shown }));
 vi.mock("../../../remote-screen/useDeviceScreenSource", () => ({
   useDeviceScreenSource: vi.fn(() => ({ key: "source" })),
 }));
-vi.mock("../../../remote-screen/ScreenStreamStage", () => ({
-  ScreenStreamStage: (props: Record<string, unknown>) => {
-    staged.props.push(props);
-    return <div data-testid="stage" />;
+vi.mock("../../../remote-screen/ScreenStreamWindow", () => ({
+  ScreenStreamWindow: (props: Record<string, unknown>) => {
+    windowed.props.push(props);
+    const onExpand = props.onExpand as (() => void) | undefined;
+    const onClose = props.onClose as (() => void) | undefined;
+    return (
+      <div data-testid="sandbox-screen-window">
+        {onExpand ? (
+          <button onClick={onExpand} type="button">
+            Open in side panel
+          </button>
+        ) : null}
+        {onClose ? (
+          <button onClick={onClose} type="button">
+            Close
+          </button>
+        ) : null}
+      </div>
+    );
   },
 }));
 
@@ -34,8 +48,9 @@ const DEVICE = "dev-sbx-cnv_1";
 const host = { workspaceId: "w1", groupId: "grp_1", conversationId: "cnv_1" };
 const openScreen = vi.fn();
 const user = () => userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+let visibility: DocumentVisibilityState = "visible";
 
-async function inline(viewer = OWNER) {
+async function mountScreen(viewer = OWNER, containment?: HTMLElement | null) {
   const sent: string[] = [];
   const core = createScriptedCore({
     values: (topic) =>
@@ -51,6 +66,7 @@ async function inline(viewer = OWNER) {
     core.wrap(
       <CodingScreenInline
         coding={{ workspaceId: "w1", taskId: "cnv_1" }}
+        containment={containment}
         device={DEVICE}
         groupId="grp_1"
         owner={OWNER}
@@ -62,8 +78,9 @@ async function inline(viewer = OWNER) {
 }
 
 beforeEach(() => {
-  sight.shown = true;
-  staged.props = [];
+  visibility = "visible";
+  vi.spyOn(document, "visibilityState", "get").mockImplementation(() => visibility);
+  windowed.props = [];
   openScreen.mockClear();
   vi.mocked(useDeviceScreenSource).mockClear();
   vi.mocked(useOptionalChatSidebar).mockReturnValue({
@@ -72,14 +89,22 @@ beforeEach(() => {
     openScreen,
   } as never);
 });
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+});
 
-it("shows the Task's owner the sandbox's display live, to look at, as a view of the Task", async () => {
-  const sent = await inline();
-  expect(screen.getByTestId("stage")).toBeTruthy();
-  expect(staged.props.at(-1)).toMatchObject({ control: false, target: "display" });
-  // Each view it opens says whose sandbox it is, so the core asks the sandbox to show its screen as the view opens and
-  // while it is open. The picture asks nothing more by itself.
+it("shows the Task's owner the sandbox's display live in a look-only floating window docked to the chat pane", async () => {
+  const pane = document.createElement("div");
+  const sent = await mountScreen(OWNER, pane);
+  expect(screen.getByTestId("sandbox-screen-window")).toBeTruthy();
+  expect(windowed.props.at(-1)).toMatchObject({
+    looks: true,
+    hideName: true,
+    initialTarget: "display",
+    deviceName: "Sandbox screen, live",
+    containment: pane,
+  });
   expect(vi.mocked(useDeviceScreenSource)).toHaveBeenLastCalledWith(
     "w1",
     DEVICE,
@@ -97,19 +122,22 @@ it("shows the Task's owner the sandbox's display live, to look at, as a view of 
     target: "display",
     task: "cnv_1",
   });
+
+  await user().click(screen.getByRole("button", { name: "Close" }));
+  expect(screen.queryByTestId("sandbox-screen-window")).toBeNull();
 });
 
 it("shows nothing to another member", async () => {
-  await inline("usr_bo");
-  expect(screen.queryByTestId("task-screen-inline")).toBeNull();
+  await mountScreen("usr_bo");
+  expect(screen.queryByTestId("sandbox-screen-window")).toBeNull();
   expect(vi.mocked(useDeviceScreenSource)).not.toHaveBeenCalled();
 });
 
-it("holds no view while it is out of sight", async () => {
-  sight.shown = false;
-  await inline();
-  expect(screen.getByTestId("task-screen-inline")).toBeTruthy();
-  expect(screen.queryByTestId("stage")).toBeNull();
+it("holds no view while the page is hidden", async () => {
+  visibility = "hidden";
+  await mountScreen();
+  expect(screen.queryByTestId("sandbox-screen-window")).toBeNull();
+  expect(vi.mocked(useDeviceScreenSource)).not.toHaveBeenCalled();
 });
 
 it("leaves the picture to the side panel while the screen has a tab there", async () => {
@@ -120,6 +148,6 @@ it("leaves the picture to the side panel while the screen has a tab there", asyn
     activeSession: { screenPages: [{ ...page, id: screenPageId(page) }] },
     openScreen,
   } as never);
-  await inline();
-  expect(screen.queryByTestId("task-screen-inline")).toBeNull();
+  await mountScreen();
+  expect(screen.queryByTestId("sandbox-screen-window")).toBeNull();
 });

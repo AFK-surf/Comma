@@ -136,6 +136,34 @@ defmodule SalixAgent.SessionActivityTest do
     assert wait["started_at_ms"] == 1_789_372_700_000 - 120_000 - 60_000
   end
 
+  test "a failed model request on a Loop or schedule wake reports a background trigger" do
+    for origin <- [
+          %{"provider" => "loop", "loop_id" => "lop1_1"},
+          %{"provider" => "schedule", "schedule_id" => "sch1_1"}
+        ] do
+      state = %SalixAgent.InternalSession.State{
+        agent_id: "agt1_test",
+        session_id: "ses1_bg_model_fail",
+        status: "idle",
+        storage_format: 2,
+        llm_failure_streak: %{"terminal" => true, "hwm" => 1},
+        messages: [%{id: 1, role: "user", content: "wake", trusted_origin: origin}],
+        next_message_id: 2,
+        last_activity_at: 123
+      }
+
+      assert %{
+               "state" => "error",
+               "issue" => "model_connection_failed",
+               "issue_detail" => %{"trigger" => "background"}
+             } =
+               SalixAgent.InternalAgentRuntime.project_session_activity(
+                 "agt1_test",
+                 SalixAgent.InternalSession.open(state)
+               )
+    end
+  end
+
   defp internal(status, activity_status) do
     %{
       "runtime_kind" => "internal",

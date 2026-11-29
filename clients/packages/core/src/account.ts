@@ -67,6 +67,43 @@ const STEPS: ((sql: Sql) => void)[] = [
       CREATE TABLE item (name TEXT NOT NULL, key TEXT NOT NULL, json TEXT NOT NULL, PRIMARY KEY (name, key));
     `);
   },
+  // Personal Comma no longer lists still.fail chats as station-hosted Tasks: drop any reverse-synced still.fail rows
+  // kept by an earlier core so they do not show offline or keep non-station hosts linked, and strip the retired `url`
+  // field from remaining Comma station rows.
+  (sql) => {
+    for (const [stationRaw, threadRaw, jsonRaw] of sql.all(
+      "SELECT station, thread, json FROM station_task"
+    )) {
+      const station = String(stationRaw);
+      const thread = String(threadRaw);
+      let parsed: Record<string, unknown> | null = null;
+      try {
+        const value: unknown = JSON.parse(String(jsonRaw));
+        if (value && typeof value === "object" && !Array.isArray(value))
+          parsed = value as Record<string, unknown>;
+      } catch {
+        // Malformed row; dropped below if still.fail-prefixed.
+      }
+      const hasUrl = typeof parsed?.url === "string" && parsed.url.trim().length > 0;
+      if (station.startsWith("stillfail-") || hasUrl) {
+        sql.run("DELETE FROM station_task WHERE station = ? AND thread = ?", [
+          station,
+          thread,
+        ]);
+        continue;
+      }
+      if (parsed && "url" in parsed) {
+        const { url: _retired, ...clean } = parsed;
+        sql.run("UPDATE station_task SET json = ? WHERE station = ? AND thread = ?", [
+          JSON.stringify(clean),
+          station,
+          thread,
+        ]);
+      }
+    }
+    sql.run("DELETE FROM station_entry WHERE substr(station, 1, 10) = 'stillfail-'");
+    sql.run("DELETE FROM station_outbox WHERE substr(station, 1, 10) = 'stillfail-'");
+  },
 ];
 
 const listedKey = (workspace: string) => `stations.listed:${workspace}`;

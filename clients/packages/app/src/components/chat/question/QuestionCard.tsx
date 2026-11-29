@@ -479,14 +479,6 @@ function QuestionForm({
       ) : null}
       <output className="comma-agent-card-note">{note}</output>
       <div className="comma-agent-card-foot">
-        <span className="comma-agent-card-hint">
-          <kbd>↑</kbd>
-          <kbd>↓</kbd> {messages.chat_question_hint_select()}
-          <span aria-hidden="true" className="comma-agent-card-hint-sep">
-            ·
-          </span>
-          <kbd>↵</kbd> {messages.chat_question_send()}
-        </span>
         <span className="comma-agent-card-actions">
           <Button
             hierarchy="secondary-gray"

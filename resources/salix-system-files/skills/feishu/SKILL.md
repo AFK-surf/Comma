@@ -144,7 +144,9 @@ there with `env.exec`.
 
 - Discover commands with `lark-cli --help` and `lark-cli <domain> --help`. Do
   not guess flags.
-- Output is a JSON envelope. Check `ok == true` before you report success.
+- Output is a JSON envelope. Check `ok == true` before you report success, and
+  report the outcome in plain words without echoing raw JSON or status flags
+  unless asked.
 - Use Lark international with `--domain https://open.larksuite.com` where the
   command asks for a domain.
 

@@ -98,8 +98,6 @@ defmodule CommaWeb.MemberSourceIngest do
          {:ok, true} <- Proactive.automatic?(group, owner) do
       # Task matters the owner already answered in the Task close here.
       CommaWeb.ProactiveTask.reconcile(ctx, home, owner)
-      # Station chats that wait for the owner, and those that moved on.
-      CommaWeb.ProactiveStationTask.reconcile(ctx, home, owner)
 
       case ingest(workspace, owner, proactive: true) do
         {:ok, outcome} ->

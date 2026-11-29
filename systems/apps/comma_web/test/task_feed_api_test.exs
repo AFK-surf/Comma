@@ -189,9 +189,22 @@ defmodule CommaWeb.TaskFeedApiTest do
         {:ok, Map.put(rec, "status", "failed")}
       end)
 
+    # Task 4: freshly created task with only its initial brief (no milestone or agent reply yet)
+    {:ok, task4} =
+      SalixCluster.TaskSchedules.create_task_conversation(
+        group_id,
+        workspace["router_agent_id"],
+        worker,
+        %{
+          "title" => "feed 里合并的 pr icon 颜色不对",
+          "content" => "feed 里合并的 pr icon 颜色不对",
+          "client_request_id" => "tf-4-#{suffix}"
+        }
+      )
+
     path = "/v1/comma/groups/#{group_id}/task-feed"
 
-    # Full feed returns all 3 entries with exact locked JSON contract and ETag 304 support
+    # Full feed returns all 4 entries (including the newly created brief-only task) with ETag 304 support
     resp = user_req(session["token"], :get, path) |> expect_status(200)
     etag = resp |> Req.Response.get_header("etag") |> List.first()
     assert is_binary(etag) and etag != ""
@@ -202,7 +215,20 @@ defmodule CommaWeb.TaskFeedApiTest do
     body = resp.body
     assert body["has_more"] == false
     assert body["next_cursor"] == nil
-    assert length(body["entries"]) == 3
+    assert length(body["entries"]) == 4
+
+    entry4 = Enum.find(body["entries"], &(&1["conversation_id"] == task4["conversation_id"]))
+    assert is_binary(entry4["id"]) and String.starts_with?(entry4["id"], "tfe_")
+    assert entry4["cluster_key"] == "brief"
+    assert entry4["trigger_kind"] == "brief"
+    assert entry4["trigger_text"] == nil
+    assert entry4["task_title"] == "feed 里合并的 pr icon 颜色不对"
+    assert entry4["task_status"] == "active"
+    assert entry4["review_version"] == nil
+    assert entry4["milestone_count"] == 0
+    assert entry4["milestones"] == []
+    assert entry4["outcome_message_id"] == nil
+    assert entry4["outcome_text"] == nil
 
     entry1 = Enum.find(body["entries"], &(&1["conversation_id"] == task1["conversation_id"]))
     assert is_binary(entry1["id"]) and String.starts_with?(entry1["id"], "tfe_")
@@ -252,7 +278,7 @@ defmodule CommaWeb.TaskFeedApiTest do
       |> expect_status(200)
       |> Map.fetch!(:body)
 
-    assert length(page2["entries"]) == 1
+    assert length(page2["entries"]) == 2
     assert page2["has_more"] == false
     assert page2["next_cursor"] == nil
 

@@ -38,7 +38,7 @@ internal data class Plugin(
     companion object {
         /** Google Colab: its accounts run Colab VMs, which removing the plugin stops first. */
         const val COLAB = "google-colab"
-        /** Monoid (`stillfail`): connects workspaces through stations and offers proactive notification levels. */
+        /** Monoid (`stillfail`): connects workspaces through stations. */
         const val STILLFAIL = "stillfail"
 
         fun parse(json: JSONObject): Plugin? {
@@ -357,36 +357,18 @@ internal data class PluginStation(
     }
 }
 
-/** The owner's proactive notification level for connected Monoid chats. */
-internal enum class StillfailNotificationLevel(val wire: String) {
-    OFF("off"),
-    ACTION_NEEDED("action_needed"),
-    ISSUES("issues"),
-    ALL("all");
-
-    companion object {
-        fun parse(wire: String?): StillfailNotificationLevel =
-            entries.firstOrNull { it.wire == wire } ?: ACTION_NEEDED
-    }
-}
-
 /**
- * Connected Monoid workspaces (`pluginStations`), single-station disconnect, and 4-tier proactive notification level.
+ * Connected Monoid workspaces (`pluginStations`) and single-station disconnect.
  * Followed only while the installed Monoid plugin detail page is open.
  */
 internal class PluginStationsModel(val scope: WorkspaceScope, val plugin: String) {
     /** Null until the first read completes. */
     var stations: List<PluginStation>? = null
         private set
-    var notificationLevel: StillfailNotificationLevel = StillfailNotificationLevel.ACTION_NEEDED
-        private set
     /** Station id currently being disconnected, or null. */
     var pending: String? = null
         private set
-    /** True while a notification level change is in flight. */
-    var notificationPending: Boolean = false
-        private set
-    /** Last error code from the topic or local call: `load_failed`, `disconnect_failed`, `notification_save_failed`. */
+    /** Last error code from the topic or local call: `load_failed`, `disconnect_failed`. */
     var error: String? = null
         private set
 
@@ -400,9 +382,7 @@ internal class PluginStationsModel(val scope: WorkspaceScope, val plugin: String
                     val json = update.value as? JSONObject ?: return@collect
                     stations = if (!json.has("stations") || json.isNull("stations")) null
                         else json.objects("stations").mapNotNull(PluginStation::parse)
-                    notificationLevel = StillfailNotificationLevel.parse(json.string("notificationLevel"))
                     pending = json.string("pending")
-                    notificationPending = json.optBoolean("notificationPending", false)
                     error = json.string("error")
                     scope.changed()
                 }
@@ -433,34 +413,6 @@ internal class PluginStationsModel(val scope: WorkspaceScope, val plugin: String
             if (scope.current) {
                 if (pending == stationId) pending = null
                 error = "disconnect_failed"
-                scope.changed()
-            }
-            false
-        }
-    }
-
-    /** Saves the owner's proactive notification level; disabled while another save is in flight. */
-    suspend fun setNotificationLevel(level: StillfailNotificationLevel): Boolean {
-        if (!scope.current || notificationPending || level == notificationLevel) return false
-        val previous = notificationLevel
-        notificationLevel = level
-        notificationPending = true
-        error = null
-        scope.changed()
-        return try {
-            scope.call("plugin.station.notificationLevel.set", json("plugin" to plugin, "level" to level.wire))
-            if (scope.current) {
-                notificationPending = false
-                scope.changed()
-            }
-            true
-        } catch (e: kotlinx.coroutines.CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            if (scope.current) {
-                notificationLevel = previous
-                notificationPending = false
-                error = "notification_save_failed"
                 scope.changed()
             }
             false

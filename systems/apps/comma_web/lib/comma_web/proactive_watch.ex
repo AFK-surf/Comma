@@ -180,7 +180,7 @@ defmodule CommaWeb.ProactiveWatch do
   # so. The Router can reread the source.
   @wake_bytes 4_000
   @cut "[evidence truncated]"
-  @first ~w(instructions source_ref intent request_id watch_id now_ms)
+  @first ~w(instructions source_ref intent event_id watch_id now_ms)
   @shrinkable ~w(event source context previous related_read source_read)
 
   defp bounded(content) when byte_size(content) <= @wake_bytes, do: content
@@ -248,6 +248,33 @@ defmodule CommaWeb.ProactiveWatch do
        )}
     end
   end
+
+  @doc """
+  Maps an owner's watch slug (`proactive.watch` `key`) to its canonical
+  `MailInteraction` matter key so `proactive.act` accepts either form.
+  """
+  def matter_key(ctx, owner, slug)
+      when is_map(ctx) and is_binary(owner) and is_binary(slug) do
+    if Regex.match?(~r/^[a-z0-9_-]{1,80}$/, slug) do
+      with {:ok, row} <-
+             Store.get_by_agent_path(ctx.agent_id, "/loops/proactive/" <> slug <> ".elf"),
+           true <- row["group_id"] == ctx.group_id,
+           binding =
+             get_in(row, ["config", "comma_proactive"]) || get_in(row, ["config", "comma_mail"]),
+           true <- is_map(binding) and binding["user_id"] == owner,
+           source_ref when is_binary(source_ref) and source_ref != "" <-
+             get_in(row, ["config", "source_ref"]) do
+        account = CommaWeb.Proactive.source_account(get_in(row, ["config", "source"]) || %{})
+        {:ok, SalixIM.MailInteraction.key(account, source_ref)}
+      else
+        _ -> {:error, :not_found}
+      end
+    else
+      {:error, :not_found}
+    end
+  end
+
+  def matter_key(_ctx, _owner, _slug), do: {:error, :not_found}
 
   # Earlier releases enrolled these Loops for every owner. The proactive check
   # reads the same sources through official APIs, so the product retires them.

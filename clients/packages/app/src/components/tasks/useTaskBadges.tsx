@@ -36,10 +36,10 @@ type LoadedTask = {
   pullRequest?: TaskPullRequest | undefined;
   /** Set on a Loop Task only. */
   loop?: TaskLoop | undefined;
+  /** Set when a Comma-initiated Task runs on a connected Monoid (`still.fail`) station. */
+  runsOn?: ProductInboxItem["runsOn"];
   /** Set on a Task a station hosts. */
   host?: TaskHostFacts | undefined;
-  /** Set on a still.fail station's chat: its page in still.fail. */
-  url?: string | undefined;
   /** Set on a Task accepted from another person's request. */
   requestedBy?: ProductInboxItem["requestedBy"];
   /** Set on a Task together: the people it was started with. */
@@ -130,18 +130,21 @@ export function useTaskBadges(
     [tasks]
   );
 
+  const runsOns = useMemo(
+    () =>
+      new Map(
+        tasks.flatMap((task) =>
+          task.runsOn ? [[task.conversationId, task.runsOn] as const] : []
+        )
+      ),
+    [tasks]
+  );
+
   const hosts = useMemo(
     () =>
       new Map(
         tasks.flatMap((task) =>
-          task.host
-            ? [
-                [
-                  task.conversationId,
-                  { ...task.host, stillfail: task.url !== undefined },
-                ] as const,
-              ]
-            : []
+          task.host ? [[task.conversationId, task.host] as const] : []
         )
       ),
     [tasks]
@@ -170,6 +173,7 @@ export function useTaskBadges(
   const renderTaskBadges = useCallback(
     (task: { conversationId: string; origin?: string | undefined }): ReactNode => {
       const host = hosts.get(task.conversationId);
+      const runsOn = runsOns.get(task.conversationId);
       const requestedBy = requesters.get(task.conversationId);
       const together = togethers.get(task.conversationId);
       const origin = taskOriginKey(task.origin);
@@ -194,7 +198,14 @@ export function useTaskBadges(
             ) : null}
           </>
         );
-      if (labels.length === 0 && !pullRequest && !origin && !loop && !together)
+      if (
+        labels.length === 0 &&
+        !pullRequest &&
+        !origin &&
+        !loop &&
+        !together &&
+        !runsOn
+      )
         return null;
       return (
         <TaskBadgeChips
@@ -205,11 +216,22 @@ export function useTaskBadges(
           origin={origin}
           pullRequest={pullRequest}
           requestedBy={requestedBy}
+          runsOn={runsOn}
           together={together}
         />
       );
     },
-    [catalogById, hosts, loops, metaById, onOpen, pullRequests, requesters, togethers]
+    [
+      catalogById,
+      hosts,
+      loops,
+      metaById,
+      onOpen,
+      pullRequests,
+      requesters,
+      runsOns,
+      togethers,
+    ]
   );
 
   return { catalog, catalogById, metaById, renderTaskBadges };
@@ -228,6 +250,7 @@ export function TaskBadgeChips({
   origin,
   pullRequest,
   requestedBy,
+  runsOn,
   together,
 }: {
   /** The Task the chips are of; a Task together's faces read its Members on hover. */
@@ -241,11 +264,16 @@ export function TaskBadgeChips({
   pullRequest?: TaskPullRequest | undefined;
   /** Who sent the request the Task came from: its chip names them. */
   requestedBy?: ProductInboxItem["requestedBy"];
+  /** Set when a Comma-initiated Task runs on a connected Monoid (`still.fail`) station. */
+  runsOn?: ProductInboxItem["runsOn"];
   /** A Task together: the people it was started with, whose faces stand in for its platform. */
   together?: readonly string[] | undefined;
 }) {
   const messages = useCommaMessages();
   const peopleEnabled = useOptionalCommaClientSettings()?.peopleEnabled ?? false;
+  const isMonoid = runsOn?.kind === "stillfail";
+  const showOriginChip =
+    origin && !(isMonoid && (origin === "comma" || origin === "monoid"));
   // A squeezed row keeps two chips; the trigger chip takes the first place.
   const folded = labels.length - (loop ? 1 : 2);
   return (
@@ -301,13 +329,22 @@ export function TaskBadgeChips({
           }
           testId="task-card-request"
         />
-      ) : origin ? (
+      ) : showOriginChip ? (
         <TaskPlatformChip
           label={taskOriginLabel(messages, origin)}
           nested
           onOpen={onOpen ? () => onOpen({ platform: origin }) : undefined}
           origin={origin}
           testId="task-card-platform"
+        />
+      ) : null}
+      {isMonoid ? (
+        <TaskPlatformChip
+          label={runsOn.workspace || taskOriginLabel(messages, "monoid")}
+          nested
+          onOpen={onOpen ? () => onOpen({ platform: "monoid" }) : undefined}
+          origin="monoid"
+          testId="task-card-monoid"
         />
       ) : null}
     </>

@@ -1123,6 +1123,121 @@ defmodule SalixVerifiedKernel.SessionBoundaryTest do
     assert {:round_boundary, []} = Session.query(session, :output_committed, {plan, false})
   end
 
+  test "only a background-only activation settles a silent end_turn during repair" do
+    phase = {:repair_required, 0}
+    assistant = %{"type" => "assistant", "message_id" => 2, "content" => ""}
+    unsettled = %{"type" => "session_event", "kind" => "runaway_unsettled_round"}
+    loop = %{"provider" => "loop", "loop_id" => "lop1"}
+    person = %{"provider" => "internal", "source_actor_type" => "user"}
+
+    activation = fn messages ->
+      messages =
+        messages
+        |> Enum.with_index(1)
+        |> Enum.map(fn {message, id} ->
+          Map.merge(
+            %{id: id, role: "user", content: "wake", source_message_id: "m#{id}"},
+            message
+          )
+        end)
+
+      open(
+        session_id: "session",
+        messages: messages,
+        next_message_id: length(messages) + 1,
+        last_ack_message_id: 0
+      )
+    end
+
+    settles? = fn session ->
+      {:ok, events, _, plan} =
+        Session.query(session, :finish_output, {[], assistant, 2, phase, :silent, unsettled})
+
+      case Session.query(session, :output_preparation, {phase, "done", true}) do
+        {%{"status" => "accepted", "outcome" => "done"}, [:draft_clear]} ->
+          assert Enum.any?(events, &(&1["type"] == "ack" and &1["last_ack_message_id"] == 2))
+
+          assert Enum.any?(
+                   events,
+                   &(&1["type"] == "visible_reply_repair" and &1["status"] == "completed")
+                 )
+
+          assert {:completed, []} = Session.query(session, :output_committed, {plan, false})
+          true
+
+        {%{"status" => "not_settled", "reason" => "repair_required"}, []} ->
+          refute Enum.any?(events, &(&1["type"] == "ack"))
+          assert {:round_boundary, []} = Session.query(session, :output_committed, {plan, false})
+          false
+      end
+    end
+
+    # A Loop or schedule run with its creator's authority is still a human
+    # source: it queues behind a person's activation.
+    assert Session.query(activation.([]), :human_source_origin?, loop)
+
+    assert ["m1"] ==
+             Session.query(activation.([%{trusted_origin: loop}]), :active_human_source_ids)
+
+    for origin <- [
+          loop,
+          %{"provider" => "schedule", "schedule_id" => "sch1"},
+          %{
+            "provider" => "internal",
+            "source_actor_type" => "system",
+            "proactive_handoff" => true
+          }
+        ] do
+      assert settles?.(activation.([%{trusted_origin: origin}])), inspect(origin)
+      assert settles?.(activation.([%{trusted_origins: [origin]}])), inspect(origin)
+    end
+
+    for origin <- [
+          person,
+          %{"provider" => "slack", "source_actor_type" => "provider_user"},
+          # A Worker Task's input, its Loop wakes and its scheduled windows.
+          %{
+            "provider" => "internal",
+            "conversation_kind" => "agent_task",
+            "source_actor_type" => "agent"
+          },
+          %{"provider" => "loop", "loop_id" => "lop1", "conversation_kind" => "agent_task"},
+          %{
+            "provider" => "internal",
+            "conversation_kind" => "agent_task",
+            "source_actor_type" => "system"
+          },
+          # A Worker's report to its Router.
+          %{
+            "provider" => "internal",
+            "conversation_kind" => "user_chat",
+            "source_actor_type" => "agent"
+          },
+          %{"provider" => "internal", "source_actor_type" => "provider_system"},
+          %{"provider" => "loop", "loop_id" => "lop1", "source_actor_type" => "provider_user"}
+        ] do
+      refute settles?.(activation.([%{trusted_origin: origin}])), inspect(origin)
+    end
+
+    # Every origin of every wakeable message counts; a missing one fails closed.
+    refute settles?.(activation.([%{trusted_origin: loop, trusted_origins: [person]}]))
+    refute settles?.(activation.([%{trusted_origin: loop}, %{trusted_origin: person}]))
+    refute settles?.(activation.([%{trusted_origin: loop}, %{}]))
+    refute settles?.(activation.([%{}]))
+    refute settles?.(activation.([]))
+
+    # Context staged without a wake does not decide.
+    assert settles?.(
+             activation.([%{trusted_origin: loop}, %{trusted_origin: person, no_wake: true}])
+           )
+
+    # Only a done turn may be silent.
+    background = activation.([%{trusted_origin: loop}])
+
+    assert {%{"status" => "not_settled", "reason" => "repair_required"}, []} =
+             Session.query(background, :output_preparation, {phase, "blocked", true})
+  end
+
   test "compaction admits fresh input beyond its ceiling but rejects changed covered content and coordinates" do
     session = open(storage_format: 3, summary_sequence: 2, compacted_through: 4)
     view = [%{id: 5, content: "covered"}]

@@ -71,6 +71,7 @@ export interface ChatPanelImageProps {
   onCopy?: () => Promise<void> | void;
   onContextMenu?: (event: ReactMouseEvent<HTMLElement>) => void;
   previewTitle?: string;
+  showCopyButton?: boolean;
   src: string;
 }
 
@@ -254,6 +255,7 @@ export const ChatPanelImage = ({
   onCopy,
   onContextMenu,
   previewTitle = "Generated image preview",
+  showCopyButton = true,
   src,
 }: ChatPanelImageProps) => {
   const messages = useCommaMessages();
@@ -314,45 +316,51 @@ export const ChatPanelImage = ({
             onContextMenu={onContextMenu}
           />
         </button>
-        <div className="chat-panel-image-toolbar">
-          <button
-            aria-label={
-              copyState === "copied"
-                ? "Image copied"
-                : copyState === "error"
-                  ? "Copy image failed. Try again"
-                  : "Copy image"
-            }
-            className="chat-panel-image-action"
-            {...buttonPressFeedback}
-            onClick={() => void copyImage()}
-            title={
-              copyState === "copied"
-                ? "Copied"
-                : copyState === "error"
-                  ? "Copy failed"
-                  : "Copy image"
-            }
-            type="button"
-          >
-            <CopyStateIcon copied={copyState === "copied"} />
-          </button>
-          {download ? (
-            <ChatPanelMediaDownloadControl
-              buttonClassName="chat-panel-image-action"
-              controller={downloadController}
-              icon={<DownloadIcon className="size-2xl" />}
-              kind="image"
-            />
-          ) : null}
-          <span aria-live="polite" className="sr-only">
-            {copyState === "copied"
-              ? "Image copied."
-              : copyState === "error"
-                ? "Could not copy the image."
-                : ""}
-          </span>
-        </div>
+        {showCopyButton || download ? (
+          <div className="chat-panel-image-toolbar">
+            {showCopyButton ? (
+              <button
+                aria-label={
+                  copyState === "copied"
+                    ? "Image copied"
+                    : copyState === "error"
+                      ? "Copy image failed. Try again"
+                      : "Copy image"
+                }
+                className="chat-panel-image-action"
+                {...buttonPressFeedback}
+                onClick={() => void copyImage()}
+                title={
+                  copyState === "copied"
+                    ? "Copied"
+                    : copyState === "error"
+                      ? "Copy failed"
+                      : "Copy image"
+                }
+                type="button"
+              >
+                <CopyStateIcon copied={copyState === "copied"} />
+              </button>
+            ) : null}
+            {download ? (
+              <ChatPanelMediaDownloadControl
+                buttonClassName="chat-panel-image-action"
+                controller={downloadController}
+                icon={<DownloadIcon className="size-2xl" />}
+                kind="image"
+              />
+            ) : null}
+            {showCopyButton ? (
+              <span aria-live="polite" className="sr-only">
+                {copyState === "copied"
+                  ? "Image copied."
+                  : copyState === "error"
+                    ? "Could not copy the image."
+                    : ""}
+              </span>
+            ) : null}
+          </div>
+        ) : null}
       </figure>
       <ChatPanelMediaPreview
         instantMotion={previewInstantMotion}

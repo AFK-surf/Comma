@@ -94,7 +94,7 @@ const MAX_BACKOFF_MS = 15_000;
 // A brief outage, such as a laptop waking while Wi-Fi rejoins, recovers
 // silently. The stale-transcript warning appears only once the 1s, 2s and 4s
 // retries have also failed and the next wait would be at least this long.
-const STALE_WARNING_BACKOFF_MS = 8_000;
+export const STALE_WARNING_BACKOFF_MS = 8_000;
 const AWAITING_TIMEOUT_MS = 150_000;
 const TASK_EVENT_WAIT_MS = 30_000;
 const ACTIVITY_TTL_MS = 150_000;
@@ -608,6 +608,8 @@ export class ConversationChannel {
   // The opening snapshot is the conversation's history, not an arrival, so
   // appends are only reported once one canonical set has been observed.
   private hasObservedCanonicalSnapshot = false;
+  // Cache upgrade needs a server read in this channel, even when cached rows supply the notification baseline.
+  private receivedCanonicalSnapshot = false;
   private streamWaitMs: number | undefined;
   private state: ConversationChannelState = {
     activity: undefined,
@@ -815,6 +817,10 @@ export class ConversationChannel {
   /** Raw server messages before display-only question-answer hiding, for persistence. */
   getCanonicalServerMessages(): ChatMessage[] {
     return this.serverMessages;
+  }
+
+  hasReceivedCanonicalSnapshot(): boolean {
+    return this.receivedCanonicalSnapshot;
   }
 
   getObservationState(): ConversationObservationState {
@@ -2823,6 +2829,7 @@ export class ConversationChannel {
     this.serverMessages = nextServerMessages;
     if (!suspiciousEmpty) {
       this.hasObservedCanonicalSnapshot = true;
+      this.receivedCanonicalSnapshot = true;
       this.coverage = this.coverage.addRuns(messageSeqs(nextRawMessages));
     }
 

@@ -137,6 +137,7 @@ These reasons can clear a reply obligation or advance the ACK without a visible 
 | Local disposition | `docs/agent-runtime.md`: failures without a safe notification path retire locally. The disposition closes the turn. |
 | Model failure without a destination | `llmFailureAck`: only a final failure with no pending send ACKs. A retryable failure keeps the source for retries or one notice. |
 | `end_turn` without a reply | `docs/tools-integrations.md#ownership-and-failure`: a plain reply target is advisory. Only Task cards fence the ACK. |
+| Silent background `end_turn` | During a repair phase with no blocking obligation, `end_turn` with `outcome: done`, `no_reply: true` and no reply settles cleanly when every origin of every wakeable message in the open activation is a Router Loop or schedule run, or an `internal` `system` handoff. A person, an `agent` sender, an `agent_task` conversation, `provider_system` input, or a missing origin keeps the repair. |
 | Exhausted repair | The repair budget is bounded. The session records `visible_reply_repair_exhausted`. |
 | Provider-wait yield | `docs/agent-runtime.md`: a Router wait yields to queued human input. |
 | Onboarding after a failed send or an exhausted guard | Channel welcomes are optional. |

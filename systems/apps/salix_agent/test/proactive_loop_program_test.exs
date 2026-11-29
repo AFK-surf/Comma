@@ -38,7 +38,10 @@ defmodule SalixAgent.ProactiveLoopProgramTest do
       assert decision["state"]["context"] == %{"messages" => ["Owner wants an update"]}
       assert {"agent.notify", notification} = Enum.find(calls, &(elem(&1, 0) == "agent.notify"))
       assert notification["dedup_key"] == "event-1"
-      assert Jason.decode!(notification["content"])["source_ref"] == "source://exact"
+      evidence = Jason.decode!(notification["content"])
+      assert evidence["source_ref"] == "source://exact"
+      assert evidence["event_id"] == "event-1"
+      refute Map.has_key?(evidence, "request_id")
 
       assert List.last(calls) ==
                {"loop.ack",

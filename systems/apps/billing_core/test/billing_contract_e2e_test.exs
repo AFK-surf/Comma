@@ -66,6 +66,36 @@ defmodule BillingContractE2ETest do
     assert Decimal.eq?(claude_prices["anthropic/claude-sonnet-5.5"], Decimal.new("2"))
   end
 
+  test "every Claude input price has a one-hour cache write price of twice its amount" do
+    unless SystemsRuntime.Proc.whereis(BillingCore.Repo), do: start_supervised!(BillingCore.Repo)
+    owner = Ecto.Adapters.SQL.Sandbox.start_owner!(BillingCore.Repo, shared: true)
+    on_exit(fn -> Ecto.Adapters.SQL.Sandbox.stop_owner(owner) end)
+
+    [[inputs, unmatched]] =
+      BillingCore.Repo.query!("""
+      SELECT count(*), count(*) FILTER (WHERE hour.id IS NULL)
+      FROM meter_pricing_catalog input
+      LEFT JOIN meter_pricing_catalog hour
+        ON hour.resource_kind = input.resource_kind AND hour.provider = input.provider
+       AND hour.sku = input.sku AND hour.effective_at = input.effective_at
+       AND hour.component = replace(input.component, 'input', 'cache_write_1h')
+       AND hour.usd_micros_per_unit = input.usd_micros_per_unit * 2
+      WHERE input.resource_kind = 'llm' AND input.sku ILIKE '%claude%'
+        AND input.component IN ('input', 'input:short_context', 'input:long_context')
+      """).rows
+
+    assert inputs > 0
+    assert unmatched == 0
+
+    [[rate]] =
+      BillingCore.Repo.query!(
+        "SELECT usd_micros_per_unit FROM meter_pricing_catalog WHERE resource_kind = 'llm' " <>
+          "AND provider = 'anthropic' AND sku = 'claude-sonnet-5-5' AND component = 'cache_write_1h'"
+      ).rows
+
+    assert Decimal.eq?(rate, Decimal.new("4"))
+  end
+
   @tag :byok
   test "Comma tenant credentials preserve usage without model admission or ledger charges" do
     state =
@@ -118,6 +148,56 @@ defmodule BillingContractE2ETest do
              })
 
     assert bridge_charge.charged_credits == 20
+  end
+
+  test "one-hour cache writes are charged at their own price" do
+    state =
+      State.new(
+        pricing_catalog: [
+          price(:llm, :input, "anthropic", "claude-x", 2),
+          price(:llm, :cache_write, "anthropic", "claude-x", 3),
+          price(:llm, :cache_write_1h, "anthropic", "claude-x", 4)
+        ],
+        grants: [grant("comma_ba", 1_000)]
+      )
+
+    # 100 prompt tokens: 60 written to the cache, 50 of them for an hour.
+    assert {:ok, charge, _state} =
+             deliver_llm(%{
+               state: state,
+               typed_sink: TypedSinkFake,
+               billing_context: owner("comma", "comma_ba", "agent_round"),
+               source_key: "claude:1h",
+               provider: "anthropic",
+               model: "claude-x",
+               credential_scope: "platform",
+               metered_at: @now,
+               usage: %{
+                 prompt_tokens: 100,
+                 cache_write_input_tokens: 60,
+                 cache_write_1h_input_tokens: 50
+               }
+             })
+
+    assert charge.charged_credits == 40 * 2 + 10 * 3 + 50 * 4
+
+    settle_receive({:typed_rows, [%{"prompt_tokens" => 100, "cache_write_input_tokens" => 60}]})
+  end
+
+  test "a Claude model on a direct Vertex AI URL bills as Anthropic" do
+    vertex = "https://us-east5-aiplatform.googleapis.com/v1/projects/p/locations/us-east5"
+
+    provider = fn base_url, model ->
+      LLMMetering.usage_row(%{base_url: base_url, model: model, usage: %{prompt_tokens: 1}})[
+        "provider"
+      ]
+    end
+
+    assert provider.(vertex, "claude-sonnet-5-5") == "anthropic"
+    assert provider.(vertex, "gemini-4-pro") == "gemini"
+
+    assert provider.("https://generativelanguage.googleapis.com/v1beta", "gemini-4-pro") ==
+             "gemini"
   end
 
   test "Comma and Bridge LLM metering writes typed rows then decrements ledger" do

@@ -1479,26 +1479,13 @@ function normalizeRecommendationIntegrationName(value: string | undefined) {
   return normalizeProviderBrandName(value);
 }
 
-const builtInRecommendationSources: Readonly<Record<string, RecommendationSource>> = {
-  stillfail: {
-    appId: "stillfail",
-    appName: "Monoid",
-    connectionId: "stillfail",
-    enabled: true,
-    kind: "im_connect",
-    label: "Monoid",
-  },
-};
-
 function resolveRecommendationSource(
   sources: readonly RecommendationSource[],
   sourceId: string | undefined
 ) {
   if (!sourceId) return undefined;
-  return (
-    sources.find(
-      (source) => source.connectionId === sourceId || source.appId === sourceId
-    ) ?? builtInRecommendationSources[sourceId]
+  return sources.find(
+    (source) => source.connectionId === sourceId || source.appId === sourceId
   );
 }
 

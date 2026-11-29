@@ -992,27 +992,6 @@ defmodule CommaWeb.SalixClient do
   end
 
   @impl true
-  def list_station_tasks(workspace, member_scope)
-      when is_map(workspace) and is_map(member_scope) do
-    observe_salix(:salix_boundary, fn ->
-      with {:ok, workspace} <- resolve_workspace_scope(workspace) do
-        group_id = workspace["default_group_id"]
-
-        device_emails =
-          if member_scope[:is_owner] == true,
-            do: SalixEnv.StillfailDevices.owner_emails_by_device(group_id),
-            else: %{}
-
-        {:ok,
-         SalixWeb.StationTaskIndex.list(group_id, %{
-           email: member_scope[:email],
-           device_emails: device_emails
-         })}
-      end
-    end)
-  end
-
-  @impl true
   def read_station_task(workspace, station_id, thread, opts)
       when is_map(workspace) and is_binary(station_id) and is_binary(thread) and is_map(opts) do
     observe_salix(:salix_boundary, fn ->
@@ -1080,15 +1059,25 @@ defmodule CommaWeb.SalixClient do
 
   @impl true
   def list_group_conversations(workspace, opts) when is_map(workspace) and is_list(opts) do
+    group_id = workspace["default_group_id"]
+
     observe_salix(:salix_boundary, fn ->
-      SalixIM.Conversations.list_group_conversations(workspace["default_group_id"], opts)
+      with {:ok, %{"data" => conversations} = page} when is_list(conversations) <-
+             SalixIM.Conversations.list_group_conversations(group_id, opts) do
+        {:ok, Map.put(page, "data", annotate_stillfail_runs_on(group_id, conversations))}
+      end
     end)
   end
 
   @impl true
   def list_group_activity_tasks(workspace) when is_map(workspace) do
+    group_id = workspace["default_group_id"]
+
     observe_salix(:salix_boundary, fn ->
-      SalixIM.ConversationServer.list_group_activity_tasks(workspace["default_group_id"])
+      with {:ok, conversations} when is_list(conversations) <-
+             SalixIM.ConversationServer.list_group_activity_tasks(group_id) do
+        {:ok, annotate_stillfail_runs_on(group_id, conversations)}
+      end
     end)
   end
 
@@ -1158,11 +1147,13 @@ defmodule CommaWeb.SalixClient do
 
   @impl true
   def get_group_conversation(workspace, conversation_id) when is_map(workspace) do
+    group_id = workspace["default_group_id"]
+
     observe_salix(:salix_boundary, fn ->
-      SalixIM.Conversations.get_group_conversation(
-        workspace["default_group_id"],
-        conversation_id
-      )
+      with {:ok, conversation} when is_map(conversation) <-
+             SalixIM.Conversations.get_group_conversation(group_id, conversation_id) do
+        {:ok, annotate_stillfail_runs_on_one(group_id, conversation)}
+      end
     end)
   end
 
@@ -1377,13 +1368,93 @@ defmodule CommaWeb.SalixClient do
   @impl true
   def get_group_conversation_with_messages(workspace, conversation_id, opts)
       when is_map(workspace) and is_list(opts) do
+    group_id = workspace["default_group_id"]
+
     observe_salix(:salix_boundary, fn ->
-      SalixIM.Conversations.get_group_conversation_with_messages(
-        workspace["default_group_id"],
-        conversation_id,
-        opts
-      )
+      with {:ok, conversation} when is_map(conversation) <-
+             SalixIM.Conversations.get_group_conversation_with_messages(
+               group_id,
+               conversation_id,
+               opts
+             ) do
+        {:ok, annotate_stillfail_runs_on_one(group_id, conversation)}
+      end
     end)
+  end
+
+  defp annotate_stillfail_runs_on_one(group_id, conversation) when is_map(conversation) do
+    case annotate_stillfail_runs_on(group_id, [conversation]) do
+      [updated] -> updated
+      _ -> conversation
+    end
+  end
+
+  defp annotate_stillfail_runs_on(group_id, conversations)
+       when is_binary(group_id) and is_list(conversations) do
+    has_station_run? =
+      Enum.any?(conversations, fn
+        %{"runs_on" => %{"kind" => "station", "device_id" => device_id}}
+        when is_binary(device_id) and device_id != "" ->
+          true
+
+        _ ->
+          false
+      end)
+
+    if not has_station_run? do
+      conversations
+    else
+      stations_by_id = stillfail_stations_by_device(group_id)
+
+      Enum.map(conversations, fn
+        %{"runs_on" => %{"kind" => "station", "device_id" => device_id} = runs_on} = conversation
+        when is_binary(device_id) and device_id != "" ->
+          case Map.get(stations_by_id, device_id) do
+            %{} = station ->
+              annotated =
+                runs_on
+                |> Map.put("device_kind", "stillfail")
+                |> maybe_put("workspace", stillfail_workspace_label(station))
+
+              Map.put(conversation, "runs_on", annotated)
+
+            nil ->
+              if SalixStore.StillfailStations.stillfail_device?(group_id, device_id) do
+                Map.put(conversation, "runs_on", Map.put(runs_on, "device_kind", "stillfail"))
+              else
+                conversation
+              end
+          end
+
+        conversation ->
+          conversation
+      end)
+    end
+  end
+
+  defp annotate_stillfail_runs_on(_group_id, conversations), do: conversations
+
+  defp stillfail_stations_by_device(group_id) do
+    case SalixEnv.StillfailDevices.list(group_id) do
+      {:ok, stations} when is_list(stations) ->
+        Map.new(stations, &{&1["id"], &1})
+
+      _ ->
+        %{}
+    end
+  end
+
+  defp stillfail_workspace_label(station) when is_map(station) do
+    case get_in(station, ["workspace", "name"]) do
+      name when is_binary(name) and name != "" ->
+        name
+
+      _ ->
+        case station["name"] do
+          name when is_binary(name) and name != "" and name != "Monoid" -> name
+          _ -> nil
+        end
+    end
   end
 
   @impl true

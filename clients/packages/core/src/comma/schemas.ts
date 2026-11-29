@@ -141,14 +141,6 @@ export const mcpServersSchema = lazySchema(() =>
     .strip()
 );
 
-/** The owner's proactive notification level for connected still.fail chats. */
-export const stillfailNotificationLevelSchema = z.enum([
-  "off",
-  "action_needed",
-  "issues",
-  "all",
-]);
-
 /** The still.fail stations a plugin connected (`/stillfail-stations`), as the server says them. */
 export const pluginStationsSchema = lazySchema(() =>
   z
@@ -176,7 +168,6 @@ export const pluginStationsSchema = lazySchema(() =>
           })
           .strip()
       ),
-      notification_level: stillfailNotificationLevelSchema.optional(),
     })
     .strip()
 );
@@ -295,6 +286,22 @@ export const taskPullRequestSchema = lazySchema(() =>
     .catch(undefined)
 );
 
+/**
+ * Where a Comma-initiated Task runs when delegated to a Monoid (`still.fail`) station.
+ * Decorates the Task card and Platform filter, so an unreadable value leaves the Task without.
+ */
+export const taskRunsOnSchema = lazySchema(() =>
+  z
+    .object({
+      kind: z.literal("stillfail"),
+      device_id: z.string().min(1).max(256).optional(),
+      workspace: z.string().min(1).max(256).optional(),
+    })
+    .strip()
+    .optional()
+    .catch(undefined)
+);
+
 /** A conversation as the task list reads it; what else the server sends is dropped. */
 export const taskConversationSchema = lazySchema(() =>
   z
@@ -314,6 +321,8 @@ export const taskConversationSchema = lazySchema(() =>
       id: z.string().min(1).max(256),
       kind: z.enum(["user_chat", "agent_task"]),
       origin: z.string().max(256).optional(),
+      /** Set when this Comma-initiated Task runs on a connected Monoid (`still.fail`) station. */
+      runs_on: taskRunsOnSchema,
       labels: z.array(z.string()).optional(),
       /** A coding Task's pull request, as last read from GitHub. */
       pull_request: taskPullRequestSchema,
@@ -490,6 +499,7 @@ export const taskSummarySchema = lazySchema(() =>
       kind: z.enum(["user_chat", "agent_task"]),
       labels: z.array(z.string()).optional(),
       origin: z.string().max(256).optional(),
+      runs_on: taskRunsOnSchema,
       loop: z.unknown().transform(taskLoop).optional(),
       run_started_at: z.number().int().positive().optional(),
       status: z.string().min(1).max(256),
@@ -608,10 +618,10 @@ export const stationTasksSchema = lazySchema(() =>
           /** The Group's label ids a person set on the station; none from a server before labels. */
           labels: z.array(z.string().max(128)).max(20).default([]),
           /**
-           * A still.fail station's chat: its page in still.fail, where it opens (a client cannot open it on its station).
-           * Null for any other station's Task; none from a server before it.
+           * Deprecated wire field kept only to detect and ignore reverse-synced still.fail rows from older servers.
+           * Parsed permissively so malformed legacy urls drop only their row instead of failing the whole list.
            */
-          url: z.string().startsWith("https://").max(500).nullable().default(null),
+          url: z.string().nullable().default(null),
           rev: z.number().int().nullable(),
         })
       )

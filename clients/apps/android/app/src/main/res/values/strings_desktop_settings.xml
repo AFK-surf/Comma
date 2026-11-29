@@ -225,7 +225,7 @@
     <string name="ds_plugins_station_disconnect_title">断开 %1$s？</string>
     <string name="ds_plugins_station_more">%1$s 的操作</string>
     <string name="ds_plugins_station_offline">离线</string>
-    <string name="ds_plugins_station_offline_notice">部分工作区离线。重新连上后，任务同步和主页卡片回复会自动恢复。</string>
+    <string name="ds_plugins_station_offline_notice">部分工作区离线。重新连上后可继续新建任务。</string>
     <string name="ds_plugins_station_online">在线</string>
     <string name="ds_plugins_station_unnamed">还没连上</string>
     <string name="ds_plugins_station_via">经 %1$s</string>

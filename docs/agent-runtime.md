@@ -116,7 +116,7 @@ Requests show a settled `end_turn` call and result the record omits.
 Only kernel-built messages change role; text and external tags cannot.
 Compaction, prompt changes, acknowledged attachments, archive advances, and extended tool-result groups can prevent cache reuse.
 Tests prove request structure, not live cache hits, cost, or rule-following.
-Claude thinking requests set `block_binding` to `drop_block`. The `llm_input_transformations` warning lists drops.
+Claude thinking off Vertex AI sets `block_binding` to `drop_block`; `llm_input_transformations` warnings list drops.
 
 ### Working state and durable fences
 

@@ -16,6 +16,16 @@ public enum ComputerUseAction {
         return try ComputerUseCore.persistAndFormat(snapshot: snapshot)
     }
 
+    public static func recaptureMigratedSnapshot(
+        matching metadata: ComputerUseSnapshotMetadata
+    ) throws -> ComputerUseCommandOutput {
+        let snapshot = try ComputerUseCore.recaptureMigratedSnapshot(
+            metadata: metadata,
+            includeScreenshot: true
+        )
+        return try ComputerUseCore.persistAndFormat(snapshot: snapshot)
+    }
+
     public static func listApps() -> ComputerUseCommandOutput {
         let lines = ComputerUseCore.listRunningApps().map { app in
             "\(app.name) — \(app.bundleID) [running\(app.isActive ? ", active" : "")]"
@@ -71,16 +81,31 @@ public enum ComputerUseAction {
             explicitIndex: elementIndex
         )
 
-        if cuIsAttributeSettable(node.element, name: kAXFocusedAttribute as String) {
-            _ = AXUIElementSetAttributeValue(
-                node.element,
-                kAXFocusedAttribute as CFString,
-                kCFBooleanTrue
-            )
+        let performType: () throws -> Void = {
+            if cuIsAttributeSettable(node.element, name: kAXFocusedAttribute as String) {
+                _ = AXUIElementSetAttributeValue(
+                    node.element,
+                    kAXFocusedAttribute as CFString,
+                    kCFBooleanTrue
+                )
+            }
+
+            let keyboard = BackgroundKeyboardDispatcher(targetPID: current.app.processIdentifier)
+            try keyboard.typeText(text)
         }
 
-        let keyboard = BackgroundKeyboardDispatcher(targetPID: current.app.processIdentifier)
-        try keyboard.typeText(text)
+        if node.frame != nil {
+            try DaemonCursor.shared.runApproachThenAction(
+                kind: .focusElement,
+                target: overlayTarget(for: current),
+                fallbackScreenPoint: overlayScreenPoint(for: node, in: current),
+                fallbackWindowFrame: current.windowFrame,
+                tracking: overlayTracking(for: node, in: current),
+                perform: performType
+            )
+        } else {
+            try performType()
+        }
 
         return try settledOutput(afterActionOn: current)
     }
@@ -102,13 +127,28 @@ public enum ComputerUseAction {
             throw ComputerUseError.elementNotSettable(elementIndex)
         }
 
-        let result = AXUIElementSetAttributeValue(
-            node.element,
-            kAXValueAttribute as CFString,
-            value as CFString
-        )
-        guard result == .success else {
-            throw UIElementError.axError(result, action: "setValue")
+        let performSet: () throws -> Void = {
+            let result = AXUIElementSetAttributeValue(
+                node.element,
+                kAXValueAttribute as CFString,
+                value as CFString
+            )
+            guard result == .success else {
+                throw UIElementError.axError(result, action: "setValue")
+            }
+        }
+
+        if node.frame != nil {
+            try DaemonCursor.shared.runApproachThenAction(
+                kind: .focusElement,
+                target: overlayTarget(for: current),
+                fallbackScreenPoint: overlayScreenPoint(for: node, in: current),
+                fallbackWindowFrame: current.windowFrame,
+                tracking: overlayTracking(for: node, in: current),
+                perform: performSet
+            )
+        } else {
+            try performSet()
         }
 
         return try settledOutput(afterActionOn: current)

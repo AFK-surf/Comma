@@ -66,10 +66,13 @@ final class ColorfulBorderView: NSView {
         }
     }
 
+    override var isOpaque: Bool { false }
+
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
 
         wantsLayer = true
+        layer?.isOpaque = false
         layer?.backgroundColor = NSColor.clear.cgColor
 
         metalLayer.device = renderer.device

@@ -154,6 +154,15 @@ function renderTestInspector(context: TaskFeedSessionInspectorContext) {
   );
 }
 
+function resolveTokenColor(token: string) {
+  const probe = document.createElement("span");
+  probe.style.color = `var(${token})`;
+  document.body.appendChild(probe);
+  const color = getComputedStyle(probe).color;
+  probe.remove();
+  return color;
+}
+
 describe("TaskFeedView V5 (Threads Multi-Column Deck + In-Column Drill-In)", () => {
   it("renders spacious columns side-by-side with strict newest-first order and no right split pane", async () => {
     await page.viewport(1280, 800);
@@ -1410,5 +1419,65 @@ describe("TaskFeedView V5 (Threads Multi-Column Deck + In-Column Drill-In)", () 
     expect(document.activeElement).toBe(runningInput);
     expect(reviewReplyBtn.dataset.active).toBe("false");
     expect(runningReplyBtn.dataset.active).toBe("true");
+  });
+
+  it("tints pull request attachment icons by state across light and dark themes", async () => {
+    await page.viewport(1280, 800);
+    const states = ["open", "merged", "closed", "draft"] as const;
+    const entries = states.map((state, index) => ({
+      ...TEST_ENTRIES[0]!,
+      id: `entry-pr-${state}`,
+      conversationId: `conv-pr-${state}`,
+      clusterKey: `c-pr-${state}`,
+      taskTitle: `PR state ${state}`,
+      occurredAt: NOW - (index + 1) * 60_000,
+      pullRequest: {
+        number: 2000 + index,
+        state,
+        url: `https://github.com/AFK-surf/Cue/pull/${2000 + index}`,
+      },
+    }));
+
+    mount(<TaskFeedView entries={entries} />);
+
+    const assertStateColors = (dark: boolean) => {
+      const expectedTokenByState = {
+        open: "--color-fg-success-primary",
+        merged: dark ? "--color-utility-purple-700" : "--color-purple-500",
+        closed: "--color-fg-error-primary",
+        draft: "--color-text-tertiary",
+      } as const;
+
+      for (const state of states) {
+        const pill = document.querySelector<HTMLAnchorElement>(
+          `[data-entry-id="entry-pr-${state}"] [data-slot="task-feed-pr"]`
+        );
+        expect(pill).not.toBeNull();
+        expect(pill!.dataset.state).toBe(state);
+        const icon = pill!.querySelector<SVGSVGElement>("svg");
+        expect(icon).not.toBeNull();
+        expect(getComputedStyle(icon!).color).toBe(
+          resolveTokenColor(expectedTokenByState[state])
+        );
+      }
+      const mergedIcon = document.querySelector<SVGSVGElement>(
+        '[data-entry-id="entry-pr-merged"] [data-slot="task-feed-pr"] svg'
+      )!;
+      const draftIcon = document.querySelector<SVGSVGElement>(
+        '[data-entry-id="entry-pr-draft"] [data-slot="task-feed-pr"] svg'
+      )!;
+      expect(getComputedStyle(mergedIcon).color).not.toBe(
+        getComputedStyle(draftIcon).color
+      );
+    };
+
+    assertStateColors(false);
+
+    document.documentElement.classList.add("dark");
+    try {
+      assertStateColors(true);
+    } finally {
+      document.documentElement.classList.remove("dark");
+    }
   });
 });

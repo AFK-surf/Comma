@@ -198,11 +198,6 @@ final class CommaStore {
     /// `group`: the Group of a Collaborative Task another person hosts, which the member reads through that Task's
     /// own routes (the core picks them by its Group); nil for a Task of the member's own Group.
     func openTask(id: String, group: String? = nil) async {
-        // A still.fail chat opens at its page in still.fail: no app reaches its station.
-        if let url = taskSummary(id: id)?.url {
-            _ = await UIApplication.shared.open(url)
-            return
-        }
         guard let own = workspace else { return }
         let workspace = group.map { Workspace(id: own.id, groupID: $0, name: own.name, status: own.status) } ?? own
         router.setObscured("task", true)

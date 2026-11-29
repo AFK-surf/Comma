@@ -27,6 +27,8 @@ Tools (all values are strings): `maps_textsearch` (full city name, for example
 1. `maps_textsearch` for pickup and destination. Ask the user when there is
    more than one likely place.
 2. `taxi_estimate` returns a `traceId` and the price for each car type.
+   Keep `traceId` internal; keep numeric category codes and internal tool or
+   API names out of user-facing replies unless the user asks for them.
 3. The user picks the car type (快车, 专车, 特惠快车...). Never substitute one.
 4. After the user confirms car type and price, call `taxi_create_order` with
    the latest `traceId`. Error -32021 means it expired: estimate again.

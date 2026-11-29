@@ -282,6 +282,88 @@ public enum VirtualDesktopAppLaunchPolicy {
     }
 }
 
+/// Tracks the live user-selected foreground PID across an explicit
+/// `VirtualDesktopManager` lifecycle operation (launch, unhide, unminimize,
+/// or synchronous migration) via `NSWorkspace.didActivateApplicationNotification`.
+///
+/// Using an ordered activation history rather than a static start-of-operation PID:
+/// - `A -> B` (target self-activates, even before `openApplication` completes) restores `A`.
+/// - `A -> C` (user switches to `C`) preserves `C`.
+/// - `A -> C -> B` (user switches to `C`, then target self-activates) restores `C` (never stale `A`).
+/// - `B -> B` (user was already working in target `B`) never suppresses `B` and never restores.
+public struct VirtualDesktopFocusTracker: Equatable, Sendable {
+    public let initialFrontmostPID: pid_t?
+    public let selfPID: pid_t
+    public private(set) var suppressedTargetPIDs: Set<pid_t>
+    private var activationHistory: [pid_t]
+
+    public init(
+        initialFrontmostPID: pid_t?,
+        suppressedTargetPIDs: Set<pid_t> = [],
+        selfPID: pid_t
+    ) {
+        self.selfPID = selfPID
+        let resolvedInitial: pid_t? = if let initialFrontmostPID, initialFrontmostPID != selfPID {
+            initialFrontmostPID
+        } else {
+            nil
+        }
+        self.initialFrontmostPID = resolvedInitial
+        self.activationHistory = resolvedInitial.map { [$0] } ?? []
+        // Never suppress the app the user was ALREADY working in before this operation started.
+        self.suppressedTargetPIDs = suppressedTargetPIDs.filter { $0 != resolvedInitial }
+    }
+
+    public mutating func addSuppressedTarget(_ pid: pid_t) {
+        guard pid != initialFrontmostPID else { return }
+        suppressedTargetPIDs.insert(pid)
+    }
+
+    public mutating func recordActivation(_ pid: pid_t) {
+        guard pid != selfPID else { return }
+        if activationHistory.last != pid {
+            activationHistory.append(pid)
+            if activationHistory.count > 32 {
+                activationHistory.removeFirst(activationHistory.count - 32)
+            }
+        }
+    }
+
+    public var restoreTargetPID: pid_t? {
+        activationHistory.last { !suppressedTargetPIDs.contains($0) }
+    }
+
+    /// `true` once any external app OTHER than `initialFrontmostPID` and
+    /// `suppressedTargetPIDs` has activated since tracking began (used by the
+    /// post-launch watch to permanently relinquish focus restoration once the
+    /// user manually switches to another app).
+    public var userSwitchedAwayFromInitial: Bool {
+        activationHistory.contains { pid in
+            pid != initialFrontmostPID && !suppressedTargetPIDs.contains(pid)
+        }
+    }
+
+    public func restorePIDIfStolen(
+        by targetPID: pid_t,
+        currentFrontmostPID: pid_t?
+    ) -> pid_t? {
+        // If the user was already working in `targetPID` at operation start, we
+        // never claim focus ownership over `targetPID` (fail-open on both B -> B
+        // and B -> C -> B, since switching back to B is indistinguishable from steal).
+        guard initialFrontmostPID != targetPID else { return nil }
+        guard let candidate = restoreTargetPID,
+              VirtualDesktopFocusGuard.shouldRestoreFrontmost(
+                  previousPID: candidate,
+                  targetPID: targetPID,
+                  currentFrontmostPID: currentFrontmostPID
+              )
+        else {
+            return nil
+        }
+        return candidate
+    }
+}
+
 /// Guards the user's active application focus during background app launches
 /// and window migrations.
 public enum VirtualDesktopFocusGuard {
@@ -297,6 +379,57 @@ public enum VirtualDesktopFocusGuard {
         guard let previousPID, let currentFrontmostPID else { return false }
         guard previousPID != targetPID else { return false }
         return currentFrontmostPID == targetPID
+    }
+}
+
+/// Per-tick decision for the asynchronous post-launch watch task.
+public struct VirtualDesktopPostLaunchWatchAction: Equatable, Sendable {
+    public let shouldIsolateWindows: Bool
+    public let shouldKeepGuardingFocus: Bool
+    public let shouldAttemptFocusRestore: Bool
+    public let shouldContinueWatch: Bool
+}
+
+/// Pure policy decoupling post-launch window isolation from focus restoration.
+public enum VirtualDesktopPostLaunchWatchPolicy {
+    /// Evaluates one post-launch watch tick:
+    /// - If the user switches to a third non-managed app, focus restoration stops
+    ///   (`shouldKeepGuardingFocus == false`) so we never yank them back, while
+    ///   virtual-desktop window isolation continues for late-spawning windows.
+    /// - Another session-managed app self-activating during multi-app launch is
+    ///   ignored as a user switch.
+    public static func step(
+        isolateToVirtualDesktop: Bool,
+        guardingFocus: Bool,
+        remainingRestoreAttempts: Int,
+        previousPID: pid_t?,
+        launchedPID: pid_t,
+        currentFrontmostPID: pid_t?,
+        managedPIDs: Set<pid_t>,
+        userTookOverFocus: Bool = false
+    ) -> VirtualDesktopPostLaunchWatchAction {
+        var keepGuarding = guardingFocus && !userTookOverFocus && remainingRestoreAttempts > 0
+        if keepGuarding,
+           let previousPID,
+           let frontPID = currentFrontmostPID,
+           frontPID != previousPID,
+           frontPID != launchedPID,
+           !managedPIDs.contains(frontPID)
+        {
+            keepGuarding = false
+        }
+        let shouldRestore = keepGuarding && VirtualDesktopFocusGuard.shouldRestoreFrontmost(
+            previousPID: previousPID,
+            targetPID: launchedPID,
+            currentFrontmostPID: currentFrontmostPID
+        )
+        let shouldContinue = isolateToVirtualDesktop || keepGuarding
+        return VirtualDesktopPostLaunchWatchAction(
+            shouldIsolateWindows: isolateToVirtualDesktop,
+            shouldKeepGuardingFocus: keepGuarding,
+            shouldAttemptFocusRestore: shouldRestore,
+            shouldContinueWatch: shouldContinue
+        )
     }
 }
 
@@ -411,19 +544,238 @@ public final class VirtualDesktopManager {
         case shouldDowngrade
     }
 
+    public enum WindowMigrationOutcome: Equatable, Sendable {
+        case unchanged
+        case geometryChanged(insideVirtualDesktop: Bool)
+    }
+
+    public struct DisplayDescriptor: Equatable, Sendable {
+        public let id: CGDirectDisplayID
+        public let bounds: CGRect
+        public let isAsleep: Bool
+        public let isMirroredSecondary: Bool
+
+        public init(
+            id: CGDirectDisplayID,
+            bounds: CGRect,
+            isAsleep: Bool,
+            isMirroredSecondary: Bool
+        ) {
+            self.id = id
+            self.bounds = bounds
+            self.isAsleep = isAsleep
+            self.isMirroredSecondary = isMirroredSecondary
+        }
+    }
+
+    /// Separates online physical displays (including sleeping displays, used for
+    /// virtual-desktop isolation checks) from interactive/awake physical displays
+    /// (preferred by `CursorBarrierRunner` so the human cursor is never clamped onto
+    /// a sleeping monitor while an awake physical display exists).
+    public struct PhysicalDisplayTopology: Equatable, Sendable {
+        public let onlineBounds: [CGRect]
+        public let interactiveBounds: [CGRect]
+
+        public init(onlineBounds: [CGRect], interactiveBounds: [CGRect]) {
+            self.onlineBounds = onlineBounds
+            self.interactiveBounds = interactiveBounds
+        }
+    }
+
     public private(set) var displayID: CGDirectDisplayID?
     public private(set) var displayBounds: CGRect = .zero
     public private(set) var migratedRecords: [MigratedWindowRecord] = []
 
+    private let snapshotURL: URL
     private var virtualDisplayObject: NSObject?
     private var cursorBarrier: CursorBarrierRunner?
     private var sessionGeneration: UInt64 = 0
+    public private(set) var migrationEpoch: UInt64 = 0
+    private var launchWatchTasks: [UUID: Task<Void, Never>] = [:]
+
+    private static let focusRestoreAXTimeoutSeconds: Float = 0.25
+    private static let maxLaunchFocusRestoreAttempts = 8
+    private static let postLaunchWatchBudgetSeconds: TimeInterval = 1.5
+
+    @MainActor
+    final class ScopedFocusTracker {
+        var state: VirtualDesktopFocusTracker
+        private nonisolated(unsafe) var observer: NSObjectProtocol?
+
+        init(
+            initialFrontmostPID: pid_t?,
+            suppressedTargetPIDs: Set<pid_t> = [],
+            selfPID: pid_t = getpid()
+        ) {
+            self.state = VirtualDesktopFocusTracker(
+                initialFrontmostPID: initialFrontmostPID,
+                suppressedTargetPIDs: suppressedTargetPIDs,
+                selfPID: selfPID
+            )
+            self.observer = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.didActivateApplicationNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] notification in
+                let pid = (notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?
+                    .processIdentifier
+                MainActor.assumeIsolated {
+                    guard let self, let pid else { return }
+                    self.state.recordActivation(pid)
+                }
+            }
+        }
+
+        func addSuppressedTarget(_ pid: pid_t) {
+            state.addSuppressedTarget(pid)
+        }
+
+        var restoreTargetPID: pid_t? {
+            state.restoreTargetPID
+        }
+
+        var suppressedTargetPIDs: Set<pid_t> {
+            state.suppressedTargetPIDs
+        }
+
+        var userSwitchedAwayFromInitial: Bool {
+            state.userSwitchedAwayFromInitial
+        }
+
+        func restorePIDIfStolen(by targetPID: pid_t, currentFrontmostPID: pid_t?) -> pid_t? {
+            state.restorePIDIfStolen(by: targetPID, currentFrontmostPID: currentFrontmostPID)
+        }
+
+        func stop() {
+            if let observer {
+                NSWorkspace.shared.notificationCenter.removeObserver(observer)
+                self.observer = nil
+            }
+        }
+
+        deinit {
+            if let observer {
+                NSWorkspace.shared.notificationCenter.removeObserver(observer)
+            }
+        }
+    }
 
     public var isActive: Bool {
         displayID != nil && virtualDisplayObject != nil
     }
 
-    public init() {}
+    public var currentSessionGeneration: UInt64 {
+        sessionGeneration
+    }
+
+    var activeLaunchWatchCount: Int {
+        launchWatchTasks.count
+    }
+
+    public init(snapshotURL: URL = VirtualDesktopRecovery.snapshotURL) {
+        self.snapshotURL = snapshotURL
+    }
+
+    /// Pure classification comparing the caller's snapshot baseline frame (when
+    /// provided) or pre-migration frame against the live post-migration frame.
+    /// Catches both partial resize-without-move AND concurrent migrations where
+    /// the live window already entered the virtual desktop after the snapshot was taken.
+    public nonisolated static func migrationOutcome(
+        initialFrame: CGRect,
+        finalFrame: CGRect,
+        displayBounds: CGRect
+    ) -> WindowMigrationOutcome {
+        guard VirtualDesktopLayout.didFrameChange(from: initialFrame, to: finalFrame) else {
+            return .unchanged
+        }
+        return .geometryChanged(
+            insideVirtualDesktop: VirtualDesktopLayout.isFrame(finalFrame, inside: displayBounds)
+        )
+    }
+
+    /// Classifies an `AXWindowFrameApplyResult` against `initialFrame` without ever
+    /// claiming `insideVirtualDesktop == true` when post-write readback returned `nil`.
+    public nonisolated static func migrationOutcome(
+        initialFrame: CGRect,
+        applyResult: AXWindowFrameApplyResult,
+        displayBounds: CGRect
+    ) -> WindowMigrationOutcome {
+        if let observed = applyResult.observedFrame {
+            return migrationOutcome(
+                initialFrame: initialFrame,
+                finalFrame: observed,
+                displayBounds: displayBounds
+            )
+        }
+        return applyResult.didIssueWrite
+            ? .geometryChanged(insideVirtualDesktop: false)
+            : .unchanged
+    }
+
+    /// Returns `true` when `ensureWindowOnVirtualDesktop` must persist the original
+    /// window frame for "Bring Windows Here" restoration: any write whose observed
+    /// post-write frame changed OR whose post-write readback failed (`nil`).
+    public nonisolated static func shouldRecordMigrationRecovery(
+        initialFrame: CGRect,
+        applyResult: AXWindowFrameApplyResult
+    ) -> Bool {
+        guard applyResult.didIssueWrite else { return false }
+        guard let observed = applyResult.observedFrame else { return true }
+        return VirtualDesktopLayout.didFrameChange(from: initialFrame, to: observed)
+    }
+
+    /// Splits online non-mirrored physical displays into isolation bounds (keeping
+    /// sleeping displays) and interactive cursor-barrier bounds (preferring awake
+    /// displays, falling back to online bounds when all physical displays sleep).
+    public nonisolated static func resolveDisplayTopology(
+        displays: [DisplayDescriptor],
+        excluding virtualDisplayID: CGDirectDisplayID
+    ) -> PhysicalDisplayTopology {
+        var online: [CGRect] = []
+        var awake: [CGRect] = []
+        for display in displays where display.id != virtualDisplayID && !display.isMirroredSecondary && !display.bounds.isEmpty {
+            online.append(display.bounds)
+            if !display.isAsleep {
+                awake.append(display.bounds)
+            }
+        }
+        return PhysicalDisplayTopology(
+            onlineBounds: online,
+            interactiveBounds: awake.isEmpty ? online : awake
+        )
+    }
+
+    /// Pure topology check shared by `start(...)` and `handleScreenParametersChanged()`:
+    /// confirms the virtual display has non-empty bounds, is NOT the primary display,
+    /// is NOT mirrored, has at least one physical display, and does NOT overlap
+    /// any physical display.
+    public nonisolated static func isVirtualDisplayIsolated(
+        virtualDisplayID: CGDirectDisplayID,
+        virtualBounds: CGRect,
+        physicalBounds: [CGRect],
+        mainDisplayID: CGDirectDisplayID,
+        isMirrored: Bool
+    ) -> Bool {
+        guard !virtualBounds.isEmpty,
+              mainDisplayID != virtualDisplayID,
+              !isMirrored,
+              !physicalBounds.isEmpty
+        else {
+            return false
+        }
+        return !physicalBounds.contains(where: { virtualBounds.intersects($0) })
+    }
+
+    /// Returns `true` only while neither `stop()` nor an explicit `restoreAllWindows()`
+    /// ("Bring Windows Here") has invalidated this in-flight migration/watch.
+    func canContinueMigration(
+        generation: UInt64,
+        migrationEpoch epoch: UInt64,
+        isolateToVirtualDesktop: Bool
+    ) -> Bool {
+        guard sessionGeneration == generation, migrationEpoch == epoch else { return false }
+        return !isolateToVirtualDesktop || isActive
+    }
 
     @discardableResult
     public func start(
@@ -435,8 +787,8 @@ public final class VirtualDesktopManager {
             return existing
         }
 
-        if VirtualDesktopRecovery.hasSnapshot() {
-            let msg = VirtualDesktopRecovery.applyRecovery()
+        if VirtualDesktopRecovery.hasSnapshot(at: snapshotURL) {
+            let msg = VirtualDesktopRecovery.applyRecovery(from: snapshotURL)
             virtualDesktopLogger.notice("Recovered orphan virtual desktop snapshot: \(msg, privacy: .public)")
         }
 
@@ -527,15 +879,23 @@ public final class VirtualDesktopManager {
         }
 
         let isMirrored = CGDisplayIsInMirrorSet(createdID) != 0
-        guard !displayBounds.isEmpty, !isMirrored, !displayBounds.intersects(mainBounds) else {
+        let currentMainID = CGMainDisplayID()
+        let topology = Self.physicalDisplayTopology(excluding: createdID)
+        guard Self.isVirtualDisplayIsolated(
+            virtualDisplayID: createdID,
+            virtualBounds: displayBounds,
+            physicalBounds: topology.onlineBounds,
+            mainDisplayID: currentMainID,
+            isMirrored: isMirrored
+        ) else {
             virtualDesktopLogger.error(
-                "Virtual display \(createdID) is not isolated from main display (mirrored=\(isMirrored), bounds=\(NSStringFromRect(self.displayBounds), privacy: .public), main=\(NSStringFromRect(mainBounds), privacy: .public))"
+                "Virtual display \(createdID) is not isolated from physical displays (mirrored=\(isMirrored), mainID=\(currentMainID), bounds=\(NSStringFromRect(self.displayBounds), privacy: .public), main=\(NSStringFromRect(mainBounds), privacy: .public))"
             )
             stop()
             throw VirtualDesktopError.creationFailed
         }
 
-        installCursorBarrier(mainBounds: mainBounds, virtualBounds: displayBounds)
+        installCursorBarrier(physicalBounds: topology.interactiveBounds, virtualBounds: displayBounds)
 
         if !initialApps.isEmpty {
             await ensureAppsOnVirtualDesktop(named: initialApps, allowLaunch: true)
@@ -549,9 +909,11 @@ public final class VirtualDesktopManager {
 
     public func migrateApps(named appNames: [String], preferredWindowTitle: String? = nil) {
         guard isActive, !displayBounds.isEmpty else { return }
-        let previousPID = currentExternalFrontmostPID()
+        let focusTracker = ScopedFocusTracker(initialFrontmostPID: currentExternalFrontmostPID())
+        defer { focusTracker.stop() }
         for query in appNames {
             guard let app = matchingRunningApplication(for: query) else { continue }
+            focusTracker.addSuppressedTarget(app.processIdentifier)
             if app.isHidden {
                 let windows = mergedAXWindows(of: app)
                 if hasUsableAXWindow(in: windows) {
@@ -561,7 +923,7 @@ public final class VirtualDesktopManager {
             } else {
                 migratePrimaryWindow(of: app, preferredWindowTitle: preferredWindowTitle)
             }
-            restoreFocusIfStolen(previousPID: previousPID, targetPID: app.processIdentifier)
+            _ = restoreFocusIfStolen(using: focusTracker, targetPID: app.processIdentifier)
         }
     }
 
@@ -575,15 +937,25 @@ public final class VirtualDesktopManager {
     ) async {
         guard isActive, !displayBounds.isEmpty else { return }
         let generation = sessionGeneration
+        let epoch = migrationEpoch
+        // Track live user activations across the batch so:
+        // - launching App B never treats an earlier batch-launched App A as user focus;
+        // - if the user switches A -> C mid-batch and App B self-activates, we restore C (never stale A).
+        let focusTracker = ScopedFocusTracker(initialFrontmostPID: currentExternalFrontmostPID())
+        defer { focusTracker.stop() }
         for query in appNames {
-            guard !Task.isCancelled, isActive, sessionGeneration == generation else { return }
+            guard !Task.isCancelled,
+                  canContinueMigration(generation: generation, migrationEpoch: epoch, isolateToVirtualDesktop: true)
+            else { return }
             let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { continue }
             await ensureSingleAppOnVirtualDesktop(
                 named: trimmed,
                 preferredWindowTitle: preferredWindowTitle,
                 allowLaunch: allowLaunch,
-                generation: generation
+                focusTracker: focusTracker,
+                generation: generation,
+                migrationEpoch: epoch
             )
         }
     }
@@ -593,9 +965,19 @@ public final class VirtualDesktopManager {
     /// (`activates = false`) under one cancellation generation.
     public func launchAppsInBackgroundIfNeeded(named appNames: [String]) async {
         let generation = sessionGeneration
+        let epoch = migrationEpoch
+        let focusTracker = ScopedFocusTracker(initialFrontmostPID: currentExternalFrontmostPID())
+        defer { focusTracker.stop() }
         for query in appNames {
-            guard !Task.isCancelled, sessionGeneration == generation else { return }
-            await launchAppInBackgroundIfNeeded(named: query, generation: generation)
+            guard !Task.isCancelled,
+                  canContinueMigration(generation: generation, migrationEpoch: epoch, isolateToVirtualDesktop: false)
+            else { return }
+            await launchAppInBackgroundIfNeeded(
+                named: query,
+                focusTracker: focusTracker,
+                generation: generation,
+                migrationEpoch: epoch
+            )
         }
     }
 
@@ -604,10 +986,22 @@ public final class VirtualDesktopManager {
     /// (`activates = false`) and restores user focus if the app tries to steal
     /// activation.
     public func launchAppInBackgroundIfNeeded(named query: String) async {
-        await launchAppInBackgroundIfNeeded(named: query, generation: sessionGeneration)
+        let focusTracker = ScopedFocusTracker(initialFrontmostPID: currentExternalFrontmostPID())
+        defer { focusTracker.stop() }
+        await launchAppInBackgroundIfNeeded(
+            named: query,
+            focusTracker: focusTracker,
+            generation: sessionGeneration,
+            migrationEpoch: migrationEpoch
+        )
     }
 
-    private func launchAppInBackgroundIfNeeded(named query: String, generation: UInt64) async {
+    private func launchAppInBackgroundIfNeeded(
+        named query: String,
+        focusTracker: ScopedFocusTracker,
+        generation: UInt64,
+        migrationEpoch epoch: UInt64
+    ) async {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
@@ -628,26 +1022,30 @@ public final class VirtualDesktopManager {
             query: trimmed,
             preferredWindowTitle: nil,
             isolateToVirtualDesktop: false,
-            generation: generation
+            focusTracker: focusTracker,
+            generation: generation,
+            migrationEpoch: epoch
         )
     }
 
     public func handleScreenParametersChanged() -> ScreenChangeOutcome {
         guard let vdID = displayID, isActive else { return .unchanged }
         let mainID = CGMainDisplayID()
-        let physicalScreens = NSScreen.screens.filter { screen in
-            (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value != vdID
-        }
         let vdBounds = CGDisplayBounds(vdID)
-        let mainBounds = CGDisplayBounds(mainID)
-        if mainID == vdID || physicalScreens.isEmpty || vdBounds.isEmpty
-            || CGDisplayIsInMirrorSet(vdID) != 0 || vdBounds.intersects(mainBounds)
-        {
+        let topology = Self.physicalDisplayTopology(excluding: vdID)
+        let isMirrored = CGDisplayIsInMirrorSet(vdID) != 0
+        if !Self.isVirtualDisplayIsolated(
+            virtualDisplayID: vdID,
+            virtualBounds: vdBounds,
+            physicalBounds: topology.onlineBounds,
+            mainDisplayID: mainID,
+            isMirrored: isMirrored
+        ) {
             return .shouldDowngrade
         }
         let changed = vdBounds != displayBounds
         displayBounds = vdBounds
-        cursorBarrier?.updateBounds(mainBounds: mainBounds, virtualBounds: vdBounds)
+        cursorBarrier?.updateBounds(physicalBounds: topology.interactiveBounds, virtualBounds: vdBounds)
         return changed ? .updated(vdBounds) : .unchanged
     }
 
@@ -656,19 +1054,47 @@ public final class VirtualDesktopManager {
         app: NSRunningApplication,
         axWindow: AXUIElement,
         windowID: CGWindowID,
-        windowTitle: String?
+        windowTitle: String?,
+        axTimeoutSeconds: Float? = nil,
+        deadline: TimeInterval? = nil
     ) -> CGRect? {
+        ensureWindowOnVirtualDesktopWithResult(
+            app: app,
+            axWindow: axWindow,
+            windowID: windowID,
+            windowTitle: windowTitle,
+            axTimeoutSeconds: axTimeoutSeconds,
+            deadline: deadline
+        )?.observedFrame
+    }
+
+    private func ensureWindowOnVirtualDesktopWithResult(
+        app: NSRunningApplication,
+        axWindow: AXUIElement,
+        windowID: CGWindowID,
+        windowTitle: String?,
+        axTimeoutSeconds: Float? = nil,
+        deadline: TimeInterval? = nil
+    ) -> AXWindowFrameApplyResult? {
         guard isActive, !displayBounds.isEmpty else { return nil }
+        if let deadline, ProcessInfo.processInfo.systemUptime >= deadline { return nil }
+        let appEl = AXUIElementCreateApplication(app.processIdentifier)
+        if let axTimeoutSeconds {
+            _ = AXUIElementSetMessagingTimeout(appEl, axTimeoutSeconds)
+            _ = AXUIElementSetMessagingTimeout(axWindow, axTimeoutSeconds)
+        } else {
+            ComputerUseCore.configureAXMessagingTimeout(appEl)
+        }
         if cuBoolAttribute(axWindow, name: "AXFullScreen") == true {
             return nil
         }
-        let appEl = AXUIElementCreateApplication(app.processIdentifier)
-        ComputerUseCore.configureAXMessagingTimeout(appEl)
+        if let deadline, ProcessInfo.processInfo.systemUptime >= deadline { return nil }
         let backend = LiveAXWindowFrameBackend(appElement: appEl, windowElement: axWindow)
         guard let currentFrame = backend.readFrame() else { return nil }
         if VirtualDesktopLayout.isFrame(currentFrame, inside: displayBounds) {
-            return currentFrame
+            return AXWindowFrameApplyResult(observedFrame: currentFrame, didIssueWrite: false)
         }
+        if let deadline, ProcessInfo.processInfo.systemUptime >= deadline { return nil }
 
         let alreadyRecorded = migratedRecords.contains { existing in
             if windowID != 0 {
@@ -683,14 +1109,15 @@ public final class VirtualDesktopManager {
             windowIndex: cascadeIndex
         )
         let bounds = displayBounds
-        let finalFrame = AXWindowFrameApplier.apply(
+        let applyResult = AXWindowFrameApplier.applyWithResult(
             target: target,
             to: backend,
             fallbackDisplayBounds: bounds,
-            verifyInside: { VirtualDesktopLayout.isFrame($0, inside: bounds) }
+            verifyInside: { VirtualDesktopLayout.isFrame($0, inside: bounds) },
+            deadline: deadline
         )
 
-        if !alreadyRecorded, VirtualDesktopLayout.didFrameChange(from: currentFrame, to: finalFrame) {
+        if !alreadyRecorded, Self.shouldRecordMigrationRecovery(initialFrame: currentFrame, applyResult: applyResult) {
             let record = MigratedWindowRecord(
                 pid: app.processIdentifier,
                 bundleID: app.bundleIdentifier,
@@ -706,42 +1133,64 @@ public final class VirtualDesktopManager {
             persistSnapshot()
         }
 
-        return finalFrame
+        return applyResult
     }
 
     @discardableResult
     public func ensureWindowIDOnVirtualDesktop(
         pid: pid_t,
         windowID: CGWindowID,
-        windowTitle: String?
-    ) -> Bool {
-        guard isActive, !displayBounds.isEmpty, windowID != 0 else { return false }
-        guard let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated else { return false }
+        windowTitle: String?,
+        snapshotFrame: CGRect? = nil
+    ) -> WindowMigrationOutcome {
+        guard isActive, !displayBounds.isEmpty, windowID != 0 else { return .unchanged }
+        guard let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated else { return .unchanged }
         let windows = mergedAXWindows(of: app)
         guard let match = windows.first(where: { BackgroundSkyLight.cgWindowID(forAXWindow: $0) == windowID }) else {
-            return false
+            return .unchanged
+        }
+        guard let initialFrame = cuFrame(match) else { return .unchanged }
+        let baselineFrame = snapshotFrame ?? initialFrame
+        if VirtualDesktopLayout.isFrame(initialFrame, inside: displayBounds) {
+            // Even if a concurrent watch or the app itself moved the window onto
+            // the virtual desktop before this check ran, compare against the
+            // snapshot's frame so stale pre-migration coordinates still trigger recapture.
+            return Self.migrationOutcome(
+                initialFrame: baselineFrame,
+                finalFrame: initialFrame,
+                displayBounds: displayBounds
+            )
         }
         let previousPID = currentExternalFrontmostPID()
-        let finalFrame = ensureWindowOnVirtualDesktop(
+        let applyResult = ensureWindowOnVirtualDesktopWithResult(
             app: app,
             axWindow: match,
             windowID: windowID,
             windowTitle: windowTitle
         )
         restoreFocusIfStolen(previousPID: previousPID, targetPID: pid)
-        guard let finalFrame else { return false }
-        return VirtualDesktopLayout.isFrame(finalFrame, inside: displayBounds)
+        guard let applyResult else { return .unchanged }
+        return Self.migrationOutcome(
+            initialFrame: baselineFrame,
+            applyResult: applyResult,
+            displayBounds: displayBounds
+        )
     }
 
     @discardableResult
     public func restoreAllWindows() -> Int {
+        // Explicit "Bring Windows Here" advances `migrationEpoch` AND cancels all
+        // registered watches so neither pending watches nor in-flight launches/actions
+        // suspended across an `await` can drag restored windows back onto the virtual desktop.
+        migrationEpoch &+= 1
+        cancelLaunchWatches()
         guard !migratedRecords.isEmpty else {
-            VirtualDesktopRecovery.discardSnapshot()
+            VirtualDesktopRecovery.discardSnapshot(at: snapshotURL)
             return 0
         }
         let count = VirtualDesktopRecovery.restoreWindows(migratedRecords)
         migratedRecords.removeAll()
-        VirtualDesktopRecovery.discardSnapshot()
+        VirtualDesktopRecovery.discardSnapshot(at: snapshotURL)
         return count
     }
 
@@ -755,27 +1204,39 @@ public final class VirtualDesktopManager {
         virtualDesktopLogger.notice("Virtual desktop torn down")
     }
 
+    private func cancelLaunchWatches() {
+        for task in launchWatchTasks.values {
+            task.cancel()
+        }
+        launchWatchTasks.removeAll()
+    }
+
     // MARK: - Private helpers
 
     private func ensureSingleAppOnVirtualDesktop(
         named query: String,
         preferredWindowTitle: String?,
         allowLaunch: Bool,
-        generation: UInt64
+        focusTracker: ScopedFocusTracker,
+        generation: UInt64,
+        migrationEpoch epoch: UInt64
     ) async {
-        let previousPID = currentExternalFrontmostPID()
         let running = matchingRunningApplication(for: query)
 
         if let running {
+            focusTracker.addSuppressedTarget(running.processIdentifier)
             let windows = mergedAXWindows(of: running)
             if hasUsableAXWindow(in: windows) {
+                guard canContinueMigration(generation: generation, migrationEpoch: epoch, isolateToVirtualDesktop: true) else {
+                    return
+                }
                 if running.isHidden {
                     migrateAllUsableWindows(of: running, windows: windows, preferredWindowTitle: preferredWindowTitle)
                     running.unhide()
                 } else {
                     migratePrimaryWindow(of: running, preferredWindowTitle: preferredWindowTitle)
                 }
-                restoreFocusIfStolen(previousPID: previousPID, targetPID: running.processIdentifier)
+                _ = restoreFocusIfStolen(using: focusTracker, targetPID: running.processIdentifier)
                 return
             }
 
@@ -794,22 +1255,36 @@ public final class VirtualDesktopManager {
                     kAXMinimizedAttribute as CFString,
                     kCFBooleanFalse
                 )
+                var unminimizeRestoreAttempts = 0
                 for _ in 0 ..< 10 {
-                    guard !Task.isCancelled, isActive, sessionGeneration == generation else { return }
+                    guard !Task.isCancelled,
+                          canContinueMigration(generation: generation, migrationEpoch: epoch, isolateToVirtualDesktop: true)
+                    else { return }
                     if hasUsableAXWindow(of: running) {
                         migratePrimaryWindow(of: running, preferredWindowTitle: preferredWindowTitle)
-                        restoreFocusIfStolen(previousPID: previousPID, targetPID: running.processIdentifier)
+                        if unminimizeRestoreAttempts < 3,
+                           restoreFocusIfStolen(using: focusTracker, targetPID: running.processIdentifier)
+                        {
+                            unminimizeRestoreAttempts += 1
+                        }
                         return
                     }
-                    restoreFocusIfStolen(previousPID: previousPID, targetPID: running.processIdentifier)
+                    if unminimizeRestoreAttempts < 3,
+                       restoreFocusIfStolen(using: focusTracker, targetPID: running.processIdentifier)
+                    {
+                        unminimizeRestoreAttempts += 1
+                    }
                     try? await Task.sleep(nanoseconds: 50_000_000)
                 }
             }
 
             if running.isHidden {
                 running.unhide()
+                var unhideRestoreAttempts = 0
                 for _ in 0 ..< 15 {
-                    guard !Task.isCancelled, isActive, sessionGeneration == generation else { return }
+                    guard !Task.isCancelled,
+                          canContinueMigration(generation: generation, migrationEpoch: epoch, isolateToVirtualDesktop: true)
+                    else { return }
                     let currentWindows = mergedAXWindows(of: running)
                     if hasUsableAXWindow(in: currentWindows) {
                         migrateAllUsableWindows(
@@ -817,15 +1292,26 @@ public final class VirtualDesktopManager {
                             windows: currentWindows,
                             preferredWindowTitle: preferredWindowTitle
                         )
-                        restoreFocusIfStolen(previousPID: previousPID, targetPID: running.processIdentifier)
+                        if unhideRestoreAttempts < 3,
+                           restoreFocusIfStolen(using: focusTracker, targetPID: running.processIdentifier)
+                        {
+                            unhideRestoreAttempts += 1
+                        }
                         return
                     }
-                    restoreFocusIfStolen(previousPID: previousPID, targetPID: running.processIdentifier)
+                    if unhideRestoreAttempts < 3,
+                       restoreFocusIfStolen(using: focusTracker, targetPID: running.processIdentifier)
+                    {
+                        unhideRestoreAttempts += 1
+                    }
                     try? await Task.sleep(nanoseconds: 50_000_000)
                 }
             }
         }
 
+        guard canContinueMigration(generation: generation, migrationEpoch: epoch, isolateToVirtualDesktop: true) else {
+            return
+        }
         let hasAnyCGWindow = running.map { hasAnyLayerZeroCGWindow(for: $0.processIdentifier) } ?? false
         guard VirtualDesktopAppLaunchPolicy.shouldLaunchOrReopen(
             isRunning: running != nil,
@@ -841,7 +1327,9 @@ public final class VirtualDesktopManager {
             query: query,
             preferredWindowTitle: preferredWindowTitle,
             isolateToVirtualDesktop: true,
-            generation: generation
+            focusTracker: focusTracker,
+            generation: generation,
+            migrationEpoch: epoch
         )
     }
 
@@ -850,9 +1338,10 @@ public final class VirtualDesktopManager {
         query: String,
         preferredWindowTitle: String?,
         isolateToVirtualDesktop: Bool,
-        generation: UInt64
+        focusTracker: ScopedFocusTracker,
+        generation: UInt64,
+        migrationEpoch epoch: UInt64
     ) async {
-        let previousPID = currentExternalFrontmostPID()
         let launchedPID: pid_t
         do {
             launchedPID = try await Self.openApplicationInBackground(at: appURL)
@@ -863,46 +1352,87 @@ public final class VirtualDesktopManager {
             return
         }
 
-        var focusRestores = 0
+        guard !Task.isCancelled,
+              canContinueMigration(
+                  generation: generation,
+                  migrationEpoch: epoch,
+                  isolateToVirtualDesktop: isolateToVirtualDesktop
+              )
+        else { return }
+        focusTracker.addSuppressedTarget(launchedPID)
+
+        var focusRestoreAttempts = 0
         func guardFocus() {
-            guard focusRestores < 8 else { return }
-            if restoreFocusIfStolen(previousPID: previousPID, targetPID: launchedPID) {
-                focusRestores += 1
+            guard focusRestoreAttempts < Self.maxLaunchFocusRestoreAttempts else { return }
+            if restoreFocusIfStolen(using: focusTracker, targetPID: launchedPID) {
+                focusRestoreAttempts += 1
             }
         }
 
-        guard !Task.isCancelled, sessionGeneration == generation else { return }
-        if isolateToVirtualDesktop && !isActive { return }
         guardFocus()
         let timeout: TimeInterval = isolateToVirtualDesktop ? 5.0 : 3.0
         let deadline = ProcessInfo.processInfo.systemUptime + timeout
 
         while ProcessInfo.processInfo.systemUptime < deadline {
-            guard !Task.isCancelled, sessionGeneration == generation else { return }
-            if isolateToVirtualDesktop && !isActive { return }
+            guard !Task.isCancelled,
+                  canContinueMigration(
+                      generation: generation,
+                      migrationEpoch: epoch,
+                      isolateToVirtualDesktop: isolateToVirtualDesktop
+                  )
+            else { return }
             guardFocus()
 
             guard let app = NSRunningApplication(processIdentifier: launchedPID), !app.isTerminated else {
                 return
             }
 
-            if hasUsableAXWindow(of: app) {
+            let windows = mergedAXWindows(of: app)
+            if hasUsableAXWindow(in: windows) {
                 if isolateToVirtualDesktop {
-                    migratePrimaryWindow(of: app, preferredWindowTitle: preferredWindowTitle)
+                    migrateAllUsableWindows(of: app, windows: windows, preferredWindowTitle: preferredWindowTitle)
                 }
                 guardFocus()
 
-                // Brief settle window to catch post-launch self-activation or a
-                // main window replacing an initial splash screen.
+                // Brief inline settle to catch immediate splash replacement, followed by a
+                // non-blocking 1.2s watch for Electron/Chromium apps that self-activate or
+                // materialize their main window asynchronously after initial launch.
                 for _ in 0 ..< 2 {
                     try? await Task.sleep(nanoseconds: 80_000_000)
-                    guard !Task.isCancelled, sessionGeneration == generation else { return }
-                    if isolateToVirtualDesktop && !isActive { return }
+                    guard !Task.isCancelled,
+                          canContinueMigration(
+                              generation: generation,
+                              migrationEpoch: epoch,
+                              isolateToVirtualDesktop: isolateToVirtualDesktop
+                          )
+                    else { return }
                     if isolateToVirtualDesktop {
-                        migratePrimaryWindow(of: app, preferredWindowTitle: preferredWindowTitle)
+                        let currentWindows = mergedAXWindows(of: app)
+                        migrateAllUsableWindows(
+                            of: app,
+                            windows: currentWindows,
+                            preferredWindowTitle: preferredWindowTitle
+                        )
                     }
                     guardFocus()
                 }
+                guard !Task.isCancelled,
+                      canContinueMigration(
+                          generation: generation,
+                          migrationEpoch: epoch,
+                          isolateToVirtualDesktop: isolateToVirtualDesktop
+                      )
+                else { return }
+                schedulePostLaunchWatch(
+                    launchedPID: launchedPID,
+                    previousPID: focusTracker.restoreTargetPID,
+                    suppressedTargetPIDs: focusTracker.suppressedTargetPIDs,
+                    preferredWindowTitle: preferredWindowTitle,
+                    isolateToVirtualDesktop: isolateToVirtualDesktop,
+                    generation: generation,
+                    migrationEpoch: epoch,
+                    remainingRestoreAttempts: max(0, Self.maxLaunchFocusRestoreAttempts - focusRestoreAttempts)
+                )
                 return
             }
 
@@ -958,7 +1488,119 @@ public final class VirtualDesktopManager {
         return candidate
     }
 
-    private func currentExternalFrontmostPID() -> pid_t? {
+    func schedulePostLaunchWatch(
+        launchedPID: pid_t,
+        previousPID: pid_t?,
+        suppressedTargetPIDs: Set<pid_t> = [],
+        preferredWindowTitle: String?,
+        isolateToVirtualDesktop: Bool,
+        generation: UInt64,
+        migrationEpoch epoch: UInt64,
+        remainingRestoreAttempts: Int
+    ) {
+        guard canContinueMigration(
+            generation: generation,
+            migrationEpoch: epoch,
+            isolateToVirtualDesktop: isolateToVirtualDesktop
+        ) else {
+            return
+        }
+        let watchID = UUID()
+        let deadline = ProcessInfo.processInfo.systemUptime + Self.postLaunchWatchBudgetSeconds
+        // Post-launch watch has a strict handover boundary: `expectedUserPID` is fixed
+        // to the active user app at the end of explicit launch. The instant ANY non-suppressed
+        // third app activates (`userSwitchedAwayFromInitial`), focus guarding permanently stops
+        // (so user switches A -> C -> B are never reverted to C or A) while window isolation continues.
+        let expectedUserPID = previousPID
+        var watchTargets = suppressedTargetPIDs
+        watchTargets.insert(launchedPID)
+        let watchTracker = ScopedFocusTracker(
+            initialFrontmostPID: expectedUserPID,
+            suppressedTargetPIDs: watchTargets
+        )
+        let task = Task { @MainActor [weak self] in
+            defer {
+                watchTracker.stop()
+                self?.launchWatchTasks.removeValue(forKey: watchID)
+            }
+            var attemptsLeft = remainingRestoreAttempts
+            var guardingFocus = attemptsLeft > 0
+                && expectedUserPID != nil
+                && expectedUserPID != launchedPID
+            for _ in 0 ..< 12 {
+                if ProcessInfo.processInfo.systemUptime >= deadline { return }
+                try? await Task.sleep(nanoseconds: 100_000_000)
+                if ProcessInfo.processInfo.systemUptime >= deadline { return }
+                guard let self, !Task.isCancelled,
+                      self.canContinueMigration(
+                          generation: generation,
+                          migrationEpoch: epoch,
+                          isolateToVirtualDesktop: isolateToVirtualDesktop
+                      )
+                else { return }
+                guard let app = NSRunningApplication(processIdentifier: launchedPID), !app.isTerminated else {
+                    return
+                }
+                let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+                let action = VirtualDesktopPostLaunchWatchPolicy.step(
+                    isolateToVirtualDesktop: isolateToVirtualDesktop,
+                    guardingFocus: guardingFocus,
+                    remainingRestoreAttempts: attemptsLeft,
+                    previousPID: expectedUserPID,
+                    launchedPID: launchedPID,
+                    currentFrontmostPID: frontPID,
+                    managedPIDs: watchTracker.suppressedTargetPIDs,
+                    userTookOverFocus: watchTracker.userSwitchedAwayFromInitial
+                )
+                guardingFocus = action.shouldKeepGuardingFocus
+                if action.shouldIsolateWindows {
+                    let currentWindows = self.mergedAXWindows(
+                        of: app,
+                        timeoutSeconds: Self.focusRestoreAXTimeoutSeconds
+                    )
+                    if !currentWindows.isEmpty,
+                       ProcessInfo.processInfo.systemUptime < deadline,
+                       self.canContinueMigration(
+                           generation: generation,
+                           migrationEpoch: epoch,
+                           isolateToVirtualDesktop: isolateToVirtualDesktop
+                       )
+                    {
+                        self.migrateAllUsableWindows(
+                            of: app,
+                            windows: currentWindows,
+                            preferredWindowTitle: preferredWindowTitle,
+                            axTimeoutSeconds: Self.focusRestoreAXTimeoutSeconds,
+                            deadline: deadline,
+                            generation: generation,
+                            migrationEpoch: epoch
+                        )
+                    }
+                }
+                if action.shouldAttemptFocusRestore,
+                   !watchTracker.userSwitchedAwayFromInitial,
+                   ProcessInfo.processInfo.systemUptime < deadline,
+                   self.canContinueMigration(
+                       generation: generation,
+                       migrationEpoch: epoch,
+                       isolateToVirtualDesktop: isolateToVirtualDesktop
+                   )
+                {
+                    if self.restoreFocusIfStolen(previousPID: expectedUserPID, targetPID: launchedPID) {
+                        attemptsLeft -= 1
+                    }
+                }
+                if !action.shouldContinueWatch {
+                    return
+                }
+            }
+        }
+        launchWatchTasks[watchID] = task
+    }
+
+    /// Returns the ACTUAL current frontmost external application PID (excluding only this daemon).
+    /// Never substitutes a cached PID when the user is legitimately working in a managed app.
+    public func currentExternalFrontmostPID() -> pid_t? {
         guard let front = NSWorkspace.shared.frontmostApplication,
               front.processIdentifier != getpid()
         else { return nil }
@@ -966,7 +1608,19 @@ public final class VirtualDesktopManager {
     }
 
     @discardableResult
-    private func restoreFocusIfStolen(previousPID: pid_t?, targetPID: pid_t) -> Bool {
+    private func restoreFocusIfStolen(using tracker: ScopedFocusTracker, targetPID: pid_t) -> Bool {
+        let currentPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        guard let restorePID = tracker.restorePIDIfStolen(
+            by: targetPID,
+            currentFrontmostPID: currentPID
+        ) else {
+            return false
+        }
+        return restoreFocusIfStolen(previousPID: restorePID, targetPID: targetPID)
+    }
+
+    @discardableResult
+    public func restoreFocusIfStolen(previousPID: pid_t?, targetPID: pid_t) -> Bool {
         let currentPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
         guard VirtualDesktopFocusGuard.shouldRestoreFrontmost(
             previousPID: previousPID,
@@ -981,12 +1635,45 @@ public final class VirtualDesktopManager {
         else {
             return false
         }
+        // On macOS 14–27, NSRunningApplication.activate() is cooperative and ignored
+        // when called by an inactive `.accessory` daemon. Setting kAXFrontmostAttribute
+        // through our granted Accessibility permission reliably returns frontmost focus
+        // to the user's app without stealing Spaces. Use a short dedicated AX timeout
+        // so a hung app can never stall MainActor.
+        if AXIsProcessTrusted() {
+            let appEl = AXUIElementCreateApplication(previousPID)
+            _ = AXUIElementSetMessagingTimeout(appEl, Self.focusRestoreAXTimeoutSeconds)
+            if AXUIElementSetAttributeValue(
+                appEl,
+                kAXFrontmostAttribute as CFString,
+                kCFBooleanTrue
+            ) == .success {
+                return true
+            }
+        }
+        // Re-check current frontmost after AX failure/timeout so we never yank focus back
+        // if the user intentionally switched to a third app while AX was in flight.
+        let latestPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        guard VirtualDesktopFocusGuard.shouldRestoreFrontmost(
+            previousPID: previousPID,
+            targetPID: targetPID,
+            currentFrontmostPID: latestPID
+        ) else {
+            return false
+        }
         return previousApp.activate()
     }
 
-    private func mergedAXWindows(of app: NSRunningApplication) -> [AXUIElement] {
+    private func mergedAXWindows(
+        of app: NSRunningApplication,
+        timeoutSeconds: Float? = nil
+    ) -> [AXUIElement] {
         let appEl = AXUIElementCreateApplication(app.processIdentifier)
-        ComputerUseCore.configureAXMessagingTimeout(appEl)
+        if let timeoutSeconds {
+            _ = AXUIElementSetMessagingTimeout(appEl, timeoutSeconds)
+        } else {
+            ComputerUseCore.configureAXMessagingTimeout(appEl)
+        }
         return mergeAXWindowCandidates(
             listedWindows: cuAttribute(appEl, name: kAXWindowsAttribute as String) as [AXUIElement]? ?? [],
             focusedWindow: cuAttribute(appEl, name: kAXFocusedWindowAttribute as String) as AXUIElement?,
@@ -1069,11 +1756,23 @@ public final class VirtualDesktopManager {
     private func migrateAllUsableWindows(
         of app: NSRunningApplication,
         windows: [AXUIElement],
-        preferredWindowTitle: String? = nil
+        preferredWindowTitle: String? = nil,
+        axTimeoutSeconds: Float? = nil,
+        deadline: TimeInterval? = nil,
+        generation: UInt64? = nil,
+        migrationEpoch epoch: UInt64? = nil
     ) {
         guard !windows.isEmpty else { return }
 
-        let candidates = windows.map(windowCandidate(for:))
+        var candidates: [VirtualDesktopWindowCandidate] = []
+        candidates.reserveCapacity(windows.count)
+        for window in windows {
+            if let deadline, ProcessInfo.processInfo.systemUptime >= deadline { return }
+            if let axTimeoutSeconds {
+                _ = AXUIElementSetMessagingTimeout(window, axTimeoutSeconds)
+            }
+            candidates.append(windowCandidate(for: window))
+        }
         var usableIndices: [Int] = []
         for (idx, candidate) in candidates.enumerated() {
             guard !candidate.isMinimized, !candidate.isFullScreen else { continue }
@@ -1094,6 +1793,12 @@ public final class VirtualDesktopManager {
         }
 
         for idx in orderedIndices {
+            if let deadline, ProcessInfo.processInfo.systemUptime >= deadline { return }
+            if let generation, let epoch,
+               !canContinueMigration(generation: generation, migrationEpoch: epoch, isolateToVirtualDesktop: true)
+            {
+                return
+            }
             let targetWindow = windows[idx]
             let title = candidates[idx].title.isEmpty ? nil : candidates[idx].title
             let winID = BackgroundSkyLight.cgWindowID(forAXWindow: targetWindow) ?? 0
@@ -1101,7 +1806,9 @@ public final class VirtualDesktopManager {
                 app: app,
                 axWindow: targetWindow,
                 windowID: winID,
-                windowTitle: title
+                windowTitle: title,
+                axTimeoutSeconds: axTimeoutSeconds,
+                deadline: deadline
             )
         }
     }
@@ -1112,13 +1819,50 @@ public final class VirtualDesktopManager {
             virtualDisplayID: displayID,
             windows: migratedRecords
         )
-        try? VirtualDesktopRecovery.writeSnapshot(snapshot)
+        try? VirtualDesktopRecovery.writeSnapshot(snapshot, to: snapshotURL)
     }
 
-    private func installCursorBarrier(mainBounds: CGRect, virtualBounds: CGRect) {
+    /// Enumerates online non-mirrored physical displays dynamically without excluding
+    /// sleeping displays for isolation checks, while preferring awake interactive
+    /// displays for `CursorBarrierRunner`.
+    private static func physicalDisplayTopology(
+        excluding virtualDisplayID: CGDirectDisplayID
+    ) -> PhysicalDisplayTopology {
+        var displayCount: UInt32 = 0
+        var descriptors: [DisplayDescriptor] = []
+        if CGGetOnlineDisplayList(0, nil, &displayCount) == .success, displayCount > 0 {
+            var onlineIDs = [CGDirectDisplayID](repeating: 0, count: Int(displayCount))
+            if CGGetOnlineDisplayList(displayCount, &onlineIDs, &displayCount) == .success {
+                for id in onlineIDs.prefix(Int(displayCount)) {
+                    descriptors.append(
+                        DisplayDescriptor(
+                            id: id,
+                            bounds: CGDisplayBounds(id),
+                            isAsleep: CGDisplayIsAsleep(id) != 0,
+                            isMirroredSecondary: CGDisplayMirrorsDisplay(id) != kCGNullDirectDisplay
+                        )
+                    )
+                }
+            }
+        }
+        let topology = resolveDisplayTopology(displays: descriptors, excluding: virtualDisplayID)
+        if !topology.onlineBounds.isEmpty {
+            return topology
+        }
+        let mainID = CGMainDisplayID()
+        if mainID != virtualDisplayID {
+            let mainBounds = CGDisplayBounds(mainID)
+            if !mainBounds.isEmpty {
+                return PhysicalDisplayTopology(onlineBounds: [mainBounds], interactiveBounds: [mainBounds])
+            }
+        }
+        return PhysicalDisplayTopology(onlineBounds: [], interactiveBounds: [])
+    }
+
+    private func installCursorBarrier(physicalBounds: [CGRect], virtualBounds: CGRect) {
         removeCursorBarrier()
-        guard !virtualBounds.isEmpty, !mainBounds.isEmpty else { return }
-        let runner = CursorBarrierRunner(mainBounds: mainBounds, virtualBounds: virtualBounds)
+        guard !virtualBounds.isEmpty, !physicalBounds.isEmpty else { return }
+        let runner = CursorBarrierRunner(physicalBounds: physicalBounds, virtualBounds: virtualBounds)
         runner.start()
         cursorBarrier = runner
     }
@@ -1131,15 +1875,22 @@ public final class VirtualDesktopManager {
 
 public final class CursorBarrierRunner: @unchecked Sendable {
     private let lock = NSLock()
-    private var mainBounds: CGRect
+    private var physicalBounds: [CGRect]
     private var virtualBounds: CGRect
     private var tap: CFMachPort?
     private var runLoop: CFRunLoop?
     private var stopped = false
 
-    public init(mainBounds: CGRect, virtualBounds: CGRect) {
-        self.mainBounds = mainBounds
+    public init(physicalBounds: [CGRect], virtualBounds: CGRect) {
+        self.physicalBounds = physicalBounds
         self.virtualBounds = virtualBounds
+    }
+
+    public convenience init(mainBounds: CGRect, virtualBounds: CGRect) {
+        self.init(
+            physicalBounds: mainBounds.isEmpty ? [] : [mainBounds],
+            virtualBounds: virtualBounds
+        )
     }
 
     public static func clampedPoint(
@@ -1147,20 +1898,55 @@ public final class CursorBarrierRunner: @unchecked Sendable {
         mainBounds: CGRect,
         virtualBounds: CGRect
     ) -> CGPoint? {
-        guard !mainBounds.isEmpty, !virtualBounds.isEmpty, virtualBounds.contains(point) else {
-            return nil
-        }
-        return CGPoint(
-            x: min(max(mainBounds.minX + 2, point.x), mainBounds.maxX - 2),
-            y: min(max(mainBounds.minY + 2, point.y), mainBounds.maxY - 2)
+        clampedPoint(
+            point,
+            physicalBounds: mainBounds.isEmpty ? [] : [mainBounds],
+            virtualBounds: virtualBounds
         )
     }
 
-    public func updateBounds(mainBounds: CGRect, virtualBounds: CGRect) {
+    /// Clamps `point` back onto the nearest physical display when it enters
+    /// `virtualBounds`, preventing cross-monitor warps on multi-display setups.
+    public static func clampedPoint(
+        _ point: CGPoint,
+        physicalBounds: [CGRect],
+        virtualBounds: CGRect
+    ) -> CGPoint? {
+        guard !virtualBounds.isEmpty, virtualBounds.contains(point) else {
+            return nil
+        }
+        var bestPoint: CGPoint?
+        var bestDistanceSquared = CGFloat.greatestFiniteMagnitude
+        for rect in physicalBounds where !rect.isEmpty {
+            let insetX = min(2, rect.width / 4)
+            let insetY = min(2, rect.height / 4)
+            let candidate = CGPoint(
+                x: min(max(rect.minX + insetX, point.x), rect.maxX - insetX),
+                y: min(max(rect.minY + insetY, point.y), rect.maxY - insetY)
+            )
+            let dx = candidate.x - point.x
+            let dy = candidate.y - point.y
+            let distSq = dx * dx + dy * dy
+            if distSq < bestDistanceSquared {
+                bestDistanceSquared = distSq
+                bestPoint = candidate
+            }
+        }
+        return bestPoint
+    }
+
+    public func updateBounds(physicalBounds: [CGRect], virtualBounds: CGRect) {
         lock.lock()
-        self.mainBounds = mainBounds
+        self.physicalBounds = physicalBounds
         self.virtualBounds = virtualBounds
         lock.unlock()
+    }
+
+    public func updateBounds(mainBounds: CGRect, virtualBounds: CGRect) {
+        updateBounds(
+            physicalBounds: mainBounds.isEmpty ? [] : [mainBounds],
+            virtualBounds: virtualBounds
+        )
     }
 
     func start() {
@@ -1190,12 +1976,12 @@ public final class CursorBarrierRunner: @unchecked Sendable {
 
     private func clampedIfNeeded(_ point: CGPoint) -> CGPoint? {
         lock.lock()
-        let main = mainBounds
+        let physical = physicalBounds
         let virtual = virtualBounds
         let isStopped = stopped
         lock.unlock()
         guard !isStopped else { return nil }
-        return Self.clampedPoint(point, mainBounds: main, virtualBounds: virtual)
+        return Self.clampedPoint(point, physicalBounds: physical, virtualBounds: virtual)
     }
 
     private func isStopped() -> Bool {

@@ -81,6 +81,8 @@ function groupOf(bucket: TaskStatusBucket): HomeTasksGroupId | undefined {
 type GroupLayout = Record<HomeTasksGroupId, readonly string[]>;
 
 export interface HomeTasksProps<T extends TaskSummaryViewModel = TaskSummaryViewModel> {
+  /** False while the host surface is hidden/paused (e.g. Home behind another route). */
+  active?: boolean;
   onAddTask?: (() => void) | undefined;
   onOpenTask: (task: T, options: HomeTaskOpenOptions) => void;
   /** Opens every Task, past the ones the board keeps in view (the Tasks page). */
@@ -103,9 +105,11 @@ export interface HomeTasksProps<T extends TaskSummaryViewModel = TaskSummaryView
  * While the pointer is over the board its cards hold their places: a status
  * change or a new Task updates what the cards say but moves none of them, so
  * the card under the pointer is the card the reader meant. The board catches
- * up, gliding, once the pointer leaves.
+ * up, gliding, once the pointer leaves — or immediately when the window blurs,
+ * hides, or the host surface pauses.
  */
 export function HomeTasks<T extends TaskSummaryViewModel>({
+  active = true,
   onAddTask,
   onOpenTask,
   onShowAll,
@@ -152,18 +156,37 @@ export function HomeTasks<T extends TaskSummaryViewModel>({
   }, [manualOrder, tasks]);
 
   // The layout held while the pointer is over the board. A board still
-  // loading, or with no card, holds nothing: there is no card to point at, and
-  // a held empty layout would keep the board empty after Tasks arrive.
+  // loading, paused, or with no card holds nothing: there is no card to point
+  // at, and a held empty layout would keep the board empty after Tasks arrive.
   const [heldLayout, setHeldLayout] = useState<GroupLayout | null>(null);
   const liveLayoutRef = useRef(liveLayout);
   liveLayoutRef.current = liveLayout;
   const readyRef = useRef(ready);
   readyRef.current = ready;
+  const activeRef = useRef(active);
+  activeRef.current = active;
   const hold = useCallback(() => {
-    if (!readyRef.current || !hasCards(liveLayoutRef.current)) return;
-    setHeldLayout(liveLayoutRef.current);
+    if (!activeRef.current || !readyRef.current || !hasCards(liveLayoutRef.current))
+      return;
+    if (typeof document !== "undefined" && document.hidden) return;
+    setHeldLayout((current) => current ?? liveLayoutRef.current);
   }, []);
   const release = useCallback(() => setHeldLayout(null), []);
+  // Switching apps or tabs fires blur / visibilitychange without pointerleave:
+  // drop the hold so background status changes update the board right away.
+  useEffect(() => {
+    if (!heldLayout) return undefined;
+    const handleVisibilityChange = () => {
+      if (document.hidden) release();
+    };
+    window.addEventListener("blur", release);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    return () => {
+      window.removeEventListener("blur", release);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
+  }, [heldLayout, release]);
+
   const layout = useMemo<GroupLayout>(() => {
     if (!heldLayout) return liveLayout;
     // Held: the same cards in the same places; one gone from the list goes.
@@ -187,15 +210,30 @@ export function HomeTasks<T extends TaskSummaryViewModel>({
     });
   }, []);
 
-  const newIds = useNewTaskIds(tasks, ready);
-
   const itemRefs = useRef(new Map<string, HTMLLIElement>());
   const observedItemsRef = useRef(new Set<HTMLLIElement>());
   const visibilityObserverRef = useRef<IntersectionObserver | null>(null);
   const prevTopsRef = useRef(new Map<string, number>());
+  const flipAnimationsRef = useRef(new Map<string, Animation>());
   const listRootRef = useRef<HTMLDivElement>(null);
   /** True for the render right after a drag drop: its settle owns the motion. */
   const reorderSettlingRef = useRef(false);
+
+  const newIds = useNewTaskIds(tasks, ready, active, listRootRef);
+  const newIdsRef = useRef(newIds);
+  newIdsRef.current = newIds;
+
+  const cancelFlipAnimation = useCallback((id: string) => {
+    const running = flipAnimationsRef.current.get(id);
+    if (!running) return;
+    flipAnimationsRef.current.delete(id);
+    running.cancel?.();
+  }, []);
+
+  const cancelAllFlipAnimations = useCallback(() => {
+    flipAnimationsRef.current.forEach((animation) => animation.cancel?.());
+    flipAnimationsRef.current.clear();
+  }, []);
 
   // One observer owns the list's continuous effects. Clipped cards retain
   // their layout and focus targets without advancing their status animation.
@@ -221,12 +259,14 @@ export function HomeTasks<T extends TaskSummaryViewModel>({
     };
   }, []);
 
+  // Layout top relative to listRootRef, unaffected by active WAAPI/CSS
+  // transforms so mid-flight FLIP or resize refreshes never feed transforms
+  // back into the next offset comparison.
   const readTops = useCallback(() => {
     const tops = new Map<string, number>();
-    const rootTop = listRootRef.current?.getBoundingClientRect().top ?? 0;
+    const root = listRootRef.current;
     itemRefs.current.forEach((element, id) => {
-      if (element.isConnected)
-        tops.set(id, element.getBoundingClientRect().top - rootTop);
+      if (element.isConnected) tops.set(id, offsetTopWithin(element, root));
     });
     return tops;
   }, []);
@@ -236,6 +276,12 @@ export function HomeTasks<T extends TaskSummaryViewModel>({
   // jump. Reading offsets forces a layout, so it runs only when the cards'
   // places change, never on a parent render that moves none.
   useLayoutEffect(() => {
+    const root = listRootRef.current;
+    if (!active || isLayoutSkipped(root)) {
+      cancelAllFlipAnimations();
+      prevTopsRef.current = new Map();
+      return;
+    }
     const tops = readTops();
     const previous = prevTopsRef.current;
     prevTopsRef.current = tops;
@@ -243,48 +289,119 @@ export function HomeTasks<T extends TaskSummaryViewModel>({
     // the rows too would move every card twice.
     if (reorderSettlingRef.current) {
       reorderSettlingRef.current = false;
+      cancelAllFlipAnimations();
       return;
     }
-    if (isReducedMotionEnabled()) return;
+    if (isSurfaceHidden(root) || isReducedMotionEnabled()) {
+      cancelAllFlipAnimations();
+      return;
+    }
     tops.forEach((after, id) => {
-      if (newIds.has(id)) return;
+      if (newIdsRef.current.has(id)) return;
       const before = previous.get(id);
-      if (before === undefined || before === after) return;
-      itemRefs.current
-        .get(id)
-        ?.animate(
-          [
-            { transform: `translateY(${before - after}px)` },
-            { transform: "translateY(0)" },
-          ],
-          {
-            duration: motionDuration.spatialMove,
-            easing: motionEasing.surfaceSmoothOut,
-          }
-        );
+      if (before === undefined || Math.abs(before - after) < 1) return;
+      cancelFlipAnimation(id);
+      const element = itemRefs.current.get(id);
+      if (!element || typeof element.animate !== "function") return;
+      const animation = element.animate(
+        [
+          { transform: `translateY(${before - after}px)` },
+          { transform: "translateY(0)" },
+        ],
+        {
+          duration: motionDuration.spatialMove,
+          easing: motionEasing.surfaceSmoothOut,
+        }
+      );
+      if (!animation) return;
+      flipAnimationsRef.current.set(id, animation);
+      const clear = () => {
+        if (flipAnimationsRef.current.get(id) === animation) {
+          flipAnimationsRef.current.delete(id);
+        }
+      };
+      if (typeof animation.addEventListener === "function") {
+        animation.addEventListener("finish", clear, { once: true });
+        animation.addEventListener("cancel", clear, { once: true });
+      }
     });
-  }, [collapsed, layout, locale, newIds, readTops, renderTaskBadges]);
+  }, [
+    active,
+    cancelAllFlipAnimations,
+    cancelFlipAnimation,
+    collapsed,
+    layout,
+    locale,
+    readTops,
+    renderTaskBadges,
+  ]);
+
+  // Cancel in-flight FLIP animations when backgrounded, and drop any animation
+  // that stayed pending (`startTime === null`) while an occluded desktop window
+  // wasn't compositing, so returning to the foreground never shows stale jumps.
+  useEffect(() => {
+    const handleVisibilityChange = () => {
+      cancelAllFlipAnimations();
+      if (
+        !document.hidden &&
+        activeRef.current &&
+        !isLayoutSkipped(listRootRef.current)
+      ) {
+        prevTopsRef.current = readTops();
+      }
+    };
+    const handleFocus = () => {
+      flipAnimationsRef.current.forEach((animation, id) => {
+        if (animation.startTime === null) {
+          flipAnimationsRef.current.delete(id);
+          animation.cancel?.();
+        }
+      });
+    };
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    window.addEventListener("focus", handleFocus);
+    return () => {
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      window.removeEventListener("focus", handleFocus);
+      cancelAllFlipAnimations();
+    };
+  }, [cancelAllFlipAnimations, readTops]);
 
   // A window resize, or a narrower rail rewrapping card text, shifts cards
   // without a render: the recorded offsets follow, without animating, or the
   // next change would glide cards from where they stood before the resize.
   const refreshCardOffsets = useCallback(() => {
+    if (!activeRef.current || isLayoutSkipped(listRootRef.current)) {
+      prevTopsRef.current = new Map();
+      return;
+    }
     prevTopsRef.current = readTops();
   }, [readTops]);
 
-  const registerItem = useCallback((id: string, element: HTMLLIElement) => {
-    itemRefs.current.set(id, element);
-    observedItemsRef.current.add(element);
-    if (visibilityObserverRef.current) {
-      element.dataset.motionVisible = "false";
-      visibilityObserverRef.current.observe(element);
-    }
-    return () => {
-      if (itemRefs.current.get(id) === element) itemRefs.current.delete(id);
-      observedItemsRef.current.delete(element);
-      visibilityObserverRef.current?.unobserve(element);
-    };
-  }, []);
+  const handleViewportResize = useCallback(() => {
+    cancelAllFlipAnimations();
+    refreshCardOffsets();
+  }, [cancelAllFlipAnimations, refreshCardOffsets]);
+
+  const registerItem = useCallback(
+    (id: string, element: HTMLLIElement) => {
+      itemRefs.current.set(id, element);
+      observedItemsRef.current.add(element);
+      if (visibilityObserverRef.current) {
+        element.dataset.motionVisible = "false";
+        visibilityObserverRef.current.observe(element);
+      }
+      return () => {
+        if (itemRefs.current.get(id) === element) {
+          itemRefs.current.delete(id);
+          cancelFlipAnimation(id);
+        }
+        observedItemsRef.current.delete(element);
+        visibilityObserverRef.current?.unobserve(element);
+      };
+    },
+    [cancelFlipAnimation]
+  );
 
   const handleReorder = useCallback(
     (group: Exclude<HomeTasksGroupId, "done">, ids: string[]) => {
@@ -304,9 +421,10 @@ export function HomeTasks<T extends TaskSummaryViewModel>({
     (group) => layout[group].length > 0
   );
   const showEmpty = ready && shownGroups.length === 0;
-  // A hold ends when the board stops loading or loses its last held card: the
-  // empty state replaces the board, so the pointer can no longer leave it.
-  const holdLost = heldLayout !== null && (!ready || shownGroups.length === 0);
+  // A hold ends when the board pauses, stops loading, or loses its last held
+  // card: the empty or paused surface can no longer deliver pointerleave.
+  const holdLost =
+    heldLayout !== null && (!active || !ready || shownGroups.length === 0);
   useLayoutEffect(() => {
     if (holdLost) setHeldLayout(null);
   }, [holdLost]);
@@ -350,11 +468,11 @@ export function HomeTasks<T extends TaskSummaryViewModel>({
           edgeEffect="mask"
           edgeMask={EDGE_MASK}
           onContentResize={refreshCardOffsets}
-          onViewportResize={refreshCardOffsets}
+          onViewportResize={handleViewportResize}
           orientation="vertical"
         >
           <div
-            className="flex flex-col"
+            className="relative flex flex-col"
             data-held={heldLayout ? "true" : undefined}
             data-testid="home-tasks-board"
             onPointerEnter={(event) => {
@@ -467,6 +585,37 @@ function hasCards(layout: GroupLayout) {
   return HOME_TASKS_GROUP_ORDER.some((group) => layout[group].length > 0);
 }
 
+/**
+ * Layout top of `element` relative to `root`, ignoring CSS/WAAPI transforms.
+ * Falls back to `element.offsetTop` in environments without layout boxes
+ * (such as jsdom where `offsetParent` is null).
+ */
+function offsetTopWithin(element: HTMLElement, root: HTMLElement | null): number {
+  if (!root) return element.offsetTop;
+  let top = 0;
+  let current: HTMLElement | null = element;
+  while (current && current !== root) {
+    top += current.offsetTop;
+    current = current.offsetParent as HTMLElement | null;
+  }
+  return current === root ? top : element.offsetTop;
+}
+
+/** True when the host surface skips layout boxes (e.g. content-visibility: hidden). */
+function isLayoutSkipped(root: HTMLElement | null): boolean {
+  if (!root || !root.isConnected) return true;
+  if (root.closest('[data-comma-surface-paused="true"]')) return true;
+  if (typeof root.checkVisibility === "function" && !root.checkVisibility())
+    return true;
+  return false;
+}
+
+/** True while the document or host surface is hidden from view. */
+function isSurfaceHidden(root: HTMLElement | null): boolean {
+  if (typeof document !== "undefined" && document.hidden) return true;
+  return isLayoutSkipped(root);
+}
+
 function groupLabel(
   group: HomeTasksGroupId,
   locale: ReturnType<typeof useCommaLocale>
@@ -486,9 +635,15 @@ function groupLabel(
 /**
  * Ids of Tasks that arrived live: never in a list the board showed before.
  * The first list after loading is the page's default state, not an arrival.
- * Each stays new until its entrance has played.
+ * Each stays new until its entrance has played; arrivals while hidden or
+ * paused settle immediately without starting an entrance transition.
  */
-function useNewTaskIds(tasks: readonly TaskSummaryViewModel[], ready: boolean) {
+function useNewTaskIds(
+  tasks: readonly TaskSummaryViewModel[],
+  ready: boolean,
+  active: boolean,
+  listRootRef: { current: HTMLDivElement | null }
+) {
   const seenRef = useRef<Set<string> | null>(
     ready ? new Set(tasks.map((task) => task.id)) : null
   );
@@ -498,6 +653,7 @@ function useNewTaskIds(tasks: readonly TaskSummaryViewModel[], ready: boolean) {
       // The source went away (e.g. a workspace switch): what loads next is a
       // fresh default state, not a burst of arrivals.
       seenRef.current = null;
+      setNewIds((current) => (current.size === 0 ? current : new Set()));
       return;
     }
     const seen = seenRef.current;
@@ -507,20 +663,37 @@ function useNewTaskIds(tasks: readonly TaskSummaryViewModel[], ready: boolean) {
     }
     const arrived = tasks.filter((task) => !seen.has(task.id)).map((task) => task.id);
     for (const id of arrived) seen.add(id);
-    if (arrived.length === 0 || isReducedMotionEnabled()) return;
+    if (!active) {
+      setNewIds((current) => (current.size === 0 ? current : new Set()));
+      return;
+    }
+    if (arrived.length === 0) return;
+    if (isSurfaceHidden(listRootRef.current) || isReducedMotionEnabled()) {
+      setNewIds((current) => (current.size === 0 ? current : new Set()));
+      return;
+    }
     setNewIds((current) => new Set([...current, ...arrived]));
-  }, [ready, tasks]);
+  }, [active, listRootRef, ready, tasks]);
   useEffect(() => {
     if (newIds.size === 0) return undefined;
     const cascade =
       Math.min(newIds.size - 1, HOME_TASKS_MAX_NEW_STAGGER) *
       motionDuration.revealStagger;
+    const clear = () => setNewIds(new Set());
+    const handleVisibilityChange = () => {
+      if (document.hidden) clear();
+    };
+    document.addEventListener("visibilitychange", handleVisibilityChange);
     // Pop delay + duration + batch cascade, plus one extra beat so the
     // transition has finished before its rules are removed.
-    return uiClock.after(
+    const cancelTimer = uiClock.after(
       motionDuration.iconSwap + 2 * motionDuration.submenuOpenDelay + cascade,
-      () => setNewIds(new Set())
+      clear
     );
+    return () => {
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      cancelTimer();
+    };
   }, [newIds]);
   return newIds;
 }

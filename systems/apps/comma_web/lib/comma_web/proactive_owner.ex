@@ -12,8 +12,6 @@ defmodule CommaWeb.ProactiveOwner do
   multi-member Workspaces, rows must match `owner_email` strictly.
   """
 
-  @max_scan_limit 500
-
   @doc "Normalized lowercase owner email for `owner_user_id`, or nil."
   def owner_email(owner_user_id) when is_binary(owner_user_id) do
     case Comma.Accounts.get_user(owner_user_id) do
@@ -69,7 +67,7 @@ defmodule CommaWeb.ProactiveOwner do
 
   def device_owner_emails(_group_id, _owner_user_id, _workspace), do: %{}
 
-  @doc "Lists up to `limit` station Task rows owned by `owner_user_id` in `group_id`."
+  @doc "Lists up to `limit` Comma station Task rows owned by `owner_user_id` in `group_id`."
   def owner_station_rows(group_id, owner_user_id, limit \\ 50, workspace \\ nil)
       when is_binary(group_id) and is_binary(owner_user_id) and is_integer(limit) and limit > 0 do
     case owner_email(owner_user_id) do
@@ -78,10 +76,9 @@ defmodule CommaWeb.ProactiveOwner do
 
       email ->
         device_emails = device_owner_emails(group_id, owner_user_id, workspace)
-        scan_limit = min(max(limit * 4, 200), @max_scan_limit)
 
         group_id
-        |> SalixStore.StationTaskIndex.list_group(scan_limit)
+        |> SalixStore.StationTaskIndex.list_for_members()
         |> Enum.filter(&station_row_owned_by?(&1, email, device_emails))
         |> Enum.take(limit)
     end

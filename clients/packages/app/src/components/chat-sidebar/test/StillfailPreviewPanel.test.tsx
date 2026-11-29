@@ -3,11 +3,7 @@ import { advance, flush } from "@comma/test-utils/fake-clock";
 import { fireEvent, render, screen } from "@comma/test-utils/render";
 import { createScriptedCore } from "@comma/test-utils/scripted-core";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type {
-  LinkPreview,
-  LinkPreviewValue,
-  StationTasksValue,
-} from "@comma/core/contract";
+import type { LinkPreview, LinkPreviewValue } from "@comma/core/contract";
 import { StillfailPreviewPanel } from "../StillfailPreviewPanel";
 
 const openExternalSpy = vi.fn();
@@ -104,41 +100,18 @@ describe("StillfailPreviewPanel", () => {
     expect(openExternalSpy).toHaveBeenCalledWith(samplePreview.href);
   });
 
-  it("auto-refreshes on stationTasks updates and polls while running but not once done", async () => {
+  it("polls while running and stops once done without subscribing to stationTasks", async () => {
     const asked: Record<string, unknown>[] = [];
+    const subscribedTopics: string[] = [];
     let previewValue: LinkPreviewValue = {
       status: "ready",
       preview: { ...samplePreview, status: "running" },
     };
-    let tasksValue: StationTasksValue = {
-      state: "ready",
-      tasks: [
-        {
-          id: samplePreview.ref,
-          station: "st-1",
-          device: "dev-1",
-          machine: { name: "pengx17", online: true },
-          thread: "chat:c-1",
-          title: samplePreview.title,
-          status: "in_progress",
-          createdBy: null,
-          createdAt: 1_000,
-          lastActivityAt: 10_000,
-          runtime: null,
-          model: null,
-          labels: [],
-          url: samplePreview.href,
-        },
-      ],
-    };
 
     const core = createScriptedCore({
-      values: (topic) => {
-        if (topic.topic === "linkPreview") return previewValue;
-        if (topic.topic === "stationTasks") return tasksValue;
-        return undefined;
-      },
+      values: (topic) => (topic.topic === "linkPreview" ? previewValue : undefined),
       onSubscribe: (topic) => {
+        subscribedTopics.push(String(topic.topic));
         if (topic.topic === "linkPreview") asked.push(topic);
       },
     });
@@ -157,22 +130,14 @@ describe("StillfailPreviewPanel", () => {
     );
     await flush();
     expect(asked).toHaveLength(1);
+    expect(subscribedTopics).not.toContain("stationTasks");
 
-    // 1. Station index update bumps refresh immediately without waiting for timer.
-    tasksValue = {
-      ...tasksValue,
-      tasks: [{ ...tasksValue.tasks[0]!, lastActivityAt: 11_000 }],
-    };
-    core.changed("stationTasks");
+    // 1. While running, bounded 4s poll keeps live messages fresh.
+    await advance(4_000);
     await flush();
     expect(asked.some((t) => t.read === "1")).toBe(true);
 
-    // 2. While running, bounded 4s poll keeps live messages fresh.
-    await advance(4_000);
-    await flush();
-    expect(asked.some((t) => t.read === "2")).toBe(true);
-
-    // 3. Once done, background polling stops.
+    // 2. Once done, background polling stops.
     previewValue = {
       status: "ready",
       preview: { ...samplePreview, status: "done" },

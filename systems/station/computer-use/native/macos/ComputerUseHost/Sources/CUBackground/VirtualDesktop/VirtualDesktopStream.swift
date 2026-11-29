@@ -42,9 +42,11 @@ public final class VirtualDesktopStream: NSObject, ObservableObject {
 
     private var stream: SCStream?
     private var outputBridge: FrameOutputBridge?
-    private var targets: [ObjectIdentifier: WeakLayerBox] = [:]
-    private var latestSurface: IOSurfaceRef?
-    private var previewImage: CGImage?
+    /// Lock-guarded frame sink shared with the ScreenCaptureKit sample queue so
+    /// `IOSurfaceRef` frames commit directly to registered `CALayer`s without
+    /// hopping through `@MainActor` (which is synchronously occupied during
+    /// `DaemonCursor` approach animations, `usleep` click priming, and AX IPC).
+    private nonisolated let frameSink = FrameSink()
     private var currentDisplayID: CGDirectDisplayID?
     private var currentFPS = 30
     /// Serializes reconfiguration so the last requested quality always wins.
@@ -57,36 +59,131 @@ public final class VirtualDesktopStream: NSObject, ObservableObject {
         init(_ layer: CALayer) { self.layer = layer }
     }
 
-    public override init() {
-        super.init()
-    }
+    private final class FrameSink: @unchecked Sendable {
+        private let lock = NSLock()
+        private var generation: UInt64 = 0
+        private var targets: [ObjectIdentifier: WeakLayerBox] = [:]
+        private var latestSurface: IOSurfaceRef?
+        private var previewImage: CGImage?
 
-    public func registerLayer(_ layer: CALayer) {
-        let id = ObjectIdentifier(layer)
-        targets[id] = WeakLayerBox(layer)
-        if let contents: Any = latestSurface ?? previewImage {
+        func register(_ layer: CALayer) {
+            let contents: Any? = lock.withLock {
+                targets[ObjectIdentifier(layer)] = WeakLayerBox(layer)
+                return latestSurface ?? previewImage
+            }
+            guard let contents else { return }
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             layer.contents = contents
             CATransaction.commit()
         }
+
+        func unregister(_ layer: CALayer) {
+            lock.withLock {
+                targets.removeValue(forKey: ObjectIdentifier(layer))
+            }
+        }
+
+        func setPreviewImage(_ image: CGImage?) {
+            let liveLayers: [CALayer] = lock.withLock {
+                previewImage = image
+                guard latestSurface == nil else { return [] }
+                return collectLiveLayersLocked()
+            }
+            guard !liveLayers.isEmpty else { return }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            for layer in liveLayers {
+                layer.contents = image
+            }
+            CATransaction.commit()
+        }
+
+        @discardableResult
+        func advanceGeneration(clearingSurface: Bool = true) -> UInt64 {
+            lock.withLock {
+                generation &+= 1
+                if clearingSurface {
+                    latestSurface = nil
+                }
+                return generation
+            }
+        }
+
+        var currentGeneration: UInt64 {
+            lock.withLock { generation }
+        }
+
+        @discardableResult
+        func deliver(surface: IOSurfaceRef, generation expectedGeneration: UInt64) -> Int {
+            let liveLayers: [CALayer] = lock.withLock {
+                guard generation == expectedGeneration else { return [] }
+                latestSurface = surface
+                return collectLiveLayersLocked()
+            }
+            guard !liveLayers.isEmpty else { return 0 }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            for layer in liveLayers {
+                layer.contents = surface
+            }
+            CATransaction.commit()
+            // Flush immediately from the sample queue so WindowServer presents live
+            // cursor/click frames in the Notch & Viewer even while MainActor is busy.
+            CATransaction.flush()
+            return liveLayers.count
+        }
+
+        private func collectLiveLayersLocked() -> [CALayer] {
+            var live: [CALayer] = []
+            live.reserveCapacity(targets.count)
+            var deadKeys: [ObjectIdentifier] = []
+            for (key, box) in targets {
+                if let layer = box.layer {
+                    live.append(layer)
+                } else {
+                    deadKeys.append(key)
+                }
+            }
+            for key in deadKeys {
+                targets.removeValue(forKey: key)
+            }
+            return live
+        }
+    }
+
+    public override init() {
+        super.init()
+    }
+
+    public func registerLayer(_ layer: CALayer) {
+        frameSink.register(layer)
     }
 
     public func unregisterLayer(_ layer: CALayer) {
-        targets.removeValue(forKey: ObjectIdentifier(layer))
+        frameSink.unregister(layer)
     }
 
     /// Sets a static `CGImage` fallback frame on registered preview layers (used for
     /// deterministic offscreen previews and visual regression tests without live capture).
     public func setPreviewImage(_ image: CGImage?) {
-        previewImage = image
-        guard latestSurface == nil else { return }
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        for box in targets.values {
-            box.layer?.contents = image
-        }
-        CATransaction.commit()
+        frameSink.setPreviewImage(image)
+    }
+
+    /// Testable nonisolated entry point that mirrors `SCStreamOutput` background-queue
+    /// delivery: commits `surface` directly to all registered `CALayer`s without
+    /// requiring `@MainActor` availability.
+    @discardableResult
+    public nonisolated func deliverSurfaceOffMainActor(
+        _ surface: IOSurfaceRef,
+        generation expectedGeneration: UInt64? = nil
+    ) -> Int {
+        let gen = expectedGeneration ?? frameSink.currentGeneration
+        return frameSink.deliver(surface: surface, generation: gen)
+    }
+
+    internal nonisolated var currentSinkGeneration: UInt64 {
+        frameSink.currentGeneration
     }
 
     /// Capture size for a display of `pointSize` points backed by `pixelSize`
@@ -155,6 +252,7 @@ public final class VirtualDesktopStream: NSObject, ObservableObject {
         await stop()
         startGeneration &+= 1
         let gen = startGeneration
+        let sinkGen = frameSink.advanceGeneration(clearingSurface: true)
         currentDisplayID = displayID
         currentFPS = fps
 
@@ -175,11 +273,10 @@ public final class VirtualDesktopStream: NSObject, ObservableObject {
             let size = Self.captureSize(for: displayID, quality: quality)
             let config = configuration(size: size, fps: fps)
 
+            let sink = frameSink
             let bridge = FrameOutputBridge(
-                onSurface: { [weak self] box in
-                    Task { @MainActor [weak self] in
-                        self?.deliver(surface: box.ref)
-                    }
+                onSurface: { box in
+                    _ = sink.deliver(surface: box.ref, generation: sinkGen)
                 },
                 onStop: { [weak self] stoppedID in
                     Task { @MainActor [weak self] in
@@ -217,12 +314,12 @@ public final class VirtualDesktopStream: NSObject, ObservableObject {
 
     public func stop() async {
         startGeneration &+= 1
+        _ = frameSink.advanceGeneration(clearingSurface: true)
         let existing = stream
         stream = nil
         outputBridge = nil
         captureSize = .zero
         isStreaming = false
-        latestSurface = nil
         currentDisplayID = nil
         if let existing {
             try? await existing.stopCapture()
@@ -231,6 +328,7 @@ public final class VirtualDesktopStream: NSObject, ObservableObject {
 
     public func stopSync() {
         startGeneration &+= 1
+        _ = frameSink.advanceGeneration(clearingSurface: true)
         let existing = stream
         stream = nil
         outputBridge = nil
@@ -239,7 +337,6 @@ public final class VirtualDesktopStream: NSObject, ObservableObject {
         reconfigureTask?.cancel()
         reconfigureTask = nil
         isStreaming = false
-        latestSurface = nil
         currentDisplayID = nil
         if let existing {
             Task { try? await existing.stopCapture() }
@@ -248,26 +345,11 @@ public final class VirtualDesktopStream: NSObject, ObservableObject {
 
     private func handleStreamStopped(id: ObjectIdentifier) {
         guard let stream, ObjectIdentifier(stream) == id else { return }
+        _ = frameSink.advanceGeneration(clearingSurface: false)
         self.stream = nil
         self.outputBridge = nil
         self.captureSize = .zero
         self.isStreaming = false
-    }
-
-    private func deliver(surface: IOSurfaceRef) {
-        latestSurface = surface
-        var deadKeys: [ObjectIdentifier] = []
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        for (key, box) in targets {
-            if let layer = box.layer {
-                layer.contents = surface
-            } else {
-                deadKeys.append(key)
-            }
-        }
-        CATransaction.commit()
-        for k in deadKeys { targets.removeValue(forKey: k) }
     }
 }
 
@@ -333,16 +415,26 @@ public struct VirtualDesktopSurfaceView: NSViewRepresentable {
 @available(macOS 14.0, *)
 public final class SurfaceHostNSView: NSView {
     private weak var boundStream: VirtualDesktopStream?
+    /// Dedicated pure `CALayer` (no `NSView` delegate) registered with
+    /// `VirtualDesktopStream` so background-queue `IOSurfaceRef` updates commit
+    /// via Core Animation without touching AppKit's `_NSViewBackingLayer`.
+    internal let contentLayer = CALayer()
 
     public override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
-        layer?.contentsGravity = .resizeAspectFill
-        // The thumbnail shows a 1440–2880px frame in about 300px: filter the
-        // downscale so fine UI text does not shimmer.
-        layer?.minificationFilter = .trilinear
         layer?.masksToBounds = true
         layer?.backgroundColor = NSColor(calibratedWhite: 0.08, alpha: 1.0).cgColor
+
+        contentLayer.frame = bounds
+        contentLayer.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
+        contentLayer.contentsGravity = .resizeAspectFill
+        // The thumbnail shows a 1440–2880px frame in about 300px: filter the
+        // downscale so fine UI text does not shimmer.
+        contentLayer.minificationFilter = .trilinear
+        contentLayer.masksToBounds = true
+        contentLayer.backgroundColor = NSColor(calibratedWhite: 0.08, alpha: 1.0).cgColor
+        layer?.addSublayer(contentLayer)
     }
 
     @available(*, unavailable)
@@ -350,20 +442,26 @@ public final class SurfaceHostNSView: NSView {
         fatalError("init(coder:) has not been implemented")
     }
 
+    public override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        contentLayer.frame = bounds
+        CATransaction.commit()
+    }
+
     @MainActor
     func attach(to stream: VirtualDesktopStream) {
         if boundStream === stream { return }
         detach()
         boundStream = stream
-        if let layer {
-            stream.registerLayer(layer)
-        }
+        stream.registerLayer(contentLayer)
     }
 
     @MainActor
     func detach() {
-        if let layer, let boundStream {
-            boundStream.unregisterLayer(layer)
+        if let boundStream {
+            boundStream.unregisterLayer(contentLayer)
         }
         boundStream = nil
     }

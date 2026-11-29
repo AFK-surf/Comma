@@ -7,7 +7,9 @@
 // Bounds: one catalog read in flight per workspace; one install, reconnect or uninstall request in flight per plugin;
 // one authorization under way per core, checked every 2 s (and when a window gets the focus back) until it is done or
 // its 2-minute deadline, at most 60 checks; one personal-sources read in flight per plugin page; one tool-group read or
-// change in flight per plugin page.
+// change in flight per plugin page; one still.fail stations read in flight per shown plugin page, checked every 2 s
+// while any listed station waits for its connect line to be pasted (at most 10 minutes per visit/install, and again
+// when a window regains focus or closes the connect-line dialog).
 import { lazySchema } from "@comma/chat-contract";
 import {
   CoreError,
@@ -54,7 +56,6 @@ import type {
   PluginStationsValue,
   PluginToolGroupsValue,
   PluginsValue,
-  StillfailNotificationLevel,
 } from "./contract.ts";
 import { API_LANE, type Ctx, Live } from "./ctx.ts";
 import {
@@ -74,6 +75,8 @@ const CATALOG_RETRY_MS = 10_000;
 const MCP_CONNECT_TIMEOUT_MS = 300_000;
 /** How long the page keeps looking for a sign-in in the browser to finish. */
 const MCP_AUTHORIZATION_MS = 600_000;
+/** How long the page keeps checking for a pending still.fail station to connect. */
+const STATION_CONNECT_MS = 600_000;
 
 /** The integrations most people reach for first; the rest follow in catalog order. */
 const PREFERRED_ORDER = ["google", "github", "notion", "slack", "linear", "feishu"];
@@ -290,6 +293,8 @@ export class Plugins {
   readonly #ctx: Ctx;
   readonly #workspaces: Workspaces;
   readonly #live: Live;
+  /** Single-flight still.fail station readers/pollers, stopped and replaced per (workspace, plugin). */
+  readonly #stationWatchers: Live;
   /** The last catalog read failed with this, while nothing was read before, by workspace. */
   readonly #failures = new Map<string, CoreError>();
   /** Requests in flight, by plugin. */
@@ -325,6 +330,7 @@ export class Plugins {
     this.#ctx = ctx;
     this.#workspaces = workspaces;
     this.#live = new Live(ctx.runner);
+    this.#stationWatchers = new Live(ctx.runner);
     const { kernel } = ctx;
     kernel.source("plugins", {
       start: (topic) => this.#live.run(topic, this.#keepCatalog(topic)),
@@ -362,12 +368,14 @@ export class Plugins {
       }),
     });
     kernel.source("pluginStations", {
-      start: (topic) =>
-        this.#live.run(
-          topic,
-          this.#readStations(topic.workspace as string, topic.plugin as string)
-        ),
-      stop: (topic) => this.#live.stop(topic),
+      start: (topic) => {
+        this.#live.run(topic, Effect.void);
+        this.#watchStations(topic.workspace as string, topic.plugin as string);
+      },
+      stop: (topic) => {
+        this.#stationWatchers.stop(topic);
+        this.#live.stop(topic);
+      },
       compute: (topic): Value => ({
         ok: this.#stationsValue(topic.workspace as string, topic.plugin as string),
       }),
@@ -401,6 +409,7 @@ export class Plugins {
       this.#toolGroupWrites.clear();
       this.#stations.clear();
       this.#stationWrites.clear();
+      this.#stationWatchers.stopAll();
       this.#mcpServers.clear();
       this.#mcpServerWrites.clear();
       this.#notices = [];
@@ -558,23 +567,6 @@ export class Plugins {
         run: (p) =>
           this.#disconnectStation(params.target(p), params.string(p, "station")),
       },
-      "plugin.station.notificationLevel.set": {
-        doing: true,
-        run: (p) => {
-          const level = params.string(p, "level");
-          if (
-            level !== "off" &&
-            level !== "action_needed" &&
-            level !== "issues" &&
-            level !== "all"
-          ) {
-            throw CoreError.invalid(
-              "level must be one of off, action_needed, issues, or all"
-            );
-          }
-          return this.#setStationNotificationLevel(params.target(p), level);
-        },
-      },
       "plugin.sources.refresh": {
         run: (p) => {
           const { workspace, plugin } = params.target(p);
@@ -614,6 +606,10 @@ export class Plugins {
         topic,
         this.#readSources(topic.workspace as string, topic.plugin as string)
       );
+    else if (topic.topic === "pluginStations") {
+      this.#live.run(topic, Effect.void);
+      this.#watchStations(topic.workspace as string, topic.plugin as string);
+    }
   }
 
   #invalidateCatalogs(): void {
@@ -1312,6 +1308,11 @@ export class Plugins {
       this.#ctx.now() < authorization.expiresAt
     )
       this.#ctx.runner.fork(this.#check(authorization));
+    // A shown still.fail plugin page checks again when the user returns from pasting the connect line.
+    for (const topic of this.#ctx.kernel.store.liveTopics()) {
+      if (topic.topic !== "pluginStations") continue;
+      this.#stationsChanged(topic.workspace as string, topic.plugin as string);
+    }
   }
 
   #stopAuthorization(): void {
@@ -1798,8 +1799,6 @@ export class Plugins {
     return (
       this.#stations.get(targetKey(workspace, plugin)) ?? {
         stations: null,
-        notificationLevel: "action_needed",
-        notificationPending: false,
         error: null,
         pending: null,
       }
@@ -1819,8 +1818,39 @@ export class Plugins {
   /** What a page shows of a plugin's stations is read again, where one shows them. */
   #stationsChanged(workspace: string, plugin: string): void {
     const topic = { topic: "pluginStations", workspace, plugin };
-    if (this.#live.live(topic))
-      this.#live.run(topic, this.#readStations(workspace, plugin));
+    if (this.#live.live(topic)) this.#watchStations(workspace, plugin);
+  }
+
+  /** Replaces any active watcher for `(workspace, plugin)` with one fresh read + pending poll. */
+  #watchStations(workspace: string, plugin: string): void {
+    const topic = { topic: "pluginStations", workspace, plugin };
+    this.#stationWatchers.run(topic, this.#followStations(workspace, plugin));
+  }
+
+  /**
+   * Reads `pluginStations` once, and while any listed station is still waiting for its connect
+   * line to be pasted (`connectedAt === null`), polls every 2 s for up to 10 minutes so the
+   * page updates automatically once the station connects.
+   */
+  #followStations(workspace: string, plugin: string): Effect.Effect<void> {
+    const waiting = () =>
+      this.#stationsValue(workspace, plugin).stations?.some(
+        (station) => station.connectedAt === null
+      ) === true;
+    return this.#readStations(workspace, plugin).pipe(
+      Effect.andThen(
+        Effect.suspend(() =>
+          waiting()
+            ? Effect.sleep(CHECK_EVERY_MS).pipe(
+                Effect.andThen(this.#readStations(workspace, plugin)),
+                Effect.repeat({ while: waiting }),
+                Effect.timeout(STATION_CONNECT_MS),
+                Effect.ignore
+              )
+            : Effect.void
+        )
+      )
+    );
   }
 
   #stationsOf(answer: z.infer<typeof pluginStationsSchema>) {
@@ -1871,7 +1901,6 @@ export class Plugins {
                 if (current())
                   this.#setStations(workspace, plugin, {
                     stations: this.#stationsOf(answer),
-                    notificationLevel: answer.notification_level ?? "action_needed",
                     error: null,
                   });
               })
@@ -1912,14 +1941,19 @@ export class Plugins {
             Effect.tap((answer) =>
               Effect.sync(() => {
                 fence();
-                if (!account.closed)
+                if (!account.closed) {
+                  const next = this.#stationsOf(answer);
                   this.#setStations(workspace, plugin, {
-                    stations: this.#stationsOf(answer),
-                    notificationLevel:
-                      answer.notification_level ??
-                      this.#stationsValue(workspace, plugin).notificationLevel,
+                    stations: next,
                     pending: null,
                   });
+                  if (!next.some((s) => s.connectedAt === null))
+                    this.#stationWatchers.stop({
+                      topic: "pluginStations",
+                      workspace,
+                      plugin,
+                    });
+                }
               })
             ),
             Effect.tapError(() =>
@@ -1932,65 +1966,6 @@ export class Plugins {
                 });
                 // It may have gone all the same: what a page shows is read again.
                 this.#stationsChanged(workspace, plugin);
-              })
-            )
-          )
-      ),
-      Effect.as(null)
-    );
-  }
-
-  /** Sets the owner's proactive notification level for connected still.fail chats. */
-  #setStationNotificationLevel(
-    target: Target,
-    level: StillfailNotificationLevel
-  ): Effect.Effect<null, CoreError> {
-    const { workspace, plugin } = target;
-    const current = this.#stationsValue(workspace, plugin);
-    if (current.notificationPending) return Effect.succeed(null);
-    const previous = current.notificationLevel;
-    const key = targetKey(workspace, plugin);
-    const fence = () =>
-      this.#stationWrites.set(key, (this.#stationWrites.get(key) ?? 0) + 1);
-    fence();
-    this.#setStations(workspace, plugin, {
-      notificationLevel: level,
-      notificationPending: true,
-      error: null,
-    });
-    const ctx = this.#ctx;
-    return ctx.session.account().pipe(
-      Effect.flatMap((account) =>
-        ctx.api
-          .request(
-            account,
-            "PUT",
-            route`/v1/comma/workspaces/${workspace}/plugins/${plugin}/stillfail-notifications`,
-            pluginStationsSchema,
-            { level }
-          )
-          .pipe(
-            Effect.tap((answer) =>
-              Effect.sync(() => {
-                fence();
-                if (!account.closed)
-                  this.#setStations(workspace, plugin, {
-                    stations: this.#stationsOf(answer),
-                    notificationLevel: answer.notification_level ?? level,
-                    notificationPending: false,
-                    error: null,
-                  });
-              })
-            ),
-            Effect.tapError(() =>
-              Effect.sync(() => {
-                fence();
-                if (account.closed) return;
-                this.#setStations(workspace, plugin, {
-                  notificationLevel: previous,
-                  notificationPending: false,
-                  error: "notification_save_failed",
-                });
               })
             )
           )

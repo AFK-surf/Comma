@@ -302,7 +302,7 @@ inductive CommitSource (state machine event : Term) : List Term → Term → Ter
       (session : FieldIs state "session_id" sid)
       (finish : Answers state "finish_output"
         (.tuple [mkey record "leading", mkey record "assistant", aid, fact machine "vphase",
-          Term.bool (mkey machine "terminal").isMap,
+          Loop.finishTerminal (mkey machine "terminal"),
           unsettledEvent unsettledId aid (contentBytes (mkey machine "content")) created])
         (.tuple [tag, outputEvents, fopts, plan]))
       (onboardingCase : ((plan.get (a "onboarding?")).truthy = true ∧ ∃ router : Bool,

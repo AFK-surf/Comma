@@ -15,10 +15,4 @@ defmodule SalixLlm.Anthropic do
   @impl true
   def complete_stream(messages, tools, on_delta, opts),
     do: SalixLlm.Http.complete_stream("anthropic", messages, tools, on_delta, opts)
-
-  def url(cfg), do: elem(SalixVerifiedKernel.Provider.endpoint("anthropic", cfg, "complete"), 0)
-
-  def headers(cfg, extra \\ []),
-    do:
-      SalixVerifiedKernel.Provider.call(:anthropic_headers, {Map.delete(cfg, :transport), extra})
 end

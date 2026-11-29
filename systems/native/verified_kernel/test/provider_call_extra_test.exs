@@ -100,6 +100,79 @@ defmodule SalixVerifiedKernel.ProviderCallExtraTest do
              raw |> decode_stream() |> stored() |> history() |> wire() |> wire_calls()
   end
 
+  # Cloudflare AI Gateway streams each of Gemini's parallel calls whole, with
+  # an id and no index. The kernel joined their arguments into one call.
+  test "streamed parallel calls without an index stay separate calls" do
+    call = fn id, name, args, extra ->
+      %{
+        "choices" => [
+          %{
+            "delta" => %{
+              "role" => "assistant",
+              "tool_calls" => [
+                Map.merge(
+                  %{
+                    "id" => id,
+                    "type" => "function",
+                    "function" => %{"name" => name, "arguments" => args}
+                  },
+                  extra
+                )
+              ]
+            },
+            "index" => 0
+          }
+        ]
+      }
+    end
+
+    chunks = [
+      call.("c1", "get_weather", ~s({"city":"Paris"}), %{"extra_content" => @extra}),
+      call.("c2", "get_time", ~s({"city":"Tokyo"}), %{}),
+      %{"choices" => [%{"delta" => %{"role" => "assistant"}, "finish_reason" => "stop"}]}
+    ]
+
+    raw = Enum.map_join(chunks, &"data: #{JSON.encode!(&1)}\n\n") <> "data: [DONE]\n\n"
+
+    assert {:assistant, _text, calls, meta} = decode_stream(raw)
+
+    assert [
+             %{id: "c1", name: "get_weather", args: %{"city" => "Paris"}},
+             %{id: "c2", name: "get_time", args: %{"city" => "Tokyo"}}
+           ] = calls
+
+    assert meta["chat_tool_call_extra"] == %{"c1" => @extra}
+  end
+
+  @placeholder %{"google" => %{"thought_signature" => "skip_thought_signature_validator"}}
+
+  # Gemini refused a new session's first request: the runtime message renders
+  # as a `get_runtime_message` call that Gemini never made, so no signature
+  # exists for it.
+  test "a call Gemini did not make carries the documented placeholder signature" do
+    messages = [
+      %{role: "user", content: "hi"},
+      %{role: "assistant", content: "hello", model: "deepseek-flash"},
+      %{role: "runtime", type: "wait_timeout", runtime_message_id: "r1", content: "late"},
+      %{
+        role: "assistant",
+        content: "",
+        model: "deepseek-flash",
+        tool_calls: [%{id: "c1", name: "lookup", args: %{}}]
+      },
+      %{role: "tool", tool_call_id: "c1", content: "found"}
+    ]
+
+    calls = messages |> wire() |> wire_calls()
+    assert [%{"function" => %{"name" => "get_runtime_message"}}, %{"id" => "c1"}] = calls
+    assert Enum.all?(calls, &(&1["extra_content"] == @placeholder))
+
+    assert messages
+           |> wire("deepseek-flash")
+           |> wire_calls()
+           |> Enum.all?(&(not Map.has_key?(&1, "extra_content")))
+  end
+
   test "another model does not receive a call's extra_content" do
     message = %{
       role: "assistant",

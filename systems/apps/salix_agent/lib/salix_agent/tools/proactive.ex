@@ -56,7 +56,7 @@ defmodule SalixAgent.Tools.Proactive do
       ),
       tool(
         "act",
-        "Update proactive matter and reminder state: track, remind, notify, quiet, snooze, draft, handled, link_task, resume or source. Send replies through normal authorized reply tools, never through this state tool.\n\nUse track to record a freshly read source and observation without sending any message. Use remind with source_ref, observation_id, title, exact read recipe and future run_at to create an explicit reminder at a time the user chose. After a background handoff, record your decision on its key before replying: notify spends the user's notification budget for an automatic matter and fails when it is closed, quiet records why you stay quiet (with reason_kind new_evidence when you withhold a matter Comma's screening decided to interrupt with, because of evidence it did not have), and snooze with a reason rechecks the matter at run_at. Apply the user's reply to the same canonical reminder across App/Telegram/WeChat: draft starts the offered work in a Task, snooze reminds later, handled ends it, and link_task or resume repair state. Supply its exact key from state and a stable request_id; snooze takes future Unix milliseconds run_at. Use source to inspect its fresh source. If an unquoted reply has several possible subjects, ask which one: omitting key only resolves a single active reminder. Handled does not close an external issue or complete a Task. Confirm only after success.",
+        "Update proactive matter and reminder state: track, remind, notify, quiet, snooze, draft, handled, link_task, resume or source. Send replies through normal authorized reply tools, never through this state tool.\n\nUse track to record a freshly read source and observation without sending any message. Use remind with source_ref, observation_id, title, exact read recipe and future run_at to create an explicit reminder at a time the user chose. After a background handoff, record your decision on its key before replying: notify spends the user's notification budget for an automatic matter and fails when it is closed, quiet records why you stay quiet (with reason_kind new_evidence when you withhold a matter Comma's screening decided to interrupt with, because of evidence it did not have), and snooze with a reason rechecks the matter at run_at. Apply the user's reply to the same canonical reminder across App/Telegram/WeChat: draft starts the offered work in a Task, snooze reminds later, handled ends it, and link_task or resume repair state. Supply its key from state, handoff evidence, or watch key; snooze takes future Unix milliseconds run_at. Use source to inspect its fresh source. If an unquoted reply has several possible subjects, ask which one: omitting key only resolves a single active reminder. Handled does not close an external issue or complete a Task. Confirm only after success.",
         %{
           "action" => %{
             "type" => "string",
@@ -68,14 +68,13 @@ defmodule SalixAgent.Tools.Proactive do
           "url" => %{"type" => "string", "maxLength" => 65_536},
           "read" => read,
           "key" => string(),
-          "request_id" => string(),
           "generation" => %{"type" => "integer", "minimum" => 1},
           "run_at" => %{"type" => "integer"},
           "task_id" => string(),
           "reason" => string(),
           "reason_kind" => %{"type" => "string", "enum" => ~w(new_evidence)}
         },
-        ~w(action request_id),
+        ~w(action),
         :act,
         "write"
       ),
@@ -95,8 +94,29 @@ defmodule SalixAgent.Tools.Proactive do
 
   def state(args, ctx), do: call(:state, args, ctx)
   def watch(args, ctx), do: call(:watch, args, ctx)
-  def act(args, ctx), do: call(:act, args, ctx)
+  def act(args, ctx), do: call(:act, bind_request_id(args, ctx), ctx)
   def thread(args, ctx), do: call(:thread, args, ctx)
+
+  # The runtime's tool_call_id is the idempotency key (as in `Tools.Compute`):
+  # a crash-replay of the same tool call stays idempotent, and a new call never
+  # collides with a handoff's or an earlier command's request_id. The model
+  # never supplies request_id. A retried decision on the same observation is
+  # deduplicated by the matter itself (`SalixIM.MailInteraction`).
+  defp bind_request_id(args, ctx) when is_map(args) and is_map(ctx) do
+    case Map.get(ctx, :tool_call_id) || Map.get(ctx, "tool_call_id") do
+      tool_call_id when is_binary(tool_call_id) and tool_call_id != "" ->
+        request_id =
+          "proactive:" <>
+            (:crypto.hash(:sha256, tool_call_id) |> Base.url_encode64(padding: false))
+
+        Map.put(args, "request_id", request_id)
+
+      _ ->
+        raise "proactive.act requires tool_call_id"
+    end
+  end
+
+  defp bind_request_id(_args, _ctx), do: raise("proactive.act requires tool_call_id")
 
   defp call(operation, args, ctx) do
     module = SystemsRuntime.get_env(:salix_agent, :proactive_adapter)

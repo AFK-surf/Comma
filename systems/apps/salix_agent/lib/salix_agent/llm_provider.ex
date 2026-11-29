@@ -18,7 +18,7 @@ defmodule SalixAgent.LLMProvider do
     base = opts |> opt(:base_url) |> normalize_text()
     model = opts |> opt(:model) |> normalize_text()
 
-    infer_from_base_url(base) || infer_from_model(model)
+    infer_from_base_url(base, model) || infer_from_model(model)
   end
 
   @doc "Normalize known provider aliases to the billing catalog provider names."
@@ -52,12 +52,13 @@ defmodule SalixAgent.LLMProvider do
 
   def canonical_model(value), do: value
 
-  defp infer_from_base_url(nil), do: nil
+  defp infer_from_base_url(nil, _model), do: nil
 
-  defp infer_from_base_url(base) do
+  defp infer_from_base_url(base, model) do
     cond do
       String.contains?(base, "anthropic") -> "anthropic"
       String.contains?(base, "generativelanguage.googleapis.com") -> "gemini"
+      vertex_claude?(base, model) -> "anthropic"
       String.contains?(base, "googleapis.com") -> "gemini"
       String.contains?(base, "deepseek") -> "deepseek"
       String.contains?(base, "moonshot") -> "kimi"
@@ -70,6 +71,12 @@ defmodule SalixAgent.LLMProvider do
       true -> nil
     end
   end
+
+  # Vertex AI also serves Claude: the model, not the host, names its provider.
+  defp vertex_claude?(base, model),
+    do:
+      String.contains?(base, "aiplatform.googleapis.com") and
+        String.starts_with?(model || "", "claude-")
 
   defp infer_from_model(nil), do: nil
 

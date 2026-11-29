@@ -197,21 +197,35 @@ defmodule SalixLlm.SiteProxy do
   defp marshal_anthropic(cfg, req, stream?) do
     {system, turns} = split_system(req[:messages] || [])
 
+    # The kernel owns the endpoint: on Vertex AI the model's own
+    # `:rawPredict` or `:streamRawPredict` path and the Vertex credential header.
+    {url, headers} =
+      SalixVerifiedKernel.Provider.endpoint(
+        "anthropic",
+        Map.delete(cfg, :transport),
+        if(stream?, do: "stream", else: "complete")
+      )
+
+    # Vertex AI names the model in that path and takes the API version in the body.
+    head =
+      if String.contains?(url, "/publishers/anthropic/models/"),
+        do: {"anthropic_version", "vertex-2023-10-16"},
+        else: {"model", cfg.model}
+
     body =
-      %{
-        "model" => cfg.model,
+      Map.new([
+        head,
         # The Anthropic API requires max_tokens (willow defaults 4096).
-        "max_tokens" => effective_max_tokens(cfg, req, 4096),
-        "messages" => Enum.map(turns, &anthropic_message/1)
-      }
+        {"max_tokens", effective_max_tokens(cfg, req, 4096)},
+        {"messages", Enum.map(turns, &anthropic_message/1)}
+      ])
       |> put_present("system", system)
       |> put_present("temperature", req[:temperature])
       |> put_present("top_p", req[:top_p])
 
     body = if stream?, do: Map.put(body, "stream", true), else: body
 
-    {SalixLlm.Anthropic.url(cfg), body,
-     SalixLlm.Anthropic.headers(cfg, [{"accept-encoding", "identity"}])}
+    {url, body, Enum.uniq(headers ++ [{"accept-encoding", "identity"}])}
   end
 
   defp marshal_responses(cfg, req, stream?) do

@@ -27,8 +27,6 @@ import surf.comma.android.ui.ActionMenu
 import surf.comma.android.ui.theme.DesignFonts
 import surf.comma.android.ui.theme.DesignTypography.Level
 
-private const val LEVEL_CHECK = "level_check"
-
 /** A plugin's mark on a rounded tile: its provider artwork, or the puzzle piece. */
 private fun SettingsContext.pluginMark(brand: String): ImageView = ImageView(activity).apply {
     setImageDrawable(ProviderMarks.drawable(activity, brand))
@@ -102,7 +100,7 @@ internal class PluginsPage(ctx: SettingsContext, tabRoot: Boolean = false) : Wor
     companion object { const val KEY = "plugins" }
 }
 
-/** One plugin: its description, connection, Monoid workspaces/notifications, connected accounts, tool groups and skills. */
+/** One plugin: its description, connection, Monoid workspaces, connected accounts, tool groups and skills. */
 internal class PluginDetailPage(ctx: SettingsContext, private val model: PluginsModel, private val pluginId: String) :
     WorkspacePage(ctx, R.string.ds_plugin, "plugins.detail", model.scope,
         titleText = model.plugins.firstOrNull { it.id == pluginId }?.name) {
@@ -112,20 +110,6 @@ internal class PluginDetailPage(ctx: SettingsContext, private val model: Plugins
     private val header = SettingsSection(activity, null)
     private val connection = SettingsSection(activity, activity.getString(R.string.ds_plugins_connection))
     private val workspacesSection = SettingsSection(activity, activity.getString(R.string.ds_plugins_stations))
-    private val notificationsSection = SettingsSection(activity, activity.getString(R.string.ds_plugins_stillfail_notifications))
-    /** One checkmark row per level, each with what it means, as the iOS page. */
-    private val levelRows = StillfailNotificationLevel.entries.associateWith { level ->
-        SettingsRow(activity, null, notificationTitle(level)).detail(notificationDescription(level))
-            .trailing(ImageView(activity).apply {
-                setImageResource(R.drawable.ic_action_check)
-                imageTintList = android.content.res.ColorStateList.valueOf(activity.color(R.color.token_bg_brand_solid))
-                layoutParams = android.widget.FrameLayout.LayoutParams(activity.dp(24), activity.dp(24))
-                tag = LEVEL_CHECK
-            })
-            // The model shows the pick at once, ignores one while a save is on its way, and puts it back if that fails.
-            .onClick { launch { stations.setNotificationLevel(level) } }
-            .apply { tag = "stillfail_notifications:${level.wire}" }
-    }
     /** Removing is the page's last, destructive step, in its own group at the bottom. */
     private val removal = SettingsSection(activity, null)
     private val accounts = SettingsSection(activity, activity.getString(R.string.ds_plugins_accounts))
@@ -156,7 +140,6 @@ internal class PluginDetailPage(ctx: SettingsContext, private val model: Plugins
         layout.section(header, top = 0)
         layout.section(connection)
         layout.section(workspacesSection)
-        layout.section(notificationsSection)
         layout.section(accounts)
         layout.section(tools)
         layout.section(skills)
@@ -188,7 +171,7 @@ internal class PluginDetailPage(ctx: SettingsContext, private val model: Plugins
     override fun render() {
         super.render()
         val plugin = plugin
-        listOf(header, connection, workspacesSection, notificationsSection, accounts, tools, skills, removal)
+        listOf(header, connection, workspacesSection, accounts, tools, skills, removal)
             .forEach { it.isVisible = plugin != null }
         if (plugin == null) return
         follow(plugin)
@@ -220,10 +203,6 @@ internal class PluginDetailPage(ctx: SettingsContext, private val model: Plugins
             showStations && stations.hasOfflineStation -> activity.getString(R.string.ds_plugins_station_offline_notice)
             else -> null
         })
-        notificationsSection.fill(if (showStations) bindNotificationRows() else emptyList())
-        notificationsSection.footer(if (showStations && stations.error == "notification_save_failed") {
-            activity.getString(R.string.ds_plugins_stillfail_notifications_save_failed)
-        } else null)
         val sourceRows = sources.sources.flatMap { sourceRows(plugin, it) }
         accounts.fill(if (sourceRows.isEmpty()) emptyList() else sourceRows +
             activity.actionRow(activity.getString(R.string.ds_plugins_refresh_accounts)) { launch { sources.run("plugin.sources.refresh") } })
@@ -420,28 +399,6 @@ internal class PluginDetailPage(ctx: SettingsContext, private val model: Plugins
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
     }
-
-    /** The four levels, the chosen one checked; a pick shows at once and saves (the model puts it back on failure). */
-    private fun bindNotificationRows(): List<View> = levelRows.map { (level, row) ->
-        val chosen = stations.notificationLevel == level
-        row.isSelected = chosen
-        row.findViewWithTag<View>(LEVEL_CHECK)?.alpha = if (chosen) 1f else 0f
-        row
-    }
-
-    private fun notificationTitle(level: StillfailNotificationLevel): String = activity.getString(when (level) {
-        StillfailNotificationLevel.OFF -> R.string.ds_plugins_stillfail_notifications_off
-        StillfailNotificationLevel.ACTION_NEEDED -> R.string.ds_plugins_stillfail_notifications_action_needed
-        StillfailNotificationLevel.ISSUES -> R.string.ds_plugins_stillfail_notifications_issues
-        StillfailNotificationLevel.ALL -> R.string.ds_plugins_stillfail_notifications_all
-    })
-
-    private fun notificationDescription(level: StillfailNotificationLevel): String = activity.getString(when (level) {
-        StillfailNotificationLevel.OFF -> R.string.ds_plugins_stillfail_notifications_off_description
-        StillfailNotificationLevel.ACTION_NEEDED -> R.string.ds_plugins_stillfail_notifications_action_needed_description
-        StillfailNotificationLevel.ISSUES -> R.string.ds_plugins_stillfail_notifications_issues_description
-        StillfailNotificationLevel.ALL -> R.string.ds_plugins_stillfail_notifications_all_description
-    })
 
     /**
      * A Google sign-in: the page opens in the browser, which shows a code; the code pasted here connects the account. A

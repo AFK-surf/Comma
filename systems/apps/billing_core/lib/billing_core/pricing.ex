@@ -61,13 +61,14 @@ defmodule BillingCore.Pricing do
     threshold = context_threshold(component)
 
     cond do
-      kind == "llm" and is_integer(threshold) and name in ~w(input output cache_read cache_write) and
+      kind == "llm" and is_integer(threshold) and
+        name in ~w(input output cache_read cache_write cache_write_1h) and
         is_list(event[:meter_components]) and event.meter_components != [] ->
         prompt_tokens =
           event
           |> Map.get(:meter_components, [])
           |> Enum.filter(
-            &(to_string(&1[:component] || &1[:name]) in ~w(input cache_read cache_write))
+            &(to_string(&1[:component] || &1[:name]) in ~w(input cache_read cache_write cache_write_1h))
           )
           |> Enum.reduce(0, &(&1.quantity + &2))
 
@@ -96,6 +97,9 @@ defmodule BillingCore.Pricing do
   defp context_threshold(%{provider: "anthropic", sku: sku})
        when sku in ~w(claude-haiku-5-5 claude-haiku-5.5 anthropic/claude-haiku-5.5),
        do: 100_000
+
+  defp context_threshold(%{provider: "cloudflare-ai-gateway", sku: "claude-haiku-5-5"}),
+    do: 100_000
 
   defp context_threshold(_), do: nil
 

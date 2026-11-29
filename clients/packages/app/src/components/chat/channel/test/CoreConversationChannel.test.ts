@@ -1,6 +1,7 @@
 import type { ChatViewValue } from "@comma/core/contract";
 import {
   draftUploadPreviewRef,
+  STALE_WARNING_BACKOFF_MS,
   idleConversationChannelState,
   MAX_ATTACHMENT_BYTES,
   type ChatMessage,
@@ -204,29 +205,49 @@ describe("a window's channel on a conversation", () => {
       messages: [carried],
       serverMessages: [carried],
       status: "ready" as const,
-      syncWarning: "stale" as const,
     };
     const view = scriptView();
     const channel = open(view.core, seed);
     expect(channel.getSnapshot().messages).toEqual([carried]);
+    expect(channel.getSnapshot().syncWarning).toBeUndefined();
 
     view.show({ status: "loading" });
     await flush();
     expect(channel.getSnapshot()).toMatchObject({
       messages: [carried],
       status: "ready",
-      syncWarning: "stale",
+      syncWarning: undefined,
     });
 
-    view.show({ status: "error", errorKind: "network" }, { revision: 2 });
+    view.show(
+      { status: "error", errorKind: "network", lastBackoffMs: 4_000 },
+      { revision: 2 }
+    );
     await flush();
     expect(channel.getSnapshot()).toMatchObject({
       errorKind: "network",
       messages: [carried],
       status: "error",
+      syncWarning: undefined,
     });
 
-    view.show({ messages: [], serverMessages: [], status: "ready" }, { revision: 3 });
+    view.show(
+      {
+        status: "error",
+        errorKind: "network",
+        lastBackoffMs: STALE_WARNING_BACKOFF_MS,
+      },
+      { revision: 3 }
+    );
+    await flush();
+    expect(channel.getSnapshot()).toMatchObject({
+      errorKind: "network",
+      messages: [carried],
+      status: "error",
+      syncWarning: "stale",
+    });
+
+    view.show({ messages: [], serverMessages: [], status: "ready" }, { revision: 4 });
     await flush();
     expect(channel.getSnapshot().messages).toEqual([]);
   });

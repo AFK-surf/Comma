@@ -14,8 +14,11 @@ defmodule Comma.GroupFiles do
   @max_stream_upload_bytes 512 * 1024 * 1024
   @max_image_read_bytes @max_upload_bytes + 1
   @max_upload_path_bytes 4_096
-  @max_image_edge 4_096
-  @max_image_pixels 16_777_216
+  # Match client phone-photo decode bounds (48 MP, e.g. 5712x4284 or 8064x6048).
+  # The server validates headers and streams the bounded upload without decoding
+  # pixels; clients downscale rendered previews to <= 4096 px.
+  @max_image_edge 8_192
+  @max_image_pixels 50_331_648
   @max_jpeg_header_bytes 1_048_576
   @jpeg_sof_markers [0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF]
   @jpeg_standalone_markers [0x01, 0xD0, 0xD1, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7, 0xD8]

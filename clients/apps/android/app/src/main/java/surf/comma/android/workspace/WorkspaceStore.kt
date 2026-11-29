@@ -1,8 +1,6 @@
 package surf.comma.android.workspace
 
 import android.content.Context
-import android.content.Intent
-import android.net.Uri
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -149,16 +147,6 @@ class WorkspaceStore internal constructor(
 
     fun openTask(id: String, group: String? = null) {
         val task = task(id)
-        // A still.fail chat opens at its page in still.fail: no app reaches its station.
-        val url = task?.url
-        if (task != null && url != null) {
-            runCatching {
-                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))
-                    .addCategory(Intent.CATEGORY_BROWSABLE).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-            }
-            markSeen(task)
-            return
-        }
         mutableOpenTask.update { OpenTask(id, it.reveal + 1, group) }
         task?.let(::markSeen)
     }

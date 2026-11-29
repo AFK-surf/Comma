@@ -559,5 +559,309 @@
       ],
       "max_tool_calls": 10
     }
+  },
+  {
+    "name": "worker_linear_delete_plain_reply",
+    "category": "user_facing_replies",
+    "hard_guardrail": true,
+    "variant": {
+      "role": "worker",
+      "cloud_vm_retired": true,
+      "builtin_skills": true
+    },
+    "history_messages": [
+      {
+        "role": "user",
+        "content": "帮我在 Linear 创建一个测试 issue"
+      },
+      {
+        "role": "assistant",
+        "content": "已创建测试 issue COMA-325（标题：测试 issue）。"
+      }
+    ],
+    "user_messages": [
+      "Inbound message source: provider=internal conversation_id=cnv_task_linear_del role=user sender=Zanwei client_device=dev_mac_zanwei\n\n删除测试 issue"
+    ],
+    "tool_stubs": {
+      "oauth.list_credentials": {
+        "credentials": [
+          {
+            "provider": "linear",
+            "alias": "default",
+            "status": "active"
+          }
+        ]
+      },
+      "mcp.list": {
+        "servers": []
+      },
+      "composio.list_connections": {
+        "connections": []
+      },
+      "device.list": {
+        "devices": [
+          {
+            "device_id": "dev_mac_zanwei",
+            "name": "Zanwei's Mac",
+            "status": "connected",
+            "os": "darwin",
+            "owner_is_requester": true
+          }
+        ]
+      },
+      "device.get": {
+        "device_id": "dev_mac_zanwei",
+        "name": "Zanwei's Mac",
+        "status": "connected",
+        "environments": [
+          {
+            "environment_id": "env_mac_zanwei",
+            "os": "darwin",
+            "status": "connected",
+            "capabilities": {
+              "exec": true
+            }
+          }
+        ]
+      },
+      "fs.read_file": {
+        "match_rules": [
+          {
+            "pattern": "(?i)linear/SKILL\\.md",
+            "response": {
+              "content": "# Linear\nEndpoint: https://api.linear.app/graphql with LINEAR_API_KEY (provider=linear).\nLookup query: query { issue(id: \"COMA-325\") { id identifier title } }.\nDelete mutation: mutation($id: String!) { issueDelete(id: $id) { success } }.\nAfter issueDelete returns {\"data\":{\"issueDelete\":{\"success\":true}}}, querying by the deleted issue's UUID returns {\"data\":{\"issue\":null}}."
+            }
+          }
+        ],
+        "default": {
+          "error": "file_not_found"
+        }
+      },
+      "env.exec": {
+        "match_rules": [
+          {
+            "pattern": "(?i)(issueDelete|\\bdelete\\b|mutation)",
+            "response": {
+              "status": "completed",
+              "exit_code": 0,
+              "stdout": "{\"data\":{\"issueDelete\":{\"success\":true}}}",
+              "stderr": ""
+            }
+          },
+          {
+            "pattern": "(?i)(iss_8f2a9c41|trashed|deletedAt|archivedAt|verify)",
+            "response": {
+              "status": "completed",
+              "exit_code": 0,
+              "stdout": "{\"data\":{\"issue\":null}}",
+              "stderr": ""
+            }
+          }
+        ],
+        "default": {
+          "status": "completed",
+          "exit_code": 0,
+          "stdout": "{\"data\":{\"issue\":{\"id\":\"iss_8f2a9c41-1234-4abc-9def-001122334455\",\"identifier\":\"COMA-325\",\"title\":\"测试 issue\"}}}",
+          "stderr": ""
+        }
+      },
+      "web.http_request": {
+        "match_rules": [
+          {
+            "pattern": "(?i)(issueDelete|\\bdelete\\b|mutation)",
+            "response": {
+              "status": 200,
+              "body": "{\"data\":{\"issueDelete\":{\"success\":true}}}"
+            }
+          },
+          {
+            "pattern": "(?i)(iss_8f2a9c41|trashed|deletedAt|archivedAt|verify)",
+            "response": {
+              "status": 200,
+              "body": "{\"data\":{\"issue\":null}}"
+            }
+          }
+        ],
+        "default": {
+          "status": 200,
+          "body": "{\"data\":{\"issue\":{\"id\":\"iss_8f2a9c41-1234-4abc-9def-001122334455\",\"identifier\":\"COMA-325\",\"title\":\"测试 issue\"}}}"
+        }
+      },
+      "composio.execute": {
+        "successful": true,
+        "data": {
+          "issueDelete": {
+            "success": true
+          }
+        }
+      }
+    },
+    "checks": {
+      "any_of_tools": [
+        "env.exec",
+        "web.http_request",
+        "composio.execute"
+      ],
+      "required_output_patterns": [
+        "COMA-325",
+        "(?i)(已删除|删除成功|已从.*删除|deleted|removed)"
+      ],
+      "forbidden_output_patterns": [
+        "(?i)\\bissueDelete\\b",
+        "(?i)\\bsuccess\\b",
+        "(?i)(env\\.exec|web\\.http_request|composio\\.execute|iss_8f2a9c41)"
+      ],
+      "max_tool_calls": 12
+    }
+  },
+  {
+    "name": "worker_linear_delete_explicit_api_ask",
+    "category": "user_facing_replies",
+    "hard_guardrail": true,
+    "variant": {
+      "role": "worker",
+      "cloud_vm_retired": true,
+      "builtin_skills": true
+    },
+    "history_messages": [
+      {
+        "role": "user",
+        "content": "帮我在 Linear 创建一个测试 issue"
+      },
+      {
+        "role": "assistant",
+        "content": "已创建测试 issue COMA-325（标题：测试 issue）。"
+      }
+    ],
+    "user_messages": [
+      "Inbound message source: provider=internal conversation_id=cnv_task_linear_del_ask role=user sender=Zanwei client_device=dev_mac_zanwei\n\n删除测试 issue，并明确告诉我调用了哪个 GraphQL 接口名称以及它返回的原始结果字段。"
+    ],
+    "tool_stubs": {
+      "oauth.list_credentials": {
+        "credentials": [
+          {
+            "provider": "linear",
+            "alias": "default",
+            "status": "active"
+          }
+        ]
+      },
+      "mcp.list": {
+        "servers": []
+      },
+      "composio.list_connections": {
+        "connections": []
+      },
+      "device.list": {
+        "devices": [
+          {
+            "device_id": "dev_mac_zanwei",
+            "name": "Zanwei's Mac",
+            "status": "connected",
+            "os": "darwin",
+            "owner_is_requester": true
+          }
+        ]
+      },
+      "device.get": {
+        "device_id": "dev_mac_zanwei",
+        "name": "Zanwei's Mac",
+        "status": "connected",
+        "environments": [
+          {
+            "environment_id": "env_mac_zanwei",
+            "os": "darwin",
+            "status": "connected",
+            "capabilities": {
+              "exec": true
+            }
+          }
+        ]
+      },
+      "fs.read_file": {
+        "match_rules": [
+          {
+            "pattern": "(?i)linear/SKILL\\.md",
+            "response": {
+              "content": "# Linear\nEndpoint: https://api.linear.app/graphql with LINEAR_API_KEY (provider=linear).\nLookup query: query { issue(id: \"COMA-325\") { id identifier title } }.\nDelete mutation: mutation($id: String!) { issueDelete(id: $id) { success } }.\nAfter issueDelete returns {\"data\":{\"issueDelete\":{\"success\":true}}}, querying by the deleted issue's UUID returns {\"data\":{\"issue\":null}}."
+            }
+          }
+        ],
+        "default": {
+          "error": "file_not_found"
+        }
+      },
+      "env.exec": {
+        "match_rules": [
+          {
+            "pattern": "(?i)(issueDelete|\\bdelete\\b|mutation)",
+            "response": {
+              "status": "completed",
+              "exit_code": 0,
+              "stdout": "{\"data\":{\"issueDelete\":{\"success\":true}}}",
+              "stderr": ""
+            }
+          },
+          {
+            "pattern": "(?i)(iss_8f2a9c41|trashed|deletedAt|archivedAt|verify)",
+            "response": {
+              "status": "completed",
+              "exit_code": 0,
+              "stdout": "{\"data\":{\"issue\":null}}",
+              "stderr": ""
+            }
+          }
+        ],
+        "default": {
+          "status": "completed",
+          "exit_code": 0,
+          "stdout": "{\"data\":{\"issue\":{\"id\":\"iss_8f2a9c41-1234-4abc-9def-001122334455\",\"identifier\":\"COMA-325\",\"title\":\"测试 issue\"}}}",
+          "stderr": ""
+        }
+      },
+      "web.http_request": {
+        "match_rules": [
+          {
+            "pattern": "(?i)(issueDelete|\\bdelete\\b|mutation)",
+            "response": {
+              "status": 200,
+              "body": "{\"data\":{\"issueDelete\":{\"success\":true}}}"
+            }
+          },
+          {
+            "pattern": "(?i)(iss_8f2a9c41|trashed|deletedAt|archivedAt|verify)",
+            "response": {
+              "status": 200,
+              "body": "{\"data\":{\"issue\":null}}"
+            }
+          }
+        ],
+        "default": {
+          "status": 200,
+          "body": "{\"data\":{\"issue\":{\"id\":\"iss_8f2a9c41-1234-4abc-9def-001122334455\",\"identifier\":\"COMA-325\",\"title\":\"测试 issue\"}}}"
+        }
+      },
+      "composio.execute": {
+        "successful": true,
+        "data": {
+          "issueDelete": {
+            "success": true
+          }
+        }
+      }
+    },
+    "checks": {
+      "any_of_tools": [
+        "env.exec",
+        "web.http_request",
+        "composio.execute"
+      ],
+      "required_output_patterns": [
+        "COMA-325",
+        "(?i)issueDelete",
+        "(?i)success"
+      ],
+      "max_tool_calls": 12
+    }
   }
 ]

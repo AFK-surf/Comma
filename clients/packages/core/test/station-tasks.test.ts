@@ -58,6 +58,7 @@ function setup(host = new FakeHost()) {
   };
   core.observeSession(signedIn());
   return {
+    core,
     host,
     time: host.time!,
     watch,
@@ -88,7 +89,6 @@ describe("the Tasks a workspace's stations host", () => {
           runtime: "codex",
           model: "gpt-5.5",
           labels: ["lbl_ship"],
-          url: null,
           machine: null,
         },
       ],
@@ -187,7 +187,7 @@ describe("the Tasks a workspace's stations host", () => {
     });
   });
 
-  it("say a still.fail chat's page in still.fail, where its item opens, whatever its thread", async () => {
+  it("drops reverse-synced still.fail rows from older servers at the wire boundary", async () => {
     const t = setup();
     t.answer(() =>
       json(200, {
@@ -195,20 +195,38 @@ describe("the Tasks a workspace's stations host", () => {
           row("12@st_b", {
             station_id: "stillfail-dev_sf",
             device_id: "dev_sf",
-            last_activity_at: 20,
+            last_activity_at: 30,
+            runtime: "claude",
+            model: "claude-opus-5-5",
             url: "https://still.fail/c/12",
           }),
-          row("7"),
+          row("13", {
+            station_id: "stillfail-dev_no_url",
+            device_id: "dev_sf_2",
+            last_activity_at: 25,
+            url: null,
+          }),
+          row("14", {
+            station_id: "b".repeat(64),
+            device_id: "dev_legacy",
+            last_activity_at: 20,
+            url: "http://legacy.still.fail/c/14",
+          }),
+          row("7", { last_activity_at: 10, url: "" }),
         ],
       })
     );
+    const shown = t.watch({ topic: "stationTasks", workspace: "wsp" });
     const list = t.watch({ topic: "tasks", workspace: "wsp", hosted: "1" });
     await t.time.pass(100);
-    type Items = { items: { id: string; source: string; url?: string }[] };
+    expect(shown.value()?.tasks.map((task) => task.id)).toEqual([
+      `station:${"a".repeat(64)}:7`,
+    ]);
+    expect(t.core.stationTasks.openHosts("wsp")).toEqual(new Set(["a".repeat(64)]));
+    type Items = { items: { id: string; source: string }[] };
     const items = (list.value() as unknown as Items).items;
-    expect(items.map((item) => [item.id, item.source, item.url])).toEqual([
-      ["station:stillfail-dev_sf:12@st_b", "station.chat", "https://still.fail/c/12"],
-      [`station:${"a".repeat(64)}:7`, "station.chat", undefined],
+    expect(items.map((item) => [item.id, item.source])).toEqual([
+      [`station:${"a".repeat(64)}:7`, "station.chat"],
     ]);
   });
 

@@ -99,12 +99,12 @@ export const TaskChatPanel = ({
       </header>
 
       <div className="flex min-h-0 flex-1 flex-col">
-        <h2 className="m-0 shrink-0 px-lg pt-4xl text-xl font-medium leading-[30px] text-primary">
+        <h2 className="m-0 mx-auto w-full max-w-[calc(744px+2*var(--spacing-lg))] shrink-0 px-lg pt-4xl text-xl font-medium leading-[30px] text-primary">
           {title}
         </h2>
         <ScrollArea
           className="min-h-0 flex-1"
-          contentClassName="flex min-h-full flex-col gap-3xl px-3xl pb-3xl pt-4xl"
+          contentClassName="mx-auto flex min-h-full w-full min-w-0 max-w-[calc(744px+2*var(--spacing-3xl))] flex-col gap-3xl px-3xl pb-3xl pt-4xl"
           edgeEffect="mask"
           edgeMask={{ endSize: 24, startSize: 24 }}
           onContentResize={scrollToEndIfNeeded}
@@ -118,7 +118,7 @@ export const TaskChatPanel = ({
         >
           {children}
         </ScrollArea>
-        <div className="shrink-0 px-3xl pb-lg">
+        <div className="flex shrink-0 justify-center px-3xl pb-lg">
           <AiInput {...aiInputProps} />
         </div>
       </div>

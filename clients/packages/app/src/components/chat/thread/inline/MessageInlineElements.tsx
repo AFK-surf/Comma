@@ -486,10 +486,23 @@ export function MessageInlineTask({
     (id) => catalog?.labels.find((label) => label.id === id) ?? []
   );
   const badgeOrigin = taskOriginKey(latest?.origin);
+  const badgeRunsOn =
+    latest?.runs_on?.kind === "stillfail"
+      ? {
+          kind: "stillfail" as const,
+          ...(latest.runs_on.device_id ? { deviceId: latest.runs_on.device_id } : {}),
+          ...(latest.runs_on.workspace ? { workspace: latest.runs_on.workspace } : {}),
+        }
+      : undefined;
   const badgeLoop = loop;
   const badges =
-    badgeLabels.length > 0 || badgeOrigin || badgeLoop ? (
-      <TaskBadgeChips labels={badgeLabels} loop={badgeLoop} origin={badgeOrigin} />
+    badgeLabels.length > 0 || badgeOrigin || badgeLoop || badgeRunsOn ? (
+      <TaskBadgeChips
+        labels={badgeLabels}
+        loop={badgeLoop}
+        origin={badgeOrigin}
+        runsOn={badgeRunsOn}
+      />
     ) : undefined;
   const handleOpenChange = (open: boolean) => {
     if (!open || !live) return;

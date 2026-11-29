@@ -259,7 +259,6 @@ class ServerTaskRepository internal constructor(
                 scheduled = item.optBoolean("scheduled"),
                 changedAt = wireMillis(item.optLong("updatedAt")),
                 host = item.optJSONObject("host")?.let { readHost(it, item.optString("workspaceId")) },
-                url = item.optString("url").takeIf { it.startsWith("https://") },
                 unsupported = wireStrings(item.optJSONArray("unsupported")).toSet(),
                 together = wireStrings(item.optJSONArray("together")))
         }

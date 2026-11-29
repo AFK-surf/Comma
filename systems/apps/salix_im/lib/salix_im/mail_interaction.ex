@@ -434,6 +434,21 @@ defmodule SalixIM.MailInteraction do
   defp automatic_present?(command),
     do: command["automatic"] == true and command["action"] == "present"
 
+  # A notification is recorded once per observation. `notify` keeps the
+  # generation, so a retry under a new `request_id` (after an uncertain result)
+  # would otherwise spend the notification budget again. While the matter's
+  # latest command is that `notify` at the same generation, nothing changed
+  # since: the retry returns the recorded decision and spends nothing. A new
+  # handoff, observation or decision changes the latest command, so a later
+  # `notify` is a new notification.
+  defp renotify?(command, current) do
+    command["action"] == "notify" and is_map(current) and
+      command["generation"] == current["generation"] and
+      match?(%{"action" => "notify"}, current["last_command"]) and
+      current["last_command"]["generation"] == current["generation"] and
+      match?(%{"decision" => "notify"}, current["decision"])
+  end
+
   # The stored matter, not the caller, says whether a notification is automatic.
   defp automatic_notify?(command, current),
     do: command["action"] == "notify" and is_map(current) and current["automatic"] == true
@@ -460,6 +475,9 @@ defmodule SalixIM.MailInteraction do
         if same_command?(current["last_command"], command),
           do: {:ok, :unchanged},
           else: {:error, :mail_request_conflict}
+
+      renotify?(command, current) ->
+        {:ok, :unchanged}
 
       automatic_present?(command) and not enabled?(conversation, owner) ->
         {:error, :proactive_disabled}

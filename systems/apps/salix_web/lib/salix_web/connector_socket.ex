@@ -1802,7 +1802,7 @@ defmodule SalixWeb.ConnectorSocket do
     end
 
     if control_persisted?(result) and Map.get(operation, :notify_owner_email?, false) do
-      SalixWeb.StationTaskIndex.notify_changed(state.group_id)
+      SalixWeb.StationTaskIndex.notify_stillfail_changed(state.group_id)
     end
 
     result

@@ -64,8 +64,10 @@ public final class NotchViewModel: ObservableObject {
     private var stopCancel: (() -> Void)?
     private var autoCollapseCancel: (() -> Void)?
 
-    /// Spring used for compact ↔ expanded morphs on legacy notches (matches Comma NotchKit).
-    static let morphAnimation: Animation = .smooth(duration: 0.42, extraBounce: 0)
+    /// Spring used for compact → expanded morphs on legacy notches & non-notched displays (matches Comma NotchKit).
+    static let morphAnimation: Animation = .smooth(duration: 0.40, extraBounce: 0)
+    /// Brief 0.05s shell hold on collapse so expanded content finishes dissolving out before the mask shrinks.
+    static let collapseMorphAnimation: Animation = .smooth(duration: 0.36, extraBounce: 0).delay(0.05)
     /// Symmetric ~340ms spring used for floating Dynamic Island capsule expand & collapse morphs.
     static let capsuleExpandAnimation: Animation = .spring(response: 0.34, dampingFraction: 0.86)
     /// Slight 0.06s shell hold on collapse so expanded content finishes fading out before the mask shrinks.
@@ -294,20 +296,19 @@ public final class NotchViewModel: ObservableObject {
                 anchor: anchor
             )
         }
-        if state != .compact {
-            isCompactHovered = false
-        }
         if animated {
             let anim: Animation
             if anchor.isFloatingCapsule {
                 anim = (state == .compact) ? Self.capsuleCollapseAnimation : Self.capsuleExpandAnimation
             } else {
-                anim = Self.morphAnimation
+                anim = (state == .compact) ? Self.collapseMorphAnimation : Self.morphAnimation
             }
             withAnimation(anim) {
+                isCompactHovered = false
                 presentationState = state
             }
         } else {
+            isCompactHovered = false
             presentationState = state
         }
         onToggleState?(state)
@@ -321,6 +322,7 @@ public final class NotchViewModel: ObservableObject {
         cancelEntrance()
         cancelAutoCollapse()
         withAnimation(Self.exitAnimation) {
+            isCompactHovered = false
             presentationState = .hidden
         }
         onToggleState?(.hidden)
@@ -369,9 +371,12 @@ public final class NotchPanel: NSPanel {
         isFloatingPanel = true
         becomesKeyOnlyIfNeeded = true
         hidesOnDeactivate = false
-        // Click-through outside the visible island is handled by shrunken panel bounds +
-        // `NotchPassthroughHostingView.hitTest(_:)` (exact parity with Comma's `NotchWindow`).
-        ignoresMouseEvents = false
+        // Start fail-open click-through; `NotchOverlayController` toggles
+        // `ignoresMouseEvents` dynamically from `containsInteractivePoint(_:)`
+        // so transparent padding around the compact/expanded silhouette never
+        // swallows clicks on underlying windows or the menu bar.
+        ignoresMouseEvents = true
+        acceptsMouseMovedEvents = true
         isMovable = false
         isMovableByWindowBackground = false
         appearance = NSAppearance(named: .darkAqua)
@@ -408,16 +413,19 @@ private final class NotchPassthroughHostingView<Content: View>: NSHostingView<Co
         super.viewDidMoveToWindow()
         configureTransparentBacking()
         window?.contentView?.configureTransparentBackingIfPossible()
+        window?.contentView?.superview?.configureTransparentBackingIfPossible()
     }
 
     override func layout() {
         super.layout()
         configureTransparentBacking()
+        window?.contentView?.superview?.configureTransparentBackingIfPossible()
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
         guard let window else { return nil }
-        let screenPoint = window.convertPoint(toScreen: point)
+        let windowPoint = superview?.convert(point, to: nil) ?? point
+        let screenPoint = window.convertPoint(toScreen: windowPoint)
         guard interactivePointProvider?(screenPoint) == true else { return nil }
         return super.hitTest(point) ?? self
     }
@@ -496,6 +504,8 @@ public struct NotchContentView: View {
         let dims = dimensions(sample: sample)
         let state = viewModel.presentationState
         let isCapsule = viewModel.anchor.isFloatingCapsule
+        let compactTarget = NotchDimensions.target(for: .compact, anchor: viewModel.anchor)
+        let expandedTarget = NotchDimensions.target(for: .expanded, anchor: viewModel.anchor)
         let isCapsuleCompactHovered = isCapsule && state == .compact && viewModel.isCompactHovered
         let hoverOutset: CGFloat = (!isCapsule && state == .compact && viewModel.isCompactHovered)
             ? NotchViewModel.compactHoverOutset
@@ -503,9 +513,10 @@ public struct NotchContentView: View {
         let capsuleHoverScale: CGFloat = isCapsuleCompactHovered ? NotchDynamicIslandLayout.hoverScale : 1.0
         let totalW = dims.width + dims.ear * 2 + hoverOutset * 2
         let height = max(0, dims.height + hoverOutset)
+        let shellHeight = max(1, height)
         let topOffset: CGFloat = isCapsule ? viewModel.anchor.topMargin : 0
         let cornerRadius: CGFloat = isCapsule
-            ? min(dims.corner, height / 2)
+            ? min(dims.corner, shellHeight / 2)
             : (dims.corner + (hoverOutset > 0 ? 1.5 : 0))
         let shape = NotchSilhouetteShape(
             earRadius: dims.ear,
@@ -516,36 +527,61 @@ public struct NotchContentView: View {
         ZStack(alignment: .top) {
             // Background shell stays outside `.compositingGroup()` so macOS 26's
             // `.glassEffect(.clear, in:)` keeps live backdrop refraction (1:1 with Comma NotchKit).
-            shellBackground(width: totalW, height: height, shape: shape, state: state)
+            // Clamp height to >= 1pt (hiding via opacity when < 0.5pt) so `.glassEffect` never
+            // receives an empty degenerate `Path()` on frame 0 of non-notched entrance.
+            shellBackground(width: totalW, height: shellHeight, shape: shape, state: state)
+                .opacity(height < 0.5 ? 0 : 1)
                 .zIndex(0)
 
-            // Content keeps its settled size and rides the island's walls while
-            // it morphs: on legacy notches the preview stays pinned to bottom-left;
-            // on floating Dynamic Island capsules it anchors top-left beside the camera.
+            // Content locks to its settled target box during compact ↔ expanded morphs so
+            // labels and buttons never reflow or clip as the shell mask animates around them.
             ZStack(alignment: .top) {
                 if state == .expanded {
-                    expandedContent(ear: dims.ear, sample: sample)
-                        .transition(
-                            isCapsule
-                                ? .asymmetric(
-                                    insertion: .opacity
-                                        .combined(with: .scale(scale: 0.96, anchor: .top))
-                                        .animation(.easeOut(duration: 0.17).delay(0.17)),
-                                    removal: .opacity
-                                        .combined(with: .scale(scale: 0.96, anchor: .top))
-                                        .animation(.easeIn(duration: 0.07))
-                                )
-                                : .opacity.animation(.easeOut(duration: 0.22).delay(0.06))
-                        )
+                    expandedContent(
+                        ear: sample != nil ? dims.ear : expandedTarget.earRadius,
+                        sample: sample
+                    )
+                    .frame(
+                        width: sample != nil ? totalW : expandedTarget.totalWidth,
+                        height: sample != nil ? height : expandedTarget.bodyHeight,
+                        alignment: .top
+                    )
+                    .transition(
+                        isCapsule
+                            ? .asymmetric(
+                                insertion: .opacity
+                                    .combined(with: .scale(scale: 0.96, anchor: .top))
+                                    .animation(.easeOut(duration: 0.17).delay(0.17)),
+                                removal: .opacity
+                                    .combined(with: .scale(scale: 0.96, anchor: .top))
+                                    .animation(.easeIn(duration: 0.07))
+                            )
+                            : .asymmetric(
+                                insertion: .opacity
+                                    .combined(with: .scale(scale: 0.95, anchor: .top))
+                                    .animation(.easeOut(duration: 0.16).delay(0.22)),
+                                removal: .opacity
+                                    .combined(with: .scale(scale: 0.96, anchor: .top))
+                                    .animation(.easeIn(duration: 0.08))
+                            )
+                    )
                 } else if state == .compact {
-                    compactContent(ear: dims.ear, pillHeight: height)
+                    compactContent(ear: compactTarget.earRadius, pillHeight: compactTarget.bodyHeight)
+                        .frame(
+                            width: compactTarget.totalWidth,
+                            height: compactTarget.bodyHeight,
+                            alignment: .center
+                        )
                         .transition(
                             isCapsule
                                 ? .asymmetric(
                                     insertion: .opacity.animation(.easeOut(duration: 0.12).delay(0.28)),
                                     removal: .opacity.animation(.easeIn(duration: 0.06))
                                 )
-                                : .opacity.animation(.easeOut(duration: 0.14))
+                                : .asymmetric(
+                                    insertion: .opacity.animation(.easeOut(duration: 0.14).delay(0.24)),
+                                    removal: .opacity.animation(.easeIn(duration: 0.07))
+                                )
                         )
                 }
             }
@@ -631,24 +667,31 @@ public struct NotchContentView: View {
         shape: NotchSilhouetteShape,
         state: NotchPresentationState
     ) -> some View {
-        if state == .expanded {
-            #if compiler(>=6.2)
-                if #available(macOS 26.0, *) {
-                    capsuleExpandedGlassSurface(width: width, height: height, shape: shape)
-                } else {
-                    capsuleOpaqueBlackSurface(width: width, height: height, shape: shape, hovered: false)
-                }
-            #else
-                capsuleOpaqueBlackSurface(width: width, height: height, shape: shape, hovered: false)
-            #endif
-        } else {
+        #if compiler(>=6.2)
+            if #available(macOS 26.0, *) {
+                capsuleUnifiedGlassSurface(
+                    width: width,
+                    height: height,
+                    shape: shape,
+                    state: state,
+                    hovered: state == .compact && viewModel.isCompactHovered
+                )
+            } else {
+                capsuleOpaqueBlackSurface(
+                    width: width,
+                    height: height,
+                    shape: shape,
+                    hovered: state == .compact && viewModel.isCompactHovered
+                )
+            }
+        #else
             capsuleOpaqueBlackSurface(
                 width: width,
                 height: height,
                 shape: shape,
                 hovered: state == .compact && viewModel.isCompactHovered
             )
-        }
+        #endif
     }
 
     private func capsuleOpaqueBlackSurface(
@@ -661,11 +704,10 @@ public struct NotchContentView: View {
         return shape
             .fill(Color.black)
             .overlay {
-                if keyline > 0 {
-                    shape
-                        .stroke(Color.white.opacity(keyline), lineWidth: 1)
-                        .clipShape(shape)
-                }
+                shape
+                    .stroke(Color.white.opacity(keyline), lineWidth: 1)
+                    .clipShape(shape)
+                    .opacity(keyline > 0 ? 1 : 0)
             }
             .frame(width: width, height: height)
             .contentShape(shape)
@@ -674,15 +716,23 @@ public struct NotchContentView: View {
     }
 
     #if compiler(>=6.2)
+        /// Single persistent Liquid Glass shell for floating Dynamic Island capsules so
+        /// compact ↔ expanded morphs never destroy/recreate `.glassEffect` mid-animation.
         @available(macOS 26.0, *)
-        private func capsuleExpandedGlassSurface(
+        private func capsuleUnifiedGlassSurface(
             width: CGFloat,
             height: CGFloat,
-            shape: NotchSilhouetteShape
+            shape: NotchSilhouetteShape,
+            state: NotchPresentationState,
+            hovered: Bool
         ) -> some View {
             let floor: Double = viewModel.isMenuBarDark ? 0.55 : 0.72
             let midOpacity: Double = floor + (1 - floor) * 0.5
             let rimBottom: Double = viewModel.isMenuBarDark ? 0.18 : 0.14
+            let opaqueOverlay: Double = state == .expanded ? 0 : 1
+            let compactKeyline: Double = (state != .expanded && viewModel.isMenuBarDark)
+                ? (hovered ? 0.22 : 0.12)
+                : 0
             return shape
                 .fill(Color.black.opacity(0.08))
                 .frame(width: width, height: height)
@@ -718,6 +768,23 @@ public struct NotchContentView: View {
                             lineWidth: 1
                         )
                         .frame(width: width, height: height)
+                        .opacity(state == .expanded ? 1 : 0)
+                        .clipShape(shape)
+                        .allowsHitTesting(false)
+                }
+                .overlay {
+                    shape
+                        .fill(Color.black)
+                        .frame(width: width, height: height)
+                        .opacity(opaqueOverlay)
+                        .clipShape(shape)
+                        .allowsHitTesting(false)
+                }
+                .overlay {
+                    shape
+                        .stroke(Color.white.opacity(compactKeyline), lineWidth: 1)
+                        .frame(width: width, height: height)
+                        .opacity(compactKeyline > 0 ? 1 : 0)
                         .clipShape(shape)
                         .allowsHitTesting(false)
                 }
@@ -783,15 +850,15 @@ public struct NotchContentView: View {
                         .allowsHitTesting(false)
                 }
                 .overlay {
-                    if state == .compact && viewModel.isCompactHovered {
-                        ZStack {
-                            shape.fill(Color.white.opacity(0.06))
-                            shape.stroke(Color.white.opacity(0.24), lineWidth: 1)
-                        }
-                        .frame(width: width, height: height)
-                        .clipShape(shape)
-                        .allowsHitTesting(false)
+                    let showHoverRim = state == .compact && viewModel.isCompactHovered
+                    ZStack {
+                        shape.fill(Color.white.opacity(0.06))
+                        shape.stroke(Color.white.opacity(0.24), lineWidth: 1)
                     }
+                    .frame(width: width, height: height)
+                    .opacity(showHoverRim ? 1 : 0)
+                    .clipShape(shape)
+                    .allowsHitTesting(false)
                 }
                 .clipShape(shape)
         }
@@ -802,12 +869,14 @@ public struct NotchContentView: View {
         height: CGFloat,
         shape: NotchSilhouetteShape
     ) -> some View {
-        ZStack {
+        let showHoverRim = viewModel.presentationState == .compact && viewModel.isCompactHovered
+        return ZStack {
             shape.fill(.black)
-            if viewModel.presentationState == .compact && viewModel.isCompactHovered {
+            ZStack {
                 shape.fill(Color.white.opacity(0.06))
                 shape.stroke(Color.white.opacity(0.24), lineWidth: 1)
             }
+            .opacity(showHoverRim ? 1 : 0)
         }
         .frame(width: width, height: height)
         .clipShape(shape)
@@ -1243,7 +1312,6 @@ public final class NotchOverlayController {
     private var localMoveMonitor: Any?
     private var globalDownMonitor: Any?
     private var localDownMonitor: Any?
-    private var panelResizeWork: DispatchWorkItem?
     private var glassStabilizationTask: Task<Void, Never>?
     private var appearanceObserver: NSObjectProtocol?
     private var virtualDisplayID: CGDirectDisplayID?
@@ -1257,6 +1325,10 @@ public final class NotchOverlayController {
 
     public var isViewerOpen: Bool {
         viewerController != nil
+    }
+
+    var currentPanelIgnoresMouseEvents: Bool? {
+        panel?.ignoresMouseEvents
     }
 
     static func selectHostScreen(excluding virtualDisplayID: CGDirectDisplayID?) -> NSScreen? {
@@ -1311,7 +1383,7 @@ public final class NotchOverlayController {
         viewModel = vm
 
         let panel = self.panel ?? NotchPanel(contentRect: frame)
-        panel.setFrame(frame, display: true)
+        panel.setFrame(frame, display: false)
         let rootView = NotchContentView(viewModel: vm)
         let hosting = NotchPassthroughHostingView(rootView: rootView)
         hosting.frame = NSRect(origin: .zero, size: frame.size)
@@ -1321,7 +1393,7 @@ public final class NotchOverlayController {
         }
         hosting.configureTransparentBacking()
         panel.contentView = hosting
-        panel.contentView?.configureTransparentBackingIfPossible()
+        configureWindowTransparentBacking(panel)
         hosting.layoutSubtreeIfNeeded()
         panel.orderFrontRegardless()
         panel.displayIfNeeded()
@@ -1367,50 +1439,34 @@ public final class NotchOverlayController {
         }
     }
 
-    /// Shrinks the panel frame after collapsing to `.compact` (and expands it
-    /// immediately before expanding) while keeping `ignoresMouseEvents` strictly
-    /// gated to the visible black island rect so clicks beneath always pass through.
+    /// Keeps the panel frame pinned to constant expanded bounds across `.hidden`,
+    /// `.compact`, and `.expanded` so SwiftUI morphs never jump horizontally from
+    /// mid-animation `setFrame` shifts; WindowServer click-through outside the
+    /// visible silhouette is enforced via dynamic `panel.ignoresMouseEvents` plus
+    /// `NotchPassthroughHostingView.hitTest(_:)`.
     private func syncPanelGeometryAndHitTest(for state: NotchPresentationState, focusKey: Bool) {
-        panelResizeWork?.cancel()
-        panelResizeWork = nil
         guard let panel, let viewModel else { return }
+
+        let expandedFrame = NotchDimensions.panelFrame(for: viewModel.anchor, state: .expanded)
+        if Self.hasMeaningfulFrameChange(panel.frame, expandedFrame) {
+            panel.setFrame(expandedFrame, display: false)
+            hostingView?.frame = NSRect(origin: .zero, size: expandedFrame.size)
+        }
+        configureWindowTransparentBacking(panel)
 
         switch state {
         case .expanded:
-            panel.ignoresMouseEvents = false
-            let expandedFrame = NotchDimensions.panelFrame(for: viewModel.anchor, state: .expanded)
-            if panel.frame != expandedFrame {
-                panel.setFrame(expandedFrame, display: true)
-            }
-            hostingView?.configureTransparentBacking()
-            panel.contentView?.configureTransparentBackingIfPossible()
+            updatePanelMousePassthrough(for: NSEvent.mouseLocation)
             if focusKey {
-                focusGlassPanel(panel)
-            } else {
-                stopGlassStabilization()
-                panel.orderFrontRegardless()
+                panel.makeKeyAndOrderFront(nil)
             }
-            viewModel.handleMouseMoved(at: NSEvent.mouseLocation)
+            panel.orderFrontRegardless()
+            stabilizeGlassBacking(on: panel)
 
         case .compact:
             stopGlassStabilization()
-            panel.ignoresMouseEvents = false
+            updatePanelMousePassthrough(for: NSEvent.mouseLocation)
             panel.orderFrontRegardless()
-            viewModel.handleMouseMoved(at: NSEvent.mouseLocation)
-            let work = DispatchWorkItem { [weak self] in
-                MainActor.assumeIsolated {
-                    guard let self, let panel = self.panel, let vm = self.viewModel,
-                          vm.presentationState == .compact else { return }
-                    let compactFrame = NotchDimensions.panelFrame(for: vm.anchor, state: .compact)
-                    if panel.frame != compactFrame {
-                        panel.setFrame(compactFrame, display: true)
-                    }
-                    self.hostingView?.configureTransparentBacking()
-                    vm.handleMouseMoved(at: NSEvent.mouseLocation)
-                }
-            }
-            panelResizeWork = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: work)
 
         case .hidden:
             stopGlassStabilization()
@@ -1418,21 +1474,44 @@ public final class NotchOverlayController {
         }
     }
 
-    /// Mirrors Comma's `NotchWindowManager.focusGlassWindow` + `syncGlassStabilization`:
-    /// activates live Liquid Glass when expanding on macOS 26+ without stealing app focus
-    /// (because `NotchPanel` is `.nonactivatingPanel`) and keeps the transparent backing crisp.
-    private func focusGlassPanel(_ panel: NotchPanel) {
-        panel.makeKeyAndOrderFront(nil)
-        panel.orderFrontRegardless()
+    /// Reasserts transparent backing on the panel, hosting view, and frame superview
+    /// (`NSNextStepFrame`/`NSThemeFrame`) so macOS 26/27 Liquid Glass never flashes an
+    /// opaque darkAqua rectangle behind the silhouette while settling.
+    private func configureWindowTransparentBacking(_ panel: NotchPanel) {
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        hostingView?.configureTransparentBacking()
+        panel.contentView?.configureTransparentBackingIfPossible()
+        panel.contentView?.superview?.configureTransparentBackingIfPossible()
+    }
+
+    /// Keeps live Liquid Glass and transparent backing crisp during a bounded 900ms
+    /// post-transition window without ever re-requesting key focus (which would steal
+    /// keyboard focus back from the viewer window or another app after Cmd-Tab).
+    private func stabilizeGlassBacking(on panel: NotchPanel) {
         stopGlassStabilization()
         glassStabilizationTask = Task { @MainActor [weak self, weak panel] in
-            await Task.yield()
-            guard !Task.isCancelled, let panel, panel.isVisible,
-                  self?.viewModel?.presentationState == .expanded else { return }
-            panel.contentView?.configureTransparentBackingIfPossible()
-            panel.makeKeyAndOrderFront(nil)
-            panel.orderFrontRegardless()
+            // Cumulative offsets: 0ms, 120ms, 450ms, 900ms.
+            let delays: [UInt64] = [0, 120_000_000, 330_000_000, 450_000_000]
+            for delay in delays {
+                if delay == 0 {
+                    await Task.yield()
+                } else {
+                    try? await Task.sleep(nanoseconds: delay)
+                }
+                guard !Task.isCancelled, let self, let panel, panel.isVisible,
+                      self.viewModel?.presentationState == .expanded else { return }
+                self.configureWindowTransparentBacking(panel)
+                panel.orderFrontRegardless()
+            }
         }
+    }
+
+    private static func hasMeaningfulFrameChange(_ lhs: NSRect, _ rhs: NSRect) -> Bool {
+        abs(lhs.origin.x - rhs.origin.x) > 0.5
+            || abs(lhs.origin.y - rhs.origin.y) > 0.5
+            || abs(lhs.size.width - rhs.size.width) > 0.5
+            || abs(lhs.size.height - rhs.size.height) > 0.5
     }
 
     private func stopGlassStabilization() {
@@ -1483,12 +1562,22 @@ public final class NotchOverlayController {
         if let m = localDownMonitor { NSEvent.removeMonitor(m); localDownMonitor = nil }
     }
 
-    private func updatePointerInteraction(at screenPoint: CGPoint) {
+    func updatePointerInteraction(at screenPoint: CGPoint) {
         viewModel?.handleMouseMoved(at: screenPoint)
+        updatePanelMousePassthrough(for: screenPoint)
+    }
+
+    private func updatePanelMousePassthrough(for screenPoint: CGPoint) {
+        guard let panel, let viewModel else { return }
+        let shouldIgnore = !viewModel.containsInteractivePoint(screenPoint)
+        if panel.ignoresMouseEvents != shouldIgnore {
+            panel.ignoresMouseEvents = shouldIgnore
+        }
     }
 
     private func handlePointerDown(at screenPoint: CGPoint) {
         viewModel?.handleMouseDown(at: screenPoint)
+        updatePanelMousePassthrough(for: screenPoint)
     }
 
     /// Puts the agent's current action or thinking on the status line (and the
@@ -1513,6 +1602,7 @@ public final class NotchOverlayController {
     /// virtual display's full pixel size, so text in the viewer is Retina-sharp;
     /// closing it drops back to the thumbnail size.
     public func openViewer(stream: VirtualDesktopStream, virtualDisplayBounds: CGRect) {
+        stopGlassStabilization()
         if let existing = viewerController {
             existing.bringToFront()
             return
@@ -1543,8 +1633,6 @@ public final class NotchOverlayController {
 
     public func tearDown() {
         stopGlassStabilization()
-        panelResizeWork?.cancel()
-        panelResizeWork = nil
         if let obs = appearanceObserver {
             DistributedNotificationCenter.default().removeObserver(obs)
             appearanceObserver = nil

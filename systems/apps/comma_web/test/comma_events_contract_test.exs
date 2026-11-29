@@ -603,20 +603,7 @@ defmodule CommaWeb.CommaEventsContractTest do
       rev: 3
     }
 
-    # A still.fail chat the Router wrote in opens at its page in still.fail.
-    stillfail = %{
-      row
-      | station_id: "stillfail-dev_sf",
-        device_id: "dev_sf",
-        thread: "12@st_b",
-        task: "12@st_b",
-        labels: []
-    }
-
-    SalixClientFake.put_station_tasks(group_id, [
-      row,
-      Map.put(stillfail, :url, "https://still.fail/c/12")
-    ])
+    SalixClientFake.put_station_tasks(group_id, [row])
 
     response = user_req(session["token"], :get, path)
     assert response.status == 200
@@ -627,13 +614,13 @@ defmodule CommaWeb.CommaEventsContractTest do
                  "thread" => "EMBER/1",
                  "status" => "needs_review",
                  "device_id" => "dev_mac",
-                 "labels" => ["lbl_ship"],
-                 "url" => nil
-               },
-               %{"thread" => "12@st_b", "url" => "https://still.fail/c/12"}
+                 "labels" => ["lbl_ship"]
+               } = task
              ]
            } =
              response.body
+
+    refute Map.has_key?(task, "url")
 
     [etag] = Req.Response.get_header(response, "etag")
 

@@ -267,8 +267,6 @@ export class StationTasks {
         // The version its status is set at, as a Salix Task's: its station takes any.
         archiveVersion: task.lastActivityAt ?? task.createdAt ?? 1,
         unsupported: HOSTED_UNSUPPORTED,
-        // A still.fail chat opens at its page in still.fail, not on its station.
-        ...(task.url ? { url: task.url } : {}),
         host: {
           station: task.station,
           thread: task.thread,
@@ -335,9 +333,10 @@ export class StationTasks {
           Effect.ensuring(Effect.sync(() => void this.#reading.delete(workspace)))
         );
       if (!answer.notModified) {
+        const tasks = answer.value.tasks.filter((t) => !isStillfailRow(t));
         account.replaceStationTasks(
           workspace,
-          answer.value.tasks.map((t) => ({
+          tasks.map((t) => ({
             station: t.station_id,
             thread: t.thread,
             status: t.status,
@@ -456,13 +455,24 @@ export class StationTasks {
       const machine = named.get(task.station);
       return {
         ...task,
-        // A Task kept before labels has none, and one kept before links has no link.
+        // A Task kept before labels has none.
         labels: task.labels ?? [],
-        url: task.url ?? null,
         machine: machine ? { name: machine.name, online: machine.online } : null,
       };
     });
   }
+}
+
+/**
+ * Older servers (before personal Comma converged to one-way Monoid launches) could include reverse-synced
+ * still.fail rows (`stillfail-*` station ids or external `url`) in `/station-tasks`. Personal Comma only lists
+ * Comma computer stations here, so reject those rows at the wire boundary.
+ */
+function isStillfailRow(row: { station_id: string; url: string | null }): boolean {
+  return (
+    row.station_id.startsWith("stillfail-") ||
+    (row.url !== null && row.url.trim().length > 0)
+  );
 }
 
 function fromRow(t: {
@@ -477,7 +487,6 @@ function fromRow(t: {
   runtime: string | null;
   model: string | null;
   labels: string[];
-  url: string | null;
 }): Omit<StationTask, "machine"> {
   return {
     id: hostedId(t.station_id, t.thread),
@@ -492,6 +501,5 @@ function fromRow(t: {
     runtime: t.runtime,
     model: t.model,
     labels: t.labels,
-    url: t.url,
   };
 }

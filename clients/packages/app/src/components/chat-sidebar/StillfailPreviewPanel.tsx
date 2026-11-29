@@ -62,7 +62,6 @@ export function StillfailPreviewPanel({
   const stickToBottomRef = useRef(true);
   const initializedHrefRef = useRef<string | null>(null);
   const lastTailKeyRef = useRef<string | null>(null);
-  const previousSignalRef = useRef<string | null>(null);
 
   const triggerRefresh = useCallback(() => {
     setRefreshCount((count) => count + 1);
@@ -78,13 +77,6 @@ export function StillfailPreviewPanel({
           read: String(refreshCount),
         }
       : null,
-    { lingerMs: 0 }
-  );
-
-  // Subscribe to the workspace's stationTasks stream while visible so any
-  // station-side status or activity revision change refreshes immediately.
-  const { value: stationTasks } = useTopic(
-    active ? { topic: "stationTasks", workspace: tab.workspaceId } : null,
     { lingerMs: 0 }
   );
 
@@ -140,29 +132,6 @@ export function StillfailPreviewPanel({
     }
     return undefined;
   }, [cachedForHref, livePreview, value?.status]);
-
-  const liveTaskSignal = useMemo(() => {
-    const tasks = stationTasks?.tasks;
-    if (!tasks?.length) return null;
-    const match = tasks.find(
-      (task) =>
-        (readyPreview?.ref && task.id === readyPreview.ref) ||
-        (task.url !== null && task.url.trim() === tab.href.trim())
-    );
-    if (!match) return null;
-    return `${match.status}:${match.lastActivityAt ?? 0}`;
-  }, [readyPreview?.ref, stationTasks?.tasks, tab.href]);
-
-  useEffect(() => {
-    if (!active || liveTaskSignal === null) return;
-    if (
-      previousSignalRef.current !== null &&
-      previousSignalRef.current !== liveTaskSignal
-    ) {
-      triggerRefresh();
-    }
-    previousSignalRef.current = liveTaskSignal;
-  }, [active, liveTaskSignal, triggerRefresh]);
 
   // Bounded live refresh while active and visible: 4s while the agent is
   // actively running, 10s while waiting on the user, stopped once done/failed.

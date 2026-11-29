@@ -285,4 +285,40 @@ defmodule SalixWeb.StationTaskIndexTest do
 
     assert_received {:station_tasks_invalidated, ^group}
   end
+
+  test "a still.fail station page notifies subscribe_all/1 without waking group member subscribers",
+       %{tenant_id: tenant, group_id: group} do
+    {:ok, "comma " <> rest} = SalixEnv.StillfailDevices.connect_line(group, tenant)
+    [_server, token] = String.split(rest, " ")
+    {:ok, pid} = Client.start(token, SystemsRuntime.Proc.self())
+
+    on_exit(fn ->
+      if SystemsRuntime.Proc.alive?(pid), do: SystemsRuntime.Proc.exit(pid, :kill)
+    end)
+
+    settle_receive({:connected, connected})
+    conn = %{pid: pid, connected: connected, device_id: connected["device_id"]}
+
+    :ok = StationTaskIndex.subscribe(group, SystemsRuntime.Proc.self())
+
+    assert %{"type" => "response", "result" => %{"epoch" => "e1", "through" => 1}} =
+             request(conn, "sf-1", "task.index", reset_page([row("CHAT/1", 1)]))
+
+    refute_received {:station_tasks_invalidated, ^group}
+    assert StationTaskIndex.list(group) == []
+
+    # Global subscribers (e.g. CFT StationTaskNotifier) still receive still.fail updates.
+    :ok = StationTaskIndex.subscribe_all(SystemsRuntime.Proc.self())
+
+    assert %{"type" => "response", "result" => %{"epoch" => "e1", "through" => 2}} =
+             request(conn, "sf-2", "task.index", %{
+               "epoch" => "e1",
+               "since" => 1,
+               "through" => 2,
+               "rows" => [row("CHAT/2", 2)]
+             })
+
+    assert_received {:station_tasks_invalidated, ^group}
+    assert StationTaskIndex.list(group) == []
+  end
 end

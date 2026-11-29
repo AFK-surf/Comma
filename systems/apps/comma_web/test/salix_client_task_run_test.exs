@@ -540,6 +540,70 @@ defmodule CommaWeb.SalixClientTaskRunTest do
             }} = SalixClient.task_run(f.workspace, conversation)
   end
 
+  test "list_group_conversations and get_group_conversation annotate runs_on for still.fail stations only",
+       f do
+    sf_device = "dev-sf-" <> Integer.to_string(SystemsRuntime.Proc.unique_integer([:positive]))
+
+    other_device =
+      "dev-mac-" <> Integer.to_string(SystemsRuntime.Proc.unique_integer([:positive]))
+
+    {:ok, _transport, _record} =
+      SalixEnv.Registry.connect(
+        to_string(node()),
+        %{
+          "tenant_id" => f.tenant,
+          "group_id" => f.group,
+          "device_id" => sf_device,
+          "connector_id" => "conn-" <> sf_device,
+          "station_id" => String.duplicate("cd", 32),
+          "name" => "AFK-surf · gt1",
+          "device_kind" => "stillfail",
+          "capabilities" => %{
+            "stillfail_workspace" => %{"name" => "AFK-surf"}
+          }
+        },
+        transport_id: "tr-" <> sf_device
+      )
+
+    sf_conv = task!(f, %{"runs_on" => %{"kind" => "station", "device_id" => sf_device}})
+    mac_conv = task!(f, %{"runs_on" => %{"kind" => "station", "device_id" => other_device}})
+    cloud_conv = task!(f, %{})
+
+    assert {:ok, %{"data" => listed}} =
+             SalixClient.list_group_conversations(f.workspace, kind: "agent_task")
+
+    by_id = Map.new(listed, &{&1["conversation_id"], &1})
+
+    assert by_id[sf_conv]["runs_on"] == %{
+             "kind" => "station",
+             "device_id" => sf_device,
+             "device_kind" => "stillfail",
+             "workspace" => "AFK-surf"
+           }
+
+    assert by_id[mac_conv]["runs_on"] == %{"kind" => "station", "device_id" => other_device}
+    assert is_nil(by_id[cloud_conv]["runs_on"])
+
+    assert {:ok, fetched} = SalixClient.get_group_conversation(f.workspace, sf_conv)
+    assert fetched["runs_on"]["device_kind"] == "stillfail"
+    assert fetched["runs_on"]["workspace"] == "AFK-surf"
+
+    # Historical still.fail station removed from live registry still matches via SalixStore.StillfailStations.
+    hist_device =
+      "dev-sf-hist-" <> Integer.to_string(SystemsRuntime.Proc.unique_integer([:positive]))
+
+    {:ok, _} = SalixStore.StillfailStations.ensure(f.tenant, f.group, hist_device)
+    hist_conv = task!(f, %{"runs_on" => %{"kind" => "station", "device_id" => hist_device}})
+
+    assert {:ok, hist_fetched} = SalixClient.get_group_conversation(f.workspace, hist_conv)
+
+    assert hist_fetched["runs_on"] == %{
+             "kind" => "station",
+             "device_id" => hist_device,
+             "device_kind" => "stillfail"
+           }
+  end
+
   defp join!(f, conversation, device, start) do
     :ok =
       StationTaskSessions.join(%{

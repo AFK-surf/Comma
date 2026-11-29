@@ -25,17 +25,26 @@ def config (overrides apiKey authToken : Term) : KernelM Term := do
 
 private def text (v : Term) : String := (String.fromUTF8? (bytes v)).getD ""
 
+/-- Whether a Claude endpoint is a Vertex AI location (`…/projects/<project>/locations/<region>`),
+directly or through a gateway such as Cloudflare AI Gateway's `google-vertex-ai` path. Vertex
+serves the Anthropic Messages API at the model's own path. -/
+def vertex (cfg : Term) : Bool :=
+  match ((text (cfg.get (a "base_url"))).splitOn "/").filter (· != "") |>.reverse with
+  | _ :: "locations" :: _ :: "projects" :: _ => true
+  | _ => false
+
 /-- The beta that carries `thinking.block_binding` and `input_transformations`. -/
 def bindingBeta : String := "thinking-binding-controls-2026-08-01"
 
 /-- A Claude request that carries thinking asks the API to drop a replayed
 thinking block whose conversation prefix changed instead of rejecting the
 request, and to report each drop in `input_transformations`. Other models on
-the Anthropic protocol get no block binding. -/
+the Anthropic protocol get no block binding, nor does Claude on Vertex AI, which rejects a beta it
+does not serve. -/
 def bindingControls (cfg : Term) : Bool :=
   let thinking := cfg.get (a "thinking")
   let model := (((text (cfg.get (a "model"))).toLower.splitOn "/").getLast?.getD "")
-  thinking.isMap && (get thinking "type" == b "adaptive" || get thinking "type" == b "enabled") &&
+  !vertex cfg && thinking.isMap && (get thinking "type" == b "adaptive" || get thinking "type" == b "enabled") &&
     model.startsWith "claude-"
 
 /-- The `thinking` object of an Anthropic request. -/
@@ -62,15 +71,26 @@ def withBindingBeta (headers : List Term) : KernelM (List Term) := do
       else return header
     | other => return other
 
-def mark (v : Term) : Term := if v.isMap then v.put (b "cache_control") (obj [("type", b "ephemeral")]) else v
-def markLast (xs : List Term) : List Term := (xs.reverse.modifyHead mark).reverse
+/-- The five-minute cache marker. -/
+def ephemeral : Term := obj [("type", b "ephemeral")]
 
-def cache (system tools messages enabled trailing : Term) : Term := Id.run do
+/-- The cache marker of a request. A Claude model keeps a marked prefix for an hour: a Session's
+next request often comes later than five minutes. Other models on the Anthropic protocol keep
+the default marker. -/
+def cacheMarker (cfg : Term) : Term :=
+  if ((((text (cfg.get (a "model"))).toLower.splitOn "/").getLast?.getD "").startsWith "claude-") then
+    obj [("type", b "ephemeral"), ("ttl", b "1h")]
+  else ephemeral
+
+def mark (marker v : Term) : Term := if v.isMap then v.put (b "cache_control") marker else v
+def markLast (marker : Term) (xs : List Term) : List Term := (xs.reverse.modifyHead (mark marker)).reverse
+
+def cache (system tools messages enabled trailing : Term) (marker : Term := ephemeral) : Term := Id.run do
   if enabled == a "false" then return .tuple [system, tools, messages]
   let mut system := system
   let mut tools := tools
-  if nonempty system then system := list [mark (obj [("type", b "text"), ("text", system)])]
-  else if !(items tools).isEmpty then tools := list (markLast (items tools))
+  if nonempty system then system := list [mark marker (obj [("type", b "text"), ("text", system)])]
+  else if !(items tools).isEmpty then tools := list (markLast marker (items tools))
   let msgs := items messages
   let durable := Int.ofNat msgs.length - (match trailing with | .integer n => max n 0 | _ => 0)
   let mut marks := 0
@@ -81,13 +101,22 @@ def cache (system tools messages enabled trailing : Term) : Term := Id.run do
     distance := distance + if content.isList then (items content).length else 1
     let markable := nonempty content || !(items content).isEmpty
     if marks < 3 && Int.ofNat idx < durable && markable && (marks == 0 || distance ≥ 15) then
-      let blocks := if content.isBinary then [mark (obj [("type", b "text"), ("text", content)])]
-        else markLast (items content)
+      let blocks := if content.isBinary then [mark marker (obj [("type", b "text"), ("text", content)])]
+        else markLast marker (items content)
       output := m.put (b "content") (list blocks) :: output
       marks := marks + 1
       distance := 0
     else output := m :: output
   return .tuple [system, tools, list output]
+
+/-- The first field of an Anthropic body: the model, or on Vertex AI, which names the model in the
+path, the API version. -/
+def anthropicHead (cfg : Term) : String × Term :=
+  if vertex cfg then ("anthropic_version", b "vertex-2023-10-16") else ("model", cfg.get (a "model"))
+
+theorem anthropicHead_key (cfg : Term) :
+    (anthropicHead cfg).1 = "model" ∨ (anthropicHead cfg).1 = "anthropic_version" := by
+  unfold anthropicHead; split <;> simp
 
 def body (protocol : String) (cfg : Term) (messages tools : List Term) (mode : String) : KernelM Term := do
   let model := cfg.get (a "model")
@@ -95,8 +124,8 @@ def body (protocol : String) (cfg : Term) (messages tools : List Term) (mode : S
   let toolDefs := if tools.isEmpty then nil else list toolDefs
   if protocol == "anthropic" then
     let .tuple [system, msgs, trailing] ← Messages.anthropicParts messages model | fail "badarg"
-    let .tuple [system, specs, msgs] := cache system toolDefs msgs (cfg.get (a "prompt_caching")) trailing | fail "badarg"
-    let mut value := obj [("model", model), ("max_tokens", coalesce [cfg.get (a "max_tokens"), i 4096]), ("messages", msgs)]
+    let .tuple [system, specs, msgs] := cache system toolDefs msgs (cfg.get (a "prompt_caching")) trailing (cacheMarker cfg) | fail "badarg"
+    let mut value := obj [anthropicHead cfg, ("max_tokens", coalesce [cfg.get (a "max_tokens"), i 4096]), ("messages", msgs)]
     value := putOptional (putOptional (putOptional value "system" system) "tools" specs) "thinking" (anthropicThinking cfg)
     -- Preserve the existing streaming request contract. Only blocking calls send output_config.
     if mode == "stream" then return value.put (b "stream") (a "true")
@@ -135,14 +164,24 @@ def body (protocol : String) (cfg : Term) (messages tools : List Term) (mode : S
     value := value.put (b "stream") (a "true") |>.put (b "stream_options") (obj [("include_usage", a "true")])
   return value
 
-def endpoint (protocol : String) (cfg : Term) (mode : String) (extra : List Term := []) : KernelM Term := do
+def endpoint (protocol : String) (cfg : Term) (mode : String) : KernelM Term := do
   let base := String.ofList ((String.fromUTF8! (bytes (cfg.get (a "base_url")))).toList.reverse.dropWhile (· == '/')).reverse
-  let path := if protocol == "anthropic" then "/v1/messages" else if protocol == "responses" then
+  let vertexCall := protocol == "anthropic" && vertex cfg
+  let path := if vertexCall then
+      "/publishers/anthropic/models/" ++ text (cfg.get (a "model")) ++ (if mode == "stream" then ":streamRawPredict" else ":rawPredict")
+    else if protocol == "anthropic" then "/v1/messages" else if protocol == "responses" then
     (if mode == "compact" then "/responses/compact" else "/responses") else "/chat/completions"
   let mut headers := []
   -- No credential sends no auth header: a keyless endpoint (a local or
   -- self-hosted gateway) must not see an empty Bearer or x-api-key.
-  if protocol == "anthropic" then
+  if vertexCall then
+    -- Cloudflare AI Gateway takes its own token in `cf-aig-authorization` and adds the stored
+    -- Google credential; Vertex itself takes a Google access token as a bearer token.
+    let key := if nonempty (cfg.get (a "auth_token")) then cfg.get (a "auth_token") else cfg.get (a "api_key")
+    if nonempty key then
+      let name := if (base.splitOn "://gateway.ai.cloudflare.com/").length > 1 then "cf-aig-authorization" else "authorization"
+      headers := [.tuple [b name, ← cat [b "Bearer ", key]]]
+  else if protocol == "anthropic" then
     if nonempty (cfg.get (a "auth_token")) then
       headers := [.tuple [b "authorization", ← cat [b "Bearer ", cfg.get (a "auth_token")]]]
     else if nonempty (cfg.get (a "api_key")) then
@@ -153,7 +192,6 @@ def endpoint (protocol : String) (cfg : Term) (mode : String) (extra : List Term
   headers := headers ++ [.tuple [b "content-type", b "application/json"]]
   if protocol != "anthropic" || mode == "stream" then
     headers := headers ++ [.tuple [b "accept-encoding", b "identity"]]
-  headers := headers ++ extra
   let defaults := cfg.get (a "default_headers")
   for (k, v) in (← entries defaults) do
     headers := headers ++ [.tuple [← str k, ← str v]]

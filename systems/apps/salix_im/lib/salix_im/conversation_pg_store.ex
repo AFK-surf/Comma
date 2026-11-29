@@ -937,7 +937,12 @@ defmodule SalixIM.ConversationPGStore do
   defp apply_pending(%Pending{kind: :create, scope: scope, record: record} = pending) do
     {:ok, :inserted, record, revision} = insert_conversation(scope, record)
     SalixIM.ConversationParticipantPGStore.insert_initial!(scope, pending.participants || [])
-    if is_nil(pending.message), do: search_target!(scope, record, :rebuild)
+
+    if is_nil(pending.message) do
+      SalixIM.TaskFeed.sync!(scope, nil, record, nil)
+      search_target!(scope, record, :rebuild)
+    end
+
     {:ok, :inserted, record, revision}
   end
 
@@ -1408,7 +1413,8 @@ defmodule SalixIM.ConversationPGStore do
   # FOR SHARE so a rename, archive, or deletion cannot interleave.
   def index_task_feed(scope, messages, initial_cluster \\ nil)
 
-  def index_task_feed(_scope, [], initial_cluster), do: {:ok, initial_cluster}
+  def index_task_feed(_scope, [], initial_cluster) when not is_nil(initial_cluster),
+    do: {:ok, initial_cluster}
 
   def index_task_feed(%__MODULE__{} = scope, messages, initial_cluster)
       when is_list(messages) do

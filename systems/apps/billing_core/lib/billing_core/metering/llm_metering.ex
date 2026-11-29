@@ -117,10 +117,12 @@ defmodule BillingCore.LLMMetering do
       %{
         prompt_tokens:
           Map.get(usage, :input, 0) + Map.get(usage, :cache_read, 0) +
-            Map.get(usage, :cache_write, 0),
+            Map.get(usage, :cache_write, 0) + Map.get(usage, :cache_write_1h, 0),
         completion_tokens: Map.get(usage, :output, 0),
         cache_read_input_tokens: Map.get(usage, :cache_read, 0),
-        cache_write_input_tokens: Map.get(usage, :cache_write, 0)
+        cache_write_input_tokens:
+          Map.get(usage, :cache_write, 0) + Map.get(usage, :cache_write_1h, 0),
+        cache_write_1h_input_tokens: Map.get(usage, :cache_write_1h, 0)
       }
     end)
   end
@@ -300,13 +302,16 @@ defmodule BillingCore.LLMMetering do
     usage = fact[:usage] || fact["usage"] || %{}
     cache_read = usage_value(usage, "cache_read_input_tokens")
     cache_write = usage_value(usage, "cache_write_input_tokens")
+    # One-hour cache writes are part of the writes and have a price of their own.
+    cache_write_1h = min(usage_value(usage, "cache_write_1h_input_tokens"), cache_write)
     input = max(usage_value(usage, "prompt_tokens") - cache_read - cache_write, 0)
 
     [
       {:input, input},
       {:output, usage_value(usage, "completion_tokens")},
       {:cache_read, cache_read},
-      {:cache_write, cache_write}
+      {:cache_write, cache_write - cache_write_1h},
+      {:cache_write_1h, cache_write_1h}
     ]
     |> Enum.map(fn {component, quantity} ->
       %{component: component, meter_unit: :token, quantity: quantity}
@@ -359,6 +364,7 @@ defmodule BillingCore.LLMMetering do
     cond do
       contains?(base_url, "anthropic") -> "anthropic"
       contains?(base_url, "generativelanguage.googleapis.com") -> "gemini"
+      vertex_claude?(base_url, model) -> "anthropic"
       contains?(base_url, "googleapis.com") -> "gemini"
       contains?(base_url, "deepseek") -> "deepseek"
       contains?(base_url, "moonshot") -> "kimi"
@@ -413,6 +419,10 @@ defmodule BillingCore.LLMMetering do
 
   defp openai_model?(_), do: false
 
+  # Vertex AI also serves Claude: the model, not the host, names its provider.
+  defp vertex_claude?(base_url, model),
+    do: contains?(base_url, "aiplatform.googleapis.com") and String.starts_with?(model, "claude-")
+
   defp contains?(nil, _needle), do: false
   defp contains?(value, needle), do: String.contains?(value, needle)
 
@@ -457,6 +467,9 @@ defmodule BillingCore.LLMMetering do
 
   defp usage_value(usage, "cache_write_input_tokens"),
     do: usage["cache_write_input_tokens"] || usage[:cache_write_input_tokens] || 0
+
+  defp usage_value(usage, "cache_write_1h_input_tokens"),
+    do: usage["cache_write_1h_input_tokens"] || usage[:cache_write_1h_input_tokens] || 0
 
   defp metered_at(fact) do
     fact[:metered_at] || fact["metered_at"] || fact[:completed_at] || fact["completed_at"] ||

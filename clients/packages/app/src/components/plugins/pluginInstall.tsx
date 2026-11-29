@@ -239,7 +239,11 @@ export function PluginNotices() {
       {...(credentials.operation ? { operation: credentials.operation } : {})}
       pending={credentials.pending}
       {...(credentials.error ? { error: credentials.error } : {})}
-      onClose={() => showCredentials(undefined)}
+      onClose={() => {
+        const wasShow = credentials.setup.format === "show";
+        showCredentials(undefined);
+        if (wasShow) void call("plugin.authorization.check", {}).catch(() => undefined);
+      }}
       onSubmit={(configValues) => {
         if (
           active.current !== credentials ||

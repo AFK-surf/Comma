@@ -48,6 +48,21 @@ fn api_source(profile: &Profile) -> Option<(&'static Source, Endpoints)> {
     Some((source, at))
 }
 
+/// A Vertex AI location address (`<base>/projects/<project>/locations/<region>`, as Cloudflare AI Gateway's
+/// `google-vertex-ai` path gives it) split into the base Claude Code's Vertex client puts before `/projects/`, the
+/// project and the region. Claude Code builds the model's `:streamRawPredict` path from them itself.
+fn vertex_location(url: &str) -> Option<(&str, &str, &str)> {
+    let (base, rest) = url.trim_end_matches('/').rsplit_once("/projects/")?;
+    let (project, region) = rest.split_once("/locations/")?;
+    let ok = |s: &str| !s.is_empty() && !s.contains('/');
+    (ok(project) && ok(region)).then_some((base, project, region))
+}
+
+/// Whether an Anthropic address is on Vertex AI, directly or through Cloudflare AI Gateway.
+fn vertex_path(url: &str) -> bool {
+    url.contains("/google-vertex-ai/") || url.contains("aiplatform.googleapis.com")
+}
+
 /// The runtimes a Profile can run: an OpenCode Go key both, an Anthropic key Claude Code, another key what its source
 /// speaks (Anthropic's protocol is Claude Code's, Responses Codex's); a sign-in or variables the runtime they are for.
 pub fn runtimes(profile: &Profile) -> Vec<Runtime> {
@@ -58,7 +73,10 @@ pub fn runtimes(profile: &Profile) -> Vec<Runtime> {
             _ => api_source(profile)
                 .map(|(_, at)| {
                     let mut out = vec![];
-                    if at.anthropic.is_some() {
+                    // Claude Code reaches Vertex AI only at a full location address.
+                    if let Some(url) = at.anthropic.as_deref()
+                        && (!vertex_path(url) || vertex_location(url).is_some())
+                    {
                         out.push(Runtime::Claude);
                     }
                     if at.responses.is_some() {
@@ -111,17 +129,36 @@ fn api_env(profile: &Profile, runtime: Runtime, key: &str) -> BTreeMap<String, S
             let Some(base) = at.anthropic else {
                 return BTreeMap::new();
             };
-            set("ANTHROPIC_BASE_URL", &base);
-            match profile.auth.unwrap_or(source.auth) {
-                Auth::ApiKey => set("ANTHROPIC_API_KEY", key),
-                // The key is a bearer token; a key variable left unset is not asked about.
-                Auth::Bearer => {
+            if let Some((vertex, project, region)) = vertex_location(&base).filter(|_| vertex_path(&base)) {
+                // Claude Code's Vertex AI mode with its Google sign-in skipped: the gateway holds the Google
+                // credential and takes its own token in `cf-aig-authorization`; Vertex AI itself takes the key as a
+                // bearer token.
+                set("CLAUDE_CODE_USE_VERTEX", "1");
+                set("CLAUDE_CODE_SKIP_VERTEX_AUTH", "1");
+                set("ANTHROPIC_VERTEX_BASE_URL", vertex);
+                set("ANTHROPIC_VERTEX_PROJECT_ID", project);
+                set("CLOUD_ML_REGION", region);
+                if vertex.contains("://gateway.ai.cloudflare.com/") {
+                    set(
+                        "ANTHROPIC_CUSTOM_HEADERS",
+                        &format!("cf-aig-authorization: Bearer {key}"),
+                    );
+                } else {
                     set("ANTHROPIC_AUTH_TOKEN", key);
-                    set("ANTHROPIC_API_KEY", "");
                 }
-                Auth::Both => {
-                    set("ANTHROPIC_AUTH_TOKEN", key);
-                    set("ANTHROPIC_API_KEY", key);
+            } else {
+                set("ANTHROPIC_BASE_URL", &base);
+                match profile.auth.unwrap_or(source.auth) {
+                    Auth::ApiKey => set("ANTHROPIC_API_KEY", key),
+                    // The key is a bearer token; a key variable left unset is not asked about.
+                    Auth::Bearer => {
+                        set("ANTHROPIC_AUTH_TOKEN", key);
+                        set("ANTHROPIC_API_KEY", "");
+                    }
+                    Auth::Both => {
+                        set("ANTHROPIC_AUTH_TOKEN", key);
+                        set("ANTHROPIC_API_KEY", key);
+                    }
                 }
             }
             if source.session_header {
@@ -276,6 +313,48 @@ mod tests {
             ),
             ("none", "http://h")
         );
+    }
+
+    #[test]
+    fn claude_code_reaches_claude_on_vertex_ai_through_the_gateway_in_its_vertex_mode() {
+        let at = "https://gateway.ai.cloudflare.com/v1/acct/gw/google-vertex-ai/v1/projects/p/locations/us-east5";
+        let p = key_profile("cloudflare-ai-gateway", Some(at));
+        assert_eq!(runtimes(&p), [Runtime::Claude]);
+        let env = runtime_config(&p, Runtime::Claude, "cf-token").env;
+        let expected = [
+            ("CLAUDE_CODE_USE_VERTEX", "1"),
+            ("CLAUDE_CODE_SKIP_VERTEX_AUTH", "1"),
+            (
+                "ANTHROPIC_VERTEX_BASE_URL",
+                "https://gateway.ai.cloudflare.com/v1/acct/gw/google-vertex-ai/v1",
+            ),
+            ("ANTHROPIC_VERTEX_PROJECT_ID", "p"),
+            ("CLOUD_ML_REGION", "us-east5"),
+            ("ANTHROPIC_CUSTOM_HEADERS", "cf-aig-authorization: Bearer cf-token"),
+        ];
+        for (k, v) in expected {
+            assert_eq!(env.get(k).map(String::as_str), Some(v), "{k}");
+        }
+        for k in ["ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"] {
+            assert!(!env.contains_key(k), "{k}");
+        }
+        // Without a location Claude Code has no project and region to call.
+        let bare = key_profile(
+            "cloudflare-ai-gateway",
+            Some("https://gateway.ai.cloudflare.com/v1/acct/gw/google-vertex-ai/v1"),
+        );
+        assert_eq!(runtimes(&bare), []);
+        // The gateway's own Anthropic path keeps Claude Code's Anthropic mode.
+        let anthropic = key_profile(
+            "cloudflare-ai-gateway",
+            Some("https://gateway.ai.cloudflare.com/v1/acct/gw"),
+        );
+        let env = runtime_config(&anthropic, Runtime::Claude, "cf-token").env;
+        assert_eq!(
+            env["ANTHROPIC_BASE_URL"],
+            "https://gateway.ai.cloudflare.com/v1/acct/gw/anthropic"
+        );
+        assert!(!env.contains_key("CLAUDE_CODE_USE_VERTEX"));
     }
 
     #[test]

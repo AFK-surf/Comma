@@ -18,6 +18,18 @@ def reasoningFields : List String := ["reasoning_content", "reasoning", "reasoni
 and refuses a later request whose history omits it. -/
 def callExtraKey : String := "chat_tool_call_extra"
 
+/-- Whether a Chat Completions model name, after any gateway prefix such as
+`google-ai-studio/`, names a Gemini model. -/
+def geminiModel (model : Term) : Bool :=
+  (((String.fromUTF8? (bytes model)).getD "").toLower.splitOn "/").getLast?.getD "" |>.startsWith "gemini-"
+
+/-- The `extra_content` of a call to a Gemini model that has none stored: a runtime-authored call
+(`get_runtime_message`), a call from another model, or one stored before signatures were kept.
+Gemini 3 and later refuse a function call without a thought signature; Google documents this
+value for calls the model did not make. -/
+def geminiCallExtra : Term :=
+  obj [("google", obj [("thought_signature", b "skip_thought_signature_validator")])]
+
 /-! ## Runtime messages after the leading context run
 
 For Chat and Responses, a runtime message after the leading context run
@@ -306,12 +318,14 @@ def chatMessage (m model : Term) : KernelM (List Term) := do
   let mModel := field m "model"
   let metadata := field m "provider_meta"
   let otherModel := mModel.isBinary && model.isBinary && mModel != model
-  -- Each call returns the `extra_content` its provider gave it, for the same model only.
+  -- Each call returns the `extra_content` its provider gave it, for the same model only. A call
+  -- to a Gemini model without one gets the documented placeholder signature.
   let callExtras := if otherModel then nil else field metadata callExtraKey
+  let fallbackExtra := if geminiModel model then geminiCallExtra else nil
   let calls ← (items (field m "tool_calls")).mapM fun c => do
     return putOptional (obj [("id", callField c "id"), ("type", b "function"), ("function",
       obj [("name", callField c "name"), ("arguments", ← encode (coalesce [callField c "args", empty]))])])
-      "extra_content" (callExtras.get (callField c "id"))
+      "extra_content" (coalesce [callExtras.get (callField c "id"), fallbackExtra])
   let extra := if otherModel then empty else
     select (coalesce [get metadata "chat_message_extra", metadata.get (a "chat_message_extra")]) reasoningFields true
   let base := obj [("role", role), ("content", ← str (coalesce [field m "content", b ""]))]

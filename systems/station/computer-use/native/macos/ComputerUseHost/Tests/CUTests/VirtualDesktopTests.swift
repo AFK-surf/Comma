@@ -1,5 +1,9 @@
+import AppKit
 import CoreGraphics
+import CoreVideo
 import Foundation
+import IOSurface
+import QuartzCore
 import Testing
 @testable import CUBackground
 @testable import CUShared
@@ -43,7 +47,7 @@ struct VirtualDesktopTests {
         #expect(plain.bodyHeight == NotchCompactLayout.minNonNotchedHeight)
         #expect(plain.bodyWidth == NotchCompactLayout.nonNotchedBodyWidth)
 
-        // Compact panel shrinks tightly so transparent regions below never swallow clicks.
+        // Compact silhouette stays flush with the menu bar / notch so transparent padding below passes clicks through.
         let compactRect = NotchDimensions.islandScreenRect(for: .compact, anchor: plainAnchor)
         let expandedRect = NotchDimensions.islandScreenRect(for: .expanded, anchor: plainAnchor)
         #expect(compactRect.height < expandedRect.height)
@@ -1118,6 +1122,1071 @@ struct VirtualDesktopTests {
         #expect(VirtualDesktopLayout.didFrameChange(from: original, to: CGRect(x: 100, y: 120, width: 1180, height: 800)))
     }
 
+    @Test
+    func cursorBarrierMultiDisplayClampsToNearestPhysicalDisplay() {
+        let primary = CGRect(x: 0, y: 0, width: 1512, height: 982)
+        let secondary = CGRect(x: 1512, y: 0, width: 1920, height: 1080)
+        let virtual = CGRect(x: 3432, y: 0, width: 1440, height: 900)
+        let physical = [primary, secondary]
+
+        // Pointer inside primary or secondary physical display must never be clamped.
+        #expect(CursorBarrierRunner.clampedPoint(CGPoint(x: 800, y: 400), physicalBounds: physical, virtualBounds: virtual) == nil)
+        #expect(CursorBarrierRunner.clampedPoint(CGPoint(x: 2400, y: 500), physicalBounds: physical, virtualBounds: virtual) == nil)
+
+        // Crossing from secondary into virtual must clamp to secondary's edge, NOT warp across to primary.
+        let clamped = CursorBarrierRunner.clampedPoint(CGPoint(x: 3500, y: 500), physicalBounds: physical, virtualBounds: virtual)
+        #expect(clamped == CGPoint(x: 3430, y: 500))
+
+        // Virtual display positioned to the left (negative x) clamps cleanly back to left-most physical edge.
+        let leftPhysical = CGRect(x: -1920, y: 0, width: 1920, height: 1080)
+        let leftVirtual = CGRect(x: -3360, y: 0, width: 1440, height: 900)
+        let clampedLeft = CursorBarrierRunner.clampedPoint(
+            CGPoint(x: -1930, y: 400),
+            physicalBounds: [primary, leftPhysical],
+            virtualBounds: leftVirtual
+        )
+        #expect(clampedLeft == CGPoint(x: -1918, y: 400))
+    }
+
+    @Test
+    func colorfulBorderPlacementClipsGlowToVirtualDisplayAndHidesWhenTargetOutside() throws {
+        let virtualAppKit = CGRect(x: 1440, y: 0, width: 1440, height: 900)
+        // Window placed at outerMargin=20pt from virtual display's left edge (would spill 62pt onto physical display).
+        let targetAppKit = CGRect(x: 1460, y: 48, width: 1200, height: 800)
+
+        let unclipped = try #require(
+            BorderOverlay.computePlacement(
+                appKitTargetFrame: targetAppKit,
+                glowPadding: 80,
+                clipToAppKitBounds: nil
+            )
+        )
+        #expect(unclipped.windowFrame.minX == 1378)
+        #expect(unclipped.innerRect.origin == CGPoint(x: 80, y: 80))
+
+        let clipped = try #require(
+            BorderOverlay.computePlacement(
+                appKitTargetFrame: targetAppKit,
+                glowPadding: 80,
+                clipToAppKitBounds: virtualAppKit
+            )
+        )
+        // Clipped frame must stay strictly inside virtualAppKit (zero bleed onto physical display x < 1440).
+        #expect(virtualAppKit.contains(clipped.windowFrame))
+        #expect(clipped.windowFrame.minX == 1440)
+        #expect(clipped.windowFrame.minY == 0)
+        // Shader innerRect must stay pixel-aligned with extendedFrame (target inset by -2pt).
+        let extended = targetAppKit.insetBy(dx: -2, dy: -2)
+        #expect(clipped.windowFrame.minX + clipped.innerRect.minX == extended.minX)
+        #expect(clipped.windowFrame.minY + clipped.innerRect.minY == extended.minY)
+        #expect(clipped.innerRect.size == extended.size)
+
+        // Window flush against top-right corner of virtual display clips both top & right cleanly.
+        let topRightTarget = CGRect(x: 2080, y: 200, width: 800, height: 700)
+        let clippedTopRight = try #require(
+            BorderOverlay.computePlacement(
+                appKitTargetFrame: topRightTarget,
+                glowPadding: 80,
+                clipToAppKitBounds: virtualAppKit
+            )
+        )
+        #expect(virtualAppKit.contains(clippedTopRight.windowFrame))
+        #expect(clippedTopRight.windowFrame.maxX == virtualAppKit.maxX)
+        #expect(clippedTopRight.windowFrame.maxY == virtualAppKit.maxY)
+        let topRightExt = topRightTarget.insetBy(dx: -2, dy: -2)
+        #expect(clippedTopRight.windowFrame.minX + clippedTopRight.innerRect.minX == topRightExt.minX)
+        #expect(clippedTopRight.windowFrame.minY + clippedTopRight.innerRect.minY == topRightExt.minY)
+
+        // Target completely on physical display (disjoint from virtualAppKit) must return nil (hide border),
+        // NEVER fall back to unclippedFrame on the physical display.
+        let onPhysical = CGRect(x: 100, y: 48, width: 1200, height: 800)
+        #expect(
+            BorderOverlay.computePlacement(
+                appKitTargetFrame: onPhysical,
+                glowPadding: 80,
+                clipToAppKitBounds: virtualAppKit
+            ) == nil
+        )
+
+        // Target on physical display whose 80pt glow overlaps virtual display by 1pt or 40pt must ALSO return nil
+        // (target body itself does not intersect the virtual display).
+        let glowOnlyOverlap1pt = CGRect(x: 159, y: 48, width: 1200, height: 800)
+        let glowOnlyOverlap40pt = CGRect(x: 198, y: 48, width: 1200, height: 800)
+        #expect(
+            BorderOverlay.computePlacement(
+                appKitTargetFrame: glowOnlyOverlap1pt,
+                glowPadding: 80,
+                clipToAppKitBounds: virtualAppKit
+            ) == nil
+        )
+        #expect(
+            BorderOverlay.computePlacement(
+                appKitTargetFrame: glowOnlyOverlap40pt,
+                glowPadding: 80,
+                clipToAppKitBounds: virtualAppKit
+            ) == nil
+        )
+    }
+
+    @Test
+    func cursorEffectsBadgeAndRippleStayConfinedToVirtualDisplay() throws {
+        let virtualAppKit = CGRect(x: 1440, y: 0, width: 1440, height: 900)
+        let badgeSize = CGSize(width: 82, height: 22)
+
+        // Click 5pt inside the right edge and 8pt above the bottom edge: badge must flip left & up, strictly inside.
+        let edgePoint = CGPoint(x: 2875, y: 8)
+        let badgeOrigin = VirtualDesktopClickRipple.badgeOrigin(for: edgePoint, size: badgeSize, in: virtualAppKit)
+        let badgeRect = CGRect(origin: badgeOrigin, size: badgeSize)
+        #expect(virtualAppKit.contains(badgeRect))
+        #expect(badgeRect.maxX <= edgePoint.x)
+        #expect(badgeRect.minY >= edgePoint.y)
+
+        // Ripple at edgePoint clips strictly inside virtualAppKit while keeping local center exact.
+        let ripple = try #require(
+            VirtualDesktopClickRipple.ripplePlacement(for: edgePoint, size: 96, in: virtualAppKit)
+        )
+        #expect(virtualAppKit.contains(ripple.frame))
+        #expect(ripple.frame.minX + ripple.center.x == edgePoint.x)
+        #expect(ripple.frame.minY + ripple.center.y == edgePoint.y)
+
+        // Ripple far outside virtual display is suppressed.
+        #expect(
+            VirtualDesktopClickRipple.ripplePlacement(for: CGPoint(x: 400, y: 400), size: 96, in: virtualAppKit) == nil
+        )
+    }
+
+    @Test
+    func virtualDesktopIsolationPredicateRejectsMirroredMainAndOverlappingDisplays() {
+        let vdID: CGDirectDisplayID = 42
+        let mainID: CGDirectDisplayID = 1
+        let physical = [CGRect(x: 0, y: 0, width: 1512, height: 982)]
+        let isolatedVD = CGRect(x: 1512, y: 0, width: 1440, height: 900)
+
+        #expect(
+            VirtualDesktopManager.isVirtualDisplayIsolated(
+                virtualDisplayID: vdID,
+                virtualBounds: isolatedVD,
+                physicalBounds: physical,
+                mainDisplayID: mainID,
+                isMirrored: false
+            )
+        )
+        // Virtual display became main display -> must reject.
+        #expect(
+            !VirtualDesktopManager.isVirtualDisplayIsolated(
+                virtualDisplayID: vdID,
+                virtualBounds: isolatedVD,
+                physicalBounds: physical,
+                mainDisplayID: vdID,
+                isMirrored: false
+            )
+        )
+        // Mirrored -> must reject.
+        #expect(
+            !VirtualDesktopManager.isVirtualDisplayIsolated(
+                virtualDisplayID: vdID,
+                virtualBounds: isolatedVD,
+                physicalBounds: physical,
+                mainDisplayID: mainID,
+                isMirrored: true
+            )
+        )
+        // Overlaps physical display -> must reject.
+        #expect(
+            !VirtualDesktopManager.isVirtualDisplayIsolated(
+                virtualDisplayID: vdID,
+                virtualBounds: CGRect(x: 1500, y: 0, width: 1440, height: 900),
+                physicalBounds: physical,
+                mainDisplayID: mainID,
+                isMirrored: false
+            )
+        )
+        // Empty physical display list -> must reject.
+        #expect(
+            !VirtualDesktopManager.isVirtualDisplayIsolated(
+                virtualDisplayID: vdID,
+                virtualBounds: isolatedVD,
+                physicalBounds: [],
+                mainDisplayID: mainID,
+                isMirrored: false
+            )
+        )
+    }
+
+    @Test
+    func postLaunchWatchPolicyDecouplesFocusFromWindowIsolationAndHonorsManagedPIDs() {
+        let userA: pid_t = 100
+        let targetB: pid_t = 200
+        let userC: pid_t = 300
+        let managedD: pid_t = 400
+
+        // User switches to third app C during virtual-desktop launch: stop guarding focus so C is never yanked,
+        // while keeping window isolation active for B's late-spawning main window.
+        let switchedToC = VirtualDesktopPostLaunchWatchPolicy.step(
+            isolateToVirtualDesktop: true,
+            guardingFocus: true,
+            remainingRestoreAttempts: 5,
+            previousPID: userA,
+            launchedPID: targetB,
+            currentFrontmostPID: userC,
+            managedPIDs: [targetB]
+        )
+        #expect(switchedToC.shouldIsolateWindows)
+        #expect(!switchedToC.shouldKeepGuardingFocus)
+        #expect(!switchedToC.shouldAttemptFocusRestore)
+        #expect(switchedToC.shouldContinueWatch)
+
+        // Plain background mode (no virtual desktop) exits watch once user switches to C.
+        let plainSwitchedToC = VirtualDesktopPostLaunchWatchPolicy.step(
+            isolateToVirtualDesktop: false,
+            guardingFocus: true,
+            remainingRestoreAttempts: 5,
+            previousPID: userA,
+            launchedPID: targetB,
+            currentFrontmostPID: userC,
+            managedPIDs: [targetB]
+        )
+        #expect(!plainSwitchedToC.shouldContinueWatch)
+
+        // Multi-app launch: another managed app D self-activating must NOT abort B's focus guard.
+        let managedSelfActivated = VirtualDesktopPostLaunchWatchPolicy.step(
+            isolateToVirtualDesktop: true,
+            guardingFocus: true,
+            remainingRestoreAttempts: 5,
+            previousPID: userA,
+            launchedPID: targetB,
+            currentFrontmostPID: managedD,
+            managedPIDs: [targetB, managedD]
+        )
+        #expect(managedSelfActivated.shouldKeepGuardingFocus)
+        #expect(!managedSelfActivated.shouldAttemptFocusRestore)
+        #expect(managedSelfActivated.shouldContinueWatch)
+
+        // Target B steals focus -> attempt focus restore.
+        let stolenByB = VirtualDesktopPostLaunchWatchPolicy.step(
+            isolateToVirtualDesktop: true,
+            guardingFocus: true,
+            remainingRestoreAttempts: 2,
+            previousPID: userA,
+            launchedPID: targetB,
+            currentFrontmostPID: targetB,
+            managedPIDs: [targetB]
+        )
+        #expect(stolenByB.shouldAttemptFocusRestore)
+        #expect(stolenByB.shouldKeepGuardingFocus)
+    }
+
+    @Test @MainActor
+    func restoreAllWindowsCancelsPendingLaunchWatchesRevokesEpochAndIsolatesSnapshotPath() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cu-restore-watches-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let isolatedSnapshotURL = dir.appendingPathComponent("isolated-snapshot.json")
+        let sentinelSnapshotURL = dir.appendingPathComponent("untouched-sentinel.json")
+        try VirtualDesktopRecovery.writeSnapshot(
+            VirtualDesktopSnapshot(virtualDisplayID: 7, windows: []),
+            to: isolatedSnapshotURL
+        )
+        try VirtualDesktopRecovery.writeSnapshot(
+            VirtualDesktopSnapshot(virtualDisplayID: 8, windows: []),
+            to: sentinelSnapshotURL
+        )
+
+        let manager = VirtualDesktopManager(snapshotURL: isolatedSnapshotURL)
+        let generation = manager.currentSessionGeneration
+        let epochBefore = manager.migrationEpoch
+
+        #expect(
+            manager.canContinueMigration(
+                generation: generation,
+                migrationEpoch: epochBefore,
+                isolateToVirtualDesktop: false
+            )
+        )
+        manager.schedulePostLaunchWatch(
+            launchedPID: getpid(),
+            previousPID: nil,
+            preferredWindowTitle: nil,
+            isolateToVirtualDesktop: false,
+            generation: generation,
+            migrationEpoch: epochBefore,
+            remainingRestoreAttempts: 1
+        )
+        #expect(manager.activeLaunchWatchCount == 1)
+
+        // Explicit "Bring Windows Here": cancels pending watches, advances migrationEpoch so
+        // in-flight launches/dispatches cannot re-migrate or register new watches, and only
+        // discards the manager's injected snapshot path (never touching unrelated snapshots).
+        _ = manager.restoreAllWindows()
+        #expect(manager.activeLaunchWatchCount == 0)
+        #expect(manager.migrationEpoch == epochBefore &+ 1)
+        #expect(
+            !manager.canContinueMigration(
+                generation: generation,
+                migrationEpoch: epochBefore,
+                isolateToVirtualDesktop: false
+            )
+        )
+        #expect(
+            !manager.canContinueMigration(
+                generation: generation,
+                migrationEpoch: epochBefore,
+                isolateToVirtualDesktop: true
+            )
+        )
+        #expect(!VirtualDesktopRecovery.hasSnapshot(at: isolatedSnapshotURL))
+        #expect(VirtualDesktopRecovery.hasSnapshot(at: sentinelSnapshotURL))
+
+        // A stale in-flight launch that wakes up after restoreAllWindows() cannot register a watch.
+        manager.schedulePostLaunchWatch(
+            launchedPID: getpid(),
+            previousPID: nil,
+            preferredWindowTitle: nil,
+            isolateToVirtualDesktop: false,
+            generation: generation,
+            migrationEpoch: epochBefore,
+            remainingRestoreAttempts: 1
+        )
+        #expect(manager.activeLaunchWatchCount == 0)
+    }
+
+    @Test @MainActor
+    func focusTrackerPreservesUserSwitchAndTargetFrontmostAcrossAllActivationSequences() {
+        let userA: pid_t = 100
+        let targetB: pid_t = 200
+        let userC: pid_t = 300
+        let targetB2: pid_t = 400
+        let selfPID: pid_t = 999
+
+        // 1. A -> B (target self-activates even BEFORE addSuppressedTarget(B) runs): restores A.
+        var earlySteal = VirtualDesktopFocusTracker(initialFrontmostPID: userA, selfPID: selfPID)
+        earlySteal.recordActivation(targetB)
+        earlySteal.addSuppressedTarget(targetB)
+        #expect(earlySteal.restorePIDIfStolen(by: targetB, currentFrontmostPID: targetB) == userA)
+
+        // 2. A -> C (user switches to C): preserves C.
+        var switchedToC = VirtualDesktopFocusTracker(initialFrontmostPID: userA, selfPID: selfPID)
+        switchedToC.addSuppressedTarget(targetB)
+        switchedToC.recordActivation(userC)
+        #expect(switchedToC.restoreTargetPID == userC)
+        #expect(switchedToC.restorePIDIfStolen(by: targetB, currentFrontmostPID: userC) == nil)
+
+        // 3. A -> C -> B (user switches to C mid-launch, then B self-activates): restores C, NEVER stale A.
+        var switchThenSteal = VirtualDesktopFocusTracker(initialFrontmostPID: userA, selfPID: selfPID)
+        switchThenSteal.addSuppressedTarget(targetB)
+        switchThenSteal.recordActivation(userC)
+        switchThenSteal.recordActivation(targetB)
+        #expect(switchThenSteal.restorePIDIfStolen(by: targetB, currentFrontmostPID: targetB) == userC)
+
+        // 4. B -> B (user was ALREADY working in target B) and B -> C -> B: fail-open (never claim ownership of B).
+        var alreadyInTarget = VirtualDesktopFocusTracker(initialFrontmostPID: targetB, selfPID: selfPID)
+        alreadyInTarget.addSuppressedTarget(targetB)
+        #expect(alreadyInTarget.restoreTargetPID == targetB)
+        #expect(alreadyInTarget.restorePIDIfStolen(by: targetB, currentFrontmostPID: targetB) == nil)
+        alreadyInTarget.recordActivation(userC)
+        alreadyInTarget.recordActivation(targetB)
+        #expect(alreadyInTarget.restorePIDIfStolen(by: targetB, currentFrontmostPID: targetB) == nil)
+
+        // 5. Batch [B, B2] when user started in B: B untouched, B2 stealing restores B.
+        var batchFromTargetB = VirtualDesktopFocusTracker(initialFrontmostPID: targetB, selfPID: selfPID)
+        batchFromTargetB.addSuppressedTarget(targetB)
+        batchFromTargetB.addSuppressedTarget(targetB2)
+        batchFromTargetB.recordActivation(targetB2)
+        #expect(batchFromTargetB.restorePIDIfStolen(by: targetB2, currentFrontmostPID: targetB2) == targetB)
+
+        // 6. Post-launch watch handover boundary: once user switches A -> C, watch permanently relinquishes
+        //    focus guarding so a subsequent switch C -> B (even between two ticks!) NEVER yanks back to C or A,
+        //    while virtual-desktop window isolation continues.
+        var watchTracker = VirtualDesktopFocusTracker(
+            initialFrontmostPID: userA,
+            suppressedTargetPIDs: [targetB],
+            selfPID: selfPID
+        )
+        #expect(!watchTracker.userSwitchedAwayFromInitial)
+        watchTracker.recordActivation(userC)
+        #expect(watchTracker.userSwitchedAwayFromInitial)
+        let afterUserSwitchToC = VirtualDesktopPostLaunchWatchPolicy.step(
+            isolateToVirtualDesktop: true,
+            guardingFocus: true,
+            remainingRestoreAttempts: 5,
+            previousPID: userA,
+            launchedPID: targetB,
+            currentFrontmostPID: userC,
+            managedPIDs: watchTracker.suppressedTargetPIDs,
+            userTookOverFocus: watchTracker.userSwitchedAwayFromInitial
+        )
+        #expect(!afterUserSwitchToC.shouldKeepGuardingFocus)
+        #expect(!afterUserSwitchToC.shouldAttemptFocusRestore)
+        #expect(afterUserSwitchToC.shouldIsolateWindows)
+
+        // Even if A -> C -> B happens completely between two watch ticks (so frontmost is B at poll time),
+        // userSwitchedAwayFromInitial permanently blocks restoring C or A.
+        watchTracker.recordActivation(targetB)
+        let afterUserSwitchCToB = VirtualDesktopPostLaunchWatchPolicy.step(
+            isolateToVirtualDesktop: true,
+            guardingFocus: true,
+            remainingRestoreAttempts: 5,
+            previousPID: userA,
+            launchedPID: targetB,
+            currentFrontmostPID: targetB,
+            managedPIDs: watchTracker.suppressedTargetPIDs,
+            userTookOverFocus: watchTracker.userSwitchedAwayFromInitial
+        )
+        #expect(!afterUserSwitchCToB.shouldKeepGuardingFocus)
+        #expect(!afterUserSwitchCToB.shouldAttemptFocusRestore)
+        #expect(afterUserSwitchCToB.shouldIsolateWindows)
+
+        // 6. Batch [B, B2] when user started in A, B stole, user switched to C, then B2 stole: restores C.
+        var batchMidSwitch = VirtualDesktopFocusTracker(initialFrontmostPID: userA, selfPID: selfPID)
+        batchMidSwitch.addSuppressedTarget(targetB)
+        batchMidSwitch.recordActivation(targetB)
+        #expect(batchMidSwitch.restorePIDIfStolen(by: targetB, currentFrontmostPID: targetB) == userA)
+        batchMidSwitch.recordActivation(userA)
+        batchMidSwitch.recordActivation(userC)
+        batchMidSwitch.addSuppressedTarget(targetB2)
+        batchMidSwitch.recordActivation(targetB2)
+        #expect(batchMidSwitch.restorePIDIfStolen(by: targetB2, currentFrontmostPID: targetB2) == userC)
+
+        // 7. Live manager currentExternalFrontmostPID returns the real frontmost PID and never restores self.
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cu-focus-live-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let manager = VirtualDesktopManager(snapshotURL: dir.appendingPathComponent("snapshot.json"))
+        if let liveFront = manager.currentExternalFrontmostPID() {
+            #expect(liveFront != getpid())
+            #expect(!manager.restoreFocusIfStolen(previousPID: liveFront, targetPID: liveFront))
+        }
+    }
+
+    @Test @MainActor
+    func postMigrationRecaptureRequiresVerifiedAXWindowIDHandlesPartialResizeAndNeverReturnsStaleSnapshot() {
+        let sameFrame = CGRect(x: 1500, y: 40, width: 1200, height: 800)
+        let cgCandidates = [
+            CUWindowSnapshot(windowID: 100, ownerName: "Google Chrome", name: "Docs", layer: 0, alpha: 1, bounds: sameFrame),
+            CUWindowSnapshot(windowID: 200, ownerName: "Google Chrome", name: "Docs", layer: 0, alpha: 1, bounds: sameFrame),
+        ]
+
+        // Strict recapture: sibling listed FIRST with same frame and nil AX window ID MUST NOT match target 100,
+        // even though target 100 is still alive in cgCandidates (prevents target screenshot + sibling AX tree mix).
+        #expect(
+            ComputerUseCore.matchCGWindow(
+                axWindowID: nil,
+                candidates: cgCandidates,
+                preferredWindowID: 100,
+                title: "Docs",
+                frame: sameFrame,
+                requireExactWindowID: true
+            ) == nil
+        )
+        // Sibling with a different verified AX window ID (200) must also fail strict match for 100.
+        #expect(
+            ComputerUseCore.matchCGWindow(
+                axWindowID: 200,
+                candidates: cgCandidates,
+                preferredWindowID: 100,
+                title: "Docs",
+                frame: sameFrame,
+                requireExactWindowID: true
+            ) == nil
+        )
+        // Only the verified AX window ID 100 matches under strict recapture.
+        #expect(
+            ComputerUseCore.matchCGWindow(
+                axWindowID: 100,
+                candidates: cgCandidates,
+                preferredWindowID: 100,
+                title: "Docs",
+                frame: sameFrame,
+                requireExactWindowID: true
+            )?.windowID == 100
+        )
+        // Exact window ID list lookup refuses sibling fallback when migrated window closed.
+        #expect(ComputerUseCore.exactWindowIndex(in: [200, 300], requiredWindowID: 100) == nil)
+        #expect(ComputerUseCore.exactWindowIndex(in: [200, 100, 300], requiredWindowID: 100) == 1)
+
+        let virtualBounds = CGRect(x: 1512, y: 0, width: 1440, height: 900)
+
+        // Concurrent migration before ensureWindowIDOnVirtualDesktop: snapshot still holds physical-screen frame,
+        // while live window already entered virtualBounds -> MUST report .geometryChanged(insideVirtualDesktop: true)
+        // so dispatch recaptures instead of returning stale physical-screen coordinates.
+        let concurrentMovedOutcome = VirtualDesktopManager.migrationOutcome(
+            initialFrame: CGRect(x: 0, y: 32, width: 1200, height: 800),
+            finalFrame: CGRect(x: 1632, y: 64, width: 1200, height: 800),
+            displayBounds: virtualBounds
+        )
+        #expect(concurrentMovedOutcome == .geometryChanged(insideVirtualDesktop: true))
+
+        // Partial migration: app accepted shrink (1512x950 -> 1400x832) but stayed on physical display ->
+        // outcome MUST report .geometryChanged(insideVirtualDesktop: false) so dispatch recaptures/invalidates.
+        let partialOutcome = VirtualDesktopManager.migrationOutcome(
+            initialFrame: CGRect(x: 0, y: 32, width: 1512, height: 950),
+            finalFrame: CGRect(x: 0, y: 32, width: 1400, height: 832),
+            displayBounds: virtualBounds
+        )
+        #expect(partialOutcome == .geometryChanged(insideVirtualDesktop: false))
+        let movedOutcome = VirtualDesktopManager.migrationOutcome(
+            initialFrame: CGRect(x: 0, y: 32, width: 1200, height: 800),
+            finalFrame: CGRect(x: 1632, y: 64, width: 1200, height: 800),
+            displayBounds: virtualBounds
+        )
+        #expect(movedOutcome == .geometryChanged(insideVirtualDesktop: true))
+        let unchangedOutcome = VirtualDesktopManager.migrationOutcome(
+            initialFrame: CGRect(x: 0, y: 32, width: 1200, height: 800),
+            finalFrame: CGRect(x: 1, y: 32, width: 1200, height: 800),
+            displayBounds: virtualBounds
+        )
+        #expect(unchangedOutcome == .unchanged)
+
+        // When recapture throws after migration/resize, never return a stale snapshot ID; instruct caller to re-query.
+        let failedOutput = BackgroundModeRuntime.resolvePostMigrationOutput(
+            appName: "Google Chrome",
+            windowTitle: "Docs",
+            insideVirtualDesktop: false
+        ) {
+            throw ComputerUseError.windowNotFound(app: "Google Chrome", title: "Docs")
+        }
+        #expect(failedOutput.metadata == nil)
+        #expect(!failedOutput.text.contains("ComputerUseNext Snapshot:"))
+        #expect(failedOutput.text.contains("get_app_state"))
+
+        // When recapture succeeds with fresh metadata, pass it through unchanged.
+        let freshMeta = ComputerUseSnapshotMetadata(
+            id: "fresh-snap-1",
+            createdAt: Date(timeIntervalSince1970: 1_700_000_000),
+            appName: "Google Chrome",
+            bundleID: "com.google.Chrome",
+            pid: 555,
+            windowTitle: "Docs",
+            windowID: 100,
+            windowFrame: CGRectCodable(sameFrame),
+            screenshotPath: nil,
+            screenshotSize: nil,
+            fingerprint: "fp-fresh",
+            nodeSignatures: []
+        )
+        let okOutput = BackgroundModeRuntime.resolvePostMigrationOutput(
+            appName: "Google Chrome",
+            windowTitle: "Docs"
+        ) {
+            ComputerUseCommandOutput(
+                text: "Computer Use state (ComputerUseNext Snapshot: fresh-snap-1)",
+                metadata: freshMeta
+            )
+        }
+        #expect(okOutput.metadata == freshMeta)
+        #expect(okOutput.text.contains("fresh-snap-1"))
+    }
+
+    @Test @MainActor
+    func axFrameApplierStopsImmediatelyWhenWatchDeadlineAlreadyExpired() {
+        let virtualBounds = CGRect(x: 1512, y: 0, width: 1440, height: 900)
+        let initial = CGRect(x: 0, y: 32, width: 1512, height: 950)
+        let target = VirtualDesktopLayout.targetFrame(for: initial.size, in: virtualBounds)
+        let backend = FakeAXWindowFrameBackend(
+            initialFrame: initial,
+            enhancedUI: true,
+            virtualBounds: virtualBounds,
+            clampFirstMove: true
+        )
+
+        let applied = AXWindowFrameApplier.apply(
+            target: target,
+            to: backend,
+            fallbackDisplayBounds: virtualBounds,
+            verifyInside: { VirtualDesktopLayout.isFrame($0, inside: virtualBounds) },
+            deadline: 99.0,
+            now: { 100.0 }
+        )
+        #expect(applied == initial)
+        #expect(backend.ops.isEmpty)
+
+        // When a retry setPosition succeeds AND exhausts the watch budget at the exact same moment,
+        // apply MUST still return the moved post-write frame (never stale pre-write x=0) so
+        // VirtualDesktopManager records the window for "Bring Windows Here" restoration.
+        var fakeClock: TimeInterval = 50.0
+        let retryBackend = BudgetExhaustingRetryBackend(
+            initialFrame: CGRect(x: 0, y: 32, width: 800, height: 600),
+            onRetryMoveSucceeded: { fakeClock = 100.0 }
+        )
+        let retryTarget = CGRect(x: 1840, y: 80, width: 800, height: 600)
+        let retryApplied = AXWindowFrameApplier.apply(
+            target: retryTarget,
+            to: retryBackend,
+            fallbackDisplayBounds: virtualBounds,
+            verifyInside: { VirtualDesktopLayout.isFrame($0, inside: virtualBounds) },
+            deadline: 100.0,
+            now: { fakeClock }
+        )
+        #expect(retryApplied.origin.x == 1840)
+        #expect(VirtualDesktopLayout.didFrameChange(from: CGRect(x: 0, y: 32, width: 800, height: 600), to: retryApplied))
+
+        // Even if post-write readFrame() returns nil after exhausting budget, `didIssueWrite` stays true
+        // while `observedFrame` stays nil — conservatively recording recovery AND triggering recapture,
+        // without falsely claiming `insideVirtualDesktop == true`.
+        fakeClock = 50.0
+        let nilReadBackend = BudgetExhaustingRetryBackend(
+            initialFrame: CGRect(x: 0, y: 32, width: 800, height: 600),
+            failReadAfterRetryMove: true,
+            onRetryMoveSucceeded: { fakeClock = 100.0 }
+        )
+        let nilReadResult = AXWindowFrameApplier.applyWithResult(
+            target: retryTarget,
+            to: nilReadBackend,
+            fallbackDisplayBounds: virtualBounds,
+            verifyInside: { VirtualDesktopLayout.isFrame($0, inside: virtualBounds) },
+            deadline: 100.0,
+            now: { fakeClock }
+        )
+        #expect(nilReadResult.didIssueWrite)
+        #expect(nilReadResult.observedFrame == nil)
+        #expect(
+            VirtualDesktopManager.shouldRecordMigrationRecovery(
+                initialFrame: CGRect(x: 0, y: 32, width: 800, height: 600),
+                applyResult: nilReadResult
+            )
+        )
+        #expect(
+            VirtualDesktopManager.migrationOutcome(
+                initialFrame: CGRect(x: 0, y: 32, width: 800, height: 600),
+                applyResult: nilReadResult,
+                displayBounds: virtualBounds
+            ) == .geometryChanged(insideVirtualDesktop: false)
+        )
+
+        // Transient nil readback after retry #1 (while moves 1 & 2 were rejected and budget remains)
+        // MUST NOT fabricate `target` or short-circuit `verifyInside`: it must continue to move #3
+        // so the window actually relocates to x=1840 instead of staying stranded at x=0.
+        let transientNilBackend = TransientNilReadBackend(
+            initialFrame: CGRect(x: 0, y: 32, width: 800, height: 600)
+        )
+        let transientResult = AXWindowFrameApplier.applyWithResult(
+            target: retryTarget,
+            to: transientNilBackend,
+            fallbackDisplayBounds: virtualBounds,
+            verifyInside: { VirtualDesktopLayout.isFrame($0, inside: virtualBounds) },
+            maxRetries: 2,
+            deadline: 100.0,
+            now: { 50.0 }
+        )
+        #expect(transientNilBackend.moveCalls == 3)
+        #expect(transientNilBackend.frame.origin.x == 1840)
+        #expect(transientResult.observedFrame?.origin.x == 1840)
+        #expect(transientResult.didIssueWrite)
+        #expect(
+            VirtualDesktopManager.migrationOutcome(
+                initialFrame: CGRect(x: 0, y: 32, width: 800, height: 600),
+                applyResult: transientResult,
+                displayBounds: virtualBounds
+            ) == .geometryChanged(insideVirtualDesktop: true)
+        )
+    }
+
+    @Test
+    func displayTopologySeparatesOnlineIsolationFromAwakeCursorBarrierAndTracksPrimaryHeight() {
+        let primaryAwake = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let secondaryAsleep = CGRect(x: 1440, y: 0, width: 1440, height: 900)
+        let virtualBounds = CGRect(x: 2880, y: 0, width: 1440, height: 900)
+
+        let mixedDisplays = [
+            VirtualDesktopManager.DisplayDescriptor(id: 1, bounds: primaryAwake, isAsleep: false, isMirroredSecondary: false),
+            VirtualDesktopManager.DisplayDescriptor(id: 2, bounds: secondaryAsleep, isAsleep: true, isMirroredSecondary: false),
+            VirtualDesktopManager.DisplayDescriptor(id: 3, bounds: primaryAwake, isAsleep: false, isMirroredSecondary: true),
+            VirtualDesktopManager.DisplayDescriptor(id: 99, bounds: virtualBounds, isAsleep: false, isMirroredSecondary: false),
+        ]
+        let mixedTopology = VirtualDesktopManager.resolveDisplayTopology(displays: mixedDisplays, excluding: 99)
+        // Isolation keeps sleeping Display 2 (and excludes mirrored secondary Display 3 and virtual Display 99).
+        #expect(mixedTopology.onlineBounds == [primaryAwake, secondaryAsleep])
+        // Cursor barrier targets ONLY awake Display 1 so the human pointer is never trapped on sleeping Display 2.
+        #expect(mixedTopology.interactiveBounds == [primaryAwake])
+        let clamped = CursorBarrierRunner.clampedPoint(
+            CGPoint(x: 2885, y: 400),
+            physicalBounds: mixedTopology.interactiveBounds,
+            virtualBounds: virtualBounds
+        )
+        #expect(clamped == CGPoint(x: 1438, y: 400))
+
+        // When ALL physical displays are asleep, isolation still sees them and cursor barrier falls back to onlineBounds.
+        let allAsleepDisplays = [
+            VirtualDesktopManager.DisplayDescriptor(id: 1, bounds: primaryAwake, isAsleep: true, isMirroredSecondary: false),
+            VirtualDesktopManager.DisplayDescriptor(id: 99, bounds: virtualBounds, isAsleep: false, isMirroredSecondary: false),
+        ]
+        let asleepTopology = VirtualDesktopManager.resolveDisplayTopology(displays: allAsleepDisplays, excluding: 99)
+        #expect(asleepTopology.onlineBounds == [primaryAwake])
+        #expect(asleepTopology.interactiveBounds == [primaryAwake])
+        #expect(
+            VirtualDesktopManager.isVirtualDisplayIsolated(
+                virtualDisplayID: 99,
+                virtualBounds: virtualBounds,
+                physicalBounds: asleepTopology.onlineBounds,
+                mainDisplayID: 1,
+                isMirrored: false
+            )
+        )
+
+        // Primary display height changing 900 -> 1080 shifts the AppKit confinement rect vertically by +180pt
+        // even when the virtual display's Quartz rect stays unchanged.
+        let vdQuartz = CGRect(x: 1512, y: 0, width: 1440, height: 900)
+        let appKitAt900 = VirtualDesktopClickRipple.appKitRect(fromScreenRect: vdQuartz, primaryDisplayHeight: 900)
+        let appKitAt1080 = VirtualDesktopClickRipple.appKitRect(fromScreenRect: vdQuartz, primaryDisplayHeight: 1080)
+        #expect(appKitAt900 == CGRect(x: 1512, y: 0, width: 1440, height: 900))
+        #expect(appKitAt1080 == CGRect(x: 1512, y: 180, width: 1440, height: 900))
+    }
+
+    @Test
+    func daemonCursorPanelPlacementClipsArrowSpriteToVirtualDisplayAndPreservesHotspot() throws {
+        let virtualAppKit = CGRect(x: 1440, y: 0, width: 1440, height: 900)
+        let cursorSize = CGSize(width: 160, height: 160)
+
+        // Hotspot 5pt inside right edge and 8pt above bottom edge: panel clips strictly inside virtualAppKit,
+        // while offsetting subview origin so hotspot (view midX/midY) remains pixel-exact.
+        let rightEdgePoint = CGPoint(x: 2875, y: 8)
+        let rightPlacement = try #require(
+            DaemonCursor.panelPlacement(forScreen: rightEdgePoint, size: cursorSize, in: virtualAppKit)
+        )
+        #expect(virtualAppKit.contains(rightPlacement.panelFrame))
+        #expect(rightPlacement.panelFrame.maxX == virtualAppKit.maxX)
+        #expect(rightPlacement.panelFrame.minY == virtualAppKit.minY)
+        #expect(rightPlacement.panelFrame.minX + rightPlacement.viewOrigin.x + cursorSize.width / 2 == rightEdgePoint.x)
+        #expect(rightPlacement.panelFrame.minY + rightPlacement.viewOrigin.y + cursorSize.height / 2 == rightEdgePoint.y)
+
+        // Hotspot 5pt inside left edge and 5pt below top edge: zero bleed onto physical monitor x < 1440.
+        let leftEdgePoint = CGPoint(x: 1445, y: 895)
+        let leftPlacement = try #require(
+            DaemonCursor.panelPlacement(forScreen: leftEdgePoint, size: cursorSize, in: virtualAppKit)
+        )
+        #expect(virtualAppKit.contains(leftPlacement.panelFrame))
+        #expect(leftPlacement.panelFrame.minX == virtualAppKit.minX)
+        #expect(leftPlacement.panelFrame.maxY == virtualAppKit.maxY)
+        #expect(leftPlacement.panelFrame.minX + leftPlacement.viewOrigin.x + cursorSize.width / 2 == leftEdgePoint.x)
+        #expect(leftPlacement.panelFrame.minY + leftPlacement.viewOrigin.y + cursorSize.height / 2 == leftEdgePoint.y)
+
+        // Point on the physical display outside virtualAppKit returns nil so the cursor panel is hidden.
+        #expect(
+            DaemonCursor.panelPlacement(forScreen: CGPoint(x: 1410, y: 400), size: cursorSize, in: virtualAppKit) == nil
+        )
+    }
+
+    @Test @MainActor
+    func notchOverlayControllerDynamicIgnoresMouseEventsClickThrough() throws {
+        _ = NSApplication.shared
+        guard !NSScreen.screens.isEmpty else { return }
+        let controller = NotchOverlayController()
+        let stream = VirtualDesktopStream()
+        defer { controller.tearDown() }
+
+        controller.show(
+            stream: stream,
+            virtualDisplayID: nil,
+            virtualDisplayBounds: CGRect(x: 1920, y: 0, width: 1440, height: 900),
+            taskTitle: "Linear",
+            playEntrance: false
+        )
+        let vm = try #require(controller.viewModel)
+        vm.setPresentationState(.compact, animated: false)
+
+        let compactHit = NotchDimensions.compactHitRect(for: vm.anchor)
+        let expandedFrame = NotchDimensions.panelFrame(for: vm.anchor, state: .expanded)
+        let pointBelowCompact = CGPoint(x: expandedFrame.midX, y: compactHit.minY - 40)
+        let pointSideOfCompact = CGPoint(x: expandedFrame.minX + 12, y: compactHit.midY)
+        let pointInsideCompact = CGPoint(x: compactHit.midX, y: compactHit.midY)
+
+        // In compact state, moving anywhere outside the compact pill makes the panel click-through at WindowServer level.
+        controller.updatePointerInteraction(at: pointBelowCompact)
+        #expect(controller.currentPanelIgnoresMouseEvents == true)
+
+        controller.updatePointerInteraction(at: pointSideOfCompact)
+        #expect(controller.currentPanelIgnoresMouseEvents == true)
+
+        // Hovering the compact pill enables mouse reception for the click-to-expand interaction.
+        controller.updatePointerInteraction(at: pointInsideCompact)
+        #expect(controller.currentPanelIgnoresMouseEvents == false)
+
+        // Expanding and hovering inside expanded card keeps interactive controls clickable,
+        // while moving into the outer shadow margin passes clicks through.
+        vm.handleMouseDown(at: pointInsideCompact)
+        #expect(vm.presentationState == .expanded)
+        controller.updatePointerInteraction(at: pointBelowCompact)
+        #expect(controller.currentPanelIgnoresMouseEvents == false)
+
+        let pointInShadowMargin = CGPoint(x: expandedFrame.midX, y: expandedFrame.minY + 4)
+        controller.updatePointerInteraction(at: pointInShadowMargin)
+        #expect(controller.currentPanelIgnoresMouseEvents == true)
+
+        // Collapsing via clicking outside immediately restores click-through on frame 0.
+        vm.handleMouseDown(at: pointInShadowMargin)
+        #expect(vm.presentationState == .compact)
+        controller.updatePointerInteraction(at: pointBelowCompact)
+        #expect(controller.currentPanelIgnoresMouseEvents == true)
+
+        // Stopping transitions to hidden and keeps click-through enabled.
+        vm.requestStop()
+        #expect(vm.presentationState == .hidden)
+        #expect(controller.currentPanelIgnoresMouseEvents == true)
+    }
+
+    @Test @MainActor
+    func notchTransitionsClearHoverAndGateClickThroughWithConstantExpandedPanel() {
+        let anchor = NotchAnchorMetrics(
+            screenFrame: CGRect(x: 0, y: 0, width: 1920, height: 1080),
+            hasHardwareNotch: false,
+            notchWidth: 200,
+            notchHeight: 28,
+            displayStyle: NotchDisplayStyle.none
+        )
+        let vm = NotchViewModel(anchor: anchor, stream: VirtualDesktopStream(), taskTitle: "Linear")
+        vm.setPresentationState(.compact, animated: false)
+
+        let compactHit = NotchDimensions.compactHitRect(for: anchor)
+        let compactCenter = CGPoint(x: compactHit.midX, y: compactHit.midY)
+        let expandedFrame = NotchDimensions.panelFrame(for: anchor, state: .expanded)
+        let pointInExpandedPaddingBelowCompact = CGPoint(x: expandedFrame.midX, y: compactHit.minY - 30)
+
+        // Hover compact pill, then expand: hover clears and expanded body becomes interactive.
+        vm.handleMouseMoved(at: compactCenter)
+        #expect(vm.isCompactHovered)
+        vm.handleMouseDown(at: compactCenter)
+        #expect(vm.presentationState == .expanded)
+        #expect(!vm.isCompactHovered)
+        #expect(vm.containsInteractivePoint(pointInExpandedPaddingBelowCompact))
+
+        // Collapse via top-band click: hover remains false (no competing hover spring on collapse),
+        // and the lower region of the constant expanded panel immediately passes clicks through.
+        vm.handleMouseDown(at: compactCenter)
+        #expect(vm.presentationState == .compact)
+        #expect(!vm.isCompactHovered)
+        #expect(!vm.containsInteractivePoint(pointInExpandedPaddingBelowCompact))
+        #expect(vm.containsInteractivePoint(compactCenter))
+    }
+
+    @Test
+    func daemonCursorAndEffectsOrderingStaysElevatedOnVirtualDesktopAndWindowAnchoredOnPhysicalDisplay() {
+        let vdBounds = CGRect(x: 1920, y: 0, width: 1440, height: 900)
+        let screenSaver = 1000
+        let targetAnchor = CursorAnchor.window(number: 4242, layer: 0)
+
+        // Confined to the isolated virtual desktop: pointer (+2), ripple (+1), and badge (+3)
+        // must never be demoted to layer 0 on `.window` actions (otherwise popovers/sheets/windows bury them).
+        #expect(
+            DaemonCursor.resolvedWindowOrdering(
+                for: targetAnchor,
+                confinementAppKitBounds: vdBounds,
+                screenSaverLevel: screenSaver
+            ) == .elevated(level: 1002)
+        )
+        #expect(
+            VirtualDesktopClickRipple.resolvedRippleOrdering(
+                confinementAppKitBounds: vdBounds,
+                windowAnchor: targetAnchor,
+                screenSaverLevel: screenSaver
+            ) == .elevated(level: 1001)
+        )
+        #expect(
+            VirtualDesktopClickRipple.resolvedBadgeOrdering(
+                confinementAppKitBounds: vdBounds,
+                windowAnchor: targetAnchor,
+                cursorWindowNumber: 7777,
+                screenSaverLevel: screenSaver
+            ) == .elevated(level: 1003)
+        )
+
+        // Physical display (plain background mode or after "Bring Windows Here"):
+        // cursor, ripple, and badge stay anchored at the target window's layer so
+        // unrelated user foreground windows occlude them naturally.
+        #expect(
+            DaemonCursor.resolvedWindowOrdering(
+                for: targetAnchor,
+                confinementAppKitBounds: nil,
+                screenSaverLevel: screenSaver
+            ) == .aboveWindow(number: 4242, layer: 0)
+        )
+        #expect(
+            VirtualDesktopClickRipple.resolvedRippleOrdering(
+                confinementAppKitBounds: nil,
+                windowAnchor: targetAnchor,
+                screenSaverLevel: screenSaver
+            ) == .aboveWindow(number: 4242, layer: 0)
+        )
+        #expect(
+            VirtualDesktopClickRipple.resolvedBadgeOrdering(
+                confinementAppKitBounds: nil,
+                windowAnchor: targetAnchor,
+                cursorWindowNumber: 7777,
+                screenSaverLevel: screenSaver
+            ) == .aboveWindow(number: 7777, layer: 0)
+        )
+        #expect(
+            VirtualDesktopClickRipple.resolvedBadgeOrdering(
+                confinementAppKitBounds: nil,
+                windowAnchor: targetAnchor,
+                cursorWindowNumber: 0,
+                screenSaverLevel: screenSaver
+            ) == .aboveWindow(number: 4242, layer: 0)
+        )
+        #expect(
+            DaemonCursor.resolvedWindowOrdering(
+                for: .display(screenID: 1),
+                confinementAppKitBounds: nil,
+                screenSaverLevel: screenSaver
+            ) == .elevated(level: 1002)
+        )
+    }
+
+    @Test
+    func cursorConfinementPolicyReleasesConfinementForPhysicalWindows() {
+        let vdBounds = CGRect(x: 1920, y: 0, width: 1440, height: 900)
+        let windowOnVD = CGRect(x: 2000, y: 100, width: 1000, height: 700)
+        let windowOnMain = CGRect(x: 100, y: 80, width: 1000, height: 700)
+
+        #expect(
+            BackgroundModeRuntime.shouldConfineCursorToVirtualDesktop(
+                virtualDesktopActive: true,
+                virtualDisplayBounds: vdBounds,
+                targetWindowFrame: windowOnVD
+            )
+        )
+        // Window brought back to main screen (or refused migration) must release
+        // virtual-display confinement so `hiddenByConfinement` does not hide the pointer.
+        #expect(
+            !BackgroundModeRuntime.shouldConfineCursorToVirtualDesktop(
+                virtualDesktopActive: true,
+                virtualDisplayBounds: vdBounds,
+                targetWindowFrame: windowOnMain
+            )
+        )
+        // Inactive virtual desktop or empty bounds never confines.
+        #expect(
+            !BackgroundModeRuntime.shouldConfineCursorToVirtualDesktop(
+                virtualDesktopActive: false,
+                virtualDisplayBounds: vdBounds,
+                targetWindowFrame: windowOnVD
+            )
+        )
+        #expect(
+            !BackgroundModeRuntime.shouldConfineCursorToVirtualDesktop(
+                virtualDesktopActive: true,
+                virtualDisplayBounds: .zero,
+                targetWindowFrame: windowOnVD
+            )
+        )
+        // Nil target frame on active virtual desktop stays confined.
+        #expect(
+            BackgroundModeRuntime.shouldConfineCursorToVirtualDesktop(
+                virtualDesktopActive: true,
+                virtualDisplayBounds: vdBounds,
+                targetWindowFrame: nil
+            )
+        )
+    }
+
+    @Test
+    @MainActor
+    func virtualDesktopStreamDeliversFramesOffMainActorAndDropsStaleGenerations() {
+        guard #available(macOS 14.0, *) else { return }
+
+        let stream = VirtualDesktopStream()
+        let hostView = SurfaceHostNSView(frame: NSRect(x: 0, y: 0, width: 320, height: 200))
+        hostView.attach(to: stream)
+        defer { hostView.detach() }
+
+        #expect(hostView.contentLayer.delegate == nil)
+        #expect(hostView.contentLayer.contents == nil)
+
+        let activeGen = stream.currentSinkGeneration
+        let group = DispatchGroup()
+        let result = LockedDeliveryResult()
+
+        // Deliver a real IOSurface from a background thread while MainActor is synchronously
+        // blocked inside `group.wait()` — proving frame updates never stall on MainActor during
+        // `DaemonCursor` approach animations or synchronous click priming.
+        group.enter()
+        DispatchQueue.global(qos: .userInteractive).async {
+            defer { group.leave() }
+            let ranOffMain = !Thread.isMainThread
+            let props: [CFString: Any] = [
+                kIOSurfaceWidth: 16,
+                kIOSurfaceHeight: 16,
+                kIOSurfaceBytesPerElement: 4,
+                kIOSurfaceBytesPerRow: 64,
+                kIOSurfaceAllocSize: 16 * 64,
+                kIOSurfacePixelFormat: kCVPixelFormatType_32BGRA,
+            ]
+            if let surface = IOSurfaceCreate(props as CFDictionary) {
+                let updated = stream.deliverSurfaceOffMainActor(surface, generation: activeGen)
+                result.record(updated: updated, ranOffMain: ranOffMain)
+            }
+        }
+
+        group.wait()
+        let recorded = result.snapshot()
+        #expect(recorded.ranOffMain)
+        #expect(recorded.updated == 1)
+        #expect(hostView.contentLayer.contents != nil)
+
+        // Stopping invalidates the previous generation so stale in-flight frames are dropped.
+        stream.stopSync()
+        let staleProps: [CFString: Any] = [
+            kIOSurfaceWidth: 8,
+            kIOSurfaceHeight: 8,
+            kIOSurfaceBytesPerElement: 4,
+            kIOSurfaceBytesPerRow: 32,
+            kIOSurfaceAllocSize: 8 * 32,
+            kIOSurfacePixelFormat: kCVPixelFormatType_32BGRA,
+        ]
+        let staleSurface = IOSurfaceCreate(staleProps as CFDictionary)!
+        #expect(stream.deliverSurfaceOffMainActor(staleSurface, generation: activeGen) == 0)
+    }
+
+    @Test
+    @MainActor
+    func actionOverlayKindRipplePolicyAndVectorFallbackDrawsBlueCursor() {
+        #expect(ActionOverlayKind.click(button: .left).emitsClickRipple)
+        #expect(ActionOverlayKind.accessibilityAction.emitsClickRipple)
+        #expect(ActionOverlayKind.secondaryAction.emitsClickRipple)
+        #expect(!ActionOverlayKind.drag(button: .left).emitsClickRipple)
+        #expect(!ActionOverlayKind.scroll(direction: "down").emitsClickRipple)
+        #expect(!ActionOverlayKind.focusElement.emitsClickRipple)
+
+        let width = 64
+        let height = 64
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue
+        guard let ctx = CGContext(
+            data: &pixels,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ) else {
+            Issue.record("Failed to allocate RGBA bitmap context")
+            return
+        }
+
+        ActionOverlayCursorView.drawVectorFallback(
+            in: ctx,
+            rect: CGRect(x: 0, y: 0, width: width, height: height)
+        )
+
+        var bluePixels = 0
+        var whitePixels = 0
+        for i in stride(from: 0, to: pixels.count, by: 4) {
+            let r = Int(pixels[i])
+            let g = Int(pixels[i + 1])
+            let b = Int(pixels[i + 2])
+            let a = Int(pixels[i + 3])
+            if a > 200 && b > 180 && r < 80 {
+                bluePixels += 1
+            } else if a > 200 && r > 220 && g > 220 && b > 220 {
+                whitePixels += 1
+            }
+        }
+        #expect(bluePixels > 100)
+        #expect(whitePixels > 50)
+    }
+
     private static let notchedAnchor = NotchAnchorMetrics(
         screenFrame: CGRect(x: 0, y: 0, width: 1512, height: 982),
         hasHardwareNotch: true,
@@ -1234,5 +2303,99 @@ private final class FakeAXWindowFrameBackend: AXWindowFrameBackend {
     func setEnhancedUserInterfaceEnabled(_ enabled: Bool) {
         ops.append("enhancedUI(\(enabled))")
         enhancedUI = enabled
+    }
+}
+
+@MainActor
+private final class BudgetExhaustingRetryBackend: AXWindowFrameBackend {
+    var frame: CGRect
+    var moveCalls = 0
+    var failReadAfterRetryMove: Bool
+    var onRetryMoveSucceeded: () -> Void
+
+    init(
+        initialFrame: CGRect,
+        failReadAfterRetryMove: Bool = false,
+        onRetryMoveSucceeded: @escaping () -> Void
+    ) {
+        self.frame = initialFrame
+        self.failReadAfterRetryMove = failReadAfterRetryMove
+        self.onRetryMoveSucceeded = onRetryMoveSucceeded
+    }
+
+    func readFrame() -> CGRect? {
+        if failReadAfterRetryMove && moveCalls >= 2 {
+            return nil
+        }
+        return frame
+    }
+
+    func setPosition(_ origin: CGPoint) {
+        moveCalls += 1
+        if moveCalls == 1 {
+            // First move rejected by the app; window remains at x = 0.
+            return
+        }
+        // Retry move succeeds AND exhausts the watch deadline simultaneously.
+        frame.origin = origin
+        onRetryMoveSucceeded()
+    }
+
+    func setSize(_ size: CGSize) {
+        frame.size = size
+    }
+
+    func isEnhancedUserInterfaceEnabled() -> Bool { false }
+    func setEnhancedUserInterfaceEnabled(_: Bool) {}
+}
+
+@MainActor
+private final class TransientNilReadBackend: AXWindowFrameBackend {
+    var frame: CGRect
+    var moveCalls = 0
+    private var nilReturnedForMove2 = false
+
+    init(initialFrame: CGRect) {
+        self.frame = initialFrame
+    }
+
+    func readFrame() -> CGRect? {
+        if moveCalls == 2 && !nilReturnedForMove2 {
+            nilReturnedForMove2 = true
+            return nil
+        }
+        return frame
+    }
+
+    func setPosition(_ origin: CGPoint) {
+        moveCalls += 1
+        // Moves 1 and 2 are rejected by the app; move 3 succeeds.
+        if moveCalls >= 3 {
+            frame.origin = origin
+        }
+    }
+
+    func setSize(_ size: CGSize) {
+        frame.size = size
+    }
+
+    func isEnhancedUserInterfaceEnabled() -> Bool { false }
+    func setEnhancedUserInterfaceEnabled(_: Bool) {}
+}
+
+private final class LockedDeliveryResult: @unchecked Sendable {
+    private let lock = NSLock()
+    private var updated = 0
+    private var ranOffMain = false
+
+    func record(updated: Int, ranOffMain: Bool) {
+        lock.withLock {
+            self.updated = updated
+            self.ranOffMain = ranOffMain
+        }
+    }
+
+    func snapshot() -> (updated: Int, ranOffMain: Bool) {
+        lock.withLock { (updated, ranOffMain) }
     }
 }

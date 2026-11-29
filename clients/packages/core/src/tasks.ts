@@ -93,6 +93,19 @@ export function taskItem(
     id: `${conversation.group_id}:${conversation.id}`,
     kind: conversation.kind,
     ...(conversation.origin === undefined ? {} : { origin: conversation.origin }),
+    ...(conversation.runs_on?.kind === "stillfail"
+      ? {
+          runsOn: {
+            kind: "stillfail" as const,
+            ...(conversation.runs_on.device_id
+              ? { deviceId: conversation.runs_on.device_id }
+              : {}),
+            ...(conversation.runs_on.workspace
+              ? { workspace: conversation.runs_on.workspace }
+              : {}),
+          },
+        }
+      : {}),
     labels: conversation.labels ?? [],
     ...(conversation.pull_request ? { pullRequest: conversation.pull_request } : {}),
     ...(conversation.client_platform === undefined

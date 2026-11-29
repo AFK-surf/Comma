@@ -314,8 +314,8 @@ Use `proactive.act`:
 
 Changing one reminder changes the same Conversation-owned state across channels.
 Handled does not permit closing an external issue or completing a Task. Confirm
-an action only after the owning state operation succeeds. Reuse `request_id`
-after an uncertain result. Read fresh state after a stale-generation error.
+an action only after the owning state operation succeeds. Read fresh state after
+a stale-generation error.
 
 ## Follow a matter the user asked about
 

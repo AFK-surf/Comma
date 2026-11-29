@@ -37,8 +37,17 @@ private def chatStream (events : List Term) (model : Term) : KernelM Term := do
   let deltas := (events.map (fun ev => get ((items (get ev "choices")).headD nil) "delta")).filter Term.isMap
   let text ← join ((deltas.map (get · "content")).filter Term.isBinary)
   let mut calls := empty
+  let mut count : Nat := 0
+  let mut last := nil
+  -- Gemini through Cloudflare AI Gateway streams each call whole with an id and no index: a
+  -- fragment without an index starts a new call when its id differs from the previous call's.
   for fragment in deltas.flatMap (fun v => items (get v "tool_calls")) do
-    let idx := coalesce [get fragment "index", i 0]
+    let id := get fragment "id"
+    let idx := if get fragment "index" != nil then get fragment "index"
+      else if last == nil || (id.isBinary && id != field (calls.get last) "id") then i count
+      else last
+    if calls.get idx == nil then count := count + 1
+    last := idx
     let f := get fragment "function"
     let old := calls.get idx
     calls := calls.put idx (host [("id", coalesce [field old "id", get fragment "id"]),

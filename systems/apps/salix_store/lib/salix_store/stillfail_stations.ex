@@ -75,6 +75,14 @@ defmodule SalixStore.StillfailStations do
   def lock(id) when is_binary(id),
     do: Repo.one(from(s in Station, where: s.id == ^id, lock: "FOR UPDATE"))
 
+  @doc "Whether `device_id` is recorded as a still.fail station of `group_id`."
+  def stillfail_device?(group_id, device_id)
+      when is_binary(group_id) and is_binary(device_id) and device_id != "" do
+    Repo.exists?(from(s in Station, where: s.id == ^id(device_id) and s.group_id == ^group_id))
+  end
+
+  def stillfail_device?(_group_id, _device_id), do: false
+
   @doc "Removes a still.fail device's record and its Stats index and Task index rows."
   def remove(device_id) when is_binary(device_id) do
     id = id(device_id)

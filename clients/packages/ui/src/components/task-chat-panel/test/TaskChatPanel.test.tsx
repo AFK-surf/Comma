@@ -34,6 +34,28 @@ describe("TaskChatPanel", () => {
     view.rerender(panel("Fourth message"));
     expect(viewport.scrollTop).toBe(100);
   });
+
+  it("centers title, transcript, and composer within the 744px chat column ceiling", () => {
+    const view = renderPanel("Wide panel message");
+    const heading = view.container.querySelector("h2");
+    expect(heading).toHaveClass(
+      "mx-auto",
+      "w-full",
+      "max-w-[calc(744px+2*var(--spacing-lg))]"
+    );
+
+    const content = view.container.querySelector('[data-slot="scroll-area-content"]');
+    expect(content).toHaveClass(
+      "mx-auto",
+      "w-full",
+      "min-w-0",
+      "max-w-[calc(744px+2*var(--spacing-3xl))]"
+    );
+
+    const aiInput = view.container.querySelector('[data-testid="ai-input-shell"]');
+    expect(aiInput).toHaveClass("max-w-[744px]");
+    expect(aiInput?.parentElement).toHaveClass("flex", "justify-center");
+  });
 });
 
 function renderPanel(message: string) {

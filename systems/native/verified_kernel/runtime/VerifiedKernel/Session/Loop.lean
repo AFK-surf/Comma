@@ -340,8 +340,17 @@ private def noticeCleanup (ask : Ask) (state machine : Term) : KernelM Term := d
 
 /-! ## Final output -/
 
+/-- Terminal classification passed to `finish_output`: `:silent` for a deliberate
+`no_reply: true` `end_turn` with no carried reply, `:true` for any other
+standalone `end_turn`, and `:false` for plain text. -/
+def finishTerminal (terminal : Term) : Term :=
+  if !terminal.isMap then a "false"
+  else if key terminal "no_reply" == a "true" then a "silent"
+  else a "true"
+
 private def finalize (ask : Ask) (state machine : Term) (terminal : Term) : KernelM Term := do
-  let prep ← ask state "output_preparation" (.tuple [fact machine "vphase", key terminal "outcome"])
+  let prep ← ask state "output_preparation" (.tuple [fact machine "vphase", key terminal "outcome",
+    Term.bool (key terminal "no_reply" == a "true")])
   let .tuple [terminalResult, _] := prep | fail "function_clause"
   let machine := (phase machine "final_record").put (b "terminal") terminal
   return result machine [.tuple [a "build_record", recordSpec machine "final"
@@ -353,13 +362,14 @@ private def finalRecord (ask : Ask) (state machine record : Term) : KernelM Term
   admitHostEvents (wrap (key record "leading") ++ [key record "assistant"])
   let terminal := key machine "terminal"
   let vphase := fact machine "vphase"
-  let prep ← ask state "output_preparation" (.tuple [vphase, key terminal "outcome"])
+  let prep ← ask state "output_preparation" (.tuple [vphase, key terminal "outcome",
+    Term.bool (key terminal "no_reply" == a "true")])
   let .tuple [_, preparation] := prep | fail "function_clause"
   let aid := key record "aid"
   let sid ← field state "session_id"
   let unsettled ← runawayUnsettled sid aid (key machine "content") (fact machine "nonce")
   let finished ← ask state "finish_output" (.tuple [key record "leading", key record "assistant", aid,
-    vphase, Term.bool terminal.isMap, unsettled])
+    vphase, finishTerminal terminal, unsettled])
   let .tuple [_, events, opts, plan] := finished | fail "function_clause"
   let onboarding ← if (plan.get (a "onboarding?")).truthy then
       ask state "onboarding_settlement" (.tuple [list [], events,
@@ -622,7 +632,8 @@ private def classify (ask : Ask) (state machine : Term) : KernelM Term := do
       toolTurn ((machine.put (b "calls") (list [replyCall])).put (b "record_calls") calls)
         (decision.get (a "outcome"))
     else
-      finalize ask state machine (.map [(b "call", call), (b "outcome", decision.get (a "outcome"))])
+      finalize ask state machine (.map [(b "call", call), (b "outcome", decision.get (a "outcome")),
+        (b "no_reply", decision.get (a "no_reply"))])
   | _ =>
     if (wrap calls).isEmpty then finalize ask state machine nil else toolTurn machine nil
 

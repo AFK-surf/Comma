@@ -195,7 +195,7 @@ theorem final_output_ordinary {state record aid unsettledId created tag outputEv
     (checked : Loop.hostEventsList (wrap (mkey record "leading") ++ [mkey record "assistant"]) = a "ok")
     (finish : Answers state "finish_output"
         (.tuple [mkey record "leading", mkey record "assistant", aid, fact machine "vphase",
-          Term.bool (mkey machine "terminal").isMap,
+          Loop.finishTerminal (mkey machine "terminal"),
           unsettledEvent unsettledId aid (contentBytes (mkey machine "content")) created])
         (.tuple [tag, outputEvents, fopts, plan]))
     (onboardingCase : ((plan.get (a "onboarding?")).truthy = true ∧ ∃ router : Bool,

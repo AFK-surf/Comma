@@ -1,7 +1,6 @@
 import { HomeTasks, type HomeTaskOpenOptions } from "@comma/ui/components/home-tasks";
 import { useNavigate } from "@tanstack/react-router";
 import { memo, useCallback } from "react";
-import { openNativePlatformExternalUrl } from "../../nativePlatformActions";
 import { openTaskTarget } from "../tasks/openTaskTarget";
 import { useOpenTasksFilter } from "../tasks/taskChips";
 import { TaskStepCards } from "../tasks/taskSteps";
@@ -58,11 +57,6 @@ export const HomeTasksRail = memo(function HomeTasksRail({
 
   const openTask = useCallback(
     (task: TaskViewModel, { newPage }: HomeTaskOpenOptions) => {
-      // A still.fail chat opens at its page in still.fail: no app reaches its station.
-      if (task.url) {
-        void openNativePlatformExternalUrl(task.url);
-        return;
-      }
       if (onOpenBeside && !newPage) {
         onOpenBeside(task);
         return;
@@ -79,6 +73,7 @@ export const HomeTasksRail = memo(function HomeTasksRail({
   return (
     <TaskStepCards active={enabled}>
       <HomeTasks
+        active={enabled}
         onOpenTask={openTask}
         onShowAll={showAll}
         onTaskOrderChange={setBucketOrder}

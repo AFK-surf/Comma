@@ -71,7 +71,7 @@ export const TOPICS = {
   pluginSources: { workspace: ["string", "req"], plugin: ["string", "req"] },
   /** An installed plugin's tool groups (the families of its MCP's tools) and which the workspace has on. */
   pluginToolGroups: { workspace: ["string", "req"], plugin: ["string", "req"] },
-  /** The still.fail stations a plugin connected (`Plugin.stations`), each to disconnect on its own. */
+  /** The still.fail stations a plugin connected (`Plugin.stations`), each to disconnect on its own; checked every 2 s while any waits to connect, for at most 10 minutes. */
   pluginStations: { workspace: ["string", "req"], plugin: ["string", "req"] },
   /** The MCP servers a workspace connected by address. */
   mcpServers: { workspace: ["string", "req"] },
@@ -760,17 +760,11 @@ export interface PluginStation {
   taskModels?: Record<string, string[]>;
 }
 
-export type StillfailNotificationLevel = "off" | "action_needed" | "issues" | "all";
-
 export interface PluginStationsValue {
   /** Null until the first read. */
   stations: PluginStation[] | null;
-  /** The owner's proactive notification level for connected still.fail chats. */
-  notificationLevel: StillfailNotificationLevel;
-  /** True while a notification level change is in flight. */
-  notificationPending: boolean;
-  /** Why the last read, disconnect or notification level change failed. */
-  error: "load_failed" | "disconnect_failed" | "notification_save_failed" | null;
+  /** Why the last read or disconnect failed. */
+  error: "load_failed" | "disconnect_failed" | null;
   /** The station being disconnected now; one at a time per plugin. */
   pending: string | null;
 }
@@ -941,11 +935,6 @@ export interface ProductInboxItem {
   source: "salix.conversation" | "station.chat";
   /** A Task a station hosts (`source` "station.chat"): its station's chat, which `conversationId` stands in for. */
   host?: ProductInboxHost | undefined;
-  /**
-   * A still.fail station's chat (`source` "station.chat"): its page in still.fail (`https://`). Opening the Task opens
-   * this page outside the app; it has no conversation a client opens.
-   */
-  url?: string | undefined;
   /** What this Task cannot take from here (a station-hosted one: archiving, pinning, a share link); none when absent. */
   unsupported?: TaskAction[] | undefined;
   groupId: string;
@@ -955,6 +944,8 @@ export interface ProductInboxItem {
   kind: "user_chat" | "agent_task";
   /** Requesting platform from the canonical summary; absent when not recorded. */
   origin?: string | undefined;
+  /** Execution target when a Comma-initiated Task runs on a connected Monoid (`still.fail`) station. */
+  runsOn?: ProductInboxRunsOn | undefined;
   labels?: string[] | undefined;
   /** A coding Task's pull request, as last read from GitHub; absent where it has none. */
   pullRequest?:
@@ -990,6 +981,13 @@ export interface ProductInboxItem {
 
 /** What a person does to a Task from its list or its page, beyond its conversation. */
 export type TaskAction = ChatTaskAction;
+
+/** Where a Comma-initiated Task runs when delegated to a Monoid (`still.fail`) station. */
+export interface ProductInboxRunsOn {
+  kind: "stillfail";
+  deviceId?: string | undefined;
+  workspace?: string | undefined;
+}
 
 /** Where a Task a station hosts runs: the station's chat, and what this device knows of its machine. */
 export interface ProductInboxHost {
@@ -2947,11 +2945,6 @@ export interface StationTask {
   /** The Group's label ids a person set on it (kept by its station). */
   labels: string[];
   /**
-   * A still.fail station's chat: its page in still.fail (`https://`), where a client opens it, as no client reaches
-   * that station. Null for any other station's Task.
-   */
-  url: string | null;
-  /**
    * The machine that hosts it, as this device knows the workspace's stations (a desktop keeps them linked): its name,
    * and whether it is online (connected to Comma, or reached by this device). Null where none is known (an app that
    * reaches no station).
@@ -3641,6 +3634,13 @@ export interface TaskSummary {
   archived_from_bucket?: TaskStatusBucket | undefined;
   labels?: string[] | undefined;
   origin?: string | undefined;
+  runs_on?:
+    | {
+        kind: "stillfail";
+        device_id?: string | undefined;
+        workspace?: string | undefined;
+      }
+    | undefined;
   client_platform?: string | undefined;
   /** Who sent the Task Request this Task was accepted from (`origin` is `task_request`). */
   requested_by?: string | undefined;
@@ -4449,7 +4449,7 @@ export interface Calls {
   "plugin.uninstall": { params: { workspace: string; plugin: string }; result: null };
   /** Stops an install or reconnect under way (its authorization is let go). */
   "plugin.cancel": { params: { workspace: string; plugin: string }; result: null };
-  /** Checks an authorization under way now (a window got the focus back from the browser). */
+  /** Checks an authorization under way and refreshes any shown `pluginStations` list now (a window got the focus back from the browser or closed a connect-line dialog). */
   "plugin.authorization.check": { params: Record<string, never>; result: null };
   /** Takes a notice to say: true for the one window that gets it. */
   "plugin.notice.claim": { params: { id: number }; result: boolean };
@@ -4472,15 +4472,6 @@ export interface Calls {
   /** Disconnects one still.fail station the plugin connected; the plugin and its other stations stay (`pluginStations`). */
   "plugin.station.disconnect": {
     params: { workspace: string; plugin: string; station: string };
-    result: null;
-  };
-  /** Sets the owner's proactive notification level for connected still.fail chats (`pluginStations`). */
-  "plugin.station.notificationLevel.set": {
-    params: {
-      workspace: string;
-      plugin: string;
-      level: StillfailNotificationLevel;
-    };
     result: null;
   };
   "plugin.sources.refresh": {

@@ -270,16 +270,75 @@ def containedFailure (results : List Term) : KernelM Bool := do
     b "scheduled_task_failure_pending", b "scheduled_task_failure_failed"].contains outcome)
   return !scheduled.isEmpty && scheduled.all (· == b "contained_scheduled_task_failure")
 
+/-- True only when an origin names background work that no person or agent is
+waiting on: a Router Loop or schedule run, or an internal `system` handoff (a
+proactive mail handoff). Everything else fails closed: a person (any external
+provider, or `internal` with `user`), an `agent` sender (a Worker's delegation
+or report), any `agent_task` conversation (a Worker Task, its Loop wakes and its
+scheduled windows report in that Task), `provider_system` app input, and a
+missing or malformed origin. -/
+def backgroundOrigin (origin : Term) : KernelM Bool := do
+  if !origin.isMap then return false
+  let provider ← StateQuery.pickText origin "provider"
+  let actor ← StateQuery.pickText origin "source_actor_type"
+  let kind ← StateQuery.pickText origin "conversation_kind"
+  if kind == b "agent_task" then return false
+  if provider == b "loop" || provider == b "schedule" then
+    return actor == nil || actor == b "" || actor == b "system"
+  return provider == b "internal" && actor == b "system"
+
+/-- Every origin a message carries: `trusted_origin` and each `trusted_origins`
+entry. A present non-map value stays in the list so that it fails closed. -/
+def allOrigins (message : Term) : KernelM (List Term) := do
+  let single ← StateQuery.pick message "trusted_origin"
+  let many := wrap (← StateQuery.pick message "trusted_origins")
+  return (if single == nil then [] else [single]) ++ many
+
+/-- Fail-closed check that the open activation (wakeable messages after
+`last_ack_message_id`) is non-empty and every origin of every wakeable message
+in it is a background origin. -/
+def backgroundOnlyActivation (state : Term) : KernelM Bool := do
+  let lastAck := (← field state "last_ack_message_id").default (i 0)
+  let wakeable ← (wrap (← field state "messages")).filterM (fun message => do
+    let id ← StateQuery.messageId message
+    if !(← greater id lastAck) then return false
+    let role ← StateQuery.pick message "role"
+    if !(role == b "user" || role == b "runtime") then return false
+    let noWakeAtom ← access message (a "no_wake")
+    let noWakeText ← access message (b "no_wake")
+    return noWakeAtom != a "true" && noWakeText != a "true" && noWakeText != b "true")
+  if wakeable.isEmpty then return false
+  wakeable.allM (fun message => do
+    let origins ← allOrigins message
+    if origins.isEmpty then return false
+    origins.allM backgroundOrigin)
+
+/-- A deliberate silent `end_turn` (`outcome: done`, `no_reply: true`, no
+carried reply) in a proven background-only activation with no blocking provider
+reply obligation delivers nothing to people and cannot leak private
+diagnostics, so it settles cleanly instead of exhausting visible-reply repair. -/
+def silentBackgroundSettle (state : Term) (silent : Bool) : KernelM Bool := do
+  if !silent then return false
+  let count ← ReplyQuery.blockingObligationCount state
+  if integerValue count > 0 then return false
+  backgroundOnlyActivation state
+
 def outputPreparation (state args : Term) : KernelM Term := do
-  let .tuple [phase, terminal] := args | fail "function_clause"
+  let (phase, terminal, silent) ← match args with
+    | .tuple [phase, terminal] => pure (phase, terminal, false)
+    | .tuple [phase, terminal, silent] => pure (phase, terminal, silent.truthy)
+    | _ => fail "function_clause"
   let repair := required phase
+  let silentSettle ← if repair && terminal == b "done" then silentBackgroundSettle state silent
+    else pure false
+  let blockedByRepair := repair && !silentSettle
   let count ← ReplyQuery.blockingObligationCount state
   let body := if terminal == nil then nil
-    else if repair then .map [(b "status", b "not_settled"), (b "reason", b "repair_required")]
+    else if blockedByRepair then .map [(b "status", b "not_settled"), (b "reason", b "repair_required")]
     else if integerValue count > 0 then .map [(b "status", b "not_settled"),
       (b "reason", b "provider_reply_required"), (b "pending_count", count)]
     else .map [(b "status", b "accepted"), (b "outcome", terminal)]
-  return .tuple [body, list (if repair then [] else [a "draft_clear"])]
+  return .tuple [body, list (if blockedByRepair then [] else [a "draft_clear"])]
 
 def finishOutput (state args : Term) : KernelM Term := do
   let .tuple [leading, assistant, hwm, phase, terminal, unsettled] := args | fail "function_clause"
@@ -296,6 +355,10 @@ def finishOutput (state args : Term) : KernelM Term := do
       (b "last_ack_message_id", hwm)] else unsettled
     return result (base ++ [settlement, idle]) (if settled then a "completed" else a "check_progress")
       (if rejected then [.tuple [a "report", a "provider_reply_obligation_rejection"]] else []) (!settled)
+  if ← silentBackgroundSettle state (terminal == a "silent") then
+    let ack := Term.map [(b "type", b "ack"), (b "session_id", sessionId), (b "last_ack_message_id", hwm)]
+    let events := base ++ (← transitionEvents (a "completed") sessionId hwm) ++ [ack, idle]
+    return result events (a "completed") [] false
   let decision ← policy (.tuple [a "no_tool_transition", phase])
   let exhausted := match decision with | .tuple [.atom "exhausted", _] => true | _ => false
   let events := base ++ (← transitionEvents decision sessionId hwm) ++ (if exhausted then [] else [idle])

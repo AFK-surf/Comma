@@ -79,6 +79,20 @@ defmodule SalixIM.MailInteractionTest do
     assert decided == now + 2
   end
 
+  test "a retried notify on one observation spends once; a new observation may notify again" do
+    now = 1_000_000_000
+    conversation = present(%{"metadata" => %{}}, "a", "critical", now, "reserve")
+    conversation = decide(conversation, "a", "notify", "d-1", now)
+
+    # The retry has a new request_id but the same generation and observation.
+    assert decide(conversation, "a", "notify", "d-2", now + 1) == conversation
+    assert [_] = conversation["metadata"]["proactive"][@owner]["notified_at"]
+
+    conversation = decide(conversation, "a", "track", "t-2", now + 2)
+    conversation = decide(conversation, "a", "notify", "d-3", now + 3)
+    assert [_, _] = conversation["metadata"]["proactive"][@owner]["notified_at"]
+  end
+
   test "notifications are spaced and capped per day; only reserve-eligible matters skip the spacing" do
     now = 1_000_000_000
     conversation = %{"metadata" => %{}}

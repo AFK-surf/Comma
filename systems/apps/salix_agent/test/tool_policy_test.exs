@@ -107,10 +107,32 @@ defmodule SalixAgent.ToolPolicyTest do
   # came out as 主人 in Chinese replies.
   test "the Router prompt and proactive tools call the person the user, not the owner" do
     prompt = session_prompt("router", %{"reply_style" => "concise"})
+    worker_prompt = session_prompt("worker", %{})
     descriptions = Enum.map_join(SalixAgent.Tools.Proactive.defs(), "\n", &inspect/1)
 
     refute prompt =~ ~r/\bthe owner\b/i
+    refute worker_prompt =~ ~r/\bthe owner\b/i
     refute descriptions =~ ~r/\bthe owner\b/i
+  end
+
+  test "Router, Worker, and guest prompts include the user-facing answers section" do
+    guest_ctx =
+      SalixAgent.TestSupport.with_plugin_projection(%{
+        agent_id: "guest-answers-agent",
+        guest_policy: :restricted
+      })
+
+    guest_disclosure =
+      "router"
+      |> ToolDisclosure.materialize(:internal, guest_ctx)
+      |> Map.put("guest_policy", "restricted")
+
+    guest_prompt = ToolPolicy.session_prompt("router", %{}, nil, :internal, guest_disclosure)
+
+    assert session_prompt("router", %{}) =~ "## Answers for people"
+    assert session_prompt("router", %{"reply_style" => "concise"}) =~ "## Answers for people"
+    assert session_prompt("worker", %{}) =~ "## Answers for people"
+    assert guest_prompt =~ "## Answers for people"
   end
 
   test "help tool summary lists every hidden discovery namespace" do

@@ -83,8 +83,6 @@ data class TaskSummary(
     val changedAt: Long = 0L,
     /** Where a Task a station hosts runs. Null for any other. */
     val host: TaskHost? = null,
-    /** A still.fail station's chat: its page in still.fail (`https`), where it opens, as no app reaches that station. */
-    val url: String? = null,
     /** What the core says this Task cannot take (`archive`, `pin`, `share`): not offered. */
     val unsupported: Set<String> = emptySet(),
     /** A Collaborative Task the member hosts: the User ids of the people it was started with; empty for any other. */

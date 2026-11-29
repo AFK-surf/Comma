@@ -225,7 +225,7 @@
     <string name="ds_plugins_station_disconnect_title">Disconnect %1$s?</string>
     <string name="ds_plugins_station_more">Actions for %1$s</string>
     <string name="ds_plugins_station_offline">Offline</string>
-    <string name="ds_plugins_station_offline_notice">Some workspaces are offline. Task sync and Home card replies resume when they reconnect.</string>
+    <string name="ds_plugins_station_offline_notice">Some workspaces are offline. New tasks on them will resume when they reconnect.</string>
     <string name="ds_plugins_station_online">Online</string>
     <string name="ds_plugins_station_unnamed">Not connected yet</string>
     <string name="ds_plugins_station_via">via %1$s</string>

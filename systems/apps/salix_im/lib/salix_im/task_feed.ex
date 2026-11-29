@@ -7,9 +7,13 @@ defmodule SalixIM.TaskFeed do
   transaction (`SalixIM.ConversationPGStore`) with zero cross-conversation
   scans and zero polling:
 
-  - User follow-ups, Router `task_request` messages, and Loop wakes advance the
-    Task's active cluster context without inserting empty rows (so idle Loop
-    wakes emit zero feed noise).
+  - Creating a live `agent_task` Conversation (with its `seq == 1` brief or a
+    message-less create) materializes its initial `brief` cluster row so newly
+    created Tasks appear in the Feed right away.
+  - Subsequent user follow-ups, Router `task_request` messages, and Loop wakes
+    advance the Task's active cluster context without inserting empty rows (so
+    idle Loop wakes emit zero feed noise and follow-ups preserve the prior
+    round's outcome until the Agent responds).
   - Agent `milestone` blocks upsert the active cluster in-place, deduplicating
     by `(seq, title)` and keeping up to 20 latest milestones plus total count.
   - Standalone milestones are backfilled with `outcome_message_id`,
@@ -109,12 +113,19 @@ defmodule SalixIM.TaskFeed do
 
   @doc """
   Synchronizes `salix_task_feed_entries` inside the Conversation transaction on
-  Message append or Conversation metadata update.
+  Task creation, Message append, or Conversation metadata update.
   """
   @spec sync!(map(), map() | nil, map(), map() | nil) :: :ok
   def sync!(scope, previous, %{"kind" => "agent_task"} = record, message) do
-    if message do
-      sync_message!(scope, record, message)
+    cond do
+      message ->
+        sync_message!(scope, record, message)
+
+      is_nil(previous) and is_nil(record["deleted_at"]) ->
+        materialize_brief!(scope, record, nil)
+
+      true ->
+        :ok
     end
 
     if previous do
@@ -140,6 +151,15 @@ defmodule SalixIM.TaskFeed do
       case initial_cluster do
         cluster when is_map(cluster) -> Map.put(record, "_task_feed_cluster", cluster)
         _nil -> Map.delete(record, "_task_feed_cluster")
+      end
+
+    seed =
+      if is_nil(initial_cluster) and is_nil(record["deleted_at"]) and
+           not starts_with_seq1?(messages) do
+        materialize_brief!(scope, seed, nil)
+        Map.put(seed, "_task_feed_cluster", current_cluster(seed))
+      else
+        seed
       end
 
     final_record =
@@ -454,49 +474,93 @@ defmodule SalixIM.TaskFeed do
     }
   end
 
+  defp starts_with_seq1?([%{"seq" => 1} | _]), do: true
+  defp starts_with_seq1?(_messages), do: false
+
   defp sync_message!(scope, record, message) do
+    seq = message["seq"] || 0
+
     if visible_agent_message?(message) do
-      only_milestones? = ConversationMilestone.only_milestones?(message["content"])
-      cluster = current_cluster(record)
-      fallback_message_id = get_in(cluster, ["last_outcome", "message_id"])
-      milestones = extract_milestones(message, only_milestones?, fallback_message_id)
-      outcome = if only_milestones?, do: empty_outcome(), else: extract_outcome(message)
-      seq = message["seq"] || 0
-
-      cond do
-        milestones != [] ->
-          Store.upsert_entry!(
-            entry_attrs(scope, record, cluster, %{
-              occurred_at: created_at(message),
-              milestones: milestones,
-              has_outcome: outcome.has_outcome?,
-              outcome_message_id: outcome.message_id,
-              outcome_text: outcome.text,
-              media: outcome.media,
-              files: outcome.files
-            })
-          )
-
-        outcome.has_outcome? and seq > 1 ->
-          Store.upsert_entry!(
-            entry_attrs(scope, record, cluster, %{
-              occurred_at: created_at(message),
-              milestones: [],
-              has_outcome: true,
-              outcome_message_id: outcome.message_id,
-              outcome_text: outcome.text,
-              media: outcome.media,
-              files: outcome.files
-            })
-          )
-
-        true ->
-          :ok
-      end
+      sync_visible_agent_message!(scope, record, message, seq)
+    else
+      maybe_materialize_brief_message!(scope, record, message, seq)
     end
 
     :ok
   end
+
+  defp sync_visible_agent_message!(scope, record, message, seq) do
+    only_milestones? = ConversationMilestone.only_milestones?(message["content"])
+    cluster = current_cluster(record)
+    fallback_message_id = get_in(cluster, ["last_outcome", "message_id"])
+    milestones = extract_milestones(message, only_milestones?, fallback_message_id)
+    outcome = if only_milestones?, do: empty_outcome(), else: extract_outcome(message)
+
+    cond do
+      milestones != [] ->
+        Store.upsert_entry!(
+          entry_attrs(scope, record, cluster, %{
+            occurred_at: created_at(message),
+            milestones: milestones,
+            has_outcome: outcome.has_outcome?,
+            outcome_message_id: outcome.message_id,
+            outcome_text: outcome.text,
+            media: outcome.media,
+            files: outcome.files
+          })
+        )
+
+      outcome.has_outcome? and seq > 1 ->
+        Store.upsert_entry!(
+          entry_attrs(scope, record, cluster, %{
+            occurred_at: created_at(message),
+            milestones: [],
+            has_outcome: true,
+            outcome_message_id: outcome.message_id,
+            outcome_text: outcome.text,
+            media: outcome.media,
+            files: outcome.files
+          })
+        )
+
+      true ->
+        maybe_materialize_brief_message!(scope, record, message, seq)
+    end
+  end
+
+  defp maybe_materialize_brief_message!(scope, record, message, 1) do
+    if not loop_wake?(message) and is_nil(record["deleted_at"]) do
+      materialize_brief!(scope, record, message)
+    end
+  end
+
+  defp maybe_materialize_brief_message!(_scope, _record, _message, _seq), do: :ok
+
+  defp materialize_brief!(scope, record, message) do
+    cluster = current_cluster(record)
+
+    Store.upsert_entry!(
+      entry_attrs(scope, record, cluster, %{
+        occurred_at: brief_occurred_at(record, message),
+        milestones: [],
+        has_outcome: false,
+        outcome_message_id: nil,
+        outcome_text: nil,
+        media: [],
+        files: []
+      })
+    )
+  end
+
+  defp brief_occurred_at(record, message) do
+    case created_at(message) do
+      at when at > 0 -> at
+      _zero -> timestamp_ms(record["created_at"]) || timestamp_ms(record["updated_at"]) || 0
+    end
+  end
+
+  defp timestamp_ms(at) when is_integer(at) and at > 0, do: at
+  defp timestamp_ms(_other), do: nil
 
   defp sync_metadata_change!(scope, previous, record) do
     if metadata_changed?(previous, record) do

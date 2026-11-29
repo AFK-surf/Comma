@@ -340,7 +340,7 @@ defmodule SalixStore.StationTaskIndexTest do
     assert page_of.(query: "_") == {[], false}
   end
 
-  test "members list a still.fail station's chats only where the Router wrote, and every Comma station's Task" do
+  test "members list every Comma station's Task and exclude still.fail chats" do
     Repo.query!("TRUNCATE salix_stillfail_stations")
 
     {:ok, _} =
@@ -406,15 +406,14 @@ defmodule SalixStore.StationTaskIndexTest do
     assert [%{thread: "520", router: false, url: "https://still.fail/c/520"} | _] = all
     assert StationTaskIndex.get(@group, sf.id, "903").router
 
+    # Personal Comma member list returns only Comma stations, never still.fail rows.
     assert [
-             %{thread: "12@st_b", url: "https://still.fail/c/12", device_id: "dev_sf"},
-             %{thread: "900", url: "https://still.fail/c/900"},
              %{thread: "EMBER/2", url: nil},
              %{thread: "EMBER/1", url: nil}
            ] = StationTaskIndex.list_for_members(@group)
   end
 
-  test "participants normalization and list_for_members/2 member scoping + device email isolation" do
+  test "participants normalization is preserved in list_group while list_for_members/1 excludes still.fail rows" do
     {:ok, sf_a} = SalixStore.StillfailStations.ensure(@tenant, @group, "dev_sf_a")
     {:ok, sf_b} = SalixStore.StillfailStations.ensure(@tenant, @group, "dev_sf_b")
 
@@ -473,35 +472,16 @@ defmodule SalixStore.StationTaskIndexTest do
     assert {:ok, _} =
              StationTaskIndex.apply_page(sf_b, "dev_sf_b", page("p1", rows_b, reset: true))
 
-    # Participants are stored lowercased, trimmed, and deduplicated.
+    # Participants are stored lowercased, trimmed, and deduplicated, and stay queryable via get/list_group for CFT & Router.
     assert StationTaskIndex.get(@group, sf_a.id, "r-participant").participants == [
              "owner@comma.test",
              "peer@co.test"
            ]
 
-    # Owner with dev_sf_a bound to owner-alt@monoid.test sees router, created_by, waits_for,
-    # and participants on dev_sf_a, but NOT third-party chats and NOT dev_sf_b's owner-alt row.
-    owner_threads =
-      @group
-      |> StationTaskIndex.list_for_members(%{
-        email: "owner@comma.test",
-        device_emails: %{"dev_sf_a" => "owner-alt@monoid.test"}
-      })
-      |> Enum.map(& &1.thread)
+    assert length(StationTaskIndex.list_group(@group)) == 6
 
-    assert owner_threads == ["r-router", "r-created", "r-waits", "r-participant"]
-
-    # Non-owner member (peer@co.test, no device_emails) sees router + rows where peer participates,
-    # never owner's personal chats.
-    peer_threads =
-      @group
-      |> StationTaskIndex.list_for_members(%{
-        email: "peer@co.test",
-        device_emails: %{}
-      })
-      |> Enum.map(& &1.thread)
-
-    assert peer_threads == ["r-router", "r-participant", "r-third-party"]
+    # Personal Comma client list_for_members/1 returns zero still.fail rows.
+    assert [] == StationTaskIndex.list_for_members(@group)
   end
 
   test "removing a station, moving it or replacing the Cloud VM station deletes its rows" do

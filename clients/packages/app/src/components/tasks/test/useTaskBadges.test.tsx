@@ -183,17 +183,6 @@ describe("useTaskBadges", () => {
     const labels = labelsCore({ catalog: catalog() });
     const tasks = [
       { conversationId: "known", host: host("Studio", "gpt-5.5", false) },
-      // A still.fail chat: no device reaches its machine, and it runs in still.fail.
-      {
-        conversationId: "stillfail",
-        host: host(null, "claude-fable-5-2", null),
-        url: "https://still.fail/c/12",
-      },
-      {
-        conversationId: "stillfail-bare",
-        host: host(null, null, null),
-        url: "https://still.fail/c/13",
-      },
       // A station this device has not linked: its machine is unknown.
       { conversationId: "unknown", host: host(null, "claude-opus-5-5", null) },
     ];
@@ -212,16 +201,7 @@ describe("useTaskBadges", () => {
     render(<Cards />, { wrapper: labels.wrapper });
     await flush();
     expect(text("known")).toBe("On Studio · gpt-5.5 · Offline");
-    expect(text("stillfail")).toBe("Monoid · claude-fable-5-2");
-    expect(text("stillfail-bare")).toBe("Monoid");
     expect(text("unknown")).toBe("On a computer · claude-opus-5-5");
-    // A still.fail chat wears still.fail's mark in place of the computer.
-    expect(
-      screen.getByTestId("stillfail").querySelector('[data-provider-logo="stillfail"]')
-    ).not.toBeNull();
-    expect(
-      screen.getByTestId("unknown").querySelector('[data-provider-logo="stillfail"]')
-    ).toBeNull();
   });
 
   it("opens the pull request from its chip without opening the card", async () => {
@@ -388,10 +368,7 @@ describe("useTaskBadges", () => {
     render(
       <>
         <TaskHostChip
-          host={{
-            ...host("tokyo-mac-studio-0", "claude-opus-5-5", true),
-            stillfail: true,
-          }}
+          host={host("tokyo-mac-studio-0", "claude-opus-5-5", true)}
           testId="task-card-host"
         />
         <TaskBadgeChips
@@ -418,8 +395,6 @@ describe("useTaskBadges", () => {
       hostMiddle?.querySelector(".comma-task-label-chip-text-end")?.textContent
     ).toBeTruthy();
     expect(hostChip).toHaveTextContent("On tokyo-mac-studio-0 · claude-opus-5-5");
-    // Monoid tasks always wear the Monoid logo, even when their station machine name is known.
-    expect(hostChip.querySelector('[data-provider-logo="stillfail"]')).not.toBeNull();
 
     const labelChips = screen.getAllByTestId("task-card-label");
     expect(
@@ -433,5 +408,34 @@ describe("useTaskBadges", () => {
     expect(longMiddle).not.toBeNull();
     expect(longMiddle).toHaveAttribute("title", longLabel);
     expect(labelChips[1]).toHaveTextContent(longLabel);
+  });
+
+  it("shows a Monoid chip for Comma-initiated Tasks running on Monoid and links it to the Monoid platform filter", async () => {
+    const onOpen = vi.fn();
+    const { rerender } = render(
+      <TaskBadgeChips
+        labels={[]}
+        onOpen={onOpen}
+        origin="comma"
+        runsOn={{ kind: "stillfail", deviceId: "dev_sf", workspace: "AFK-surf" }}
+      />
+    );
+    expect(screen.queryByTestId("task-card-platform")).toBeNull();
+    const monoidChip = screen.getByTestId("task-card-monoid");
+    expect(monoidChip).toHaveTextContent("AFK-surf");
+    await userEvent.setup({ advanceTimers: vi.advanceTimersByTime }).click(monoidChip);
+    expect(onOpen).toHaveBeenCalledExactlyOnceWith({ platform: "monoid" });
+
+    // External IM origin (e.g. Slack) delegated to Monoid keeps both origin and Monoid chips.
+    rerender(
+      <TaskBadgeChips
+        labels={[]}
+        onOpen={onOpen}
+        origin="slack"
+        runsOn={{ kind: "stillfail", deviceId: "dev_sf" }}
+      />
+    );
+    expect(screen.getByTestId("task-card-platform")).toHaveTextContent("Slack");
+    expect(screen.getByTestId("task-card-monoid")).toHaveTextContent("Monoid");
   });
 });

@@ -19,8 +19,9 @@ defmodule SalixStore.StationTaskIndex do
   workspace's chats the same way; what Salix holds of them is on its
   `SalixStore.StillfailStations` record. Its rows also say what a chat asks
   of whom (`attention`, `waits_for`, `note`, `url`; `apply_page/3`) and
-  whether Comma's Router wrote in the chat (`router`). Members' clients list
-  only those chats of it (`list_for_members/1`).
+  whether Comma's Router wrote in the chat (`router`). Personal Comma member
+  lists exclude `still.fail` stations (`list_for_members/1`), while CFT and
+  Router backend tools read them through `list_group/2` and `page_group/2`.
 
   A station holds at most 10,000 rows here. Removing a station, or moving
   it to another Group, deletes its rows (`delete_station/1`, called inside the
@@ -119,112 +120,20 @@ defmodule SalixStore.StationTaskIndex do
 
   @doc """
   The Group's station-hosted Tasks its members' clients list, as
-  `list_group/2` (at most #{@max_list}): every row of a Comma station, and of
-  a still.fail station (one of `SalixStore.StillfailStations`) only the chats
-  Comma's Router wrote in (`router`) that name their page in still.fail
-  (`url`), the one way a client opens them. Only a still.fail station's rows
-  keep `url`.
+  `list_group/2` (at most #{@max_list}): every row of a Comma station
+  (`url: nil`). Rows of a `still.fail` station (`SalixStore.StillfailStations`)
+  are intentionally excluded from personal Comma client lists — Comma → Monoid
+  is one-way for Task launches, while CFT and Router backend tools continue to
+  read `still.fail` rows through `list_group/2` and `page_group/2`.
   """
   def list_for_members(group_id) when is_binary(group_id) do
     group_id
     |> group_rows(@max_list)
-    |> where([r, s, f], is_nil(f.id) or (r.router == true and not is_nil(r.url)))
-    |> select([r, s, f], {map(r, ^@list_fields), not is_nil(f.id)})
+    |> where([r, s, f], not is_nil(s.id) and is_nil(f.id))
+    |> select([r, s, f], map(r, ^@list_fields))
     |> Repo.all()
-    |> Enum.map(fn {row, stillfail?} -> if stillfail?, do: row, else: %{row | url: nil} end)
+    |> Enum.map(&%{&1 | url: nil})
   end
-
-  @doc """
-  Member-scoped version of `list_for_members/1`. Comma station rows are
-  unchanged (`url: nil`). For still.fail stations, returns rows with a valid
-  `url` where `router == true`, or where `created_by`, `waits_for`, or
-  `participants` matches the member's email (plus any `device_id`-bound owner
-  email when `device_emails` is supplied for the workspace owner).
-  """
-  def list_for_members(group_id, member_scope)
-      when is_binary(group_id) and is_map(member_scope) do
-    member_email = normalize_scope_email(member_scope[:email] || member_scope["email"])
-
-    device_emails =
-      normalize_device_emails(member_scope[:device_emails] || member_scope["device_emails"])
-
-    all_emails =
-      ([member_email] ++ Map.values(device_emails))
-      |> Enum.filter(&is_binary/1)
-      |> Enum.uniq()
-
-    query =
-      group_id
-      |> group_rows(@max_list)
-      |> filter_member_stillfail_rows(all_emails)
-      |> select([r, s, f], {map(r, ^@list_fields), not is_nil(f.id)})
-
-    query
-    |> Repo.all()
-    |> Enum.flat_map(fn
-      {row, false} ->
-        [%{row | url: nil}]
-
-      {row, true} ->
-        emails = member_emails_for_device(member_email, device_emails, row.device_id)
-
-        if stillfail_visible_to_member?(row, emails),
-          do: [row],
-          else: []
-    end)
-  end
-
-  defp filter_member_stillfail_rows(query, []) do
-    where(query, [r, s, f], is_nil(f.id) or (r.router == true and not is_nil(r.url)))
-  end
-
-  defp filter_member_stillfail_rows(query, all_emails) do
-    where(
-      query,
-      [r, s, f],
-      is_nil(f.id) or
-        (not is_nil(r.url) and
-           (r.router == true or
-              fragment("lower(btrim(?)) = ANY(?)", r.created_by, ^all_emails) or
-              fragment("? && ?", r.waits_for, ^all_emails) or
-              fragment("? && ?", r.participants, ^all_emails)))
-    )
-  end
-
-  defp stillfail_visible_to_member?(row, emails) do
-    row.router == true or
-      (is_binary(row.created_by) and normalize_scope_email(row.created_by) in emails) or
-      Enum.any?(row.waits_for || [], &(normalize_scope_email(&1) in emails)) or
-      Enum.any?(row.participants || [], &(normalize_scope_email(&1) in emails))
-  end
-
-  defp member_emails_for_device(member_email, device_emails, device_id) do
-    bound = if is_binary(device_id), do: Map.get(device_emails, device_id), else: nil
-
-    [member_email, bound]
-    |> Enum.filter(&is_binary/1)
-    |> Enum.uniq()
-  end
-
-  defp normalize_scope_email(value) when is_binary(value) do
-    case value |> String.trim() |> String.downcase() do
-      "" -> nil
-      email -> email
-    end
-  end
-
-  defp normalize_scope_email(_value), do: nil
-
-  defp normalize_device_emails(map) when is_map(map) do
-    for {device_id, email} <- map,
-        is_binary(device_id),
-        norm = normalize_scope_email(email),
-        is_binary(norm),
-        into: %{},
-        do: {device_id, norm}
-  end
-
-  defp normalize_device_emails(_other), do: %{}
 
   defp group_rows(group_id, limit) do
     from([r, s, f] in active(),

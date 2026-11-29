@@ -3448,7 +3448,6 @@ defmodule SalixIM.ConversationActor do
           %{
             "key" => command["key"],
             "generation" => value["generation"],
-            "request_id" => command["request_id"],
             "source_ref" => value["thread_id"],
             "observation_id" => value["message_id"],
             "title" => value["subject"],

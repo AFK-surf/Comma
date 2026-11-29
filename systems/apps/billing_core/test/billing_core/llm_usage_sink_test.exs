@@ -24,6 +24,22 @@ defmodule BillingCore.Metering.LLMUsageSinkTest do
     end
   end
 
+  # Hands the queued entries to the test instead of delivering them.
+  defmodule CaptureSink do
+    def insert(entries) do
+      SystemsRuntime.Proc.send(
+        SystemsRuntime.Proc.whereis(:llm_usage_test_owner),
+        {:queued, entries}
+      )
+
+      {:ok, length(entries)}
+    end
+  end
+
+  defmodule AcceptSink do
+    def insert(rows), do: {:ok, length(rows)}
+  end
+
   setup do
     Process.register(SystemsRuntime.Proc.self(), :llm_usage_test_owner)
     previous = SystemsRuntime.get_env(:billing_core, :llm_typed_sink)
@@ -81,6 +97,66 @@ defmodule BillingCore.Metering.LLMUsageSinkTest do
     stopper = SystemsRuntime.Task.async(fn -> GenServer.stop(worker, :normal, 2_000) end)
     SystemsRuntime.Proc.send(worker, :accept)
     assert :ok = settled_await(stopper)
+  end
+
+  test "a one-hour cache write queued by the session hook is charged at its own price" do
+    stop_supervised!(@worker)
+
+    start_supervised!(
+      {TypedSinkWorker,
+       name: @worker, sink: CaptureSink, sink_name: "llm_usage", max_buffer: 2, flush_ms: 10}
+    )
+
+    # 100 prompt tokens: 60 written to the cache, 50 of them for an hour.
+    assert :ok =
+             LLMMetering.after_llm_call(%{
+               source_key: "claude:1h:queued",
+               provider: "anthropic",
+               model: "claude-x",
+               billing_account_id: "comma_ba",
+               credential_scope: "platform",
+               metered_at: ~U[2026-09-14 06:00:00Z],
+               usage: %{
+                 prompt_tokens: 100,
+                 cache_write_input_tokens: 60,
+                 cache_write_1h_input_tokens: 50
+               }
+             })
+
+    settle_receive({:queued, [%{row: row, fact: queued}]})
+
+    state =
+      BillingCore.State.new(
+        pricing_catalog: [
+          price(:input, 2),
+          price(:cache_write, 3),
+          price(:cache_write_1h, 4)
+        ],
+        grants: [
+          %{
+            id: "grant_comma_ba",
+            billing_account_id: "comma_ba",
+            remaining_credits: 1_000,
+            expires_at: ~U[2026-09-15 00:00:00Z]
+          }
+        ]
+      )
+
+    assert {:ok, charge, _state} =
+             LLMMetering.deliver(row, Map.merge(queued, %{state: state, typed_sink: AcceptSink}))
+
+    assert charge.charged_credits == 40 * 2 + 10 * 3 + 50 * 4
+  end
+
+  defp price(component, usd_micros_per_unit) do
+    %{
+      resource_kind: :llm,
+      component: component,
+      provider: "anthropic",
+      sku: "claude-x",
+      usd_micros_per_unit: usd_micros_per_unit,
+      effective_at: ~U[2026-09-14 00:00:00Z]
+    }
   end
 
   defp fact(key) do

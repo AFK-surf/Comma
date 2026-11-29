@@ -853,7 +853,6 @@ export function seedableChannelState(
     messages: state.serverMessages,
     serverMessages: state.serverMessages,
     status: "ready",
-    syncWarning: "stale",
   };
 }
 

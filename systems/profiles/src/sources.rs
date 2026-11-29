@@ -119,6 +119,12 @@ pub fn endpoints(source: &Source, endpoint: Option<&str>, protocol: Option<Proto
         decision: None,
     };
     Some(match source.id.as_str() {
+        // Claude on Vertex AI through the gateway (…/google-vertex-ai/v1/projects/<project>/locations/<region>):
+        // the Anthropic Messages API at that address, and nothing else.
+        "cloudflare-ai-gateway" if base.contains("/google-vertex-ai/") => match protocol {
+            None | Some(Protocol::Anthropic) => only(Protocol::Anthropic, base),
+            Some(_) => return None,
+        },
         "cloudflare-ai-gateway" => {
             // The gateway's address (…/v1/<account>/<gateway>): each protocol under its own path.
             let root = ["/compat", "/openai", "/anthropic"]
@@ -202,6 +208,11 @@ mod tests {
             at.anthropic.as_deref(),
             Some("https://gateway.ai.cloudflare.com/v1/a/g/anthropic")
         );
+        let vertex = "https://gateway.ai.cloudflare.com/v1/a/g/google-vertex-ai/v1/projects/p/locations/us-east5";
+        let at = endpoints(gateway, Some(vertex), None).unwrap();
+        assert_eq!(at.anthropic.as_deref(), Some(vertex));
+        assert_eq!(at.chat_completions, None);
+        assert_eq!(endpoints(gateway, Some(vertex), Some(Protocol::ChatCompletions)), None);
         let custom = find("custom").unwrap();
         let legacy = endpoints(custom, Some("http://host:8000/v1"), None).unwrap();
         assert_eq!(legacy.anthropic.as_deref(), Some("http://host:8000"));

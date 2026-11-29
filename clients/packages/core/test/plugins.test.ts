@@ -1588,47 +1588,108 @@ describe("a plugin's still.fail stations", () => {
     expect(t.api.seen("GET", stationsPath)).toHaveLength(reads + 1);
     expect(shown()).toMatchObject({
       stations: [{ id: "dev_a" }, { id: "dev_c" }],
-      notificationLevel: "action_needed",
-      notificationPending: false,
       pending: null,
     });
+  });
 
-    const notificationsPath = `${catalogPath}/stillfail/stillfail-notifications`;
-    const sentBodies: unknown[] = [];
-    t.api.on("PUT", notificationsPath, (req) => {
-      sentBodies.push(req.body);
-      const level = (req.body as { level?: string } | undefined)?.level;
-      if (!level) return json(400, { error: "invalid_stillfail_notification_level" });
-      return json(200, { stations, notification_level: level });
-    });
-
-    await t.client.call("plugin.station.notificationLevel.set", {
+  it("follows pending still.fail stations until connected, stops polling, and refreshes on focus check", async () => {
+    const t = setup();
+    const stationsPath = `${catalogPath}/stillfail/stillfail-stations`;
+    let stations: Record<string, unknown>[] = [
+      { id: "dev_wait", name: null, connected: false, connected_at: null },
+    ];
+    t.api.on("GET", stationsPath, () => json(200, { stations }));
+    t.core.observeSession(signedIn());
+    const shown = t.watch<PluginStationsValue>({
+      topic: "pluginStations",
       workspace: WS,
       plugin: "stillfail",
-      level: "issues",
-    });
-    await t.time.pass(100);
-    expect(sentBodies).toEqual([{ level: "issues" }]);
-    expect(shown()).toMatchObject({
-      notificationLevel: "issues",
-      notificationPending: false,
-      error: null,
     });
 
-    t.api.on("PUT", notificationsPath, json(503, { error: "plugins_unavailable" }));
-    await expect(
-      t.client.call("plugin.station.notificationLevel.set", {
-        workspace: WS,
-        plugin: "stillfail",
-        level: "all",
-      })
-    ).rejects.toMatchObject({ status: 503 });
     await t.time.pass(100);
-    expect(shown()).toMatchObject({
-      notificationLevel: "issues",
-      notificationPending: false,
-      error: "notification_save_failed",
+    expect(shown().stations).toEqual([
+      expect.objectContaining({
+        id: "dev_wait",
+        connected: false,
+        connectedAt: null,
+      }),
+    ]);
+
+    // Still pending after 2s: core checks again.
+    const beforePoll = t.api.seen("GET", stationsPath).length;
+    await t.time.pass(2_000, 100);
+    expect(t.api.seen("GET", stationsPath).length).toBeGreaterThan(beforePoll);
+    expect(shown().stations?.[0]?.connectedAt).toBeNull();
+
+    // Once the station connects, the page updates automatically and polling stops.
+    stations = [
+      {
+        id: "dev_wait",
+        name: "AFK · studio",
+        connected: true,
+        connected_at: Date.UTC(2026, 10, 28, 8),
+        workspace: { name: "AFK", emoji: "🚀", station: "studio", station_count: 2 },
+      },
+    ];
+    await t.time.pass(2_000, 100);
+    expect(shown().stations?.[0]).toMatchObject({
+      id: "dev_wait",
+      connected: true,
+      connectedAt: "2026-11-28T08:00:00.000Z",
+      workspace: "AFK",
+      emoji: "🚀",
+      station: "studio",
+      stationCount: 2,
     });
+
+    const settledReads = t.api.seen("GET", stationsPath).length;
+    await t.time.pass(60_000, 1_000);
+    expect(t.api.seen("GET", stationsPath)).toHaveLength(settledReads);
+
+    // Returning focus (plugin.authorization.check) refreshes the shown pluginStations topic once.
+    stations = [
+      {
+        id: "dev_wait",
+        name: "AFK · studio",
+        connected: false,
+        connected_at: Date.UTC(2026, 10, 28, 8),
+        workspace: { name: "AFK", emoji: "🚀", station: "studio", station_count: 2 },
+      },
+    ];
+    await t.client.call("plugin.authorization.check", {});
+    await t.time.pass(100);
+    expect(t.api.seen("GET", stationsPath)).toHaveLength(settledReads + 1);
+    expect(shown().stations?.[0]?.connected).toBe(false);
+  });
+
+  it("stops polling a pending still.fail station after the 10-minute connect window", async () => {
+    const t = setup();
+    const stationsPath = `${catalogPath}/stillfail/stillfail-stations`;
+    t.api.on("GET", stationsPath, () =>
+      json(200, {
+        stations: [
+          { id: "dev_wait", name: null, connected: false, connected_at: null },
+        ],
+      })
+    );
+    t.core.observeSession(signedIn());
+    const shown = t.watch<PluginStationsValue>({
+      topic: "pluginStations",
+      workspace: WS,
+      plugin: "stillfail",
+    });
+
+    await t.time.pass(100);
+    expect(shown().stations?.[0]?.connectedAt).toBeNull();
+
+    // Advance past the 10-minute polling window (600_000 ms).
+    await t.time.pass(602_000, 2_000);
+    const readsAtCap = t.api.seen("GET", stationsPath).length;
+    expect(readsAtCap).toBeGreaterThan(1);
+
+    // No further polling requests are sent once the 10-minute cap expires.
+    await t.time.pass(60_000, 2_000);
+    expect(t.api.seen("GET", stationsPath)).toHaveLength(readsAtCap);
   });
 });
 

@@ -25,10 +25,15 @@ public final class BorderOverlay {
 
     /// Pin the border around an existing CG window (identified by its
     /// CGWindowID). The border is placed below the target window so the
-    /// window's chrome appears on top of the glow halo. Re-attaching to the
-    /// same window is cheap and updates the placement to the window's
-    /// current frame.
-    public func attach(toCGWindow windowNumber: CGWindowID, cornerRadius: CGFloat? = nil) {
+    /// window's chrome appears on top of the glow halo. Pass `clipToBounds`
+    /// (in AX Quartz screen coordinates) to constrain the glow overlay strictly
+    /// within a display (e.g. the isolated virtual desktop) so it never bleeds
+    /// onto adjacent physical displays.
+    public func attach(
+        toCGWindow windowNumber: CGWindowID,
+        cornerRadius: CGFloat? = nil,
+        clipToBounds: CGRect? = nil
+    ) {
         guard let axBounds = lookupBounds(forCGWindowID: windowNumber) else {
             borderLogger.warning(
                 "attach(cgWindow=\(windowNumber, privacy: .public)) skipped: CGWindowListCopyWindowInfo returned no bounds"
@@ -46,14 +51,32 @@ public final class BorderOverlay {
         // legacy `fadeIn()` relies on) silently doesn't animate in inactive
         // apps, so the window stays at alpha=0 forever. Set alpha directly
         // on the first attach instead of the delayed fade.
-        if attachedAnchor == nil {
-            window.alphaValue = 1
-        }
-        attachedAnchor = Int(windowNumber)
-        window.update(
+        let shown = window.update(
             focusedWindowBounds: axBounds,
             anchorWindowNumber: Int(windowNumber),
-            cornerRadius: radius
+            cornerRadius: radius,
+            clipToScreenBounds: clipToBounds
+        )
+        if shown {
+            if attachedAnchor == nil {
+                window.alphaValue = 1
+            }
+            attachedAnchor = Int(windowNumber)
+        } else {
+            attachedAnchor = nil
+        }
+    }
+
+    /// Public testable entry point for verifying `ColorfulBorderWindow` display-clipping placement.
+    public nonisolated static func computePlacement(
+        appKitTargetFrame: CGRect,
+        glowPadding: CGFloat = 80,
+        clipToAppKitBounds: CGRect? = nil
+    ) -> ColorfulBorderPlacement? {
+        ColorfulBorderWindow.computePlacement(
+            appKitTargetFrame: appKitTargetFrame,
+            glowPadding: glowPadding,
+            clipToAppKitBounds: clipToAppKitBounds
         )
     }
 

@@ -7229,6 +7229,34 @@
         "billing_core.meter_pricing_catalog/gemini:gemini-4=argon-carbon-hydrogen-neon-prices-seeded",
         "billing_core.meter_pricing_catalog/cloudflare-ai-gateway:google-ai-studio/gemini-4=argon-carbon-hydrogen-neon-prices-seeded"
       ]
+    },
+    {
+      "id": "billing-20261129000101",
+      "owner": "billing_core",
+      "store": "postgres",
+      "version": 20261129000101,
+      "source": "systems/apps/billing_core/priv/repo/migrations/20261129000101_seed_claude_cache_write_1h_pricing.exs",
+      "checksum": "sha256:2b908f9a3773b07b28d40bf9951ddd408c669588ebb544649c661206c7b5721a",
+      "execution": {
+        "idempotent": true
+      },
+      "postconditions": [
+        "billing_core.meter_pricing_catalog/llm:claude:cache_write_1h=seeded"
+      ]
+    },
+    {
+      "id": "billing-20261129000201",
+      "owner": "billing_core",
+      "store": "postgres",
+      "version": 20261129000201,
+      "source": "systems/apps/billing_core/priv/repo/migrations/20261129000201_seed_claude_cloudflare_ai_gateway_pricing.exs",
+      "checksum": "sha256:acbfefe74a72e0604389b43f1d358978584604eed285f6305f38c6c4a0ba96f9",
+      "execution": {
+        "idempotent": true
+      },
+      "postconditions": [
+        "billing_core.meter_pricing_catalog/cloudflare-ai-gateway:claude=anthropic-prices-seeded"
+      ]
     }
   ],
   "orderingConstraints": [

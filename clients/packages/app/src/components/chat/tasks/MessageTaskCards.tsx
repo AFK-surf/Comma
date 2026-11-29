@@ -137,6 +137,18 @@ function MessageTaskCard({
     (id) => catalog?.labels.find((label) => label.id === id) ?? []
   );
   const origin = taskOriginKey(canonical?.origin);
+  const runsOn =
+    canonical?.runs_on?.kind === "stillfail"
+      ? {
+          kind: "stillfail" as const,
+          ...(canonical.runs_on.device_id
+            ? { deviceId: canonical.runs_on.device_id }
+            : {}),
+          ...(canonical.runs_on.workspace
+            ? { workspace: canonical.runs_on.workspace }
+            : {}),
+        }
+      : undefined;
   const loopStop = taskLoopStop(summary.statusBucket, loop, messages);
   const loopStanding = taskLoopStanding(summary.statusBucket, loop, messages, locale);
   const link = renderInlineTaskLink(adapter, {
@@ -179,8 +191,13 @@ function MessageTaskCard({
               ) : null}
               <TaskSummaryCard
                 badges={
-                  labels.length > 0 || origin || loop ? (
-                    <TaskBadgeChips labels={labels} loop={loop} origin={origin} />
+                  labels.length > 0 || origin || loop || runsOn ? (
+                    <TaskBadgeChips
+                      labels={labels}
+                      loop={loop}
+                      origin={origin}
+                      runsOn={runsOn}
+                    />
                   ) : undefined
                 }
                 interactive={interactive}

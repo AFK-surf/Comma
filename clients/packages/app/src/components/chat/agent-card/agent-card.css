@@ -104,25 +104,6 @@
   line-height: var(--text-xs--line-height);
 }
 
-.comma-agent-card-hint kbd {
-  display: inline-grid;
-  min-width: var(--spacing-xl);
-  height: var(--spacing-xl);
-  place-items: center;
-  padding-inline: var(--spacing-xxs);
-  border-radius: var(--radius-xs);
-  background: var(--color-bg-secondary);
-  box-shadow: inset 0 0 0 var(--border-width-default) var(--color-border-menu-primary);
-  font-family: var(--font-mono);
-  font-size: var(--text-xs);
-  line-height: 1;
-}
-
-.comma-agent-card-hint-sep {
-  margin-inline: var(--spacing-xs);
-  color: var(--color-fg-quinary);
-}
-
 .comma-agent-card-actions {
   display: flex;
   flex-wrap: wrap;

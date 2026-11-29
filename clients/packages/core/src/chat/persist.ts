@@ -180,6 +180,7 @@ export class ChatStore implements ChatConversationStore {
       target: ChatTarget;
       state: ConversationChannelState;
       canonicalServerMessages: ChatMessage[];
+      receivedCanonicalSnapshot: boolean;
     }
   >();
   #timer: TimerHandle | undefined;
@@ -254,7 +255,6 @@ export class ChatStore implements ChatConversationStore {
         draft,
         pending,
         status: conversation || serverMessages.length > 0 ? "ready" : "idle",
-        syncWarning: "stale",
       },
       resend: pending
         .filter((item) => item.status === "sending")
@@ -265,7 +265,8 @@ export class ChatStore implements ChatConversationStore {
   changed(
     target: ChatTarget,
     state: ConversationChannelState,
-    canonicalServerMessages: ChatMessage[]
+    canonicalServerMessages: ChatMessage[],
+    receivedCanonicalSnapshot: boolean
   ): void {
     // A conversation the server refused (gone, forbidden) is not kept.
     if (state.errorKind && state.errorKind !== "network") return;
@@ -273,7 +274,12 @@ export class ChatStore implements ChatConversationStore {
     const next: KeptSource = { state, canonicalServerMessages };
     const written = this.#written.get(docName(target));
     if (!this.#dirty.has(docName(target)) && written && sameKept(written, next)) return;
-    this.#dirty.set(docName(target), { target, state, canonicalServerMessages });
+    this.#dirty.set(docName(target), {
+      target,
+      state,
+      canonicalServerMessages,
+      receivedCanonicalSnapshot,
+    });
     // An unsent send is written at once, alone: a device that stops right after sends it again (same request id), and
     // a send that ended is not sent again. The rest waits to rest like any change.
     const account = this.#account;
@@ -299,7 +305,12 @@ export class ChatStore implements ChatConversationStore {
     const dirty = [...this.#dirty.values()];
     this.#dirty.clear();
     if (!account || account.closed) return;
-    for (const { target, state, canonicalServerMessages } of dirty) {
+    for (const {
+      target,
+      state,
+      canonicalServerMessages,
+      receivedCanonicalSnapshot,
+    } of dirty) {
       const next: KeptSource = { state, canonicalServerMessages };
       const wrote = this.#written.get(docName(target));
       const pending = state.pending;
@@ -325,7 +336,7 @@ export class ChatStore implements ChatConversationStore {
       // Keep the existing transcript untouched until a real canonical server snapshot has arrived.
       if (
         (!state.conversation && canonicalServerMessages.length === 0) ||
-        (isUnupgradedCache(was) && state.syncWarning !== undefined)
+        (isUnupgradedCache(was) && !receivedCanonicalSnapshot)
       ) {
         continue;
       }

@@ -20,6 +20,10 @@ const JPEG_QUALITY = "90";
  * nothing more from the extra pixels, and the preview renders at most 4096px.
  */
 const OVERSIZED_LONGEST_EDGE = "4096";
+/** Matches the server's `Comma.GroupFiles` image readback bounds (48 MP). */
+const SERVER_MAX_IMAGE_EDGE = 8_192;
+const SERVER_MAX_IMAGE_PIXELS = 50_331_648;
+const JPEG_HEADER_SCAN_MAX_BYTES = 1_048_576;
 
 export type RunImageTool = (
   command: string,
@@ -79,7 +83,10 @@ export function createDarwinImageTranscoder({
         );
       await encode([]);
       let bytes = await readFile(encoded);
-      if (bytes.byteLength > chatAttachmentUploadMaxBytes) {
+      if (
+        bytes.byteLength > chatAttachmentUploadMaxBytes ||
+        exceedsServerImageDimensions(bytes)
+      ) {
         await encode(["-Z", OVERSIZED_LONGEST_EDGE]);
         bytes = await readFile(encoded);
       }
@@ -100,4 +107,49 @@ export function createDarwinImageTranscoder({
 function jpegName(name: string) {
   const dot = name.lastIndexOf(".");
   return `${dot > 0 ? name.slice(0, dot) : name}.jpg`;
+}
+
+function exceedsServerImageDimensions(bytes: Uint8Array): boolean {
+  const size = jpegDimensions(bytes);
+  if (!size) return false;
+  return (
+    size.width > SERVER_MAX_IMAGE_EDGE ||
+    size.height > SERVER_MAX_IMAGE_EDGE ||
+    size.width * size.height > SERVER_MAX_IMAGE_PIXELS
+  );
+}
+
+function jpegDimensions(
+  bytes: Uint8Array
+): { width: number; height: number } | undefined {
+  if (bytes.byteLength < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8) return undefined;
+  const limit = Math.min(bytes.byteLength, JPEG_HEADER_SCAN_MAX_BYTES);
+  let offset = 2;
+  while (offset < limit) {
+    if (bytes[offset] !== 0xff) return undefined;
+    while (offset < limit && bytes[offset] === 0xff) offset += 1;
+    if (offset >= limit) return undefined;
+    const marker = bytes[offset++]!;
+    if (marker === 0x00 || marker === 0xd9 || marker === 0xda) return undefined;
+    if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+      continue;
+    }
+    if (offset + 2 > limit) return undefined;
+    const length = (bytes[offset]! << 8) | bytes[offset + 1]!;
+    if (length < 2 || offset + length > limit) return undefined;
+    const isSof =
+      marker >= 0xc0 &&
+      marker <= 0xcf &&
+      marker !== 0xc4 &&
+      marker !== 0xc8 &&
+      marker !== 0xcc;
+    if (isSof) {
+      if (length < 7) return undefined;
+      const height = (bytes[offset + 3]! << 8) | bytes[offset + 4]!;
+      const width = (bytes[offset + 5]! << 8) | bytes[offset + 6]!;
+      return width > 0 && height > 0 ? { width, height } : undefined;
+    }
+    offset += length;
+  }
+  return undefined;
 }

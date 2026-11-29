@@ -446,6 +446,41 @@ defmodule SalixLlm.AnthropicMessagesContractTest do
       refute Map.has_key?(req.headers, "x-api-key")
     end
 
+    test "Claude on Vertex AI is called at the model's own path, blocking and streamed",
+         %{base: base} do
+      base = String.trim_trailing(base, "/")
+
+      vertex =
+        llm(base <> "/v1/projects/p/locations/us-east5/", %{"model" => "claude-sonnet-5-5"})
+
+      path = "/v1/projects/p/locations/us-east5/publishers/anthropic/models/claude-sonnet-5-5"
+      req = %{messages: [%{"role" => "user", "content" => "hi"}]}
+
+      MockServer.set(text_response("site"))
+      assert {:ok, _resp} = SiteProxy.complete(vertex, req)
+      blocking = MockServer.last()
+
+      MockServer.set_stream("""
+      data: {"type":"message_start","message":{"id":"msg_1"}}
+
+      data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}
+      """)
+
+      assert {:ok, _usage} = SiteProxy.stream(vertex, req, fn _chunk -> :ok end)
+      streamed = MockServer.last()
+
+      for {call, suffix} <- [{blocking, ":rawPredict"}, {streamed, ":streamRawPredict"}] do
+        assert call.path == path <> suffix
+        assert call.body["anthropic_version"] == "vertex-2023-10-16"
+        refute Map.has_key?(call.body, "model")
+        assert call.headers["authorization"] == "Bearer test-key"
+        refute Map.has_key?(call.headers, "x-api-key")
+        refute Map.has_key?(call.headers, "anthropic-version")
+      end
+
+      assert streamed.body["stream"] == true
+    end
+
     test "an error event on an open stream ends the stream as a failure", %{base: base} do
       body = """
       data: {"type":"message_start","message":{"id":"msg_1"}}

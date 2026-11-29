@@ -186,8 +186,8 @@ defmodule SalixAgent.InternalAgentRuntime do
   # of the input that caused them. Context staged without a wake arrives
   # independently of the round, so it is skipped. A message without an origin
   # names nothing rather than letting an older one speak for it. Only a voice
-  # call and system, provider-system or agent work are named. A person's
-  # message, here or on another channel, adds nothing.
+  # call and loop, schedule, system, provider-system or agent work are named. A
+  # person's message, here or on another channel, adds nothing.
   defp put_failure_trigger(%{"issue" => "model_connection_failed"} = json, session) do
     case failure_trigger(session) do
       nil -> json
@@ -211,6 +211,7 @@ defmodule SalixAgent.InternalAgentRuntime do
     |> message_origin()
     |> case do
       %{"provider" => "voice"} -> "voice_call"
+      %{"provider" => provider} when provider in ["loop", "schedule"] -> "background"
       %{"source_actor_type" => actor} when actor in @background_actors -> "background"
       _other -> nil
     end

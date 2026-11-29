@@ -82,11 +82,13 @@ export interface ChatConversationStore {
   /**
    * `target` changed: keep it (the store decides when to write). `canonicalServerMessages` must be the channel's raw
    * server messages before display-only question-answer hiding (`channel.getCanonicalServerMessages()`).
+   * `receivedCanonicalSnapshot` is true only after this channel accepts a server snapshot.
    */
   changed(
     target: ChatTarget,
     state: ConversationChannelState,
-    canonicalServerMessages: ChatMessage[]
+    canonicalServerMessages: ChatMessage[],
+    receivedCanonicalSnapshot: boolean
   ): void;
 }
 

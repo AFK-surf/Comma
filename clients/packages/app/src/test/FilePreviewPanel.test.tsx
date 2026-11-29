@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor } from "@comma/test-utils/render";
+import { act, fireEvent, render, screen, waitFor } from "@comma/test-utils/render";
 import { installNativeBridgeMock } from "@comma/test-utils/native-bridge";
 import { createScriptedCore } from "@comma/test-utils/scripted-core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -298,5 +298,28 @@ describe("selected file preview ownership", () => {
     await act(async () => session.abort());
     expect(screen.queryByRole("img", { name: "picture.png" })).not.toBeInTheDocument();
     expect(revokeUrl).toHaveBeenCalledWith("blob:preview-owned");
+  });
+
+  it("shows a preview error instead of a broken image when a streamed image fails to load", async () => {
+    const core = createScriptedCore({
+      values: (topic) =>
+        topic.topic === "fileStream"
+          ? { status: "ready", url: "comma-file://stream/broken-image" }
+          : undefined,
+    });
+    render(
+      panel(core, {
+        ...file,
+        fileName: "phone-24mp.jpg",
+        mimeType: "image/jpeg",
+      })
+    );
+    const img = await screen.findByRole("img", { name: "phone-24mp.jpg" });
+    expect(img).toHaveAttribute("src", "comma-file://stream/broken-image");
+    fireEvent.error(img);
+    expect(await screen.findByRole("alert")).toBeVisible();
+    expect(
+      screen.queryByRole("img", { name: "phone-24mp.jpg" })
+    ).not.toBeInTheDocument();
   });
 });

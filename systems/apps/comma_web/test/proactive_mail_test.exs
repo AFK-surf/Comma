@@ -1864,33 +1864,7 @@ defmodule CommaWeb.ProactiveMailTest do
 
     projected = CommaWeb.ProactiveRoutine.project(base_envelope, workspace)
     assert :ok = Comma.RecommendationContract.validate(projected["snapshot"])
-
-    assert %{"id" => "routine-stillfail", "items" => card_items} =
-             Enum.find(projected["snapshot"]["cards"], &(&1["id"] == "routine-stillfail"))
-
-    assert length(card_items) == 2
-
-    # Once the login chat resumes in still.fail, Routine drops it cleanly.
-    send_rows.([
-      {"login-card", "in_progress", f.user["email"], 6_000},
-      {"ordinary-card", "needs_review", f.user["email"], 5_000,
-       %{
-         "attention" => "need",
-         "waits_for" => [f.user["email"]],
-         "labels" => ["card:options"],
-         "note" => "Pick rollout region",
-         "url" => "https://still.fail/c/ordinary-card"
-       }}
-    ])
-
-    projected_after = CommaWeb.ProactiveRoutine.project(base_envelope, workspace)
-    assert :ok = Comma.RecommendationContract.validate(projected_after["snapshot"])
-
-    assert %{"id" => "routine-stillfail", "items" => [remaining_item]} =
-             Enum.find(projected_after["snapshot"]["cards"], &(&1["id"] == "routine-stillfail"))
-
-    assert get_in(remaining_item, ["parts", Access.at(0), "link", "href"]) ==
-             "https://still.fail/c/ordinary-card"
+    assert Enum.find(projected["snapshot"]["cards"], &(&1["id"] == "routine-stillfail")) == nil
   end
 
   test "ProactiveRoutine prioritizes system cards, keeps up to 6 Monoid tasks, and appends a contract-valid overflow summary",
@@ -2040,31 +2014,7 @@ defmodule CommaWeb.ProactiveMailTest do
 
     projected = CommaWeb.ProactiveRoutine.project(base_envelope, workspace)
     assert :ok = Comma.RecommendationContract.validate(projected["snapshot"])
-
-    assert %{"id" => "routine-stillfail", "items" => card_items} =
-             Enum.find(projected["snapshot"]["cards"], &(&1["id"] == "routine-stillfail"))
-
-    # 6 prioritized tasks + 1 overflow summary row = 7 items
-    assert length(card_items) == 7
-
-    hrefs =
-      card_items
-      |> Enum.take(6)
-      |> Enum.map(&get_in(&1, ["parts", Access.at(0), "link", "href"]))
-
-    assert hrefs == [
-             "https://app.monoid.zone/chats/auth-1",
-             "https://app.monoid.zone/chats/need-1",
-             "https://app.monoid.zone/chats/need-2",
-             "https://app.monoid.zone/chats/failed-1",
-             "https://app.monoid.zone/chats/done-1",
-             "https://app.monoid.zone/chats/done-2"
-           ]
-
-    overflow_item = List.last(card_items)
-    assert overflow_item["id"] == "stillfail-overflow"
-    overflow_text = get_in(overflow_item, ["parts", Access.at(0), "text"])
-    assert overflow_text =~ "2" and overflow_text =~ "Monoid"
+    assert Enum.find(projected["snapshot"]["cards"], &(&1["id"] == "routine-stillfail")) == nil
   end
 
   test "ProactiveStationTask and ProactiveRoutine match router/created_by/participants while strictly isolating explicit waits_for on need",
@@ -2196,17 +2146,7 @@ defmodule CommaWeb.ProactiveMailTest do
 
     projected = CommaWeb.ProactiveRoutine.project(base_envelope, workspace)
     assert :ok = Comma.RecommendationContract.validate(projected["snapshot"])
-
-    assert %{"id" => "routine-stillfail", "items" => card_items} =
-             Enum.find(projected["snapshot"]["cards"], &(&1["id"] == "routine-stillfail"))
-
-    hrefs = Enum.map(card_items, &get_in(&1, ["parts", Access.at(0), "link", "href"]))
-
-    assert hrefs == [
-             "https://app.monoid.zone/chats/need-participant",
-             "https://app.monoid.zone/chats/failed-participant",
-             "https://app.monoid.zone/chats/done-router"
-           ]
+    assert Enum.find(projected["snapshot"]["cards"], &(&1["id"] == "routine-stillfail")) == nil
 
     assert :ok = CommaWeb.ProactiveStationTask.reconcile(ctx, home, f.user["id"])
 
@@ -2223,19 +2163,9 @@ defmodule CommaWeb.ProactiveMailTest do
     refute home_texts =~ "https://app.monoid.zone/chats/need-other"
     refute home_texts =~ "https://app.monoid.zone/chats/failed-unrelated"
 
-    # End-to-end member-scoped station_tasks/3 returns router, created_by, and participants rows
-    # while strictly excluding the unrelated 3rd-party Monoid chat.
-    assert {:ok, %{"tasks" => board_tasks}} =
+    # End-to-end personal Comma station_tasks/3 returns zero still.fail rows (one-way convergence).
+    assert {:ok, %{"tasks" => []}} =
              Comma.Conversations.station_tasks(f.user, %{}, f.ctx.group_id)
-
-    board_threads = Enum.map(board_tasks, & &1["thread"]) |> Enum.sort()
-
-    assert board_threads == [
-             "CHAT/done-router",
-             "CHAT/failed-participant",
-             "CHAT/need-other",
-             "CHAT/need-participant"
-           ]
   end
 
   test "still.fail done stops stay in Routine rather than interrupting Home chat",
@@ -2691,11 +2621,7 @@ defmodule CommaWeb.ProactiveMailTest do
 
     projected = CommaWeb.ProactiveRoutine.project(base_envelope, workspace)
     assert :ok = Comma.RecommendationContract.validate(projected["snapshot"])
-
-    assert %{"id" => "routine-stillfail", "items" => [item]} =
-             Enum.find(projected["snapshot"]["cards"], &(&1["id"] == "routine-stillfail"))
-
-    assert get_in(item, ["parts", Access.at(0), "link", "href"]) == "https://still.fail/c/bound-1"
+    assert Enum.find(projected["snapshot"]["cards"], &(&1["id"] == "routine-stillfail")) == nil
   end
 
   test "a peer-station chat with a long station-qualified thread id closes cleanly on leave and router reply",
@@ -3493,7 +3419,7 @@ defmodule CommaWeb.ProactiveMailTest do
   end
 
   test "revocation and stale Router Session refuse a generic notification before admission", f do
-    {:ok, home} = SalixIM.RouterConversationInput.ensure(f.ctx.group_id)
+    {:ok, _home} = SalixIM.RouterConversationInput.ensure(f.ctx.group_id)
 
     binding =
       consented(f.workspace.id, f.user["id"], "gmail")
@@ -3565,17 +3491,92 @@ defmodule CommaWeb.ProactiveMailTest do
     assert input[:content] =~ "Ana replied"
     assert input[:trusted_origin]["provider"] == "loop"
 
+    [_prompt, json] = String.split(input[:content], "\n", parts: 2)
+    handoff_evidence = Jason.decode!(json)
+    refute Map.has_key?(handoff_evidence, "request_id")
+
     key = SalixIM.MailInteraction.key("ca_owner", "t-watch")
+    assert handoff_evidence["key"] == key
     {:ok, status} = CommaWeb.HomeMail.status(f.user, %{}, f.ctx.group_id)
     value = Enum.find(status["sources"], &(&1["key"] == key))
     assert %{"automatic" => false, "subject" => "Tell me when Ana replies"} = value
+
+    # Enroll a watch slug for the same matter; proactive.act derives request_id
+    # from tool_call_id (never colliding with the handoff's request_id) and
+    # resolves either the canonical JSON key or the owner's watch slug.
+    {:ok, _watch_row} =
+      Loops.create(%{
+        "id" => Ids.new_loop_id(),
+        "tenant_id" => f.ctx.tenant_id,
+        "group_id" => f.ctx.group_id,
+        "agent_id" => f.ctx.agent_id,
+        "session_id" => f.ctx.session_id,
+        "elf_path" => "/loops/proactive/ana-reply-watch.elf",
+        "elf_sha256" => "fixture",
+        "status" => "active",
+        "config" => %{
+          "comma_proactive" => binding,
+          "watch_id" => "ana-reply-watch",
+          "source" => source,
+          "source_ref" => "t-watch",
+          "intent" => "Tell me when Ana replies"
+        },
+        "created_at" => SystemsClock.system_time(:millisecond)
+      })
+
+    call_ctx = Map.put(f.ctx, :tool_call_id, "call_watch_quiet_1")
+
+    assert %{"state" => "quiet", "decision" => %{"decision" => "quiet"}} =
+             quiet =
+             SalixAgent.Tools.Proactive.act(
+               %{
+                 "key" => "ana-reply-watch",
+                 "action" => "quiet",
+                 "generation" => handoff_evidence["generation"],
+                 "request_id" => value["request_id"],
+                 "reason" => "already handled"
+               },
+               call_ctx
+             )
+             |> Jason.decode!()
+
+    # Crash-replay of the identical tool_call_id stays idempotent even without request_id.
+    assert %{"state" => "quiet", "generation" => quiet_gen} =
+             SalixAgent.Tools.Proactive.act(
+               %{
+                 "key" => "ana-reply-watch",
+                 "action" => "quiet",
+                 "generation" => handoff_evidence["generation"],
+                 "reason" => "already handled"
+               },
+               call_ctx
+             )
+             |> Jason.decode!()
+
+    assert quiet_gen == quiet["generation"]
+
+    # An unknown slug still fails cleanly with :mail_source_not_found.
+    assert_raise RuntimeError, ~r/mail_source_not_found/, fn ->
+      SalixAgent.Tools.Proactive.act(
+        %{"key" => "unknown-watch-slug", "action" => "quiet"},
+        Map.put(f.ctx, :tool_call_id, "call_watch_quiet_2")
+      )
+    end
+
+    # Without the runtime's tool_call_id there is no idempotency key.
+    assert_raise RuntimeError, ~r/requires tool_call_id/, fn ->
+      SalixAgent.Tools.Proactive.act(
+        %{"key" => "ana-reply-watch", "action" => "quiet"},
+        Map.delete(f.ctx, :tool_call_id)
+      )
+    end
 
     # The owner asked for the watch: notifying about it spends no budget.
     assert {:ok, %{"decision" => %{"decision" => "notify"}}} =
              CommaWeb.HomeMail.action(f.user, %{}, f.ctx.group_id, %{
                "key" => key,
                "action" => "notify",
-               "generation" => value["generation"],
+               "generation" => quiet["generation"],
                "request_id" => "watch-notify"
              })
 
@@ -3631,6 +3632,91 @@ defmodule CommaWeb.ProactiveMailTest do
     assert length(router_inputs(f)) == inputs
     {:ok, after_retry} = CommaWeb.HomeMail.status(f.user, %{}, f.ctx.group_id)
     assert after_retry["sources"] == before_retry["sources"]
+  end
+
+  test "a retried notify on the same observation spends the notification budget once", f do
+    {:ok, home} = SalixIM.RouterConversationInput.ensure(f.ctx.group_id)
+    key = SalixIM.MailInteraction.key("slack", "notify-retry")
+    now = SystemsClock.system_time(:millisecond)
+
+    # A reserve-eligible matter skips the notification spacing, so only the
+    # matter itself can stop a retried notify from spending twice.
+    record = fn ->
+      {:ok, conversation} =
+        SalixIM.Conversations.get_group_conversation_record(
+          f.ctx.group_id,
+          home["conversation_id"]
+        )
+
+      conversation
+    end
+
+    # Notifications the owner's budget recorded in its 24-hour window.
+    spent = fn ->
+      length(get_in(record.(), ["metadata", "proactive", f.user["id"], "notified_at"]) || [])
+    end
+
+    present = fn request_id, message_id ->
+      assert {:ok, _} =
+               SalixIM.ConversationServer.mail_interaction(
+                 f.ctx.group_id,
+                 home["conversation_id"],
+                 f.user["id"],
+                 f.ctx.agent_id,
+                 %{
+                   "action" => "present",
+                   "automatic" => true,
+                   "urgency" => "high",
+                   "pool" => "reserve",
+                   "assessment" => %{
+                     "role" => "act",
+                     "cost" => "The launch slips",
+                     "due" =>
+                       (now + 60 * 60 * 1000)
+                       |> DateTime.from_unix!(:millisecond)
+                       |> DateTime.to_iso8601(),
+                     "reversible" => true
+                   },
+                   "key" => key,
+                   "request_id" => request_id,
+                   "generation" =>
+                     get_in(SalixIM.MailInteraction.entries(record.()), [key, "generation"]),
+                   "account_id" => "slack",
+                   "thread_id" => "notify-retry",
+                   "message_id" => message_id,
+                   "subject" => "Approve the launch",
+                   "text" => "Please approve the launch."
+                 }
+               )
+    end
+
+    notify = fn tool_call_id ->
+      SalixAgent.Tools.Proactive.act(
+        %{"key" => key, "action" => "notify", "reason" => "needs approval today"},
+        Map.put(f.ctx, :tool_call_id, tool_call_id)
+      )
+      |> Jason.decode!()
+    end
+
+    present.("check:notify-retry-1", "obs-1")
+    assert spent.() == 0
+
+    assert %{"decision" => %{"decision" => "notify", "decided_at" => decided_at}} =
+             notify.("call_notify_1")
+
+    assert spent.() == 1
+
+    # After an uncertain result the model retries in a new tool call: the
+    # recorded decision comes back and nothing is spent again.
+    assert %{"decision" => %{"decision" => "notify", "decided_at" => ^decided_at}} =
+             notify.("call_notify_2")
+
+    assert spent.() == 1
+
+    # A new observation is a new decision and may notify again.
+    present.("check:notify-retry-2", "obs-2")
+    assert %{"decision" => %{"decision" => "notify"}} = notify.("call_notify_3")
+    assert spent.() == 2
   end
 
   test "Home MailInteraction links preview live for Outlook and Gmail and fail closed on revoke or other links",

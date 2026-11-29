@@ -126,8 +126,6 @@ class PluginDetailPageTest {
                     "connected" to false,
                     "connectedAt" to "2026-11-24T12:00:00Z",
                 )),
-            "notificationLevel" to "action_needed",
-            "notificationPending" to false,
             "pending" to null,
             "error" to null,
         ))
@@ -182,37 +180,6 @@ class PluginDetailPageTest {
         val called = h.core.called("plugin.station.disconnect").single()
         assertEquals("st_2", called.getString("station"))
         assertEquals("stillfail", called.getString("plugin"))
-    }
-
-    @Test fun `notification levels are checkmark rows and a save failure shows under them`() {
-        val page = installedMonoidPage()
-        val sections = (page.view as SettingsPageLayout).sections.mapNotNull { (it as? ViewGroup)?.getChildAt(0) as? SettingsSection }
-        val notifications = sections.first { it.findViewWithTag<View>("stillfail_notifications:all") != null }
-        fun row(wire: String) = notifications.findViewWithTag<SettingsRow>("stillfail_notifications:$wire")
-        assertTrue(row("action_needed").isSelected)
-        assertFalse(row("all").isSelected)
-        assertEquals(activity.getString(R.string.ds_plugins_stillfail_notifications_all_description), row("all").detail.text.toString())
-
-        // Picking a level checks it at once and saves it.
-        h.core.on("plugin.station.notificationLevel.set") { JSONObject() }
-        row("all").performClick()
-        ShadowLooper.idleMainLooper()
-        val call = h.core.called("plugin.station.notificationLevel.set").single()
-        assertEquals("all", call.getString("level"))
-        assertEquals("stillfail", call.getString("plugin"))
-        assertTrue(row("all").isSelected)
-        assertFalse(row("action_needed").isSelected)
-
-        h.core.publish("pluginStations", json(
-            "stations" to JSONArray(),
-            "notificationLevel" to "all",
-            "notificationPending" to false,
-            "pending" to null,
-            "error" to "notification_save_failed",
-        ))
-        val saveFailed = activity.getString(R.string.ds_plugins_stillfail_notifications_save_failed)
-        assertTrue(notifications.allTextViews().any { it.isVisible && it.text.toString() == saveFailed })
-        assertFalse(notifications.card.allTextViews().any { it.text.toString() == saveFailed })
     }
 
     @Test fun `a connected plugin shows no status group and removes from the bottom of the page`() {

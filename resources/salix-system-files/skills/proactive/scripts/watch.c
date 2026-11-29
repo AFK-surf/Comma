@@ -155,8 +155,8 @@ static int process(sf_handle config, sf_handle event, sf_handle state, int polli
   sf_json_set(evidence, "watch_id", watch_id); sf_drop(watch_id);
   sf_handle payload = sf_json_get(event, "payload");
   sf_json_set(evidence, "event", payload); sf_drop(payload);
-  sf_handle request_id = sf_json_get(event, "event_id");
-  sf_json_set(evidence, "request_id", request_id); sf_drop(request_id);
+  sf_handle event_id = sf_json_get(event, "event_id");
+  sf_json_set(evidence, "event_id", event_id); sf_drop(event_id);
   sf_handle intent = sf_json_get(config, "intent");
   sf_json_set(evidence, "intent", intent); sf_drop(intent);
   sf_handle previous = sf_json_get(state, "observation");

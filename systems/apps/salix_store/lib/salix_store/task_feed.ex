@@ -132,6 +132,14 @@ defmodule SalixStore.TaskFeed do
             |> Enum.take(-@max_milestones)
             |> maybe_reveal_milestones(has_outcome?, outcome_msg_id)
 
+          {resolved_is_loop, resolved_loop_kind} =
+            resolve_loop_metadata(
+              group_id,
+              conversation_id,
+              Map.get(attrs, :is_loop, false) == true,
+              Map.get(attrs, :loop_kind)
+            )
+
           {
             id,
             final_milestones,
@@ -141,8 +149,8 @@ defmodule SalixStore.TaskFeed do
             Map.get(attrs, :outcome_text),
             List.wrap(Map.get(attrs, :media, [])),
             List.wrap(Map.get(attrs, :files, [])),
-            Map.get(attrs, :is_loop, false) == true,
-            Map.get(attrs, :loop_kind),
+            resolved_is_loop,
+            resolved_loop_kind,
             Map.get(attrs, :pull_request)
           }
 
@@ -226,8 +234,8 @@ defmodule SalixStore.TaskFeed do
         task_updated_at = EXCLUDED.task_updated_at,
         review_version = EXCLUDED.review_version,
         origin = COALESCE(EXCLUDED.origin, salix_task_feed_entries.origin),
-        is_loop = EXCLUDED.is_loop,
-        loop_kind = EXCLUDED.loop_kind,
+        is_loop = salix_task_feed_entries.is_loop OR EXCLUDED.is_loop,
+        loop_kind = COALESCE(EXCLUDED.loop_kind, salix_task_feed_entries.loop_kind),
         occurred_at = EXCLUDED.occurred_at,
         milestones = EXCLUDED.milestones,
         milestone_count = EXCLUDED.milestone_count,
@@ -607,6 +615,34 @@ defmodule SalixStore.TaskFeed do
   end
 
   defp maybe_reveal_milestones(milestones, _has_outcome?, _outcome_message_id), do: milestones
+
+  defp resolve_loop_metadata(_group_id, _conversation_id, true, loop_kind)
+       when is_binary(loop_kind) and loop_kind != "" do
+    {true, loop_kind}
+  end
+
+  defp resolve_loop_metadata(group_id, conversation_id, incoming_is_loop, incoming_loop_kind) do
+    case Repo.query!(
+           """
+           SELECT trigger
+           FROM agent_loops
+           WHERE group_id = $1 AND task_conversation_id = $2
+           LIMIT 1
+           """,
+           [group_id, conversation_id]
+         ) do
+      %{rows: [[trigger]]} ->
+        {true, incoming_loop_kind || loop_kind_from_trigger(trigger)}
+
+      %{rows: []} ->
+        {incoming_is_loop, incoming_loop_kind}
+    end
+  end
+
+  defp loop_kind_from_trigger(%{"every_minutes" => _}), do: "every_minutes"
+  defp loop_kind_from_trigger(%{"cron" => _}), do: "cron"
+  defp loop_kind_from_trigger(%{"events" => _}), do: "events"
+  defp loop_kind_from_trigger(_trigger), do: nil
 
   defp milestone_key(item) when is_map(item) do
     {item["seq"] || item[:seq], item["title"] || item[:title]}

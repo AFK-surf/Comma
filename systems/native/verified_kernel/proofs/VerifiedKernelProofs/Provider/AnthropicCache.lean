@@ -34,7 +34,7 @@ theorem get_of_has_false {v k : Term} (h : v.has k = false) : v.get k = nil := b
   | _ => rfl
 
 /-- Erasure removes the cache marker that `mark` adds. -/
-theorem eraseBlock_mark (v : Term) : eraseBlock (Request.mark v) = eraseBlock v := by
+theorem eraseBlock_mark (marker v : Term) : eraseBlock (Request.mark marker v) = eraseBlock v := by
   unfold Request.mark
   split
   · rename_i hv
@@ -44,9 +44,9 @@ theorem eraseBlock_mark (v : Term) : eraseBlock (Request.mark v) = eraseBlock v 
   · rfl
 
 /-- Marking the last block changes no block after erasure. -/
-theorem map_eraseBlock_markLast (xs : List Term) :
-    (Request.markLast xs).map eraseBlock = xs.map eraseBlock := by
-  have head : ∀ l : List Term, (l.modifyHead Request.mark).map eraseBlock = l.map eraseBlock := by
+theorem map_eraseBlock_markLast (marker : Term) (xs : List Term) :
+    (Request.markLast marker xs).map eraseBlock = xs.map eraseBlock := by
+  have head : ∀ l : List Term, (l.modifyHead (Request.mark marker)).map eraseBlock = l.map eraseBlock := by
     intro l; cases l <;> simp [eraseBlock_mark]
   unfold Request.markLast
   rw [List.map_reverse, head, ← List.map_reverse, List.reverse_reverse]
@@ -66,8 +66,8 @@ theorem eraseContent_list_congr :
   | [_], _ :: _ :: _, h | _ :: _ :: _, [_], h => by simp at h
 
 /-- One marked text block erases to its text. -/
-theorem eraseContent_text_block (r : ByteArray) :
-    eraseContent (list [Request.mark (obj [("type", b "text"), ("text", .binary r)])]) = .binary r := by
+theorem eraseContent_text_block (marker : Term) (r : ByteArray) :
+    eraseContent (list [Request.mark marker (obj [("type", b "text"), ("text", .binary r)])]) = .binary r := by
   rw [eraseContent_list_congr (zs := [obj [("type", b "text"), ("text", .binary r)]])
     (by simp [eraseBlock_mark])]
   simp (config := {decide := true}) [eraseContent, eraseBlock, removeKey, obj, list]
@@ -84,12 +84,12 @@ theorem eraseContent_text_block (r : ByteArray) :
   rw [if_pos ⟨by rw [ty]; simp, empty⟩, tx]
 
 /-- A message that `cache` marks has the erasure of the original message. -/
-theorem eraseMessage_marked (m : Term)
+theorem eraseMessage_marked (marker m : Term)
     (markable :
       (nonempty (Provider.get m "content") || !(items (Provider.get m "content")).isEmpty) = true) :
     eraseMessage (m.put (b "content") (list (if (Provider.get m "content").isBinary = true then
-      [Request.mark (obj [("type", b "text"), ("text", Provider.get m "content")])]
-      else Request.markLast (items (Provider.get m "content"))))) = eraseMessage m := by
+      [Request.mark marker (obj [("type", b "text"), ("text", Provider.get m "content")])]
+      else Request.markLast marker (items (Provider.get m "content"))))) = eraseMessage m := by
   have hhas : m.has (b "content") = true := by
     cases h : m.has (b "content")
     · rw [show Provider.get m "content" = nil from get_of_has_false h] at markable
@@ -100,8 +100,8 @@ theorem eraseMessage_marked (m : Term)
   congr 1
   generalize Provider.get m "content" = c at markable ⊢
   cases c with
-  | binary r => exact eraseContent_text_block r
-  | list xs => exact eraseContent_list_congr (map_eraseBlock_markLast xs)
+  | binary r => exact eraseContent_text_block marker r
+  | list xs => exact eraseContent_list_congr (map_eraseBlock_markLast marker xs)
   | _ => simp [nonempty, items, Term.isBinary] at markable
 
 /-! ### The marking loop -/
@@ -207,22 +207,22 @@ local macro "cache_step" : tactic => `(tactic| (
   intro m idx s
   refine ite_yield (fun h => ?_) (fun _ => ⟨m, rfl, Or.inl rfl⟩)
   simp only [Bool.and_eq_true] at h
-  exact ⟨_, rfl, Or.inr ⟨of_decide_eq_true h.1.1.2, eraseMessage_marked m h.1.2⟩⟩))
+  exact ⟨_, rfl, Or.inr ⟨of_decide_eq_true h.1.1.2, eraseMessage_marked _ m h.1.2⟩⟩))
 
 /-- With caching enabled, `cache` returns a system text and tools that do not depend on the
 messages, and marks messages only below the durable bound. -/
-theorem cache_marked (system tools enabled : Term) (hen : (enabled == a "false") = false) :
+theorem cache_marked (system tools enabled marker : Term) (hen : (enabled == a "false") = false) :
     ∃ system' tools', ∀ (msgs : List Term) (trailing : Term), ∃ out,
-      Request.cache system tools (list msgs) enabled trailing = .tuple [system', tools', list out] ∧
+      Request.cache system tools (list msgs) enabled trailing marker = .tuple [system', tools', list out] ∧
       CacheMarked (cacheDurable msgs trailing) 0 msgs out := by
   by_cases hs : nonempty system = true
-  · refine ⟨list [Request.mark (obj [("type", b "text"), ("text", system)])], tools,
+  · refine ⟨list [Request.mark marker (obj [("type", b "text"), ("text", system)])], tools,
       fun msgs trailing => ?_⟩
     simp only [Request.cache, hen, hs, items_list, Bool.false_eq_true, ↓reduceIte]
     refine ⟨_, rfl, loop_marked ?_ msgs⟩
     cache_step
   · by_cases ht : (!(items tools).isEmpty) = true
-    · refine ⟨system, list (Request.markLast (items tools)), fun msgs trailing => ?_⟩
+    · refine ⟨system, list (Request.markLast marker (items tools)), fun msgs trailing => ?_⟩
       simp only [Request.cache, hen, hs, ht, items_list, Bool.false_eq_true, ↓reduceIte]
       refine ⟨_, rfl, loop_marked ?_ msgs⟩
       cache_step
@@ -233,24 +233,24 @@ theorem cache_marked (system tools enabled : Term) (hen : (enabled == a "false")
 
 /-- Cache markers change no message after erasure, and the system text and tools that `cache`
 returns do not depend on the messages. -/
-theorem cache_erase (system tools : Term) (msgs : List Term) (enabled trailing : Term) :
+theorem cache_erase (system tools : Term) (msgs : List Term) (enabled trailing marker : Term) :
     ∃ system' tools' out,
-      Request.cache system tools (list msgs) enabled trailing = .tuple [system', tools', list out] ∧
+      Request.cache system tools (list msgs) enabled trailing marker = .tuple [system', tools', list out] ∧
       out.map eraseMessage = msgs.map eraseMessage ∧
       out.length = msgs.length ∧
       (∀ (msgs₂ : List Term) (trailing₂ : Term), ∃ out₂,
-        Request.cache system tools (list msgs₂) enabled trailing₂ = .tuple [system', tools', list out₂]) ∧
+        Request.cache system tools (list msgs₂) enabled trailing₂ marker = .tuple [system', tools', list out₂]) ∧
       (∀ (i : Nat) (n : Int), trailing = .integer n → out[i]? ≠ msgs[i]? →
         (i : Int) < (msgs.length : Int) - max n 0) := by
   by_cases hen : (enabled == a "false") = true
   · have run : ∀ (ms : List Term) (t : Term),
-        Request.cache system tools (list ms) enabled t = .tuple [system, tools, list ms] := by
+        Request.cache system tools (list ms) enabled t marker = .tuple [system, tools, list ms] := by
       intro ms t
       simp only [Request.cache, hen, ↓reduceIte]
       rfl
     exact ⟨system, tools, msgs, run msgs trailing, rfl, rfl,
       fun msgs₂ trailing₂ => ⟨msgs₂, run msgs₂ trailing₂⟩, fun _ _ _ hne => absurd rfl hne⟩
-  · obtain ⟨system', tools', h⟩ := cache_marked system tools enabled (by simpa using hen)
+  · obtain ⟨system', tools', h⟩ := cache_marked system tools enabled marker (by simpa using hen)
     obtain ⟨out, hout, hm⟩ := h msgs trailing
     refine ⟨system', tools', out, hout, hm.erase, hm.length, fun msgs₂ trailing₂ => ?_,
       fun i n ht hne => ?_⟩

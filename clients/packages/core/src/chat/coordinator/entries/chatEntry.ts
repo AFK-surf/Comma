@@ -141,7 +141,8 @@ export function createChatEntry(
     host.store?.changed(
       target,
       channel.getSnapshot(),
-      channel.getCanonicalServerMessages()
+      channel.getCanonicalServerMessages(),
+      channel.hasReceivedCanonicalSnapshot()
     );
     onChanged(entry);
   });

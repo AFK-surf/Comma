@@ -422,56 +422,28 @@ defmodule Comma.Conversations do
   The Tasks the Group's stations host, as the stations last sent them
   (`SalixWeb.StationTaskIndex`), the latest activity first: each one's
   station, Device, thread, title, status, creator, times, runtime and model,
-  never its messages. Of a still.fail station only the chats Comma's Router
-  wrote in, each with `url`, its page in still.fail, where a client opens it
-  (null for any other station's). A session restricted to one conversation
-  sees none.
+  never its messages. Only Comma computer stations are included; `still.fail`
+  stations are excluded from personal Comma client lists. A session restricted
+  to one conversation sees none.
   """
   def station_tasks(user, session, group_id) do
     client = Comma.Salix.Client.impl()
 
     with {:ok, workspace} <- Workspaces.authorize_group(user, session, group_id),
          :ok <- Workspaces.group_session_scope(session, group_id, nil),
-         {:ok, rows} <- fetch_station_tasks(client, workspace, user) do
+         {:ok, rows} <- fetch_station_tasks(client, workspace) do
       {:ok, %{"tasks" => Enum.map(rows, &public_station_task/1)}}
     end
   end
 
-  defp fetch_station_tasks(client, workspace, user) do
-    cond do
-      callback_exported?(client, :list_station_tasks, 2) ->
-        member_scope = %{
-          email: resolve_station_member_email(user),
-          is_owner: is_binary(user["id"]) and workspace["owner_user_id"] == user["id"]
-        }
-
-        client.list_station_tasks(workspace, member_scope)
-
-      callback_exported?(client, :list_station_tasks, 1) ->
-        client.list_station_tasks(workspace)
-
-      true ->
-        {:error, :station_tasks_not_supported}
-    end
+  defp fetch_station_tasks(client, workspace) do
+    if callback_exported?(client, :list_station_tasks, 1),
+      do: client.list_station_tasks(workspace),
+      else: {:error, :station_tasks_not_supported}
   end
-
-  defp resolve_station_member_email(%{"email" => email}) when is_binary(email) and email != "",
-    do: email |> String.trim() |> String.downcase()
-
-  defp resolve_station_member_email(%{"id" => user_id}) when is_binary(user_id) do
-    case Comma.Accounts.get_user(user_id) do
-      {:ok, %{"email" => email}} when is_binary(email) and email != "" ->
-        email |> String.trim() |> String.downcase()
-
-      _ ->
-        nil
-    end
-  end
-
-  defp resolve_station_member_email(_user), do: nil
 
   defp public_station_task(row) do
-    ~w(station_id device_id thread task title status created_by created_at last_activity_at runtime model url rev)a
+    ~w(station_id device_id thread task title status created_by created_at last_activity_at runtime model rev)a
     |> Map.new(&{Atom.to_string(&1), Map.get(row, &1)})
     |> Map.put("labels", Map.get(row, :labels) || [])
   end
@@ -2753,6 +2725,7 @@ defmodule Comma.Conversations do
 
     binding
     |> put_optional("origin", provider)
+    |> put_optional("runs_on", public_runs_on(salix_conversation))
     |> put_optional("client_platform", nonempty_string(origin["client_platform"]))
     # Who sent the Task Request this Task was accepted from
     # (`Comma.TaskRequests`). A display fact; it grants nothing.
@@ -2786,6 +2759,25 @@ defmodule Comma.Conversations do
 
   defp put_task_origin_fields(binding, _salix_conversation), do: binding
 
+  # Public execution badge metadata for a Comma-initiated Task running on a
+  # connected Monoid (`still.fail`) station. Populated by `CommaWeb.SalixClient`
+  # when the Task's `runs_on` device is a `stillfail` station.
+  defp public_runs_on(%{"runs_on" => %{"kind" => "stillfail"} = runs_on}) do
+    %{"kind" => "stillfail"}
+    |> put_optional("device_id", nonempty_string(runs_on["device_id"]))
+    |> put_optional("workspace", nonempty_string(runs_on["workspace"]))
+  end
+
+  defp public_runs_on(%{
+         "runs_on" => %{"kind" => "station", "device_kind" => "stillfail"} = runs_on
+       }) do
+    %{"kind" => "stillfail"}
+    |> put_optional("device_id", nonempty_string(runs_on["device_id"]))
+    |> put_optional("workspace", nonempty_string(runs_on["workspace"]))
+  end
+
+  defp public_runs_on(_salix_conversation), do: nil
+
   defp projected_summary(summary) do
     state =
       case get_in(summary, ["freshness", "state"]) do
@@ -2816,6 +2808,7 @@ defmodule Comma.Conversations do
       "created_by",
       "labels",
       "origin",
+      "runs_on",
       "meeting",
       "client_platform",
       "requested_by",
@@ -3357,7 +3350,7 @@ defmodule Comma.Conversations do
       "freshness" => %{"state" => "fresh", "refreshed_at" => refreshed_at},
       "updated_at" => salix_conversation["updated_at"] || 0
     }
-    |> Map.merge(Map.take(binding, ["labels", "origin"]))
+    |> Map.merge(Map.take(binding, ["labels", "origin", "runs_on"]))
   end
 
   # Opt-in for one open panel. The existing role lookup reads at most the

@@ -791,15 +791,40 @@ theorem transitionEvents_discharge {decision sid hwm : Term} {out : List Term} {
          exact literal_quiet (by simp [b, Term.text, Term.isBinary]) (by decide) (by decide) _ _ _ read found)
 
 /-- The facts behind an ack of `finish_output`. Either the model settled the
-turn in a clean phase with no blocking card, or a repair phase ran out of its
-repair budget. The ack is at the record's `hwm` argument. -/
+turn in a clean phase with no blocking card; or, in a repair phase, it ended a
+`done` turn with `no_reply: true` and no carried reply (`terminal` is
+`:silent`) while no card blocks and every origin of every wakeable message of
+the open activation is background work (`backgroundOnlyActivation`); or a
+repair phase ran out of its repair budget. The ack is at the record's `hwm`
+argument. -/
 def FinalSettled (s hwm phase terminal raw : Term) : Prop :=
   ∃ sid, FieldIs s "session_id" sid ∧ raw = ackEvent sid hwm ∧
     ((Presentation.required phase = false ∧ terminal.truthy = true ∧
         ∃ count, Returns (ReplyQuery.blockingObligationCount s) count ∧ ¬integerValue count > 0) ∨
+     (Presentation.required phase = true ∧ (terminal == a "silent") = true ∧
+        (∃ count, Returns (ReplyQuery.blockingObligationCount s) count ∧ ¬integerValue count > 0) ∧
+        Decides (Presentation.backgroundOnlyActivation s) true) ∨
      (Presentation.required phase = true ∧ ∃ decision attempts,
         Returns (Presentation.policy (.tuple [a "no_tool_transition", phase])) decision ∧
         decision = .tuple [a "exhausted", attempts]))
+
+/-- `silentBackgroundSettle` answers `true` only for a silent terminal, with no
+blocking card, in a background-only activation. -/
+theorem silentBackgroundSettle_true {s : Term} {silent : Bool} {j r : List Term}
+    (h : Presentation.silentBackgroundSettle s silent j = .ok (true, r)) :
+    silent = true ∧
+      (∃ count, Returns (ReplyQuery.blockingObligationCount s) count ∧ ¬integerValue count > 0) ∧
+      Decides (Presentation.backgroundOnlyActivation s) true := by
+  unfold Presentation.silentBackgroundSettle at h
+  cases silent
+  · exact absurd (pure_ok h) (by decide)
+  · refine ⟨rfl, ?_⟩
+    try simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
+    obtain ⟨count, _, hcount, h⟩ := bind_ok h
+    split at h
+    · exact absurd (pure_ok h) (by decide)
+    · rename_i small
+      exact ⟨⟨count, ⟨_, _, hcount⟩, small⟩, _, _, h⟩
 
 theorem ite_cases {c : Prop} [Decidable c] {x y : Term} {P : Term → Prop} (hx : c → P x) (hy : ¬c → P y) :
     P (if c then x else y) := by
@@ -858,17 +883,34 @@ theorem finishOutput_discharge {s leading assistant hwm phase terminal unsettled
     · obtain ⟨event, _, _, read, found⟩ := normal
       exact absurd found (literal_quiet (by simp [b, Term.text, Term.isBinary]) (by decide) (by decide) _ _ _ read)
   · rename_i repair
-    obtain ⟨decision, _, hdecision, call⟩ := bind_ok call
-    obtain ⟨extra, _, hextra, call⟩ := bind_ok call
-    refine ⟨_, _, _, pure_ok call, allQ_append (allQ_append baseQ ?_) ?_⟩
-    · intro raw member normal
-      obtain ⟨same, attempts, exhausted⟩ := transitionEvents_discharge hextra raw member normal
-      exact Or.inr (Or.inr ⟨sid, ⟨_, _, hsid⟩, same, Or.inr ⟨by simpa using repair, decision, attempts,
-        ⟨_, _, hdecision⟩, exhausted⟩⟩)
-    · apply allQ_quiet
-      intro raw member
-      rw [mem_ite_nil member]
-      exact literal_quiet (by simp [b, Term.text, Term.isBinary]) (by decide) (by decide)
+    obtain ⟨silentOk, _, hsilent, call⟩ := bind_ok call
+    split at call
+    · rename_i silentTrue
+      obtain ⟨extra, _, hextra, call⟩ := bind_ok call
+      refine ⟨_, _, _, pure_ok call, allQ_append (allQ_append baseQ ?_) ?_⟩
+      · intro raw member normal
+        obtain ⟨_, _, exhausted⟩ := transitionEvents_discharge hextra raw member normal
+        cases exhausted
+      · intro raw member normal
+        simp only [List.mem_cons, List.not_mem_nil, or_false] at member
+        rcases member with rfl | rfl
+        · obtain ⟨silent, small, background⟩ :=
+            silentBackgroundSettle_true (by simpa [silentTrue] using hsilent)
+          exact Or.inr (Or.inr ⟨sid, ⟨_, _, hsid⟩, rfl, Or.inr (Or.inl ⟨by simpa using repair,
+            silent, small, background⟩)⟩)
+        · obtain ⟨event, _, _, read, found⟩ := normal
+          exact absurd found (literal_quiet (by simp [b, Term.text, Term.isBinary]) (by decide) (by decide) _ _ _ read)
+    · obtain ⟨decision, _, hdecision, call⟩ := bind_ok call
+      obtain ⟨extra, _, hextra, call⟩ := bind_ok call
+      refine ⟨_, _, _, pure_ok call, allQ_append (allQ_append baseQ ?_) ?_⟩
+      · intro raw member normal
+        obtain ⟨same, attempts, exhausted⟩ := transitionEvents_discharge hextra raw member normal
+        exact Or.inr (Or.inr ⟨sid, ⟨_, _, hsid⟩, same, Or.inr (Or.inr ⟨by simpa using repair, decision, attempts,
+          ⟨_, _, hdecision⟩, exhausted⟩)⟩)
+      · apply allQ_quiet
+        intro raw member
+        rw [mem_ite_nil member]
+        exact literal_quiet (by simp [b, Term.text, Term.isBinary]) (by decide) (by decide)
 
 /-! ## Query registrations and quiet producers -/
 

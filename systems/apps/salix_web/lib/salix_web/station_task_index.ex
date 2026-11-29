@@ -24,7 +24,9 @@ defmodule SalixWeb.StationTaskIndex do
 
   @doc """
   Sends `subscriber` `{:station_tasks_invalidated, group_id}` each time a
-  station of the Group changes the Task index Salix holds, until it exits.
+  Comma computer station of the Group changes the Task index Salix holds,
+  until it exits. Updates from `still.fail` stations do not notify member
+  streams because `list/1` excludes them.
   """
   def subscribe(group_id, subscriber)
       when is_binary(group_id) and is_pid(subscriber) do
@@ -41,13 +43,9 @@ defmodule SalixWeb.StationTaskIndex do
 
   @doc """
   The Group's station-hosted Tasks its members' clients list
-  (`SalixStore.StationTaskIndex.list_for_members/1`, or `/2` with member
-  scoping).
+  (`SalixStore.StationTaskIndex.list_for_members/1`).
   """
   def list(group_id), do: StationTaskIndex.list_for_members(group_id)
-
-  def list(group_id, member_scope) when is_map(member_scope),
-    do: StationTaskIndex.list_for_members(group_id, member_scope)
 
   @doc "The station id a relay registration proved, else nil."
   def station_id(%{endpoint: key}) when is_binary(key), do: Base.encode16(key, case: :lower)
@@ -81,8 +79,8 @@ defmodule SalixWeb.StationTaskIndex do
            fn _record -> apply_page(station_id, view, params) end,
            lock: true
          ) do
-      {:ok, held, changed_group} ->
-        if changed_group, do: invalidated(changed_group)
+      {:ok, held, changed_group, scope} ->
+        if changed_group, do: invalidated(changed_group, scope)
         {:ok, held}
 
       result ->
@@ -98,7 +96,7 @@ defmodule SalixWeb.StationTaskIndex do
 
         {:ok, held} ->
           changed_group = if held != StationTaskIndex.held(station), do: station.group_id
-          {:ok, held, changed_group}
+          {:ok, held, changed_group, :stillfail}
 
         result ->
           result
@@ -118,7 +116,7 @@ defmodule SalixWeb.StationTaskIndex do
 
         {:ok, held} ->
           changed_group = if held != StationTaskIndex.held(station), do: station.group_id
-          {:ok, held, changed_group}
+          {:ok, held, changed_group, :member}
 
         result ->
           result
@@ -130,16 +128,24 @@ defmodule SalixWeb.StationTaskIndex do
   end
 
   @doc """
-  Notifies subscribers and the station task index observer that a Group's
-  station-hosted Task visibility or identity metadata changed.
+  Notifies global subscribers (`subscribe_all/1`) and the station task index
+  observer that a Group's `still.fail` station visibility or identity metadata
+  changed. Personal Comma member streams (`subscribe/2`) are not notified
+  because `list/1` excludes `still.fail` rows.
   """
-  def notify_changed(group_id) when is_binary(group_id), do: invalidated(group_id)
-  def notify_changed(_group_id), do: :ok
+  def notify_stillfail_changed(group_id) when is_binary(group_id),
+    do: invalidated(group_id, :stillfail)
 
-  defp invalidated(group_id) do
+  def notify_stillfail_changed(_group_id), do: :ok
+
+  defp invalidated(group_id, scope) do
+    member_pids =
+      if scope == :member,
+        do: :pg.get_members(@pg, {:station_tasks, group_id}),
+        else: []
+
     pids =
-      (:pg.get_members(@pg, {:station_tasks, group_id}) ++
-         :pg.get_members(@pg, :station_tasks_all))
+      (member_pids ++ :pg.get_members(@pg, :station_tasks_all))
       |> Enum.uniq()
 
     for pid <- pids,

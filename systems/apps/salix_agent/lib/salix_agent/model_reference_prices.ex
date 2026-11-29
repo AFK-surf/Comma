@@ -66,15 +66,21 @@ defmodule SalixAgent.ModelReferencePrices do
          Enum.all?(components, fn {tokens, key} ->
            tokens >= 0 and (tokens == 0 or is_number(rates[key]))
          end) do
-      Learner.cost(
-        %{
-          "input_tokens" => input,
-          "output_tokens" => output,
-          "cache_read_input_tokens" => read,
-          "cache_write_input_tokens" => write
-        },
-        Map.new(components, fn {_tokens, key} -> {key, rates[key] || 0} end)
-      )
+      cost =
+        Learner.cost(
+          %{
+            "input_tokens" => input,
+            "output_tokens" => output,
+            "cache_read_input_tokens" => read,
+            "cache_write_input_tokens" => write
+          },
+          Map.new(components, fn {_tokens, key} -> {key, rates[key] || 0} end)
+        )
+
+      # A one-hour cache write (part of the writes) costs twice the input price.
+      hour = min(usage["cache_write_1h_input_tokens"] || 0, write)
+      hour_rate = rates["cache_write_1h"] || 2 * (rates["input"] || 0)
+      cost + hour * (hour_rate - (rates["cache_write"] || 0)) / 1_000_000
     end
   end
 end

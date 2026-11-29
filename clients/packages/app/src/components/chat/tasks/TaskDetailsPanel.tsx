@@ -64,6 +64,7 @@ export interface TaskDetailsPanelProps {
     | "origin"
     | "requested_by"
     | "requested_by_avatar"
+    | "runs_on"
     | "status"
   >;
   groupId: string;
@@ -569,7 +570,11 @@ export function TaskDetailsPanel({
               <div className="comma-task-panel-row" data-testid="task-panel-run-place">
                 <span className="comma-task-panel-pill min-w-0">
                   {run.place.kind === "station" ? (
-                    <MacbookIcon className="size-5 shrink-0 text-quaternary" />
+                    conversation.runs_on?.kind === "stillfail" ? (
+                      <TaskOriginIcon className="size-5 shrink-0" origin="monoid" />
+                    ) : (
+                      <MacbookIcon className="size-5 shrink-0 text-quaternary" />
+                    )
                   ) : (
                     <CloudIcon className="size-5 shrink-0 text-quaternary" />
                   )}

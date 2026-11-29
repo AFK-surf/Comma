@@ -41,7 +41,7 @@ const LOCAL_FILE_PREVIEW_MAX_BYTES = chatImagePreviewMaxBytes;
  * transport bound, or when the source itself is larger than a rendered
  * preview may be.
  */
-const LOCAL_FILE_PREVIEW_ENCODE_SCALES = [1, 0.75, 0.5, 0.35, 0.25] as const;
+const LOCAL_FILE_PREVIEW_ENCODE_SCALES = [1, 0.75, 0.5, 0.35, 0.25, 0.2] as const;
 /**
  * nativeImage decodes PNG and JPEG only; GIF and WebP bytes come back as an
  * empty image. The renderer's Chromium decodes both natively, so those

@@ -794,6 +794,45 @@ defmodule SalixAgent.StateTest do
              ) == nil
     end
 
+    test "a Loop or schedule with authority waits behind an open person activation" do
+      person =
+        "person-1"
+        |> thread_input("provider_user", "t1", 1_000)
+        |> put_in([:payload, :trusted_origin, "provider_context", "message_ts"], "person-1")
+
+      for {later, origin} <- [
+            {"loop:l1:1", %{"provider" => "loop", "loop_id" => "lop1_1"}},
+            {"schedule:s1:1", %{"provider" => "schedule", "schedule_id" => "sch1_1"}}
+          ] do
+        wake = later |> overtake_input(nil, 2_000) |> put_in([:payload, :trusted_origin], origin)
+        queued = reduce_session([%{type: "session_created", session_id: "s1"}, person, wake])
+        {events, true, hwm} = materialize(queued)
+        activated = SessionData.apply_events(queued, events)
+
+        # The wake acts with its creator's authority, so it queues behind the
+        # person instead of joining their activation and their reply scope.
+        assert {[], false, 0} = materialize(activated)
+
+        assert %{"source_message_id" => "person-1", "context_source_message_ids" => ["person-1"]} =
+                 InternalSession.terminal_reply_source_scope(InternalSession.open(activated))
+
+        acked =
+          SessionData.apply_event(activated, %{
+            "type" => "ack",
+            "session_id" => "s1",
+            "last_ack_message_id" => hwm
+          })
+
+        {events, true, _hwm} = materialize(acked)
+
+        assert Enum.map(
+                 Enum.filter(events, &(&1["type"] == "delivery")),
+                 & &1["source_message_id"]
+               ) ==
+                 [later]
+      end
+    end
+
     test "a person overtaking other threads brings their thread's queued messages" do
       queued =
         reduce_session([

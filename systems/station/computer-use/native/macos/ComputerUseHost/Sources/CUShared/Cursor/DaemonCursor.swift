@@ -1,6 +1,7 @@
 import AppKit
 import CoreGraphics
 import Foundation
+import QuartzCore
 
 /// The single, long-lived overlay cursor owned by the daemon.
 ///
@@ -18,9 +19,13 @@ public final class DaemonCursor {
 
     private let size = CGSize(width: 160, height: 160)
     private var panel: ActionOverlayPanel?
+    private var containerView: NSView?
     private var view: ActionOverlayCursorView?
     private var currentAnchor: CursorAnchor?
+    private var appliedOrdering: WindowOrdering?
     private var materialized = false
+    private var hiddenByConfinement = false
+    private var hiddenByCaller = false
 
     private var poseScreen: CGPoint = .zero
     private var poseCanvasTheta: CGFloat = ActionOverlayApproachConstants.cursorDockHeading
@@ -28,6 +33,101 @@ public final class DaemonCursor {
     private var stopRequested: Bool = false
 
     private let planner = ActionOverlayBezierPlanner.default
+
+    /// Optional AppKit-space clipping rectangle (e.g. the isolated virtual display).
+    /// When set, the cursor panel is clipped strictly inside these bounds so the
+    /// arrow sprite never bleeds across an adjacent physical display boundary, while
+    /// offsetting the inner view so the arrow hotspot remains pixel-exact.
+    public var confinementAppKitBounds: CGRect? {
+        didSet {
+            guard materialized else { return }
+            updatePanelGeometry(forScreen: poseScreen)
+            if !hiddenByConfinement, !hiddenByCaller, let currentAnchor {
+                applyAnchor(currentAnchor, force: true)
+            }
+        }
+    }
+
+    public enum WindowOrdering: Equatable, Sendable {
+        case elevated(level: Int)
+        case aboveWindow(number: Int, layer: Int)
+    }
+
+    /// Resolves the window level and ordering for the AI cursor panel.
+    ///
+    /// When confined to an isolated virtual display (`confinementAppKitBounds != nil`),
+    /// the display belongs exclusively to the agent and the panel is strictly clipped
+    /// inside its bounds, so we keep the cursor at `screenSaverLevel + 2` (between the
+    /// click ripple at `+1` and the `Comma AI` badge at `+3`). Demoting it to layer `0`
+    /// on `.window` actions would allow target app windows, sheets, popovers, and menus
+    /// on the virtual desktop to bury the pointer.
+    ///
+    /// On physical displays (`confinementAppKitBounds == nil`), `.window` anchors stay
+    /// pinned at the target window's layer immediately above that window so unrelated
+    /// user foreground windows continue to occlude the background cursor naturally.
+    public nonisolated static func resolvedWindowOrdering(
+        for anchor: CursorAnchor,
+        confinementAppKitBounds: CGRect?,
+        screenSaverLevel: Int = Int(CGWindowLevelForKey(.screenSaverWindow))
+    ) -> WindowOrdering {
+        if let bounds = confinementAppKitBounds, !bounds.isEmpty {
+            return .elevated(level: screenSaverLevel + 2)
+        }
+        switch anchor {
+        case let .window(number, layer):
+            if number > 0 {
+                return .aboveWindow(number: number, layer: layer)
+            }
+            return .elevated(level: screenSaverLevel + 2)
+        case .display:
+            return .elevated(level: screenSaverLevel + 2)
+        }
+    }
+
+    public struct PanelPlacement: Equatable, Sendable {
+        public let panelFrame: CGRect
+        public let viewOrigin: CGPoint
+
+        public init(panelFrame: CGRect, viewOrigin: CGPoint) {
+            self.panelFrame = panelFrame
+            self.viewOrigin = viewOrigin
+        }
+    }
+
+    /// Computes the clipped panel frame and subview origin for a cursor hotspot at
+    /// `point` (AppKit screen coordinates). Returns `nil` when confined to `bounds`
+    /// and the hotspot lies outside `bounds` (or leaves no visible intersection).
+    public nonisolated static func panelPlacement(
+        forScreen point: CGPoint,
+        size: CGSize = CGSize(width: 160, height: 160),
+        in bounds: CGRect? = nil
+    ) -> PanelPlacement? {
+        let unclipped = CGRect(
+            x: point.x - size.width / 2,
+            y: point.y - size.height / 2,
+            width: size.width,
+            height: size.height
+        )
+        guard let bounds, !bounds.isEmpty else {
+            return PanelPlacement(panelFrame: unclipped, viewOrigin: .zero)
+        }
+        guard point.x >= bounds.minX - 1, point.x <= bounds.maxX + 1,
+              point.y >= bounds.minY - 1, point.y <= bounds.maxY + 1
+        else {
+            return nil
+        }
+        let clipped = unclipped.intersection(bounds)
+        guard !clipped.isNull, !clipped.isEmpty, clipped.width >= 1, clipped.height >= 1 else {
+            return nil
+        }
+        return PanelPlacement(
+            panelFrame: clipped,
+            viewOrigin: CGPoint(
+                x: unclipped.minX - clipped.minX,
+                y: unclipped.minY - clipped.minY
+            )
+        )
+    }
 
     private init() {}
 
@@ -57,11 +157,27 @@ public final class DaemonCursor {
 
         ActionOverlayRuntime.pump(for: ActionOverlayTiming.postApproachDwell)
 
-        if emitClickRipples {
-            VirtualDesktopClickRipple.shared.emit(at: poseScreen)
+        if emitClickRipples, kind.emitsClickRipple {
+            let rippleWin = VirtualDesktopClickRipple.shared.emit(at: poseScreen)
+            if rippleWin > 0, let panel, confinementAppKitBounds == nil,
+               case let .window(_, layer) = currentAnchor
+            {
+                panel.level = NSWindow.Level(rawValue: layer)
+                panel.order(.above, relativeTo: rippleWin)
+                appliedOrdering = nil
+                VirtualDesktopClickRipple.shared.syncWindowAnchor(
+                    currentAnchor,
+                    cursorWindowNumber: panel.windowNumber,
+                    force: true
+                )
+                CATransaction.flush()
+            }
         }
         try body()
 
+        if let currentAnchor {
+            applyAnchor(currentAnchor, force: true)
+        }
         ActionOverlayRuntime.pump(for: ActionOverlayTiming.finalHold)
     }
 
@@ -130,6 +246,9 @@ public final class DaemonCursor {
 
         try onDragUp(endScreenPoint)
 
+        if let currentAnchor {
+            applyAnchor(currentAnchor, force: true)
+        }
         ActionOverlayRuntime.pump(for: ActionOverlayTiming.finalHold)
     }
 
@@ -151,13 +270,18 @@ public final class DaemonCursor {
 
     public func tearDown() {
         emitClickRipples = false
+        confinementAppKitBounds = nil
         VirtualDesktopClickRipple.shared.tearDown()
         panel?.orderOut(nil)
         panel?.close()
         panel = nil
+        containerView = nil
         view = nil
         currentAnchor = nil
+        appliedOrdering = nil
         materialized = false
+        hiddenByConfinement = false
+        hiddenByCaller = false
         hasAnimatedApproachOnce = false
         stopRequested = false
     }
@@ -228,14 +352,22 @@ public final class DaemonCursor {
     /// marker overlay takes over; leaving our sprite visible alongside
     /// would double-draw.
     public func hidePanel() {
+        hiddenByCaller = true
+        appliedOrdering = nil
         panel?.orderOut(nil)
     }
 
     /// Inverse of `hidePanel()` — re-orders the existing panel front at
-    /// the current pose. Does nothing if not materialized.
+    /// the current pose. Does nothing if not materialized or currently
+    /// outside `confinementAppKitBounds`.
     public func showPanel() {
-        guard let panel else { return }
-        panel.orderFrontRegardless()
+        hiddenByCaller = false
+        guard let panel, !hiddenByConfinement else { return }
+        if let currentAnchor {
+            applyAnchor(currentAnchor, force: true)
+        } else {
+            panel.orderFrontRegardless()
+        }
     }
 
     // MARK: - Private
@@ -245,7 +377,7 @@ public final class DaemonCursor {
         fallbackWindowFrame: CGRect
     ) {
         if materialized {
-            applyAnchor(target)
+            applyAnchor(target, force: true)
             return
         }
 
@@ -260,64 +392,133 @@ public final class DaemonCursor {
         poseScreen = initialScreenPoint
         poseCanvasTheta = ActionOverlayApproachConstants.cursorDockHeading
 
+        let placement = Self.panelPlacement(
+            forScreen: initialScreenPoint,
+            size: size,
+            in: confinementAppKitBounds
+        )
+        let initialPanelFrame = placement?.panelFrame
+            ?? CGRect(origin: panelOrigin(forScreen: initialScreenPoint), size: size)
+        let initialViewOrigin = placement?.viewOrigin ?? .zero
+
+        let container = NSView(frame: CGRect(origin: .zero, size: initialPanelFrame.size))
+        container.wantsLayer = true
+        container.layer?.masksToBounds = true
+        container.layer?.isOpaque = false
+        container.layer?.backgroundColor = NSColor.clear.cgColor
+
         let newView = ActionOverlayCursorView(
-            frame: CGRect(origin: .zero, size: size)
+            frame: CGRect(origin: initialViewOrigin, size: size)
         )
         newView.canvasTheta = poseCanvasTheta
+        container.addSubview(newView)
 
         let newPanel = ActionOverlayPanel(
-            contentRect: CGRect(origin: panelOrigin(forScreen: initialScreenPoint), size: size),
+            contentRect: initialPanelFrame,
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )
+        newPanel.isReleasedWhenClosed = false
+        newPanel.hidesOnDeactivate = false
         newPanel.backgroundColor = .clear
         newPanel.isOpaque = false
         newPanel.hasShadow = false
         newPanel.ignoresMouseEvents = true
         newPanel.animationBehavior = .none
-        newPanel.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
-        newPanel.contentView = newView
+        newPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        newPanel.contentView = container
 
         panel = newPanel
+        containerView = container
         view = newView
-        applyAnchor(target)
+        hiddenByConfinement = (placement == nil)
+        if !hiddenByConfinement, !hiddenByCaller {
+            applyAnchor(target, force: true)
+        } else {
+            currentAnchor = target
+            appliedOrdering = nil
+        }
 
         newPanel.displayIfNeeded()
+        CATransaction.flush()
         ActionOverlayRuntime.pump(for: ActionOverlayTiming.bootstrapHold)
 
         materialized = true
     }
 
-    private func applyAnchor(_ anchor: CursorAnchor) {
-        guard let panel else { return }
-        switch anchor {
-        case let .window(number, layer):
+    private func applyAnchor(_ anchor: CursorAnchor, force: Bool = false) {
+        currentAnchor = anchor
+        guard let panel, !hiddenByConfinement, !hiddenByCaller else { return }
+        let ordering = Self.resolvedWindowOrdering(
+            for: anchor,
+            confinementAppKitBounds: confinementAppKitBounds
+        )
+        guard force || appliedOrdering != ordering else { return }
+        appliedOrdering = ordering
+        switch ordering {
+        case let .aboveWindow(number, layer):
             panel.level = NSWindow.Level(rawValue: layer)
-            if number > 0 {
-                panel.order(.above, relativeTo: number)
-            } else {
-                panel.orderFrontRegardless()
-            }
-        case .display:
-            // Foreground anchor: float above normal app windows but below
-            // the screen-saver layer. Adding +2 puts us comfortably above
-            // a dim mask if one is later layered at the screen-saver level.
-            let level = Int(CGWindowLevelForKey(.screenSaverWindow)) + 2
+            panel.order(.above, relativeTo: number)
+            VirtualDesktopClickRipple.shared.syncWindowAnchor(
+                anchor,
+                cursorWindowNumber: panel.windowNumber,
+                force: force
+            )
+        case let .elevated(level):
             panel.level = NSWindow.Level(rawValue: level)
             panel.orderFrontRegardless()
+            VirtualDesktopClickRipple.shared.syncWindowAnchor(
+                nil,
+                cursorWindowNumber: panel.windowNumber,
+                force: force
+            )
         }
-        currentAnchor = anchor
+        if force {
+            CATransaction.flush()
+        }
+    }
+
+    private func updatePanelGeometry(forScreen screenPoint: CGPoint) {
+        guard let panel, let containerView, let view else { return }
+        guard let placement = Self.panelPlacement(
+            forScreen: screenPoint,
+            size: size,
+            in: confinementAppKitBounds
+        ) else {
+            hiddenByConfinement = true
+            appliedOrdering = nil
+            panel.orderOut(nil)
+            return
+        }
+        panel.setFrame(placement.panelFrame, display: false)
+        containerView.frame = CGRect(origin: .zero, size: placement.panelFrame.size)
+        view.frame = CGRect(origin: placement.viewOrigin, size: size)
+        if hiddenByConfinement {
+            hiddenByConfinement = false
+            if !hiddenByCaller {
+                if let currentAnchor {
+                    applyAnchor(currentAnchor, force: true)
+                } else {
+                    panel.orderFrontRegardless()
+                }
+            }
+        }
     }
 
     private func applyPose(screenPoint: CGPoint, canvasTheta: CGFloat) {
         guard let panel, let view else { return }
         poseScreen = screenPoint
         poseCanvasTheta = canvasTheta
-        panel.setFrameOrigin(panelOrigin(forScreen: screenPoint))
+        updatePanelGeometry(forScreen: screenPoint)
         view.canvasTheta = canvasTheta
-        panel.displayIfNeeded()
+        if !hiddenByConfinement {
+            panel.displayIfNeeded()
+        }
         onPoseApplied?(screenPoint)
+        if !hiddenByConfinement {
+            CATransaction.flush()
+        }
     }
 
     private func animateApproach(

@@ -335,10 +335,10 @@ export function FilePreviewContent({
   // The browser decodes the image as it arrives, at any size.
   if (mediaUrl && kind === "image")
     return (
-      <img
-        alt={fileName}
-        className="max-h-full max-w-full rounded-lg object-contain"
+      <ImagePreview
+        key={mediaUrl}
         crossOrigin="anonymous"
+        fileName={fileName}
         src={mediaUrl}
       />
     );
@@ -406,18 +406,34 @@ function LoadedFilePreview({
       />
     );
   if (!url) return <FilePreviewLoading />;
-  if (kind === "image")
-    return (
-      <img
-        alt={fileName}
-        className="max-h-full max-w-full rounded-lg object-contain"
-        src={url}
-      />
-    );
+  if (kind === "image") return <ImagePreview key={url} fileName={fileName} src={url} />;
   if (kind === "audio" || kind === "video")
     return <MediaPreview fileName={fileName} kind={kind} url={url} />;
   return (
     <p className="text-sm text-secondary">{messages.file_preview_unavailable()}</p>
+  );
+}
+
+function ImagePreview({
+  crossOrigin,
+  fileName,
+  src,
+}: {
+  crossOrigin?: "anonymous" | undefined;
+  fileName: string;
+  src: string;
+}) {
+  const messages = useCommaMessages();
+  const [failed, setFailed] = useState(false);
+  if (failed) return <p role="alert">{messages.file_preview_failed()}</p>;
+  return (
+    <img
+      alt={fileName}
+      className="max-h-full max-w-full rounded-lg object-contain"
+      crossOrigin={crossOrigin}
+      onError={() => setFailed(true)}
+      src={src}
+    />
   );
 }
 

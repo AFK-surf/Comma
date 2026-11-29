@@ -14,7 +14,6 @@ import {
 import { useNavigate } from "@tanstack/react-router";
 import { useCallback, type MouseEvent, type ReactElement, type ReactNode } from "react";
 import { HoverCard, type HoverCardProps } from "@comma/ui/components/hover-card";
-import { StillfailProviderLogo } from "@comma/ui/components/provider-brand-logos";
 import { TaskLoopHoverDetails } from "./TaskLoopHoverDetails";
 import {
   TASK_LOOP_FILTER_KEYS,
@@ -416,17 +415,11 @@ export type TaskHostChipFacts = {
   machine: string | null;
   online: boolean | null;
   model: string | null;
-  /** A still.fail station's chat (it carries its still.fail page): it runs in still.fail. */
-  stillfail?: boolean | undefined;
 };
 
-/** The product's name (Monoid, still.fail before), as it writes it: never translated. */
-const STILLFAIL_PLACE = "Monoid";
-
 /**
- * The host chip's text. A known machine goes inside "On …"; a Monoid chat without a
- * linked machine reads "Monoid" (plus model); an unknown machine reads "On a computer",
- * with the model after it, never as the place.
+ * The host chip's text. A known machine goes inside "On …"; an unknown machine
+ * reads "On a computer", with the model after it, never as the place.
  */
 function taskHostChipText(
   host: TaskHostChipFacts,
@@ -439,17 +432,15 @@ function taskHostChipText(
     ? messages.station_task_on({
         where: [host.machine, host.model].filter(Boolean).join(" · "),
       })
-    : host.stillfail
-      ? [STILLFAIL_PLACE, host.model].filter(Boolean).join(" · ")
-      : [messages.station_task_hosted(), host.model].filter(Boolean).join(" · ");
+    : [messages.station_task_hosted(), host.model].filter(Boolean).join(" · ");
   return host.online === false
     ? `${where} · ${messages.station_task_offline()}`
     : where;
 }
 
 /**
- * Where a Task a station hosts runs: on which machine (or in still.fail), with which model, and whether the machine
- * is offline (where this device knows).
+ * Where a Task a station hosts runs: on which machine, with which model, and
+ * whether the machine is offline (where this device knows).
  */
 export function TaskHostChip({
   host,
@@ -461,7 +452,6 @@ export function TaskHostChip({
   testId?: string | undefined;
 }) {
   const messages = useCommaMessages();
-  const inStillfail = host.stillfail === true;
   return (
     <Chip
       className="comma-task-label-chip comma-task-platform-chip"
@@ -469,11 +459,7 @@ export function TaskHostChip({
       nested={nested}
       testId={testId}
     >
-      {inStillfail ? (
-        <StillfailProviderLogo className="comma-task-label-chip-icon" />
-      ) : (
-        <MacbookIcon className="comma-task-label-chip-icon" />
-      )}
+      <MacbookIcon className="comma-task-label-chip-icon" />
       <ChipLabelText text={taskHostChipText(host, messages)} />
     </Chip>
   );

@@ -33,8 +33,8 @@ Existing Composio connections can still serve supported tasks. Their presence do
 - Prefer structured or explicit output flags when supported by the installed CLI. In `2.6.0`, `linear issue query`, `linear issue view`, `linear label list`, and `linear project list` accept `--json`; `linear issue mine` does not.
 - Use managed OAuth for Linear credentials. When credentials are missing, expired, or insufficient, use `oauth.request_authorization` to connect the user's Linear account, then pass the saved credential to `env.exec` using `credential_env`.
 - Check existing issues before creating a new one unless the user explicitly asks to create a new issue.
-- Do not claim an issue was found, created, or updated until a `linear` command succeeds and returns an identifier or URL.
-- If auth or permissions fail, report the concrete blocker and the command that exposed it.
+- Do not claim an issue was found, created, or updated until a `linear` command succeeds and returns an identifier or URL; state the outcome in plain words (such as the issue key and URL) without quoting internal commands, GraphQL/API operation names, or raw return fields/flags unless asked.
+- If auth or permissions fail, explain the concrete blocker and next step in plain words (keep failing commands and raw errors in internal notes or `end_turn`'s reason unless asked).
 
 ## Managed OAuth
 
@@ -254,7 +254,7 @@ Setup workflow:
 ## Failure Handling
 
 - `linear` command missing after `npm install -g`: the binary is in the nvm version bin path. Symlink it: `ln -sf "$(npm prefix -g)/bin/linear" /home/sprite/.local/bin/linear`.
-- Network calls to `https://api.linear.app/graphql` fail: the selected environment may block outbound access. Report the blocker and the failing command, or use another connected environment that has network access.
+- Network calls to `https://api.linear.app/graphql` fail: the selected environment may block outbound access. Use another connected environment with network access, or explain the network blocker in plain words (keep the failing command internal unless asked).
 - `No API key configured`: the command did not export `LINEAR_API_KEY`. Export it from the injected token as Managed OAuth describes.
 - `No default team configured`: pass `--team <key>`, or `--all-teams` for `linear issue query`.
 - `whoami` works but an issue query fails: run `linear team list`; treat query errors caused by filters, sort, or project config as non-auth failures.

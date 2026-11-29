@@ -296,7 +296,7 @@ defmodule CommaWeb.Proactive do
          {:ok, _, owner} <- scope(ctx),
          {:ok, _, _, home} <- HomeMail.context(%{"id" => owner}, %{}, ctx.group_id),
          {:ok, conversation} <- Conversations.get_group_conversation_record(ctx.group_id, home),
-         {:ok, key} <- resolve(conversation, owner, args) do
+         {:ok, key} <- resolve(conversation, owner, args, ctx) do
       value = MailInteraction.entries(conversation)[key]
 
       args =
@@ -326,13 +326,24 @@ defmodule CommaWeb.Proactive do
       else: value["generation"]
   end
 
-  defp resolve(conversation, owner, %{"key" => key}) when is_binary(key) do
-    if get_in(MailInteraction.entries(conversation), [key, "owner_id"]) == owner,
-      do: {:ok, key},
-      else: {:error, :mail_source_not_found}
+  defp resolve(conversation, owner, %{"key" => key}, ctx) when is_binary(key) do
+    entries = MailInteraction.entries(conversation)
+
+    cond do
+      get_in(entries, [key, "owner_id"]) == owner ->
+        {:ok, key}
+
+      true ->
+        with {:ok, canonical} <- ProactiveWatch.matter_key(ctx, owner, key),
+             true <- get_in(entries, [canonical, "owner_id"]) == owner do
+          {:ok, canonical}
+        else
+          _ -> {:error, :mail_source_not_found}
+        end
+    end
   end
 
-  defp resolve(conversation, owner, _args) do
+  defp resolve(conversation, owner, _args, _ctx) do
     candidates =
       Enum.filter(MailInteraction.entries(conversation), fn {_key, value} ->
         value["owner_id"] == owner and value["state"] not in ~w(handled quiet)

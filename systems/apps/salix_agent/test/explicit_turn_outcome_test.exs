@@ -239,6 +239,67 @@ defmodule SalixAgent.ExplicitTurnOutcomeTest do
     refute_received {:no_reply, _source_ids}
   end
 
+  # A tool failure opens a visible-reply repair. Only a wake that no person,
+  # agent or Task waits on may close it with a silent end_turn.
+  for {label, origin} <- [
+        {"Loop", %{"provider" => "loop", "loop_id" => "lop1_bg"}},
+        {"schedule", %{"provider" => "schedule", "schedule_id" => "sch1_bg"}}
+      ] do
+    test "a #{label} wake settles on a silent end_turn after a failed tool call", %{
+      agent_id: agent_id
+    } do
+      silent_after_failed_tool!(agent_id, unquote(Macro.escape(origin)), %{
+        "outcome" => "done",
+        "no_reply" => true
+      })
+
+      session = await_settled!(agent_id)
+      refute SalixAgent.InternalSession.visible_reply_repair_exhausted?(session)
+
+      activity = SalixAgent.InternalAgentRuntime.project_session_activity(agent_id, session)
+      assert activity["state"] == "stopped"
+      refute Map.has_key?(activity, "issue")
+    end
+  end
+
+  for {label, origin, args} <- [
+        {"a Worker Task input",
+         %{
+           "provider" => "internal",
+           "conversation_kind" => "agent_task",
+           "source_actor_type" => "agent"
+         }, %{"outcome" => "done", "no_reply" => true}},
+        {"a Worker report to its Router",
+         %{
+           "provider" => "internal",
+           "conversation_kind" => "user_chat",
+           "source_actor_type" => "agent"
+         }, %{"outcome" => "done", "no_reply" => true}},
+        {"a Loop wake that ends blocked", %{"provider" => "loop", "loop_id" => "lop1_bg"},
+         %{"outcome" => "blocked", "reason" => "source unavailable", "no_reply" => true}}
+      ] do
+    test "#{label} keeps its repair on a silent end_turn after a failed tool call", %{
+      agent_id: agent_id
+    } do
+      silent_after_failed_tool!(
+        agent_id,
+        unquote(Macro.escape(origin)),
+        unquote(Macro.escape(args))
+      )
+
+      # The refused end_turn keeps the activation going.
+      {cleanup_llm_pid, messages, _tools} = await_request!()
+      assert inspect(messages) =~ "repair_required"
+
+      SystemsRuntime.Proc.send(
+        cleanup_llm_pid,
+        {:explicit_turn_llm_response, end_turn("finish-repair-cleanup")}
+      )
+
+      assert SalixAgent.InternalSession.visible_reply_repair_exhausted?(await_settled!(agent_id))
+    end
+  end
+
   @doc false
   def forward_no_reply(_event, _measurements, %{source_ids: source_ids}, owner),
     do: SystemsRuntime.Proc.send(owner, {:no_reply, source_ids})
@@ -637,6 +698,36 @@ defmodule SalixAgent.ExplicitTurnOutcomeTest do
     else
       await_recovery_request!(agent_id, attempts - 1)
     end
+  end
+
+  defp silent_after_failed_tool!(agent_id, origin, args) do
+    assert {:ok, :created} =
+             SalixAgent.deliver(
+               agent_id,
+               %{
+                 content: "background wake",
+                 session_id: @session_id,
+                 role: "user",
+                 trusted_origin: origin,
+                 created_at: SystemsClock.system_time(:second)
+               },
+               source_message_id: "turn-outcome:silent-after-failure"
+             )
+
+    respond!(
+      {:assistant, "malformed envelope",
+       [%{id: "silent-missing-tool", name: "call", args: %{"params" => %{}}}]}
+    )
+
+    projection_wake!(agent_id)
+    {repair_llm_pid, repair_messages, _tools} = await_request!()
+    assert_repair_contract!(repair_messages)
+
+    SystemsRuntime.Proc.send(
+      repair_llm_pid,
+      {:explicit_turn_llm_response,
+       {:assistant, "", [%{id: "finish-silent-repair", name: "end_turn", args: args}]}}
+    )
   end
 
   defp respond!(response) do

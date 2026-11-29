@@ -73,7 +73,7 @@ import CommaCore
                 ["id": "st-2", "name": "Lab · mini-1", "workspace": "Research Lab", "emoji": NSNull(), "station": "office-mini-1",
                  "stationCount": 1, "connected": false, "connectedAt": "2026-11-24T22:00:00Z"],
                 ["id": "st-3", "workspace": NSNull(), "connected": false, "connectedAt": NSNull()],
-            ], "notificationLevel": "issues", "notificationPending": false, "pending": NSNull(), "error": NSNull()]
+            ], "pending": NSNull(), "error": NSNull()]
         }
         harness.core.on("plugin.notice.claim") { _ in true }
         await harness.start()

@@ -380,6 +380,38 @@ enum ComputerUseCore {
         )
     }
 
+    /// Re-captures the exact `(pid, windowID)` after the host migrated the window
+    /// onto the virtual desktop, omitting the stale pre-migration frame hint and
+    /// refusing to fall back to another window if the migrated window closed.
+    static func recaptureMigratedSnapshot(
+        metadata: ComputerUseSnapshotMetadata,
+        includeScreenshot: Bool
+    ) throws -> RuntimeAppSnapshot {
+        guard AXIsProcessTrusted() else {
+            throw ComputerUseError.accessibilityPermissionDenied
+        }
+
+        guard let app = resolveRunningApp(metadata: metadata) else {
+            throw ComputerUseError.staleState(appName: metadata.appName)
+        }
+
+        return try captureSnapshot(
+            app: app,
+            selection: WindowSelection(titleSubstring: metadata.windowTitle),
+            includeScreenshot: includeScreenshot,
+            preferredWindowID: metadata.windowID,
+            preferredWindowFrame: nil,
+            requireExactWindowID: true
+        )
+    }
+
+    internal static func exactWindowIndex(
+        in windowIDs: [Int],
+        requiredWindowID: Int
+    ) -> Int? {
+        windowIDs.firstIndex(of: requiredWindowID)
+    }
+
     /// Look up the running app by bundleID + pid, falling back to pid-only if
     /// the metadata's bundleID is empty (unpackaged binaries have no bundle
     /// id, but we still identify them uniquely by pid).
@@ -576,7 +608,8 @@ enum ComputerUseCore {
         selection: WindowSelection,
         includeScreenshot: Bool,
         preferredWindowID: Int? = nil,
-        preferredWindowFrame: CGRect? = nil
+        preferredWindowFrame: CGRect? = nil,
+        requireExactWindowID: Bool = false
     ) throws -> RuntimeAppSnapshot {
         let appElement = AXUIElementCreateApplication(app.processIdentifier)
         configureAXMessagingTimeout(appElement)
@@ -589,7 +622,8 @@ enum ComputerUseCore {
             app: app,
             titleSubstring: selection.titleSubstring,
             preferredWindowID: preferredWindowID,
-            preferredWindowFrame: preferredWindowFrame
+            preferredWindowFrame: preferredWindowFrame,
+            requireExactWindowID: requireExactWindowID
         )
 
         let focusedElement = cuAttribute(
@@ -661,7 +695,8 @@ enum ComputerUseCore {
         app: NSRunningApplication,
         titleSubstring: String?,
         preferredWindowID: Int?,
-        preferredWindowFrame: CGRect? = nil
+        preferredWindowFrame: CGRect? = nil,
+        requireExactWindowID: Bool = false
     ) throws -> (element: AXUIElement, title: String, frame: CGRect, cgWindow: CUWindowSnapshot) {
         let windows = mergeAXWindowCandidates(
             listedWindows: cuAttribute(appElement, name: kAXWindowsAttribute as String) as [AXUIElement]? ?? [],
@@ -683,7 +718,8 @@ enum ComputerUseCore {
                 candidates: cgWindows,
                 preferredWindowID: preferredWindowID,
                 title: title,
-                frame: frame
+                frame: frame,
+                requireExactWindowID: requireExactWindowID
             )
 
             guard let cgWindow = matchingWindow else {
@@ -693,10 +729,19 @@ enum ComputerUseCore {
             candidates.append((window, title, frame, cgWindow))
         }
 
-        if let preferredWindowID,
-           let exact = candidates.first(where: { $0.3.windowID == preferredWindowID })
-        {
-            return exact
+        if let preferredWindowID {
+            if let exactIndex = Self.exactWindowIndex(
+                in: candidates.map(\.3.windowID),
+                requiredWindowID: preferredWindowID
+            ) {
+                return candidates[exactIndex]
+            }
+            if requireExactWindowID {
+                throw ComputerUseError.windowNotFound(
+                    app: app.localizedName ?? app.bundleIdentifier ?? "Unknown",
+                    title: titleSubstring
+                )
+            }
         }
 
         // Chrome/PWA rotates CG window IDs more aggressively than AX, so
@@ -761,9 +806,44 @@ enum ComputerUseCore {
         candidates: [CUWindowSnapshot],
         preferredWindowID: Int?,
         title: String,
-        frame: CGRect
+        frame: CGRect,
+        requireExactWindowID: Bool = false
     ) -> CUWindowSnapshot? {
-        if let exactWindowID = BackgroundSkyLight.cgWindowID(forAXWindow: axWindow),
+        matchCGWindow(
+            axWindowID: BackgroundSkyLight.cgWindowID(forAXWindow: axWindow),
+            candidates: candidates,
+            preferredWindowID: preferredWindowID,
+            title: title,
+            frame: frame,
+            requireExactWindowID: requireExactWindowID
+        )
+    }
+
+    /// Pairs an AX window with its corresponding CoreGraphics window snapshot.
+    ///
+    /// When `requireExactWindowID` is `true` (used by post-migration recapture),
+    /// pairing requires a verified `axWindowID == preferredWindowID` and refuses
+    /// all frame/title fallbacks so a same-frame sibling whose AX ID is unavailable
+    /// can never be paired with the target window's screenshot.
+    internal static func matchCGWindow(
+        axWindowID: CGWindowID?,
+        candidates: [CUWindowSnapshot],
+        preferredWindowID: Int?,
+        title: String,
+        frame: CGRect,
+        requireExactWindowID: Bool = false
+    ) -> CUWindowSnapshot? {
+        if requireExactWindowID {
+            guard let preferredWindowID,
+                  let axWindowID,
+                  Int(axWindowID) == preferredWindowID
+            else {
+                return nil
+            }
+            return candidates.first(where: { $0.windowID == preferredWindowID })
+        }
+
+        if let exactWindowID = axWindowID,
            let exact = candidates.first(where: { $0.windowID == Int(exactWindowID) })
         {
             return exact

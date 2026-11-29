@@ -12,7 +12,7 @@ import {
   type TaskLoopFilterKey,
   type TaskLoopFilterCounts,
 } from "../../tasks/taskLoopLabels";
-import { taskOriginKey, type TaskOriginKey } from "../../tasks/taskOrigin";
+import { taskPlatformKeys, type TaskOriginKey } from "../../tasks/taskOrigin";
 import {
   RequestPeople,
   requestPersonKey,
@@ -47,8 +47,13 @@ const itemRequestKey = (item: ProductInboxItem): string =>
 export type InboxPlatformCounts = ReadonlyMap<InboxPlatformKey, number>;
 
 /** Do not infer a provider for notifications whose origin is not recognized. */
+export const inboxPlatformKeys = (item: ProductInboxItem): InboxPlatformKey[] => {
+  const keys = taskPlatformKeys(item);
+  return keys.length > 0 ? keys : [INBOX_NO_PLATFORM];
+};
+
 export const inboxPlatformKey = (item: ProductInboxItem): InboxPlatformKey =>
-  taskOriginKey(item.origin) ?? INBOX_NO_PLATFORM;
+  inboxPlatformKeys(item)[0] ?? INBOX_NO_PLATFORM;
 
 /** Loop types and one-off Tasks use the same choices as the Tasks page. */
 export type InboxScheduleKey = TaskLoopFilterKey;
@@ -91,7 +96,7 @@ export function applyInboxFilters(
   return items.filter(
     (item) =>
       (filters.platforms === undefined ||
-        filters.platforms.has(inboxPlatformKey(item))) &&
+        inboxPlatformKeys(item).some((key) => filters.platforms!.has(key))) &&
       (filters.requests === undefined || filters.requests.has(itemRequestKey(item))) &&
       (item.kind !== "agent_task" ||
         (filters.statuses.has(
@@ -278,8 +283,9 @@ export function countInboxItemsByPlatform(
 ): InboxPlatformCounts {
   const counts = new Map<InboxPlatformKey, number>();
   for (const item of items) {
-    const origin = inboxPlatformKey(item);
-    counts.set(origin, (counts.get(origin) ?? 0) + 1);
+    for (const origin of inboxPlatformKeys(item)) {
+      counts.set(origin, (counts.get(origin) ?? 0) + 1);
+    }
   }
   return counts;
 }

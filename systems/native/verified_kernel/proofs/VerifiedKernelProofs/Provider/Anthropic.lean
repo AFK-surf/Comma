@@ -72,7 +72,7 @@ theorem anthropicParts_append {H E : List Term} {model v₀ v₁ : Term} {j₀ j
 
 /-- The Anthropic body before its streaming or effort setting. -/
 def anthropicBase (cfg msgs sys specs : Term) : Term :=
-  putOptional (putOptional (putOptional (obj [("model", cfg.get (a "model")),
+  putOptional (putOptional (putOptional (obj [Request.anthropicHead cfg,
     ("max_tokens", coalesce [cfg.get (a "max_tokens"), i 4096]), ("messages", msgs)]) "system" sys) "tools" specs)
     "thinking" (Request.anthropicThinking cfg)
 
@@ -81,8 +81,8 @@ theorem anthropic_body_parts {cfg : Term} {msgs tools : List Term} {mode : Strin
     ∃ x defs, (∃ j' k', anthropicParts msgs (cfg.get (a "model")) j' = .ok (x, k')) ∧
       (∃ j' k', (tools.mapM (toolSpec "anthropic")) j' = .ok (defs, k')) ∧
       ∀ sys ms t, x = .tuple [sys, list ms, t] → ∃ sys' specs out,
-        Request.cache sys (if tools.isEmpty then nil else list defs) (list ms) (cfg.get (a "prompt_caching")) t =
-          .tuple [sys', specs, list out] ∧
+        Request.cache sys (if tools.isEmpty then nil else list defs) (list ms) (cfg.get (a "prompt_caching")) t
+          (Request.cacheMarker cfg) = .tuple [sys', specs, list out] ∧
         ∀ kk ∈ ["messages", "system", "tools"], Provider.get v kk = Provider.get (anthropicBase cfg (list out) sys' specs) kk := by
   unfold Request.body at h
   simp (config := {decide := true}) only [↓reduceIte] at h
@@ -91,7 +91,7 @@ theorem anthropic_body_parts {cfg : Term} {msgs tools : List Term} {mode : Strin
   refine ⟨x, defs, ⟨_, _, hx⟩, ⟨_, _, hdefs⟩, ?_⟩
   rintro sys ms t rfl
   obtain ⟨sys', specs, out, hc, -⟩ := cache_erase sys (if tools.isEmpty then nil else list defs) ms
-    (cfg.get (a "prompt_caching")) t
+    (cfg.get (a "prompt_caching")) t (Request.cacheMarker cfg)
   refine ⟨sys', specs, out, hc, ?_⟩
   intro kk hkk
   simp only at h
@@ -109,19 +109,19 @@ theorem anthropic_body_parts {cfg : Term} {msgs tools : List Term} {mode : Strin
     · rw [pget_put_other _ _ (Ne.symm tailKeys.2)]; rfl
     · rfl
 
-theorem cache_out_erase {s t e tr s' t' : Term} {ms out : List Term}
-    (h : Request.cache s t (list ms) e tr = .tuple [s', t', list out]) :
+theorem cache_out_erase {s t e tr mk s' t' : Term} {ms out : List Term}
+    (h : Request.cache s t (list ms) e tr mk = .tuple [s', t', list out]) :
     out.map eraseMessage = ms.map eraseMessage := by
-  obtain ⟨s₂, t₂, out₂, h₂, erase, -⟩ := cache_erase s t ms e tr
+  obtain ⟨s₂, t₂, out₂, h₂, erase, -⟩ := cache_erase s t ms e tr mk
   rw [h] at h₂
   simp only [Term.tuple.injEq, List.cons.injEq, and_true] at h₂
   have e : out = out₂ := by have := h₂.2.2; simp only [list, Term.list.injEq] at this; exact this
   rw [e]; exact erase
 
-theorem cache_head_same {s t e tr tr' s₁ t₁ s₂ t₂ : Term} {ms ms' out out' : List Term}
-    (h : Request.cache s t (list ms) e tr = .tuple [s₁, t₁, list out])
-    (h' : Request.cache s t (list ms') e tr' = .tuple [s₂, t₂, list out']) : s₂ = s₁ ∧ t₂ = t₁ := by
-  obtain ⟨s₃, t₃, out₃, h₃, -, -, same, -⟩ := cache_erase s t ms e tr
+theorem cache_head_same {s t e tr tr' mk s₁ t₁ s₂ t₂ : Term} {ms ms' out out' : List Term}
+    (h : Request.cache s t (list ms) e tr mk = .tuple [s₁, t₁, list out])
+    (h' : Request.cache s t (list ms') e tr' mk = .tuple [s₂, t₂, list out']) : s₂ = s₁ ∧ t₂ = t₁ := by
+  obtain ⟨s₃, t₃, out₃, h₃, -, -, same, -⟩ := cache_erase s t ms e tr mk
   rw [h] at h₃
   simp only [Term.tuple.injEq, List.cons.injEq, and_true] at h₃
   obtain ⟨out₄, h₄⟩ := same ms' tr'
@@ -134,6 +134,11 @@ theorem anthropicBase_messages (cfg msgs sys specs : Term) :
   unfold anthropicBase
   rw [pget_putOptional_other _ _ (by decide), pget_putOptional_other _ _ (by decide),
     pget_putOptional_other _ _ (by decide)]
+  have hkey := Request.anthropicHead_key cfg
+  generalize Request.anthropicHead cfg = head at hkey ⊢
+  obtain ⟨key, value⟩ := head
+  have hne : key ≠ "messages" := by rcases hkey with h | h <;> (simp only at h; rw [h]; decide)
+  rw [get_obj_cons_ne _ _ hne]
   simp (config := {decide := true}) [get_obj_cons_ne]
 
 theorem anthropicBase_head (cfg msgs msgs' sys specs : Term) {k : String} (hk : k ≠ "messages") :
@@ -142,12 +147,16 @@ theorem anthropicBase_head (cfg msgs msgs' sys specs : Term) {k : String} (hk : 
   apply pget_putOptional_congr
   apply pget_putOptional_congr
   apply pget_putOptional_congr
-  by_cases hm : k = "model"
+  have hkey := Request.anthropicHead_key cfg
+  generalize Request.anthropicHead cfg = head at hkey ⊢
+  obtain ⟨key, value⟩ := head
+  simp only at hkey
+  by_cases hm : k = key
   · subst hm; simp
   · by_cases ht : k = "max_tokens"
     · subst ht
-      rw [get_obj_cons_ne _ _ (by decide : "model" ≠ "max_tokens"),
-        get_obj_cons_ne _ _ (by decide : "model" ≠ "max_tokens")]
+      have hne : key ≠ "max_tokens" := by rcases hkey with h | h <;> (rw [h]; decide)
+      rw [get_obj_cons_ne _ _ hne, get_obj_cons_ne _ _ hne]
       simp
     · rw [get_obj_cons_ne _ _ (Ne.symm hm), get_obj_cons_ne _ _ (Ne.symm hm),
         get_obj_cons_ne _ _ (Ne.symm ht), get_obj_cons_ne _ _ (Ne.symm ht),

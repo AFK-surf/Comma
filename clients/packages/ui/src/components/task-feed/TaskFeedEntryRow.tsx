@@ -133,13 +133,31 @@ function isDuplicateStepText(liveText: string, milestoneTitle: string): boolean 
 }
 
 function pullRequestIcon(state: TaskFeedPullRequest["state"]) {
-  if (state === "merged")
-    return <MergedIcon aria-hidden className="size-4 shrink-0 text-tertiary" />;
-  if (state === "closed")
-    return (
-      <PullRequestClosedIcon aria-hidden className="size-4 shrink-0 text-tertiary" />
-    );
-  return <PullRequestIcon aria-hidden className="size-4 shrink-0 text-tertiary" />;
+  switch (state) {
+    case "open":
+      return (
+        <PullRequestIcon
+          aria-hidden
+          className="size-4 shrink-0 text-fg-success-primary"
+        />
+      );
+    case "merged":
+      return (
+        <MergedIcon
+          aria-hidden
+          className="size-4 shrink-0 text-purple-500 dark:text-utility-purple-700"
+        />
+      );
+    case "closed":
+      return (
+        <PullRequestClosedIcon
+          aria-hidden
+          className="size-4 shrink-0 text-fg-error-primary"
+        />
+      );
+    case "draft":
+      return <PullRequestIcon aria-hidden className="size-4 shrink-0 text-tertiary" />;
+  }
 }
 
 function DefaultMediaStrip({ media }: { media: readonly TaskFeedMedia[] }) {
@@ -664,7 +682,7 @@ export const TaskFeedEntryRow = memo(function TaskFeedEntryRow({
             )
           ) : null}
 
-          {/* Quiet Monochrome Inline Attachment Pills */}
+          {/* Inline Attachment Pills */}
           {entry.pullRequest || entry.files.length > 0 ? (
             <div
               className={cx(
@@ -690,6 +708,7 @@ export const TaskFeedEntryRow = memo(function TaskFeedEntryRow({
                       <a
                         className="inline-flex h-8 shrink-0 items-center gap-sm rounded-full border border-primary bg-todo-kanban-bg-card-primary px-lg text-sm font-medium text-primary shadow-xs transition-colors hover:bg-secondary-hover focus-visible:shadow-focus-gray focus-visible:outline-none"
                         data-slot="task-feed-pr"
+                        data-state={entry.pullRequest.state}
                         href={entry.pullRequest.url}
                         rel="noreferrer"
                         target="_blank"

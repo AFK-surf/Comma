@@ -387,6 +387,16 @@ export const commaConversationSchema = lazySchema(() =>
       labels: z.array(z.string()).optional(),
       /** Where the Task was asked for: an IM provider name, or `comma` for the client. */
       origin: z.string().optional(),
+      /** Set when this Comma-initiated Task runs on a connected Monoid (`still.fail`) station. */
+      runs_on: z
+        .object({
+          kind: z.literal("stillfail"),
+          device_id: z.string().min(1).max(256).optional(),
+          workspace: z.string().min(1).max(256).optional(),
+        })
+        .strip()
+        .optional()
+        .catch(undefined),
       /** Client platform of the requesting Comma session, when it was a Comma client. */
       client_platform: z.string().optional(),
       /** Who sent the Task Request this Task was accepted from (`origin` is `task_request`). */
@@ -442,6 +452,16 @@ export const commaConversationPreviewSchema = lazySchema(() =>
       labels: z.array(z.string()).optional(),
       /** Where the Task was asked for: an IM provider name, or `comma`. */
       origin: z.string().optional(),
+      /** Set when this Comma-initiated Task runs on a connected Monoid (`still.fail`) station. */
+      runs_on: z
+        .object({
+          kind: z.literal("stillfail"),
+          device_id: z.string().min(1).max(256).optional(),
+          workspace: z.string().min(1).max(256).optional(),
+        })
+        .strip()
+        .optional()
+        .catch(undefined),
       /** Included only when the caller requests the Task's Worker identity. */
       bound_worker: commaBoundWorkerSchema.nullable().optional(),
       /** Comes with `bound_worker`: active worker sessions on a multi-session Task. */

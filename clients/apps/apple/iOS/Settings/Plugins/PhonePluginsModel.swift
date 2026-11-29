@@ -5,7 +5,7 @@ import CommaCore
 struct PhonePlugin: Identifiable, Sendable {
     /// Google Colab: its accounts run Colab VMs, which removing the plugin stops first.
     static let colab = "google-colab"
-    /// Monoid (`still.fail`): connects workspaces via stations and supports proactive notifications.
+    /// Monoid (`still.fail`): connects workspaces via stations.
     static let stillfail = "stillfail"
 
     let id: String
@@ -359,29 +359,15 @@ struct PhonePluginStation: Identifiable, Equatable, Sendable {
     var isOfflineConnected: Bool { connectedAt != nil && !connected }
 }
 
-/// Proactive notification level for connected Monoid chats.
-enum StillfailNotificationLevel: String, CaseIterable, Identifiable, Sendable {
-    case off
-    case actionNeeded = "action_needed"
-    case issues
-    case all
-
-    var id: String { rawValue }
-}
-
 @MainActor @Observable
 final class PhonePluginStationsModel {
     let scope: WorkspaceSettingsScope
     let plugin: String
     private(set) var stations: [PhonePluginStation]?
-    private(set) var notificationLevel: StillfailNotificationLevel = .actionNeeded
     private(set) var pending: String?
-    private(set) var notificationPending = false
     private(set) var error: String?
     /// Local request failure message shown under the workspaces when a disconnect or the subscription fails.
     private(set) var actionError: String?
-    /// Local failure message shown under the notification levels when saving one fails.
-    private(set) var notificationError: String?
 
     init(scope: WorkspaceSettingsScope, plugin: String) {
         self.scope = scope
@@ -406,10 +392,7 @@ final class PhonePluginStationsModel {
                 } else {
                     stations = nil
                 }
-                notificationLevel = json.string("notificationLevel")
-                    .flatMap(StillfailNotificationLevel.init(rawValue:)) ?? .actionNeeded
                 pending = json.string("pending")
-                notificationPending = json.bool("notificationPending")
                 error = json.string("error")
                 if error == nil { actionError = nil }
             case .failed(let err):
@@ -428,19 +411,6 @@ final class PhonePluginStationsModel {
         } catch {
             actionError = station.workspace.map { String(localized: "Couldn’t disconnect \($0). Try again.") }
                 ?? String(localized: "Couldn’t disconnect workspace. Try again.")
-            return false
-        }
-    }
-
-    @discardableResult
-    func setNotificationLevel(_ level: StillfailNotificationLevel) async -> Bool {
-        guard scope.current, !notificationPending, level != notificationLevel else { return false }
-        notificationError = nil
-        do {
-            _ = try await scope.call("plugin.station.notificationLevel.set", ["plugin": plugin, "level": level.rawValue])
-            return true
-        } catch {
-            notificationError = String(localized: "Couldn’t save notification level. Try again.")
             return false
         }
     }

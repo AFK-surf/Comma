@@ -607,7 +607,9 @@ defmodule CommaWeb.ProactiveExecution do
   end
 
   defp list_station_rows(group_id) do
-    SalixStore.StationTaskIndex.list_group(group_id, @station_read_limit)
+    group_id
+    |> SalixStore.StationTaskIndex.list_for_members()
+    |> Enum.take(@station_read_limit)
   rescue
     _ -> []
   end

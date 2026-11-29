@@ -358,8 +358,6 @@ class WorkspacePagesModelTest {
                     "connected" to false,
                     "connectedAt" to null,
                 )),
-            "notificationLevel" to "issues",
-            "notificationPending" to false,
             "pending" to null,
             "error" to null,
         ))
@@ -367,7 +365,6 @@ class WorkspacePagesModelTest {
         assertTrue(model.hasOfflineStation)
         assertTrue(model.stations!![1].offline)
         assertTrue(model.stations!![2].waiting)
-        assertEquals(StillfailNotificationLevel.ISSUES, model.notificationLevel)
 
         // Disconnect calls plugin.station.disconnect with workspace, plugin, station.
         h.core.on("plugin.station.disconnect") { JSONObject() }
@@ -377,22 +374,6 @@ class WorkspacePagesModelTest {
         assertEquals("stillfail", disc.getString("plugin"))
         assertEquals("st_offline", disc.getString("station"))
         assertNull(model.pending)
-
-        // Notification level change calls plugin.station.notificationLevel.set.
-        h.core.on("plugin.station.notificationLevel.set") { JSONObject() }
-        assertTrue(runBlocking { model.setNotificationLevel(StillfailNotificationLevel.ALL) })
-        val setLevel = h.core.called("plugin.station.notificationLevel.set").single()
-        assertEquals("wsp_test", setLevel.getString("workspace"))
-        assertEquals("stillfail", setLevel.getString("plugin"))
-        assertEquals("all", setLevel.getString("level"))
-        assertEquals(StillfailNotificationLevel.ALL, model.notificationLevel)
-        assertFalse(model.notificationPending)
-
-        // Failed notification level save rolls back to previous level and sets error.
-        h.core.on("plugin.station.notificationLevel.set") { throw CoreError("server_error", "boom", 500) }
-        assertFalse(runBlocking { model.setNotificationLevel(StillfailNotificationLevel.OFF) })
-        assertEquals(StillfailNotificationLevel.ALL, model.notificationLevel)
-        assertEquals("notification_save_failed", model.error)
         job.cancel()
     }
 

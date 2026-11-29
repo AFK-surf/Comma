@@ -319,8 +319,9 @@ public struct NotchDimensions: Equatable, Sendable {
 
     /// Computes the AppKit window frame (top-edge flush with `anchor.screenFrame.maxY`,
     /// horizontally centered on `anchor.screenFrame.midX`), including extra bottom/side
-    /// padding so subtle shadow never clips. Defaults to `.expanded` so existing callers
-    /// keep stable full-island bounds; pass `state: .compact` to shrink the panel when collapsed.
+    /// padding so subtle shadow never clips. Defaults to `.expanded` so the live panel
+    /// keeps constant bounds across morphs while dynamic `ignoresMouseEvents` handles
+    /// click-through outside the visible silhouette.
     public static func panelFrame(
         for anchor: NotchAnchorMetrics,
         state: NotchPresentationState = .expanded,
@@ -337,7 +338,7 @@ public struct NotchDimensions: Equatable, Sendable {
     }
 
     /// Exact visible silhouette bounding rect in AppKit screen coordinates (no shadow padding),
-    /// used for click-through gating (`ignoresMouseEvents`) and hover expand/collapse tracking.
+    /// used for dynamic `ignoresMouseEvents` click-through gating and hover/click hit-testing.
     public static func islandScreenRect(
         for state: NotchPresentationState,
         anchor: NotchAnchorMetrics

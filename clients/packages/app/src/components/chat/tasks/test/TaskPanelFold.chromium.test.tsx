@@ -11,6 +11,8 @@ import {
   type ReactNode,
 } from "react";
 import { afterEach, beforeEach, expect, it } from "vitest";
+import { page, userEvent } from "vitest/browser";
+import { ShellIconButton } from "../../../ShellIconButton";
 import { TaskPanelBody, TaskPanelToggle, useTaskPanelFold } from "../TaskPanelFold";
 import { setTaskPanelCollapsed } from "../taskPanelCollapse";
 import type { TaskDetailsPopoverProps } from "../TaskDetailsPopover";
@@ -345,4 +347,54 @@ it("lands the measured fold in the commit of a transition mount, before its pass
   } finally {
     actEnvironment.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment;
   }
+});
+
+it("keeps the floating group's corners concentric with its buttons and their focus ring inset", async () => {
+  const view = render(
+    <TaskHost
+      actions={
+        <ShellIconButton
+          icon="expand"
+          label="Open task"
+          onClick={noop}
+          testId="chat-open-page"
+        />
+      }
+      width={600}
+    />
+  );
+
+  const buttons = Array.from(
+    view.container.querySelectorAll<HTMLButtonElement>(".comma-task-panel-float button")
+  );
+  expect(buttons).toHaveLength(2);
+  const corner = getComputedStyle(
+    view.container.querySelector(".comma-task-panel-float")!
+  );
+  const inset = parseFloat(corner.paddingTop) + parseFloat(corner.borderTopWidth);
+  for (const button of buttons) {
+    const radius = parseFloat(getComputedStyle(button).borderTopLeftRadius);
+    expect(radius).toBeLessThan(button.getBoundingClientRect().height / 2);
+    expect(parseFloat(corner.borderTopLeftRadius)).toBeCloseTo(radius + inset, 1);
+  }
+
+  await userEvent.tab();
+  const openPageButton = page
+    .getByTestId("chat-open-page")
+    .element() as HTMLButtonElement;
+  expect(openPageButton.matches(":focus-visible")).toBe(true);
+  const focusStyle = getComputedStyle(openPageButton);
+  expect(focusStyle.boxShadow).toContain("inset");
+});
+
+it("lifts the corner capsule with the extra-small shadow", () => {
+  const view = render(<TaskHost width={600} />);
+  const corner = view.container.querySelector<HTMLElement>(".comma-task-panel-float")!;
+  const reference = document.createElement("div");
+  reference.style.boxShadow = "var(--shadow-xs)";
+  document.body.append(reference);
+
+  expect(getComputedStyle(corner).boxShadow).toBe(
+    getComputedStyle(reference).boxShadow
+  );
 });

@@ -42,14 +42,6 @@ defmodule CommaWeb.Application do
     )
 
     SystemsRuntime.put_env(:salix_im, :task_status_observer, CommaWeb.TaskStatusObserver)
-
-    SystemsRuntime.put_env(
-      :salix_web,
-      :station_task_index_observer,
-      CommaWeb.ProactiveStationTask
-    )
-
-    SystemsRuntime.put_env(:salix_im, :station_task_observer, CommaWeb.ProactiveStationTask)
     SalixEnv.Registry.observe_device_connects(CommaWeb.DeviceSetupOffers)
     SystemsRuntime.put_env(:salix_agent, :loop_authorization_adapter, CommaWeb.ProactiveWatch)
     SystemsRuntime.put_env(:salix_agent, :stations, CommaWeb.Stations)

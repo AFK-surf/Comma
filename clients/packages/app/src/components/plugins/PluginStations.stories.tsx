@@ -49,8 +49,6 @@ const meta = {
           stationCount: null,
         },
       ],
-      notificationLevel: "action_needed",
-      notificationPending: false,
       error: null,
       pending: null,
     },
@@ -66,8 +64,6 @@ export const None: Story = {
   args: {
     value: {
       stations: [],
-      notificationLevel: "action_needed",
-      notificationPending: false,
       error: null,
       pending: null,
     },

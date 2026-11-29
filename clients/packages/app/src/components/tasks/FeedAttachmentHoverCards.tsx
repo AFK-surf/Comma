@@ -223,6 +223,7 @@ function FeedMediaStreamItem({
       alt={label}
       className="max-w-full! aspect-auto! size-full! rounded-none! [&_.chat-panel-image-preview-trigger]:rounded-none! [&_img]:size-full [&_img]:object-cover"
       previewTitle={label}
+      showCopyButton={false}
       src={url}
     />
   );

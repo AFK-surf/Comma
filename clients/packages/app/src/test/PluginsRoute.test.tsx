@@ -183,8 +183,6 @@ function scriptedCore() {
           return (
             script.stations ?? {
               stations: null,
-              notificationLevel: "action_needed",
-              notificationPending: false,
               error: null,
               pending: null,
             }
@@ -1311,8 +1309,6 @@ describe("PluginsRoute", () => {
             stationCount: null,
           },
         ],
-        notificationLevel: "action_needed",
-        notificationPending: false,
         error: null,
         pending: null,
       },
@@ -1330,23 +1326,7 @@ describe("PluginsRoute", () => {
     expect(screen.getByText("via desk")).toBeVisible();
     expect(screen.getByText("3 stations")).toBeVisible();
     expect(screen.getByText("Not connected yet")).toBeVisible();
-
-    expect(
-      screen.getByText(
-        "Notify when a chat needs your approval, login, choice, or reply."
-      )
-    ).toBeVisible();
-    const notificationsTrigger = screen.getByRole("button", {
-      name: /Notifications/,
-    });
-    expect(notificationsTrigger).toHaveTextContent("Action needed");
-
-    await press(notificationsTrigger);
-    await flush();
-    await press(screen.getByRole("option", { name: /Action & failures/ }));
-    expect(core.sentTo("plugin.station.notificationLevel.set")).toEqual([
-      { workspace: WS, plugin: "notion", level: "issues" },
-    ]);
+    expect(screen.queryByRole("heading", { name: "Notifications" })).toBeNull();
 
     await press(screen.getByRole("button", { name: "More for Acme" }));
     await flush();
@@ -1358,6 +1338,44 @@ describe("PluginsRoute", () => {
     expect(core.sentTo("plugin.station.disconnect")).toEqual([
       { workspace: WS, plugin: "notion", station: "dev_a" },
     ]);
+  });
+
+  it("refreshes pending still.fail stations when the connect-line dialog closes", async () => {
+    const stillfail = {
+      ...notionPlugin,
+      id: "stillfail",
+      name: "Monoid",
+      brand: "stillfail",
+      installed: true,
+      stations: true,
+    };
+    script.catalog = [stillfail];
+    render(<PluginsRoute />);
+    await flush();
+
+    notify({
+      kind: "configure",
+      origin: "plugins",
+      plugin: "stillfail",
+      configuration: {
+        workspace: WS,
+        plugin: stillfail,
+        operation: "install",
+        setup: {
+          format: "show",
+          key: "line",
+          label: "Connect line",
+          value: "comma wss://salix.comma.surf salix_conn_test",
+          helpUrl: "https://still.fail",
+        },
+      },
+    });
+    await flush();
+
+    const dialog = await screen.findByRole("dialog");
+    await press(within(dialog).getByRole("button", { name: "Done" }));
+    await flush();
+    expect(core.sentTo("plugin.authorization.check")).toEqual([{}]);
   });
 
   it("reads no tool groups for a plugin whose MCP has none", async () => {
@@ -2354,8 +2372,6 @@ describe("PluginsRoute Google Colab", () => {
           stationCount: 1,
         },
       ],
-      notificationLevel: "action_needed",
-      notificationPending: false,
       error: null,
       pending: null,
     };
@@ -2371,52 +2387,8 @@ describe("PluginsRoute Google Colab", () => {
     // Offline banner uses plural-safe phrasing for multiple offline workspaces
     expect(screen.getByRole("status")).toHaveTextContent(/Offline: Lab, Staging\./i);
 
-    // Lightweight notification dropdown shows selected level description and Monoid copy in options
-    const notificationsTrigger = screen.getByRole("button", {
-      name: /Notifications/,
-    });
-    expect(notificationsTrigger).toHaveTextContent("Action needed");
-    expect(notificationsTrigger).not.toBeDisabled();
-    await user.click(notificationsTrigger);
-    await flush();
-    expect(screen.getByRole("option", { name: /^Off/ })).toHaveTextContent(
-      /No proactive reminders for Monoid chats/i
-    );
-
-    // Plugin settings stays a clean configuration page (Monoid tasks live in the main Tasks board)
+    // One-way Monoid integration: no reverse notification controls or inline task list
+    expect(screen.queryByRole("heading", { name: "Notifications" })).toBeNull();
     expect(screen.queryByRole("heading", { name: "Monoid tasks" })).toBeNull();
-  });
-
-  it("disables the Monoid notification dropdown while saving", async () => {
-    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
-    const monoidPlugin: CommaPlugin = {
-      brand: "stillfail",
-      category: "Integrations",
-      description: "Connect Monoid workspaces.",
-      id: "stillfail",
-      installed: true,
-      locked: false,
-      mcps: [{ id: "stillfail-mcp", name: "Monoid" }],
-      name: "Monoid",
-      skills: [],
-      stations: true,
-      summary: "Connect Monoid workspaces.",
-    };
-    script.catalog = [monoidPlugin];
-    script.stations = {
-      stations: [],
-      notificationLevel: "action_needed",
-      notificationPending: true,
-      error: null,
-      pending: null,
-    };
-    render(<PluginsRoute />);
-    await flush();
-    await user.click(
-      screen.getByRole("button", { name: "View Monoid plugin details" })
-    );
-    await flush();
-
-    expect(screen.getByRole("button", { name: /Notifications/ })).toBeDisabled();
   });
 });

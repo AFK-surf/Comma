@@ -58,7 +58,9 @@ is present. When **both** are available:
 - Results can be large; when a result comes back truncated, narrow the
   request (fewer items, filters, pagination) instead of retrying as-is.
 - Do not claim a provider-side change happened until the execute result shows
-  `successful=true`.
+  `successful=true`; state the outcome to the user in plain words without
+  quoting tool slugs, API or operation names, or raw return fields/flags
+  unless asked.
 
 ## Connecting an account
 

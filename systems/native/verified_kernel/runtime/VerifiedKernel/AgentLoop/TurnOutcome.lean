@@ -33,11 +33,16 @@ def decision (args : Term) : Option Term := do
   let carried ← reply (value args "reply")
   let reason := trimmed (value args "reason")
   let outcome := value args "outcome"
+  let noReply := value args "no_reply" == a "true"
   let base ←
     if outcome == b "done" then some (Term.map [(a "outcome", b "done"), (a "reason", nil)])
     else if outcome == b "blocked" && reason != b "" then
       some (Term.map [(a "outcome", b "blocked"), (a "reason", reason)])
     else none
+  -- Only a completed turn may declare deliberate silence: a blocked turn still
+  -- owes its repair a visible result.
+  let base := if carried == nil && noReply && outcome == b "done" then
+    base.put (a "no_reply") (a "true") else base
   return if carried == nil then base else base.put (a "reply") carried
 
 private def endTurn (call : Term) : Bool :=

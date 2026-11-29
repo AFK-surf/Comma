@@ -128,6 +128,37 @@ describe("a workspace's task list", () => {
     expect(JSON.stringify(cached())).not.toContain("secret_internal_field");
   });
 
+  it("carries a Monoid station runs_on target and drops unreadable runs_on instead of failing the list", async () => {
+    const t = setup();
+    t.api.on("GET", listA, {
+      data: [
+        conversation("c-monoid", {
+          origin: "comma",
+          runs_on: { kind: "stillfail", device_id: "dev_sf", workspace: "AFK-surf" },
+        }),
+        conversation("c-bad", {
+          origin: "comma",
+          runs_on: { kind: "unknown", device_id: 123 },
+        }),
+      ],
+    });
+    t.core.observeSession(signedIn());
+    const shown = t.watch({ topic: "tasks", workspace: "wsp_a" });
+    await t.time.pass(100);
+    expect(shown().items).toMatchObject([
+      {
+        conversationId: "c-monoid",
+        origin: "comma",
+        runsOn: { kind: "stillfail", deviceId: "dev_sf", workspace: "AFK-surf" },
+      },
+      {
+        conversationId: "c-bad",
+        origin: "comma",
+      },
+    ]);
+    expect(shown().items[1]?.runsOn).toBeUndefined();
+  });
+
   it("carries a coding task's pull request, and drops one it cannot read instead of failing the list", async () => {
     const t = setup();
     const url = "https://github.com/acme/api/pull/12";

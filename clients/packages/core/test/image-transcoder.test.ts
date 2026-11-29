@@ -34,6 +34,24 @@ function heicFixture() {
   return readFile(new URL("fixtures/image-transcoder/1x1.heic", import.meta.url));
 }
 
+function jpegWithSof(w: number, h: number) {
+  return Buffer.from([
+    0xff,
+    0xd8,
+    0xff,
+    0xc0,
+    0x00,
+    0x07,
+    0x08,
+    (h >> 8) & 0xff,
+    h & 0xff,
+    (w >> 8) & 0xff,
+    w & 0xff,
+    0xff,
+    0xd9,
+  ]);
+}
+
 describe("createDarwinImageTranscoder", () => {
   it("installs nothing off macOS", () => {
     expect(createDarwinImageTranscoder({ platform: "linux" })).toBeUndefined();
@@ -110,6 +128,32 @@ describe("createDarwinImageTranscoder", () => {
     );
     expect(result.size).toBe(4);
     expect(result.name).toBe("IMG_2050.jpg");
+  });
+
+  it("re-encodes at a 4096px longest edge when JPEG dimensions exceed the server readback bound", async () => {
+    const run = vi.fn(async (_command: string, args: readonly string[]) => {
+      await writeFile(
+        args[args.length - 1]!,
+        args.includes("-Z") ? jpegWithSof(4_096, 1_365) : jpegWithSof(9_000, 3_000)
+      );
+    });
+    const transcode = createDarwinImageTranscoder({
+      platform: "darwin",
+      run,
+      tempRoot: await tempRoot(),
+    })!;
+
+    const result = await transcode(
+      { data: new Blob(["heic"]), name: "PANO_0001.HEIC", size: 4 },
+      new AbortController().signal
+    );
+
+    expect(run).toHaveBeenCalledTimes(2);
+    expect(run.mock.calls[0]?.[1]).not.toContain("-Z");
+    expect(run.mock.calls[1]?.[1]).toEqual(
+      expect.arrayContaining(["-Z", "4096", "--out"])
+    );
+    expect(result.name).toBe("PANO_0001.jpg");
   });
 
   it("hands the abort signal and a timeout to the image tool", async () => {

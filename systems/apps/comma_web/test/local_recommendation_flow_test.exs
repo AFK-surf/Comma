@@ -2822,8 +2822,23 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
 
     assert next_at > SystemsClock.system_time(:millisecond)
 
-    assert {:error, :proactive_notification_budget_exhausted} =
+    # A retry of the same decision under a new request_id spends nothing.
+    assert {:ok, %{"decision" => %{"decided_at" => ^decided_at}}} =
              CommaWeb.Proactive.act(%{notify | "request_id" => "decide-2"}, ctx)
+
+    assert {:ok, %{"notification_budget" => %{"remaining" => 0, "next_at" => ^next_at}}} =
+             CommaWeb.Proactive.state(%{}, ctx)
+
+    # Another matter waits for the spacing.
+    assert {:error, :proactive_notification_budget_exhausted} =
+             CommaWeb.Proactive.act(
+               %{
+                 "action" => "notify",
+                 "key" => key.("review the budget"),
+                 "request_id" => "decide-2b"
+               },
+               ctx
+             )
 
     # A reserve-eligible matter, whose cost lands within the action window,
     # skips the spacing.

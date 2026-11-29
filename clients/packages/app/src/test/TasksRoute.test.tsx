@@ -26,11 +26,6 @@ import { taskStatusBucket } from "@comma/ui/components/task-workspace";
 import { Toaster, toast } from "@comma/ui/components/toast";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CommaAuthContext } from "../components/auth-context";
-import {
-  ChatSidebarProvider,
-  tasksSidebarHost,
-  useChatSidebar,
-} from "../components/chat-sidebar/ChatSidebarContext";
 import { ChatProvider } from "../components/chat/ChatProvider";
 import {
   TaskWorkspacePanel,
@@ -215,142 +210,6 @@ describe("TasksRoute", () => {
     expect(decodeURIComponent(router.state.location.pathname)).toBe(
       `/tasks/w1/grp_test/station:${station}:7`
     );
-  });
-
-  it("opens a still.fail chat at its page in still.fail, not inside the app", async () => {
-    const id = "station:stillfail-dev_sf:12@st_b";
-    const projection = createProductInboxProjectionHarness({
-      initial: {
-        activeWorkspaceId: "w1",
-        lastSyncedAt: 1_000,
-        source: "live-sync",
-        items: [
-          {
-            id,
-            source: "station.chat",
-            groupId: "grp_test",
-            workspaceId: "w1",
-            workspaceName: "My Workspace",
-            conversationId: id,
-            kind: "agent_task",
-            labels: [],
-            title: "Review the launch copy",
-            status: "in_progress",
-            updatedAt: 3_000,
-            url: "https://still.fail/c/12",
-            host: {
-              station: "stillfail-dev_sf",
-              thread: "12@st_b",
-              machine: null,
-              model: null,
-              runtime: null,
-            },
-          },
-        ],
-        workspaces: [{ id: "w1", name: "My Workspace", group_id: "grp_test" }],
-      },
-    });
-    const windowOpen = vi.spyOn(window, "open").mockImplementation(() => null);
-    installNativeBridgeMock({ platform: "web" });
-    const { router } = renderTasksRoute(projection.controller);
-    await flush();
-    const before = router.state.location.pathname;
-    await user().click(screen.getByRole("button", { name: "Review the launch copy" }));
-    await flush();
-    expect(windowOpen).toHaveBeenCalledWith(
-      "https://still.fail/c/12",
-      "_blank",
-      "noopener,noreferrer"
-    );
-    expect(router.state.location.pathname).toBe(before);
-    windowOpen.mockRestore();
-  });
-
-  it("opens Monoid tasks in the right embedded browser on Electron desktop and exposes Open in browser in card menu", async () => {
-    const projection = createProductInboxProjectionHarness({
-      initial: {
-        activeWorkspaceId: "w1",
-        source: "live-sync",
-        items: [
-          {
-            ...taskInboxItem("station:sf-1", "Review the launch copy"),
-            status: "in_progress",
-            updatedAt: 3_000,
-            url: "https://app.monoid.zone/chats/sf-1",
-            host: {
-              station: "stillfail-dev_sf",
-              thread: "12@st_b",
-              machine: { name: "tokyo-mac-studio-0", online: true },
-              model: "claude-opus-5-5",
-              runtime: "claude",
-            },
-          },
-        ],
-        workspaces: [{ id: "w1", name: "My Workspace", group_id: "grp_test" }],
-      },
-    });
-    const openExternal = vi.fn(async () => ({ ok: true as const }));
-    installNativeBridgeMock({ platform: "electron", shell: { openExternal } });
-
-    let latestSidebar: ReturnType<typeof useChatSidebar> | undefined;
-    function SidebarProbe() {
-      latestSidebar = useChatSidebar();
-      return null;
-    }
-
-    delegateScriptedCore(projection.controller, labelsCore().client);
-    const auth = createTestCommaAuthValue();
-    const rootRoute = createRootRoute({
-      component: () => (
-        <CommaAuthContext.Provider value={auth}>
-          <CoreProvider client={projection.controller}>
-            <ChatProvider productLease={auth.productLease}>
-              <ChatSidebarProvider>
-                <NewTaskDialogProvider>
-                  <SidebarProbe />
-                  <Outlet />
-                </NewTaskDialogProvider>
-              </ChatSidebarProvider>
-            </ChatProvider>
-          </CoreProvider>
-        </CommaAuthContext.Provider>
-      ),
-    });
-    const tasksRoute = createRoute({
-      getParentRoute: () => rootRoute,
-      path: "/tasks",
-      component: TasksRoute,
-      validateSearch: validateTasksSearch,
-    });
-    const router = createRouter({
-      routeTree: rootRoute.addChildren([tasksRoute]),
-      history: createMemoryHistory({ initialEntries: ["/tasks"] }),
-    });
-
-    render(<RouterProvider router={router} />);
-    await flush();
-
-    // Clicking the Monoid card opens it in the right embedded browser (not external shell).
-    const card = screen.getByRole("button", { name: "Review the launch copy" });
-    await user().click(card);
-    await flush();
-    expect(openExternal).not.toHaveBeenCalled();
-    expect(latestSidebar?.isOpen).toBe(true);
-    expect(latestSidebar?.activeHost).toEqual(tasksSidebarHost);
-    expect(latestSidebar?.activeSession?.activeSurface).toBe("browser");
-    expect(latestSidebar?.activeSession?.browserPages[0]).toMatchObject({
-      title: "Review the launch copy",
-      url: "https://app.monoid.zone/chats/sf-1",
-    });
-
-    // Opening the card's context/more menu offers "Open in browser" to open externally.
-    await user().click(screen.getByRole("button", { name: "Open in browser" }));
-    await flush();
-    await user().click(screen.getByRole("menuitem", { name: "Open in browser" }));
-    await flush();
-    expect(openExternal).toHaveBeenCalledWith({
-      url: "https://app.monoid.zone/chats/sf-1",
-    });
   });
 
   it("offers New task and Chat with Comma when the workspace's Tasks are empty, with no machine reached", async () => {
@@ -1237,72 +1096,6 @@ describe("TasksRoute", () => {
     );
   });
 
-  it("filters Monoid station tasks via the Platform menu and ?platform=monoid deep link", async () => {
-    const projection = createProductInboxProjectionHarness({
-      initial: {
-        activeWorkspaceId: "w1",
-        source: "live-sync",
-        items: [
-          {
-            ...taskInboxItem("monoid-1", "Deploy staging image"),
-            url: "https://app.monoid.zone/chats/monoid-1",
-            host: {
-              station: "stn_1",
-              thread: "CHAT/monoid-1",
-              machine: { name: "tokyo-mac-studio-0", online: true },
-              runtime: "claude",
-              model: "claude-opus-5-5",
-            },
-          },
-          {
-            ...taskInboxItem("monoid-2", "Review PR #5655"),
-            url: "https://app.monoid.zone/chats/monoid-2",
-            host: {
-              station: "stn_1",
-              thread: "CHAT/monoid-2",
-              machine: { name: "tokyo-mac-studio-0", online: true },
-              runtime: "agy",
-              model: "gemini-4-neon",
-            },
-          },
-          {
-            ...taskInboxItem("comma-1", "Draft weekly update"),
-            origin: "comma",
-          },
-        ],
-      },
-    });
-    installNativeBridgeMock({ platform: "electron" });
-    renderTasksRoute(projection.controller, "/tasks?platform=monoid");
-    await flush();
-
-    // Deep link ?platform=monoid shows only Monoid tasks and keeps Monoid host chip.
-    expect(screen.getByText("Deploy staging image")).toBeInTheDocument();
-    expect(screen.getByText("Review PR #5655")).toBeInTheDocument();
-    expect(screen.queryByText("Draft weekly update")).toBeNull();
-    expect(screen.getByRole("button", { name: "Filter tasks" })).toHaveAttribute(
-      "data-filtered",
-      "true"
-    );
-
-    // Platform filter submenu shows Monoid with count 2 and StillfailProviderLogo.
-    await user().click(screen.getByRole("button", { name: "Filter tasks" }));
-    await user().click(
-      within(screen.getByRole("menu", { name: "Filter tasks" })).getByRole("menuitem", {
-        name: "Platform",
-      })
-    );
-    const panel = await screen.findByRole("dialog", { name: "Platform" });
-    const monoidOption = within(panel).getByRole("menuitemcheckbox", {
-      name: /^Monoid/,
-    });
-    expect(monoidOption).toHaveAttribute("aria-checked", "true");
-    expect(monoidOption).toHaveTextContent("2");
-    expect(
-      monoidOption.querySelector('[data-provider-logo="stillfail"]')
-    ).not.toBeNull();
-  });
-
   it("filters Scheduled and On updates cards separately through chips and the menu", async () => {
     const projection = createProductInboxProjectionHarness({
       initial: {
@@ -1969,6 +1762,78 @@ describe("TasksRoute", () => {
     expect(skeletonSeen).toBe(false);
     expect(document.querySelector('[data-slot="task-feed-loading"]')).toBeNull();
     expect(screen.getByText("Warmed feed task")).toBeInTheDocument();
+  });
+
+  it("badges Comma-initiated Monoid tasks and filters them under Platform › Monoid", async () => {
+    const projection = createProductInboxProjectionHarness({
+      initial: {
+        activeWorkspaceId: "w1",
+        source: "live-sync",
+        items: [
+          {
+            ...taskInboxItem("task-monoid", "Build Monoid release"),
+            origin: "comma",
+            runsOn: { kind: "stillfail", deviceId: "dev_sf", workspace: "AFK-surf" },
+          },
+          {
+            ...taskInboxItem("task-slack-monoid", "Triage Slack incident on Monoid"),
+            origin: "slack",
+            runsOn: { kind: "stillfail", deviceId: "dev_sf", workspace: "AFK-surf" },
+          },
+          {
+            ...taskInboxItem("task-comma", "Cloud summary task"),
+            origin: "comma",
+          },
+        ],
+      },
+    });
+    installNativeBridgeMock({ platform: "electron" });
+    const { router } = renderTasksRoute(projection.controller, "/tasks");
+    await flush();
+
+    const monoidCard = screen.getByRole("button", { name: /Build Monoid release/ });
+    expect(
+      [...monoidCard.querySelectorAll("[data-chip]")].map((chip) => chip.textContent)
+    ).toEqual(["AFK-surf"]);
+
+    const slackMonoidCard = screen.getByRole("button", {
+      name: /Triage Slack incident on Monoid/,
+    });
+    expect(
+      [...slackMonoidCard.querySelectorAll("[data-chip]")].map(
+        (chip) => chip.textContent
+      )
+    ).toEqual(["Slack", "AFK-surf"]);
+
+    // Clicking the Monoid badge narrows to Monoid-delegated tasks.
+    await user().click(within(monoidCard).getByTestId("task-card-monoid"));
+    await flush();
+    expect(router.state.location.search).toEqual({ platform: "monoid" });
+    expect(screen.getByText("Build Monoid release")).toBeInTheDocument();
+    expect(screen.getByText("Triage Slack incident on Monoid")).toBeInTheDocument();
+    expect(screen.queryByText("Cloud summary task")).toBeNull();
+
+    // Open Filter › Platform to verify counts and toggling Monoid off.
+    await user().click(screen.getByRole("button", { name: "Filter tasks" }));
+    await user().click(
+      within(screen.getByRole("menu", { name: "Filter tasks" })).getByRole("menuitem", {
+        name: "Platform",
+      })
+    );
+    const panel = await screen.findByRole("dialog", { name: "Platform" });
+    const monoidOpt = within(panel).getByRole("menuitemcheckbox", { name: /^Monoid/ });
+    const commaOpt = within(panel).getByRole("menuitemcheckbox", { name: /^Comma/ });
+    expect(monoidOpt).toHaveTextContent("2 tasks");
+    expect(commaOpt).toHaveTextContent("1 task");
+    expect(monoidOpt).toHaveAttribute("aria-checked", "true");
+    expect(commaOpt).toHaveAttribute("aria-checked", "false");
+
+    await user().click(commaOpt);
+    await user().click(monoidOpt);
+    await flush();
+    expect(screen.getByText("Cloud summary task")).toBeInTheDocument();
+    expect(screen.queryByText("Build Monoid release")).toBeNull();
+    expect(screen.queryByText("Triage Slack incident on Monoid")).toBeNull();
   });
 });
 

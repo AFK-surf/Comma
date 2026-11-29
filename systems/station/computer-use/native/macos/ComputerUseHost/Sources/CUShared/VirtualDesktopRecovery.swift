@@ -262,6 +262,22 @@ public final class LiveAXWindowFrameBackend: AXWindowFrameBackend {
     }
 }
 
+/// Separates two distinct outcomes of an AX frame relocation attempt:
+/// - `observedFrame`: the last frame actually read back from `backend.readFrame()`
+///   (never fabricated from `target`, so `nil` never masquerades as confirmed isolation).
+/// - `didIssueWrite`: whether at least one `setSize`/`setPosition` write was sent
+///   to `backend` (so callers conservatively record recovery and invalidate snapshots
+///   even if post-write readback failed).
+public struct AXWindowFrameApplyResult: Equatable, Sendable {
+    public let observedFrame: CGRect?
+    public let didIssueWrite: Bool
+
+    public init(observedFrame: CGRect?, didIssueWrite: Bool) {
+        self.observedFrame = observedFrame
+        self.didIssueWrite = didIssueWrite
+    }
+}
+
 /// Applies cross-display AX window frames without letting macOS WindowServer
 /// clamp oversized windows back onto the primary display or letting Chromium's
 /// `AXEnhancedUserInterface` animate/drop the relocation.
@@ -273,8 +289,41 @@ public enum AXWindowFrameApplier {
         to backend: AXWindowFrameBackend,
         fallbackDisplayBounds: CGRect? = nil,
         verifyInside: ((CGRect) -> Bool)? = nil,
-        maxRetries: Int = 2
+        maxRetries: Int = 2,
+        deadline: TimeInterval? = nil,
+        now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     ) -> CGRect {
+        let result = applyWithResult(
+            target: target,
+            to: backend,
+            fallbackDisplayBounds: fallbackDisplayBounds,
+            verifyInside: verifyInside,
+            maxRetries: maxRetries,
+            deadline: deadline,
+            now: now
+        )
+        return result.observedFrame ?? target
+    }
+
+    @discardableResult
+    public static func applyWithResult(
+        target: CGRect,
+        to backend: AXWindowFrameBackend,
+        fallbackDisplayBounds: CGRect? = nil,
+        verifyInside: ((CGRect) -> Bool)? = nil,
+        maxRetries: Int = 2,
+        deadline: TimeInterval? = nil,
+        now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    ) -> AXWindowFrameApplyResult {
+        func isExpired() -> Bool {
+            guard let deadline else { return false }
+            return now() >= deadline
+        }
+
+        if isExpired() {
+            return AXWindowFrameApplyResult(observedFrame: backend.readFrame(), didIssueWrite: false)
+        }
+
         let hadEnhancedUI = backend.isEnhancedUserInterfaceEnabled()
         if hadEnhancedUI {
             backend.setEnhancedUserInterfaceEnabled(false)
@@ -286,30 +335,50 @@ public enum AXWindowFrameApplier {
         }
 
         let current = backend.readFrame()
+        if isExpired() {
+            return AXWindowFrameApplyResult(observedFrame: current, didIssueWrite: false)
+        }
+        var didIssueWrite = false
         let needsPreShrink = current.map {
             $0.width > target.width + 1 || $0.height > target.height + 1
         } ?? true
 
         if needsPreShrink, target.width > 50, target.height > 50 {
             backend.setSize(target.size)
+            didIssueWrite = true
+        }
+        if isExpired() {
+            return AXWindowFrameApplyResult(
+                observedFrame: didIssueWrite ? backend.readFrame() : current,
+                didIssueWrite: didIssueWrite
+            )
         }
         backend.setPosition(target.origin)
-        if target.width > 50, target.height > 50 {
+        didIssueWrite = true
+        if target.width > 50, target.height > 50, !isExpired() {
             backend.setSize(target.size)
         }
 
         guard let verifyInside else {
-            return backend.readFrame() ?? target
+            return AXWindowFrameApplyResult(observedFrame: backend.readFrame(), didIssueWrite: didIssueWrite)
         }
 
         var actual = backend.readFrame()
         if let frame = actual, verifyInside(frame) {
-            return frame
+            return AXWindowFrameApplyResult(observedFrame: frame, didIssueWrite: didIssueWrite)
         }
 
         for _ in 0 ..< max(0, maxRetries) {
+            if isExpired() {
+                break
+            }
             if target.width > 50, target.height > 50 {
                 backend.setSize(target.size)
+                didIssueWrite = true
+            }
+            if isExpired() {
+                actual = backend.readFrame()
+                break
             }
             var retryOrigin = target.origin
             if let bounds = fallbackDisplayBounds, let frame = actual {
@@ -322,15 +391,20 @@ public enum AXWindowFrameApplier {
                 )
             }
             backend.setPosition(retryOrigin)
-            if target.width > 50, target.height > 50 {
+            didIssueWrite = true
+            if target.width > 50, target.height > 50, !isExpired() {
                 backend.setSize(target.size)
             }
+            // Read back the REAL frame after every write. If readback returns nil,
+            // do NOT fabricate `target` or short-circuit `verifyInside` — continue
+            // retrying while budget/retries remain, and let `didIssueWrite` separately
+            // tell callers to conservatively record recovery and invalidate snapshots.
             actual = backend.readFrame()
             if let frame = actual, verifyInside(frame) {
-                return frame
+                return AXWindowFrameApplyResult(observedFrame: frame, didIssueWrite: didIssueWrite)
             }
         }
 
-        return actual ?? target
+        return AXWindowFrameApplyResult(observedFrame: actual, didIssueWrite: didIssueWrite)
     }
 }

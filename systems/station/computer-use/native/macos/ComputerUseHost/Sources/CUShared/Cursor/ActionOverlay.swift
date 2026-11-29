@@ -2,6 +2,12 @@ import AppKit
 import ApplicationServices
 import CoreGraphics
 import Foundation
+import OSLog
+
+private let cursorOverlayLogger = Logger(
+    subsystem: "surf.comma.CommaComputerUse",
+    category: "ActionOverlayCursor"
+)
 
 /// Where the overlay cursor sits in the window-server stack.
 ///
@@ -43,9 +49,19 @@ public enum ActionOverlayKind: Sendable {
     case scroll(direction: String)
     case accessibilityAction
     case secondaryAction
+    case focusElement
 
     public var usesApproachAnimation: Bool {
         true
+    }
+
+    public var emitsClickRipple: Bool {
+        switch self {
+        case .click, .accessibilityAction, .secondaryAction:
+            true
+        case .drag, .scroll, .focusElement:
+            false
+        }
     }
 }
 
@@ -162,14 +178,23 @@ final class ActionOverlayPanel: NSPanel {
     override var canBecomeMain: Bool {
         false
     }
+
+    override func constrainFrameRect(_ frameRect: NSRect, to _: NSScreen?) -> NSRect {
+        frameRect
+    }
 }
 
 final class ActionOverlayCursorView: NSView {
     private static let cursorImage: NSImage? = {
         guard let url = Bundle.commaResources.url(forResource: "OverlayCursor", withExtension: "png") else {
+            cursorOverlayLogger.warning("OverlayCursor.png missing from CUShared resource bundle; using vector fallback")
             return nil
         }
-        return NSImage(contentsOf: url)
+        guard let image = NSImage(contentsOf: url) else {
+            cursorOverlayLogger.warning("OverlayCursor.png failed to decode at \(url.path, privacy: .public); using vector fallback")
+            return nil
+        }
+        return image
     }()
 
     /// Canvas-style heading (radians, y-down CCW), matching the demo's
@@ -186,10 +211,7 @@ final class ActionOverlayCursorView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
-        guard
-            let image = Self.cursorImage,
-            let ctx = NSGraphicsContext.current?.cgContext
-        else {
+        guard let ctx = NSGraphicsContext.current?.cgContext else {
             return
         }
 
@@ -201,17 +223,59 @@ final class ActionOverlayCursorView: NSView {
         ctx.saveGState()
         ctx.translateBy(x: center.x, y: center.y)
         ctx.rotate(by: -(canvasTheta + baseRot))
-        image.draw(
-            in: CGRect(
-                x: -hotspot.x * size,
-                y: (hotspot.y - 1) * size,
-                width: size,
-                height: size
-            ),
-            from: .zero,
-            operation: .sourceOver,
-            fraction: 1
+        let drawRect = CGRect(
+            x: -hotspot.x * size,
+            y: (hotspot.y - 1) * size,
+            width: size,
+            height: size
         )
+        if let image = Self.cursorImage {
+            image.draw(
+                in: drawRect,
+                from: .zero,
+                operation: .sourceOver,
+                fraction: 1
+            )
+        } else {
+            Self.drawVectorFallback(in: ctx, rect: drawRect)
+        }
+        ctx.restoreGState()
+    }
+
+    /// Crisp brand-blue (#1040F2) pointer with white outline matching `OverlayCursor.png`
+    /// (normalized to its 101×101 canvas with hotspot at `(17, 13)` top-origin) so the
+    /// agent cursor never renders blank if the resource bundle is unavailable.
+    static func drawVectorFallback(in ctx: CGContext, rect: CGRect) {
+        func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+            CGPoint(
+                x: rect.minX + (x / 101.0) * rect.width,
+                y: rect.minY + ((101.0 - y) / 101.0) * rect.height
+            )
+        }
+        let path = CGMutablePath()
+        path.move(to: pt(22, 16))
+        path.addLine(to: pt(80, 39))
+        path.addLine(to: pt(52, 49))
+        path.addLine(to: pt(43, 78))
+        path.closeSubpath()
+
+        ctx.saveGState()
+        ctx.setLineJoin(.round)
+        ctx.setLineCap(.round)
+        ctx.setShadow(
+            offset: CGSize(width: 0, height: -1.5),
+            blur: 3.0,
+            color: NSColor.black.withAlphaComponent(0.32).cgColor
+        )
+        ctx.addPath(path)
+        ctx.setStrokeColor(NSColor.white.cgColor)
+        ctx.setLineWidth(max(2.0, rect.width * 0.14))
+        ctx.strokePath()
+        ctx.setShadow(offset: .zero, blur: 0, color: nil)
+
+        ctx.addPath(path)
+        ctx.setFillColor(VirtualDesktopClickRipple.cursorAccent.cgColor)
+        ctx.fillPath()
         ctx.restoreGState()
     }
 }

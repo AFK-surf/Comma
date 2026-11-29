@@ -16,7 +16,6 @@ enum BackgroundSkyLight {
         Int32,
         UInt32
     ) -> AnyObject?
-    private typealias GetFrontProcessFn = @convention(c) (UnsafeMutableRawPointer) -> Int32
     private typealias GetProcessForPIDFn = @convention(c) (pid_t, UnsafeMutableRawPointer) -> Int32
     private typealias PostEventRecordToFn = @convention(c) (UnsafeRawPointer, UnsafePointer<UInt8>) -> Int32
     private typealias AXUIElementGetWindowFn = @convention(c) (
@@ -49,7 +48,6 @@ enum BackgroundSkyLight {
 
     private static let setIntField = resolveSkyLight("SLEventSetIntegerValueField", as: SetIntFieldFn.self)
     private static let setWindowLocation = resolveSkyLight("CGEventSetWindowLocation", as: SetWindowLocationFn.self)
-    private static let getFrontProcess = resolveSkyLight("_SLPSGetFrontProcess", as: GetFrontProcessFn.self)
     private static let postEventRecordTo = resolveSkyLight("SLPSPostEventRecordTo", as: PostEventRecordToFn.self)
     private static let getProcessForPID = resolveHIServices("GetProcessForPID", as: GetProcessForPIDFn.self)
     private static let getWindowForAXElement = resolveHIServices(
@@ -59,10 +57,6 @@ enum BackgroundSkyLight {
 
     static var canPostEvents: Bool {
         eventPost != nil
-    }
-
-    static var canFocusWithoutRaise: Bool {
-        getFrontProcess != nil && getProcessForPID != nil && postEventRecordTo != nil
     }
 
     @discardableResult
@@ -105,22 +99,24 @@ enum BackgroundSkyLight {
         return true
     }
 
+    /// Primes `targetPID`'s window (`windowID`) to accept background mouse/key events
+    /// without raising it or defocusing the user's current foreground application.
+    ///
+    /// Posting `0x02` (defocus) to `_SLPSGetFrontProcess()` would immediately fire
+    /// `applicationDidResignActive` on the user's active window and steal focus on
+    /// every background click/drag; sending only `0x01` to `targetPSN` activates
+    /// event delivery in the target process while leaving the user's foreground app active.
     @discardableResult
     static func focusWithoutRaise(targetPID: pid_t, windowID: CGWindowID) -> Bool {
         guard
-            let getFrontProcess,
+            windowID != 0,
             let getProcessForPID,
             let postEventRecordTo
         else {
             return false
         }
 
-        var previousPSN = [UInt32](repeating: 0, count: 2)
         var targetPSN = [UInt32](repeating: 0, count: 2)
-
-        guard previousPSN.withUnsafeMutableBytes({ getFrontProcess($0.baseAddress!) == 0 }) else {
-            return false
-        }
         guard targetPSN.withUnsafeMutableBytes({ getProcessForPID(targetPID, $0.baseAddress!) == 0 }) else {
             return false
         }
@@ -134,21 +130,12 @@ enum BackgroundSkyLight {
         eventRecord[0x3E] = UInt8((rawWindowID >> 16) & 0xFF)
         eventRecord[0x3F] = UInt8((rawWindowID >> 24) & 0xFF)
 
-        eventRecord[0x8A] = 0x02
-        let defocused = previousPSN.withUnsafeBytes { psn in
-            eventRecord.withUnsafeBufferPointer { record in
-                postEventRecordTo(psn.baseAddress!, record.baseAddress!) == 0
-            }
-        }
-
         eventRecord[0x8A] = 0x01
-        let focused = targetPSN.withUnsafeBytes { psn in
+        return targetPSN.withUnsafeBytes { psn in
             eventRecord.withUnsafeBufferPointer { record in
                 postEventRecordTo(psn.baseAddress!, record.baseAddress!) == 0
             }
         }
-
-        return defocused && focused
     }
 
     static func cgWindowID(forAXWindow element: AXUIElement) -> CGWindowID? {

@@ -553,7 +553,7 @@ describe("LocalFilePickerService", () => {
       })
     ).rejects.toMatchObject({ errorClass: "local_file_unavailable" });
     // Every downscale rung was attempted before failing closed.
-    expect(image.resize).toHaveBeenCalledTimes(4);
+    expect(image.resize).toHaveBeenCalledTimes(5);
   });
 
   it("serializes the full preview lane and fails closed when its queue is full", async () => {

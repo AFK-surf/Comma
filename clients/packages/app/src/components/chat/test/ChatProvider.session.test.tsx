@@ -31,6 +31,8 @@ import {
   useConversationDraftSelections,
   useStageDraftSelection,
 } from "../composer/draftSelections";
+import { Toaster, toast } from "@comma/ui/components/toast";
+import { ConversationView } from "../conversation/ConversationView";
 import { useConversation } from "../conversation/useConversation";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -86,6 +88,24 @@ function render(ui: ReactElement) {
   return renderUi(ui, { wrapper: Core });
 }
 
+function RevisitedSidebarConversation() {
+  const conversation = useConversation("wsp_seed", "grp_seed", "cnv_seed");
+  return (
+    <ConversationView
+      actions={conversation}
+      conversationId="cnv_seed"
+      draftSource={conversation.draftSource}
+      groupId="grp_seed"
+      live
+      skills={[]}
+      state={conversation.state}
+      surfaceActive
+      variant="rail"
+      workspaceId="wsp_seed"
+    />
+  );
+}
+
 describe("ChatProvider session ownership", () => {
   beforeEach(() => {
     core = scriptedChat(undefined, false);
@@ -95,6 +115,7 @@ describe("ChatProvider session ownership", () => {
   });
 
   afterEach(() => {
+    toast.dismissAll();
     vi.restoreAllMocks();
   });
 
@@ -478,11 +499,14 @@ describe("ChatProvider session ownership", () => {
     // render can still read the canonical transcript without native IPC.
     leaseA.release();
     await advance(10);
-    expect(
-      contexts.at(-1)!.getRetainedSnapshot("grp_seed", "cnv_seed")?.serverMessages
-    ).toBe(seededRows);
+    const carriedSnapshot = contexts
+      .at(-1)!
+      .getRetainedSnapshot("grp_seed", "cnv_seed");
+    expect(carriedSnapshot?.serverMessages).toBe(seededRows);
+    expect(carriedSnapshot?.syncWarning).toBeUndefined();
     const revisit = contexts.at(-1)!.retain("wsp_seed", "grp_seed", "cnv_seed");
     expect(revisit.channel.getSnapshot().serverMessages).toBe(seededRows);
+    expect(revisit.channel.getSnapshot().syncWarning).toBeUndefined();
 
     // A same-session generation bump remounts the provider; the replacement
     // channel paints the carried transcript synchronously — before any native
@@ -499,7 +523,7 @@ describe("ChatProvider session ownership", () => {
     );
     const leaseB = contexts.at(-1)!.retain("wsp_seed", "grp_seed", "cnv_seed");
     expect(leaseB.channel.getSnapshot().serverMessages).toBe(seededRows);
-    expect(leaseB.channel.getSnapshot().syncWarning).toBe("stale");
+    expect(leaseB.channel.getSnapshot().syncWarning).toBeUndefined();
 
     // A different signed-in session gets a cold channel, never a seed.
     rendered.rerender(
@@ -515,6 +539,94 @@ describe("ChatProvider session ownership", () => {
     );
     const leaseC = contexts.at(-1)!.retain("wsp_seed", "grp_seed", "cnv_seed");
     expect(leaseC.channel.getSnapshot().messages).toEqual([]);
+  });
+
+  it("revisits a cached conversation without flashing the stale-sync toast before the core answers", async () => {
+    const warning = vi.spyOn(toast, "warning");
+    const transcriptMessage = {
+      attachments: [],
+      delivery: "sent" as const,
+      messageId: "message-revisit-history",
+      parts: [{ kind: "markdown" as const, text: "Carried sidebar history" }],
+      refs: [],
+      role: "assistant",
+      source: "server" as const,
+      text: "Carried sidebar history",
+    };
+    let replyMode: "ready" | "loading" = "ready";
+    core = createScriptedCore({
+      values: (topic) =>
+        topic.topic === "chatView"
+          ? {
+              session: {
+                sessionId: testProductLease.sessionId,
+                audience: testProductLease.audience,
+              },
+              revision: replyMode === "ready" ? 1 : 2,
+              draftEpoch: 0,
+              lease: { leaseId: "lease", subscriberId: "web:test:grp_seed/cnv_seed" },
+              state:
+                replyMode === "ready"
+                  ? {
+                      ...idleConversationChannelState,
+                      connection: "live" as const,
+                      conversation: {
+                        group_id: "grp_seed",
+                        id: "cnv_seed",
+                        kind: "agent_task" as const,
+                        status: "active",
+                        title: "Daily 8am",
+                      },
+                      messages: [transcriptMessage],
+                      serverMessages: [transcriptMessage],
+                      status: "ready" as const,
+                    }
+                  : {
+                      ...idleConversationChannelState,
+                      connection: "connecting" as const,
+                      status: "loading" as const,
+                    },
+            }
+          : undefined,
+    });
+
+    const rendered = render(
+      <>
+        <Toaster />
+        <ChatProvider productLease={testProductLease}>
+          <RevisitedSidebarConversation />
+        </ChatProvider>
+      </>
+    );
+    await flush();
+    expect(screen.getByText("Carried sidebar history")).toBeInTheDocument();
+    expect(screen.queryByTestId("chat-sync-warning")).toBeNull();
+
+    // Leaving Home unmounts the sidebar conversation and caches its seed.
+    rendered.rerender(
+      <>
+        <Toaster />
+        <ChatProvider productLease={testProductLease}>{null}</ChatProvider>
+      </>
+    );
+    await flush();
+
+    // Returning to Home remounts it while the core is still loading its view.
+    replyMode = "loading";
+    rendered.rerender(
+      <>
+        <Toaster />
+        <ChatProvider productLease={testProductLease}>
+          <RevisitedSidebarConversation />
+        </ChatProvider>
+      </>
+    );
+    await flush();
+    await advance(50);
+    expect(warning).not.toHaveBeenCalled();
+
+    expect(screen.getByText("Carried sidebar history")).toBeInTheDocument();
+    expect(screen.queryByTestId("chat-sync-warning")).toBeNull();
   });
 
   it("reactivates the current generation after StrictMode's simulated cleanup", async () => {

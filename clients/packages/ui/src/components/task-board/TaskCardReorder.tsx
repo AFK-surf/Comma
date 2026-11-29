@@ -349,15 +349,25 @@ export function TaskCardReorderList({
       event.preventDefault();
       endGesture(false);
     };
+    const handleBlur = () => {
+      if (gestureRef.current) endGesture(false);
+    };
+    const handleVisibilityChange = () => {
+      if (document.hidden && gestureRef.current) endGesture(false);
+    };
     window.addEventListener("pointermove", handleMove, { passive: false });
     window.addEventListener("pointerup", handleUp);
     window.addEventListener("pointercancel", handleCancel);
     window.addEventListener("keydown", handleKeyDown);
+    window.addEventListener("blur", handleBlur);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
     return () => {
       window.removeEventListener("pointermove", handleMove);
       window.removeEventListener("pointerup", handleUp);
       window.removeEventListener("pointercancel", handleCancel);
       window.removeEventListener("keydown", handleKeyDown);
+      window.removeEventListener("blur", handleBlur);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
   }, [applyPointer, endGesture, runAutoScroll]);
 
@@ -366,7 +376,7 @@ export function TaskCardReorderList({
   useLayoutEffect(() => {
     const drawn = settleRef.current;
     settleRef.current = null;
-    if (!drawn || isReducedMotionEnabled()) return;
+    if (!drawn || document.hidden || isReducedMotionEnabled()) return;
     for (const [id, before] of drawn) {
       const carrier = carrierOf(id);
       if (!carrier) continue;

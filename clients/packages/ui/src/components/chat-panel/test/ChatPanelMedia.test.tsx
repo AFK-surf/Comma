@@ -417,6 +417,45 @@ describe("ChatPanel generated media", () => {
     );
   });
 
+  it("omits the copy button and empty toolbar when showCopyButton is false", async () => {
+    const user = userEvent.setup();
+    const { container, rerender } = render(
+      <ChatPanelImage
+        alt="Feed image"
+        previewTitle="Feed image preview"
+        showCopyButton={false}
+        src={imageSource}
+      />
+    );
+
+    expect(
+      screen.queryByRole("button", { name: "Copy image" })
+    ).not.toBeInTheDocument();
+    expect(container.querySelector(".chat-panel-image-toolbar")).toBeNull();
+
+    const execute = vi.fn().mockResolvedValue({ status: "success" });
+    rerender(
+      <ChatPanelImage
+        alt="Feed image"
+        download={createDownloadAction("feed-image.png", execute)}
+        previewTitle="Feed image preview"
+        showCopyButton={false}
+        src={imageSource}
+      />
+    );
+
+    expect(
+      screen.queryByRole("button", { name: "Copy image" })
+    ).not.toBeInTheDocument();
+    expect(container.querySelector(".chat-panel-image-toolbar")).not.toBeNull();
+    expect(screen.getByRole("button", { name: "Download image" })).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Preview generated image" }));
+    expect(
+      screen.getByRole("dialog", { name: "Feed image preview" })
+    ).toBeInTheDocument();
+  });
+
   it("shares the accessible fullscreen preview between image and video", async () => {
     const user = userEvent.setup();
     render(

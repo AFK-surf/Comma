@@ -25,13 +25,29 @@ defmodule SalixIM.TaskFeedTest do
        ctx do
     {scope, _rev} = create_task!(ctx.group, "调研竞品定价", origin: "comma", at: 1_795_194_000_000)
 
-    # Standalone milestone 1
+    # Newly created task appears immediately in the feed with its initial brief entry
+    assert {:ok, %{"entries" => [initial]}} = TaskFeed.list_group(ctx.group)
+    entry_id = initial["id"]
+    assert initial["cluster_key"] == "brief"
+    assert initial["trigger_kind"] == "brief"
+    assert initial["trigger_text"] == nil
+    assert initial["task_title"] == "调研竞品定价"
+    assert initial["task_status"] == "active"
+    assert initial["origin"] == "comma"
+    assert initial["occurred_at"] == 1_795_194_000_000
+    assert initial["milestone_count"] == 0
+    assert initial["milestones"] == []
+    assert initial["outcome_message_id"] == nil
+    assert initial["outcome_text"] == nil
+
+    # Standalone milestone 1 upgrades the brief entry in place (same entry id)
     append!(
       scope,
       agent_msg(ctx.agent, [%{"type" => "milestone", "title" => "抓取定价页"}], 1_795_194_100_000)
     )
 
     assert {:ok, %{"entries" => [entry]}} = TaskFeed.list_group(ctx.group)
+    assert entry["id"] == entry_id
     assert entry["cluster_key"] == "brief"
     assert entry["trigger_kind"] == "brief"
     assert entry["trigger_text"] == nil
@@ -44,7 +60,6 @@ defmodule SalixIM.TaskFeedTest do
     assert entry["outcome_text"] == nil
 
     # Standalone milestone 2 (same round -> upserted in place, same entry id)
-    entry_id = entry["id"]
 
     append!(
       scope,
@@ -142,9 +157,16 @@ defmodule SalixIM.TaskFeedTest do
   test "follow-up starts a new cluster while idle Loop wakes emit zero feed noise", ctx do
     {scope, _rev} = create_task!(ctx.group, "PR 巡检", at: 1_795_194_000_000)
 
-    # Idle loop wake with no milestone and no visible outcome -> zero entries
+    assert {:ok, %{"entries" => [initial]}} = TaskFeed.list_group(ctx.group)
+    assert initial["cluster_key"] == "brief"
+    assert initial["occurred_at"] == 1_795_194_000_000
+
+    # Idle loop wake with no milestone and no visible outcome -> no new cluster and no occurred_at bump
     append!(scope, loop_wake_msg(1_795_194_100_000))
-    assert {:ok, %{"entries" => []}} = TaskFeed.list_group(ctx.group)
+    assert {:ok, %{"entries" => [after_idle_wake]}} = TaskFeed.list_group(ctx.group)
+    assert after_idle_wake["id"] == initial["id"]
+    assert after_idle_wake["cluster_key"] == "brief"
+    assert after_idle_wake["occurred_at"] == 1_795_194_000_000
 
     # Second loop wake with milestone + result -> creates run:<seq> entry
     wake2 = append!(scope, loop_wake_msg(1_795_194_200_000))
@@ -192,12 +214,18 @@ defmodule SalixIM.TaskFeedTest do
     assert latest["trigger_kind"] == "follow_up"
     assert latest["trigger_text"] == "请再补充性能基准测试"
 
-    # Both clusters remain stored in the projection table.
-    assert %{rows: [[2]]} =
+    # Brief, active run, and follow-up clusters remain stored while the idle wake created no row.
+    assert %{rows: stored_clusters} =
              Repo.query!(
-               "SELECT count(*) FROM salix_task_feed_entries WHERE group_id = $1 AND conversation_id = $2",
+               "SELECT cluster_key FROM salix_task_feed_entries WHERE group_id = $1 AND conversation_id = $2 ORDER BY occurred_at ASC",
                [ctx.group, scope.conversation_id]
              )
+
+    assert stored_clusters == [
+             ["brief"],
+             ["run:#{wake2["seq"]}"],
+             ["follow_up:#{follow_up["message_id"]}"]
+           ]
 
     # Second task with older timestamp verifies keyset cursor stays outside DISTINCT ON:
     # page 2 must return task2, never task1's older run:<seq> cluster.
@@ -224,12 +252,20 @@ defmodule SalixIM.TaskFeedTest do
     assert p2["conversation_id"] == scope2.conversation_id
   end
 
-  test "visible Agent reply without milestones materializes while active and updates in-place on ready_for_review",
+  test "newly created task materializes immediately and updates in-place on visible Agent reply and ready_for_review",
        ctx do
     {scope, _rev} = create_task!(ctx.group, "简单总结任务", at: 1_795_194_000_000)
 
-    # Empty brief alone does not create a feed entry
-    assert {:ok, %{"entries" => []}} = TaskFeed.list_group(ctx.group)
+    # Initial brief materializes right on task creation
+    assert {:ok, %{"entries" => [initial_entry]}} = TaskFeed.list_group(ctx.group)
+    assert initial_entry["cluster_key"] == "brief"
+    assert initial_entry["task_status"] == "active"
+    assert initial_entry["review_version"] == nil
+    assert initial_entry["milestone_count"] == 0
+    assert initial_entry["milestones"] == []
+    assert initial_entry["outcome_message_id"] == nil
+    assert initial_entry["outcome_text"] == nil
+    assert initial_entry["occurred_at"] == 1_795_194_000_000
 
     reply =
       append!(
@@ -237,8 +273,9 @@ defmodule SalixIM.TaskFeedTest do
         agent_msg(ctx.agent, [%{"type" => "text", "text" => "总结完成：共 3 项改动。"}], 1_795_194_100_000)
       )
 
-    # Visible Agent reply materializes immediately even while still active
+    # Visible Agent reply updates the same brief entry in place while still active
     assert {:ok, %{"entries" => [active_entry]}} = TaskFeed.list_group(ctx.group)
+    assert active_entry["id"] == initial_entry["id"]
     assert active_entry["task_status"] == "active"
     assert active_entry["review_version"] == nil
     assert active_entry["milestone_count"] == 0
@@ -387,6 +424,53 @@ defmodule SalixIM.TaskFeedTest do
              )
   end
 
+  test "message-less agent_task creation materializes brief entry and stays in sync on rename, archive, and delete",
+       ctx do
+    scope = ConversationPGStore.new(ctx.group, Ids.new_conversation_id())
+
+    {:ok, :inserted, _rec, _rev} =
+      ConversationPGStore.create(scope, %{
+        "agent_group_id" => ctx.group,
+        "conversation_id" => scope.conversation_id,
+        "kind" => "agent_task",
+        "status" => "active",
+        "title" => "无初始消息任务",
+        "metadata" => %{"origin" => %{"provider" => "comma"}},
+        "created_at" => 1_795_194_500_000,
+        "updated_at" => 1_795_194_500_000
+      })
+
+    assert {:ok, %{"entries" => [entry]}} = TaskFeed.list_group(ctx.group)
+    assert entry["conversation_id"] == scope.conversation_id
+    assert entry["cluster_key"] == "brief"
+    assert entry["trigger_kind"] == "brief"
+    assert entry["trigger_text"] == nil
+    assert entry["task_title"] == "无初始消息任务"
+    assert entry["occurred_at"] == 1_795_194_500_000
+    assert entry["milestones"] == []
+    assert entry["outcome_text"] == nil
+
+    update_task!(scope, fn rec ->
+      rec
+      |> Map.put("title", "已改名的新任务")
+      |> Map.put("updated_at", 1_795_194_600_000)
+    end)
+
+    assert {:ok, %{"entries" => [renamed]}} = TaskFeed.list_group(ctx.group)
+    assert renamed["id"] == entry["id"]
+    assert renamed["task_title"] == "已改名的新任务"
+
+    update_task!(scope, &Map.put(&1, "status", "archived"))
+    assert {:ok, %{"entries" => []}} = TaskFeed.list_group(ctx.group)
+
+    update_task!(scope, &Map.put(&1, "status", "active"))
+    assert {:ok, %{"entries" => [unarchived]}} = TaskFeed.list_group(ctx.group)
+    assert unarchived["id"] == entry["id"]
+
+    update_task!(scope, &Map.put(&1, "deleted_at", 1_795_194_700_000))
+    assert {:ok, %{"entries" => []}} = TaskFeed.list_group(ctx.group)
+  end
+
   test "keyset pagination traverses entries without gaps or duplicates even with identical timestamps",
        ctx do
     # Create 5 tasks with shared and distinct timestamps to verify (occurred_at, id) tie-break
@@ -484,9 +568,25 @@ defmodule SalixIM.TaskFeedTest do
       agent_msg(ctx.agent, [%{"type" => "text", "text" => "第二轮答复"}], 1_795_196_230_000)
     )
 
-    # 4. Idle Loop wake (zero feed noise)
+    # 4. Newly created brief-only task and idle Loop wake (zero run noise)
+    {scope_brief_only, _} = create_task!(ctx.group, "刚创建待处理", at: 1_795_196_250_000)
     {scope_idle_loop, _} = create_task!(ctx.group, "空转巡检", at: 1_795_196_300_000)
     append!(scope_idle_loop, loop_wake_msg(1_795_196_310_000))
+
+    # 4b. Message-less task (tail == 0)
+    scope_empty = ConversationPGStore.new(ctx.group, Ids.new_conversation_id())
+
+    {:ok, :inserted, _rec, _rev} =
+      ConversationPGStore.create(scope_empty, %{
+        "agent_group_id" => ctx.group,
+        "conversation_id" => scope_empty.conversation_id,
+        "kind" => "agent_task",
+        "status" => "active",
+        "title" => "空消息历史任务",
+        "metadata" => %{},
+        "created_at" => 1_795_196_320_000,
+        "updated_at" => 1_795_196_320_000
+      })
 
     # 5. Archived task (backfilled with archived = true, hidden from default list_group)
     {scope_archived, _} = create_task!(ctx.group, "已归档任务", at: 1_795_196_400_000)
@@ -581,8 +681,29 @@ defmodule SalixIM.TaskFeedTest do
              ["follow_up:#{fu_msg["message_id"]}", "第二轮答复"]
            ]
 
-    # Idle loop wake, archived, deleted, and user_chat do not appear in default feed
-    refute Map.has_key?(by_conv, scope_idle_loop.conversation_id)
+    # Brief-only and message-less tasks are backfilled with their initial brief entry
+    assert [brief_entry] = by_conv[scope_brief_only.conversation_id]
+    assert brief_entry["cluster_key"] == "brief"
+    assert brief_entry["occurred_at"] == 1_795_196_250_000
+    assert brief_entry["milestone_count"] == 0
+    assert brief_entry["outcome_text"] == nil
+
+    assert [empty_entry] = by_conv[scope_empty.conversation_id]
+    assert empty_entry["cluster_key"] == "brief"
+    assert empty_entry["occurred_at"] == 1_795_196_320_000
+
+    # Idle loop wake emits zero run:<seq> entry and never advances occurred_at beyond brief
+    assert [idle_loop_entry] = by_conv[scope_idle_loop.conversation_id]
+    assert idle_loop_entry["cluster_key"] == "brief"
+    assert idle_loop_entry["occurred_at"] == 1_795_196_300_000
+
+    assert %{rows: [["brief"]]} =
+             Repo.query!(
+               "SELECT cluster_key FROM salix_task_feed_entries WHERE group_id = $1 AND conversation_id = $2",
+               [ctx.group, scope_idle_loop.conversation_id]
+             )
+
+    # Archived, deleted, and user_chat do not appear in default feed
     refute Map.has_key?(by_conv, scope_archived.conversation_id)
     refute Map.has_key?(by_conv, scope_deleted.conversation_id)
     refute Map.has_key?(by_conv, chat_scope.conversation_id)
@@ -632,6 +753,279 @@ defmodule SalixIM.TaskFeedTest do
 
     assert Enum.map(after_replay["milestones"], & &1["title"]) ==
              Enum.map(before_replay["milestones"], & &1["title"])
+
+    # Also verify strict idempotency when brief already carries outcome_text, media, and files
+    reply =
+      append!(
+        scope,
+        agent_msg(
+          ctx.agent,
+          [
+            %{"type" => "text", "text" => "最终交付结论"},
+            image_block("result.png", "att_replay_1", 1280, 720),
+            file_block("summary.pdf", "application/pdf")
+          ],
+          1_795_197_030_000
+        )
+      )
+
+    assert {:ok, %{"entries" => [before_outcome_replay]}} = TaskFeed.list_group(ctx.group)
+    assert before_outcome_replay["outcome_message_id"] == reply["message_id"]
+    assert before_outcome_replay["outcome_text"] == "最终交付结论"
+    assert length(before_outcome_replay["media"]) == 1
+    assert length(before_outcome_replay["files"]) == 1
+
+    assert {:ok, all_messages} = ConversationPGStore.messages(scope, 1, 27, 27)
+    assert {:ok, _cluster} = ConversationPGStore.index_task_feed(scope, all_messages, nil)
+    assert {:ok, _cluster} = ConversationPGStore.index_task_feed(scope, all_messages, nil)
+
+    assert {:ok, %{"entries" => [after_outcome_replay]}} = TaskFeed.list_group(ctx.group)
+    assert after_outcome_replay == before_outcome_replay
+  end
+
+  test "message-less create followed by seq == 1 append and zero created_at fallback stay single-row and monotonic",
+       ctx do
+    scope = ConversationPGStore.new(ctx.group, Ids.new_conversation_id())
+
+    {:ok, :inserted, _rec, _rev} =
+      ConversationPGStore.create(scope, %{
+        "agent_group_id" => ctx.group,
+        "conversation_id" => scope.conversation_id,
+        "kind" => "agent_task",
+        "status" => "active",
+        "title" => "分步创建任务",
+        "metadata" => %{"origin" => %{"provider" => "slack"}},
+        "created_at" => 0,
+        "updated_at" => 1_795_198_000_000
+      })
+
+    # created_at == 0 falls back to updated_at instead of locking occurred_at at 0
+    assert {:ok, %{"entries" => [initial]}} = TaskFeed.list_group(ctx.group)
+    assert initial["cluster_key"] == "brief"
+    assert initial["occurred_at"] == 1_795_198_000_000
+
+    # Appending seq == 1 brief message (Slack create_task_in_steps path) updates the same brief row in place
+    brief_msg = append!(scope, user_msg("从 Slack 发起的任务描述", 1_795_198_010_000))
+    assert brief_msg["seq"] == 1
+
+    assert {:ok, %{"entries" => [after_seq1]}} = TaskFeed.list_group(ctx.group)
+    assert after_seq1["id"] == initial["id"]
+    assert after_seq1["cluster_key"] == "brief"
+    assert after_seq1["occurred_at"] == 1_795_198_010_000
+    assert after_seq1["milestones"] == []
+    assert after_seq1["outcome_text"] == nil
+
+    # Subsequent Agent reply updates that same brief row in place
+    reply =
+      append!(
+        scope,
+        agent_msg(ctx.agent, [%{"type" => "text", "text" => "已开始执行"}], 1_795_198_020_000)
+      )
+
+    assert {:ok, %{"entries" => [after_reply]}} = TaskFeed.list_group(ctx.group)
+    assert after_reply["id"] == initial["id"]
+    assert after_reply["outcome_message_id"] == reply["message_id"]
+    assert after_reply["outcome_text"] == "已开始执行"
+
+    assert %{rows: [[1]]} =
+             Repo.query!(
+               "SELECT count(*) FROM salix_task_feed_entries WHERE group_id = $1 AND conversation_id = $2",
+               [ctx.group, scope.conversation_id]
+             )
+  end
+
+  test "loop task created in real order (loop before conversation) carries loop metadata on brief and follow-up under attention filter",
+       ctx do
+    conversation_id = Ids.new_conversation_id()
+    scope = ConversationPGStore.new(ctx.group, conversation_id)
+
+    # Real TaskConversationInput.create_with_id order: Loops.put_task_request runs BEFORE conversation creation
+    {:ok, loop} =
+      Loops.put_task_request(%{
+        "id" => Ids.new_loop_id(),
+        "tenant_id" => ctx.tenant,
+        "group_id" => ctx.group,
+        "agent_id" => ctx.agent,
+        "task_conversation_id" => conversation_id,
+        "trigger" => %{"every_minutes" => 15},
+        "status" => "pending",
+        "created_at" => 1_795_198_100_000,
+        "updated_at" => 1_795_198_100_000
+      })
+
+    {:ok, :inserted, _rec, _msg, _rev} =
+      ConversationPGStore.create_with_message(
+        scope,
+        %{
+          "agent_group_id" => ctx.group,
+          "conversation_id" => conversation_id,
+          "kind" => "agent_task",
+          "status" => "active",
+          "title" => "真实顺序循环任务",
+          "metadata" => %{},
+          "created_at" => 1_795_198_105_000,
+          "updated_at" => 1_795_198_105_000
+        },
+        user_msg("每 15 分钟检查 CI", 1_795_198_105_000)
+      )
+
+    # Initial brief row immediately records is_loop and loop_kind in DB
+    assert {:ok, %{"entries" => [brief_entry]}} = TaskFeed.list_group(ctx.group)
+    assert brief_entry["conversation_id"] == conversation_id
+    assert brief_entry["cluster_key"] == "brief"
+    assert brief_entry["is_loop"] == true
+    assert brief_entry["loop_kind"] == "every_minutes"
+
+    # Loop fails before any loop wake occurs
+    {:ok, _failed} =
+      Loops.update(loop["id"], fn rec ->
+        {:ok, Map.merge(rec, %{"status" => "failed", "updated_at" => 1_795_198_110_000})}
+      end)
+
+    assert {:ok, %{"entries" => [att_brief]}} = TaskFeed.list_group(ctx.group, attention: true)
+    assert att_brief["conversation_id"] == conversation_id
+
+    # User follows up and Agent replies (creating a new follow_up cluster without any prior loop_wake):
+    # the new follow_up row must also carry is_loop = true and remain visible under attention: true
+    fu = append!(scope, user_msg("看看为什么绑定失败", 1_795_198_120_000))
+
+    append!(
+      scope,
+      agent_msg(ctx.agent, [%{"type" => "text", "text" => "正在排查绑定错误"}], 1_795_198_130_000)
+    )
+
+    assert {:ok, %{"entries" => [att_fu]}} = TaskFeed.list_group(ctx.group, attention: true)
+    assert att_fu["conversation_id"] == conversation_id
+    assert att_fu["cluster_key"] == "follow_up:#{fu["message_id"]}"
+    assert att_fu["is_loop"] == true
+    assert att_fu["loop_kind"] == "every_minutes"
+  end
+
+  test "initial creation handles visible agent seq == 1, initial archived status, and initial deleted_at safely",
+       ctx do
+    # 1. seq == 1 is a visible Agent message without milestones: materializes empty brief (no premature outcome)
+    scope_agent = ConversationPGStore.new(ctx.group, Ids.new_conversation_id())
+
+    {:ok, :inserted, _rec, _msg, _rev} =
+      ConversationPGStore.create_with_message(
+        scope_agent,
+        %{
+          "agent_group_id" => ctx.group,
+          "conversation_id" => scope_agent.conversation_id,
+          "kind" => "agent_task",
+          "status" => "active",
+          "title" => "Agent 发起任务",
+          "metadata" => %{},
+          "created_at" => 1_795_198_200_000,
+          "updated_at" => 1_795_198_200_000
+        },
+        agent_msg(ctx.agent, [%{"type" => "text", "text" => "初始委派说明"}], 1_795_198_200_000)
+      )
+
+    assert {:ok, %{"entries" => [agent_entry]}} = TaskFeed.list_group(ctx.group)
+    assert agent_entry["conversation_id"] == scope_agent.conversation_id
+    assert agent_entry["cluster_key"] == "brief"
+    assert agent_entry["milestones"] == []
+    assert agent_entry["outcome_text"] == nil
+
+    # 2. Task created already archived: written with archived = true (hidden until unarchived)
+    scope_arch = ConversationPGStore.new(ctx.group, Ids.new_conversation_id())
+
+    {:ok, :inserted, _rec, _msg, _rev} =
+      ConversationPGStore.create_with_message(
+        scope_arch,
+        %{
+          "agent_group_id" => ctx.group,
+          "conversation_id" => scope_arch.conversation_id,
+          "kind" => "agent_task",
+          "status" => "archived",
+          "title" => "初始归档任务",
+          "metadata" => %{},
+          "created_at" => 1_795_198_210_000,
+          "updated_at" => 1_795_198_210_000
+        },
+        user_msg("归档态创建", 1_795_198_210_000)
+      )
+
+    assert {:ok, %{"entries" => visible}} = TaskFeed.list_group(ctx.group)
+    refute Enum.any?(visible, &(&1["conversation_id"] == scope_arch.conversation_id))
+
+    assert %{rows: [[true]]} =
+             Repo.query!(
+               "SELECT archived FROM salix_task_feed_entries WHERE group_id = $1 AND conversation_id = $2",
+               [ctx.group, scope_arch.conversation_id]
+             )
+
+    # 3. Tasks created with deleted_at set (both with message and message-less): zero rows inserted
+    scope_del_msg = ConversationPGStore.new(ctx.group, Ids.new_conversation_id())
+
+    {:ok, :inserted, _rec, _msg, _rev} =
+      ConversationPGStore.create_with_message(
+        scope_del_msg,
+        %{
+          "agent_group_id" => ctx.group,
+          "conversation_id" => scope_del_msg.conversation_id,
+          "kind" => "agent_task",
+          "status" => "active",
+          "title" => "初始软删带消息",
+          "metadata" => %{},
+          "created_at" => 1_795_198_220_000,
+          "updated_at" => 1_795_198_220_000,
+          "deleted_at" => 1_795_198_220_000
+        },
+        user_msg("已删任务", 1_795_198_220_000)
+      )
+
+    scope_del_empty = ConversationPGStore.new(ctx.group, Ids.new_conversation_id())
+
+    {:ok, :inserted, _rec, _rev} =
+      ConversationPGStore.create(scope_del_empty, %{
+        "agent_group_id" => ctx.group,
+        "conversation_id" => scope_del_empty.conversation_id,
+        "kind" => "agent_task",
+        "status" => "active",
+        "title" => "初始软删空消息",
+        "metadata" => %{},
+        "created_at" => 1_795_198_230_000,
+        "updated_at" => 1_795_198_230_000,
+        "deleted_at" => 1_795_198_230_000
+      })
+
+    assert %{rows: [[0]]} =
+             Repo.query!(
+               "SELECT count(*) FROM salix_task_feed_entries WHERE group_id = $1 AND conversation_id = ANY($2)",
+               [ctx.group, [scope_del_msg.conversation_id, scope_del_empty.conversation_id]]
+             )
+  end
+
+  test "backfill materializes brief even when seq == 1 was skipped by archive_incomplete", ctx do
+    {scope, _rev} = create_task!(ctx.group, "首条归档丢失任务", at: 1_795_198_300_000)
+    fu = append!(scope, user_msg("追问内容", 1_795_198_320_000))
+
+    Repo.query!(
+      "DELETE FROM salix_task_feed_entries WHERE group_id = $1 AND conversation_id = $2",
+      [ctx.group, scope.conversation_id]
+    )
+
+    # Simulate read_each skipping lost seq == 1 so page 1 arrives with only seq == 2
+    assert {:ok, [fu_msg]} = ConversationPGStore.messages(scope, 2, 2, 1)
+    assert {:ok, next_cluster} = ConversationPGStore.index_task_feed(scope, [fu_msg], nil)
+    assert next_cluster["cluster_key"] == "follow_up:#{fu["message_id"]}"
+    assert next_cluster["trigger_text"] == "追问内容"
+
+    assert {:ok, %{"entries" => [entry]}} = TaskFeed.list_group(ctx.group)
+    assert entry["conversation_id"] == scope.conversation_id
+    assert entry["cluster_key"] == "brief"
+    assert entry["occurred_at"] == 1_795_198_300_000
+
+    # Empty page 1 also returns a non-nil brief cluster so subsequent pages skip redundant brief upsert
+    Repo.query!(
+      "DELETE FROM salix_task_feed_entries WHERE group_id = $1 AND conversation_id = $2",
+      [ctx.group, scope.conversation_id]
+    )
+
+    assert {:ok, page1_cluster} = ConversationPGStore.index_task_feed(scope, [], nil)
+    assert page1_cluster["cluster_key"] == "brief"
   end
 
   defp drain_backfill!(attempts \\ 20)

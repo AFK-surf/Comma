@@ -39,10 +39,10 @@ export interface TaskHost {
 
 export type TaskViewModel = TaskWorkspaceTask & {
   origin: TaskOriginKey | undefined;
+  /** Set when a Comma-initiated Task runs on a connected Monoid (`still.fail`) station. */
+  runsOn?: ProductInboxItem["runsOn"];
   /** Set on a Task a station hosts. */
   host?: TaskHost | undefined;
-  /** Set on a still.fail station's chat: its page in still.fail, where it opens (`ProductInboxItem.url`). */
-  url?: string | undefined;
   labels?: readonly string[] | undefined;
   clientPlatform?: string | undefined;
   /** Set on a Task accepted from another person's request: who sent it. */
@@ -237,7 +237,8 @@ function toTaskViewModel(
     groupId: item.groupId,
     id: item.id,
     messages: [],
-    origin: item.url ? "monoid" : taskOriginKey(item.origin),
+    origin: taskOriginKey(item.origin),
+    ...(item.runsOn ? { runsOn: item.runsOn } : {}),
     labels: item.labels,
     clientPlatform: item.clientPlatform,
     ...(item.requestedBy ? { requestedBy: item.requestedBy } : {}),
@@ -252,11 +253,8 @@ function toTaskViewModel(
     ...(item.runStartedAt === undefined ? {} : { runStartedAt: item.runStartedAt }),
     ...(item.createdAt === undefined ? {} : { createdAt: item.createdAt }),
     // A Task a station hosts: where it runs, and what runs it.
-    // A Monoid chat shows its own host chip ("Monoid · <model>") across all
-    // Monoid runtimes, so skip the legacy codex/claude worker badge.
     ...(host ? { host: toTaskHost(host) } : {}),
-    ...(item.url ? { url: item.url } : {}),
-    ...(!item.url && (host?.runtime === "codex" || host?.runtime === "claude")
+    ...(host?.runtime === "codex" || host?.runtime === "claude"
       ? { worker: host.runtime }
       : {}),
   };
@@ -278,6 +276,9 @@ function sameTaskViewModel(a: TaskViewModel, b: TaskViewModel): boolean {
     a.conversationId === b.conversationId &&
     a.groupId === b.groupId &&
     a.origin === b.origin &&
+    a.runsOn?.kind === b.runsOn?.kind &&
+    a.runsOn?.deviceId === b.runsOn?.deviceId &&
+    a.runsOn?.workspace === b.runsOn?.workspace &&
     a.clientPlatform === b.clientPlatform &&
     a.requestedBy?.id === b.requestedBy?.id &&
     a.requestedBy?.name === b.requestedBy?.name &&
@@ -302,7 +303,6 @@ function sameTaskViewModel(a: TaskViewModel, b: TaskViewModel): boolean {
     a.updatedAt === b.updatedAt &&
     a.workspaceId === b.workspaceId &&
     a.worker === b.worker &&
-    a.url === b.url &&
     a.host?.machine === b.host?.machine &&
     a.host?.online === b.host?.online &&
     a.host?.model === b.host?.model

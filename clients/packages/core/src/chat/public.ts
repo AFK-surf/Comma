@@ -18,6 +18,7 @@ export { taskActivity, transcriptMessages } from "./model/taskActivity";
 export { taskRunOptions, type TaskRunOption } from "./model/taskRunOptions";
 export {
   QUICK_CHAT_MESSAGE_TYPE,
+  STALE_WARNING_BACKOFF_MS,
   announcesTasks,
   asksRouter,
   idleConversationChannelState,

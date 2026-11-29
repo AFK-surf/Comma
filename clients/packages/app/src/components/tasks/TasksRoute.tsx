@@ -12,7 +12,6 @@ import {
 } from "./useTaskDateFilter";
 import { useCall, useWarmTopic } from "@comma/core-client";
 import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
-import { getNativeBridge } from "@comma/native-bridge";
 import {
   InfinityIcon,
   InviteIcon,
@@ -58,14 +57,10 @@ import {
   type TaskFileListCache,
 } from "./FeedAttachmentHoverCards";
 import { FeedColumnTaskChat } from "./FeedColumnTaskChat";
-import {
-  nativePlatformClipboard,
-  openNativePlatformExternalUrl,
-} from "../../nativePlatformActions";
+import { nativePlatformClipboard } from "../../nativePlatformActions";
 import { useCommaAuth } from "../AuthGate";
 import {
   tasksSidebarHost,
-  useOptionalChatSidebarActions,
   useOptionalRegisterChatSidebarHost,
 } from "../chat-sidebar/ChatSidebarContext";
 import { isStaleChatSessionError, useChatRegistry } from "../chat/ChatProvider";
@@ -79,6 +74,7 @@ import {
   TaskOriginIcon,
   taskOriginKey,
   taskOriginLabel,
+  taskPlatformKeys,
   type TaskOriginKey,
 } from "./taskOrigin";
 import {
@@ -314,7 +310,9 @@ export function TasksRoute() {
   const platformOptions = useMemo<TaskFilterOption[]>(() => {
     const counts = new Map<TaskOriginKey, number>();
     for (const task of tasks) {
-      if (task.origin) counts.set(task.origin, (counts.get(task.origin) ?? 0) + 1);
+      for (const key of taskPlatformKeys(task)) {
+        counts.set(key, (counts.get(key) ?? 0) + 1);
+      }
     }
     return TASK_ORIGIN_KEYS.filter(
       (key) =>
@@ -584,7 +582,10 @@ export function TasksRoute() {
         )
       )
         return false;
-      if (platformSelection && !(task.origin && platformSelection.has(task.origin))) {
+      if (
+        platformSelection &&
+        !taskPlatformKeys(task).some((key) => platformSelection.has(key))
+      ) {
         return false;
       }
       if (requestSelection && !requestSelection.has(requestKey(task))) return false;
@@ -617,7 +618,6 @@ export function TasksRoute() {
   ]);
 
   useOptionalRegisterChatSidebarHost(tasksSidebarHost);
-  const sidebarActions = useOptionalChatSidebarActions();
 
   // A Task runs in Comma's cloud or a cloud sandbox from any app; only the desktop app also reaches the machines,
   // which the dialog offers when they are online.
@@ -858,56 +858,17 @@ export function TasksRoute() {
       visibleFeedEntries,
     ]
   );
-  // A still.fail chat's page in still.fail, by Task id.
-  const pages = useMemo(
-    () =>
-      new Map(
-        tasks.flatMap((task) => (task.url ? [[task.id, task.url] as const] : []))
-      ),
-    [tasks]
-  );
-  const workspaceTasks = useMemo(
-    () =>
-      visibleTasks.map((task) => {
-        const page = pages.get(task.id);
-        if (!page) return task;
-        return {
-          ...task,
-          openExternalAction: {
-            run: () => {
-              void openNativePlatformExternalUrl(page);
-            },
-          },
-        };
-      }),
-    [pages, visibleTasks]
-  );
+  const workspaceTasks = visibleTasks;
   const openTask = useCallback(
     (task: TaskViewModel, shown: readonly TaskViewModel[]) => {
-      // A Monoid chat opens in the right embedded browser on desktop when available,
-      // falling back to the external browser on web or without a sidebar host.
-      const page = pages.get(task.id);
-      if (page) {
-        if (sidebarActions && getNativeBridge().platform === "electron") {
-          sidebarActions.openBrowser(tasksSidebarHost, {
-            title: task.title,
-            url: page,
-          });
-        } else {
-          void openNativePlatformExternalUrl(page);
-        }
-        return;
-      }
       void navigate({
         ...openTaskTarget(task),
         state: {
-          taskSequence: shown
-            .filter((other) => !pages.has(other.id))
-            .map(taskSequenceEntry),
+          taskSequence: shown.map(taskSequenceEntry),
         },
       });
     },
-    [navigate, pages, sidebarActions]
+    [navigate]
   );
   const openCommaHome = useCallback(() => {
     void navigate({ to: "/" });

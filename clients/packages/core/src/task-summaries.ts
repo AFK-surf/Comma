@@ -59,6 +59,15 @@ function fromItem(item: ProductInboxItem): TaskSummary {
       : {}),
     ...(item.labels === undefined ? {} : { labels: item.labels }),
     ...(item.origin === undefined ? {} : { origin: item.origin }),
+    ...(item.runsOn?.kind === "stillfail"
+      ? {
+          runs_on: {
+            kind: "stillfail" as const,
+            ...(item.runsOn.deviceId ? { device_id: item.runsOn.deviceId } : {}),
+            ...(item.runsOn.workspace ? { workspace: item.runsOn.workspace } : {}),
+          },
+        }
+      : {}),
     ...(item.clientPlatform === undefined
       ? {}
       : { client_platform: item.clientPlatform }),

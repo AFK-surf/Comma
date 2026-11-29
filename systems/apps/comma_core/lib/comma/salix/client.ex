@@ -128,8 +128,6 @@ defmodule Comma.Salix.Client do
               subscriber :: pid()
             ) :: {:ok, map()} | {:error, term()}
   @callback list_station_tasks(workspace :: map()) :: {:ok, [map()]} | {:error, term()}
-  @callback list_station_tasks(workspace :: map(), member_scope :: map()) ::
-              {:ok, [map()]} | {:error, term()}
   @callback subscribe_station_tasks(workspace :: map(), subscriber :: pid()) ::
               :ok | {:error, term()}
 
@@ -550,7 +548,6 @@ defmodule Comma.Salix.Client do
                       subscribe_group_conversation_list: 3,
                       subscribe_group_conversation_mutations: 2,
                       list_station_tasks: 1,
-                      list_station_tasks: 2,
                       subscribe_station_tasks: 2,
                       subscribe_group_conversation_participant: 4,
                       get_group_conversation_participant_status: 3,

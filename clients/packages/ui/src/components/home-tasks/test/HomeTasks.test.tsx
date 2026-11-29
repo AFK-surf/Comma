@@ -1,4 +1,7 @@
-import { fireEvent, render, waitFor, within } from "@comma/test-utils/render";
+import { act, fireEvent, render, waitFor, within } from "@comma/test-utils/render";
+import { stubProperty } from "@comma/test-utils/stub-property";
+import { installUiClock } from "../../../clock";
+import { createVirtualUiClock } from "../../../clock/virtual";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import type { TaskSummaryViewModel } from "../../task-workspace";
@@ -273,7 +276,7 @@ describe("HomeTasks", () => {
 
   it("measures card offsets only when the cards change", () => {
     const { rerender } = render(<HomeTasks onOpenTask={vi.fn()} tasks={tasks} />);
-    const measure = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect");
+    const measure = vi.spyOn(HTMLElement.prototype, "offsetTop", "get");
 
     try {
       // The retained Home re-renders its rail as it pauses behind another
@@ -290,6 +293,184 @@ describe("HomeTasks", () => {
       expect(measure).toHaveBeenCalled();
     } finally {
       measure.mockRestore();
+    }
+  });
+
+  it("releases a pointer hold on window blur and document hide so background updates apply", () => {
+    const { container, getByTestId, rerender } = render(
+      <HomeTasks onOpenTask={vi.fn()} tasks={tasks} />
+    );
+    const board = getByTestId("home-tasks-board");
+    fireEvent.pointerEnter(board, { pointerType: "mouse" });
+    expect(board).toHaveAttribute("data-held", "true");
+
+    // Switching apps fires blur without pointerleave: release the hold.
+    act(() => {
+      window.dispatchEvent(new Event("blur"));
+    });
+    expect(board).not.toHaveAttribute("data-held");
+
+    rerender(
+      <HomeTasks
+        onOpenTask={vi.fn()}
+        tasks={[
+          tasks[0]!,
+          { ...tasks[1]!, statusBucket: "needs_review", updatedAt: 9 },
+          tasks[2]!,
+        ]}
+      />
+    );
+    expect(readBoard(container)).toEqual([
+      ["needs_review", "Task review-a", "Task progress-a"],
+      ["done", "Task done-a"],
+    ]);
+
+    // Also releases when the tab becomes hidden via visibilitychange.
+    fireEvent.pointerEnter(board, { pointerType: "mouse" });
+    expect(board).toHaveAttribute("data-held", "true");
+    const hiddenSpy = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+    try {
+      act(() => {
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      expect(board).not.toHaveAttribute("data-held");
+    } finally {
+      hiddenSpy.mockRestore();
+    }
+  });
+
+  it("releases a pointer hold and suppresses arrival animation while inactive", () => {
+    const { container, getByTestId, rerender } = render(
+      <HomeTasks active onOpenTask={vi.fn()} tasks={tasks} />
+    );
+    const board = getByTestId("home-tasks-board");
+    fireEvent.pointerEnter(board, { pointerType: "mouse" });
+    expect(board).toHaveAttribute("data-held", "true");
+
+    // Host surface pauses (e.g. Home behind another route).
+    rerender(<HomeTasks active={false} onOpenTask={vi.fn()} tasks={tasks} />);
+    expect(board).not.toHaveAttribute("data-held");
+
+    // Updates arriving while paused settle cleanly without starting an entrance.
+    const arrived = task("progress-new", "in_progress", 10);
+    rerender(
+      <HomeTasks active={false} onOpenTask={vi.fn()} tasks={[arrived, ...tasks]} />
+    );
+    expect(container.querySelector('[data-state="new"]')).toBeNull();
+    expect(readBoard(container)).toEqual([
+      ["needs_review", "Task review-a"],
+      ["in_progress", "Task progress-new", "Task progress-a"],
+      ["done", "Task done-a"],
+    ]);
+  });
+
+  it("does not re-run FLIP when newIds settles or stack FLIP animations on rapid updates", () => {
+    const clock = createVirtualUiClock({ frameMs: 16 });
+    const restoreClock = installUiClock(clock);
+    const cancelFns: ReturnType<typeof vi.fn>[] = [];
+    let loopTop = 200;
+    const offsetSpy = vi
+      .spyOn(HTMLElement.prototype, "offsetTop", "get")
+      .mockImplementation(function (this: HTMLElement) {
+        if (this.textContent?.includes("Task done-a")) return loopTop;
+        return 0;
+      });
+    const animateSpy = vi.fn(() => {
+      const cancel = vi.fn();
+      cancelFns.push(cancel);
+      return {
+        addEventListener: vi.fn(),
+        cancel,
+        startTime: 1,
+      } as unknown as Animation;
+    });
+    stubProperty(HTMLElement.prototype, "animate", {
+      configurable: true,
+      value: animateSpy,
+      writable: true,
+    });
+    try {
+      const { rerender } = render(<HomeTasks onOpenTask={vi.fn()} tasks={tasks} />);
+      expect(animateSpy).not.toHaveBeenCalled();
+
+      // Task moves and a new task arrives: FLIP should run once for done-a (not twice
+      // for the synchronous setNewIds render, nor again when the settle timer clears).
+      loopTop = 100;
+      rerender(
+        <HomeTasks
+          onOpenTask={vi.fn()}
+          tasks={[tasks[0]!, task("review-new", "needs_review", 10), tasks[2]!]}
+        />
+      );
+      expect(animateSpy).toHaveBeenCalledTimes(1);
+
+      act(() => clock.advance(1_000));
+      expect(animateSpy).toHaveBeenCalledTimes(1);
+
+      // A second move cancels the prior running FLIP animation before launching the next.
+      loopTop = 160;
+      rerender(
+        <HomeTasks
+          onOpenTask={vi.fn()}
+          tasks={[
+            tasks[0]!,
+            task("review-new", "needs_review", 10),
+            task("progress-new", "in_progress", 11),
+            tasks[2]!,
+          ]}
+        />
+      );
+      expect(cancelFns[0]).toHaveBeenCalledTimes(1);
+      expect(animateSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      offsetSpy.mockRestore();
+      restoreClock();
+    }
+  });
+
+  it("cancels FLIP animations when hidden and skips launching FLIP while document is hidden", () => {
+    const cancel = vi.fn();
+    let doneTop = 200;
+    const offsetSpy = vi
+      .spyOn(HTMLElement.prototype, "offsetTop", "get")
+      .mockImplementation(function (this: HTMLElement) {
+        if (this.textContent?.includes("Task done-a")) return doneTop;
+        return 0;
+      });
+    const animateSpy = vi.fn(
+      () =>
+        ({ addEventListener: vi.fn(), cancel, startTime: null }) as unknown as Animation
+    );
+    stubProperty(HTMLElement.prototype, "animate", {
+      configurable: true,
+      value: animateSpy,
+      writable: true,
+    });
+    const hiddenSpy = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+    try {
+      const { rerender } = render(<HomeTasks onOpenTask={vi.fn()} tasks={tasks} />);
+
+      doneTop = 100;
+      rerender(<HomeTasks onOpenTask={vi.fn()} tasks={[tasks[0]!, tasks[2]!]} />);
+      expect(animateSpy).not.toHaveBeenCalled();
+
+      // Return to foreground, start a FLIP animation, then hide: running FLIP cancels.
+      hiddenSpy.mockReturnValue(false);
+      act(() => {
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      doneTop = 180;
+      rerender(<HomeTasks onOpenTask={vi.fn()} tasks={tasks} />);
+      expect(animateSpy).toHaveBeenCalledTimes(1);
+
+      hiddenSpy.mockReturnValue(true);
+      act(() => {
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      expect(cancel).toHaveBeenCalledTimes(1);
+    } finally {
+      offsetSpy.mockRestore();
+      hiddenSpy.mockRestore();
     }
   });
 });

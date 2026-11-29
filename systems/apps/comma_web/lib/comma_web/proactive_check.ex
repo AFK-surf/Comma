@@ -574,7 +574,8 @@ defmodule CommaWeb.ProactiveCheck do
 
   defp active_worker_anchors(group_id) when is_binary(group_id) do
     group_id
-    |> SalixStore.StationTaskIndex.list_group(200)
+    |> SalixStore.StationTaskIndex.list_for_members()
+    |> Enum.take(200)
     |> Enum.filter(&(&1.status == "in_progress"))
     |> Enum.reduce(MapSet.new(), fn row, acc ->
       anchors =

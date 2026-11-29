@@ -229,8 +229,6 @@ struct PhonePluginDetailView: View {
     @State private var copiedConnectLine = false
     @State private var confirmingDiscardLine = false
     @State private var disconnectingStation: PhonePluginStation?
-    /// The level just picked, shown until the core's value catches up (or the save fails).
-    @State private var chosenLevel: StillfailNotificationLevel?
     /// Bumped by Try again to subscribe to the workspaces anew.
     @State private var stationsAttempt = 0
     @State private var confirmingRemove = false
@@ -329,7 +327,6 @@ struct PhonePluginDetailView: View {
             }
         }
         .onChange(of: model.configuration?.value) { _, _ in copiedConnectLine = false }
-        .onChange(of: stations.notificationLevel) { _, _ in chosenLevel = nil }
         // A copy lands silently on the pasteboard; one success tap confirms it.
         .sensoryFeedback(.success, trigger: copiedConnectLine) { _, now in now }
         .onDisappear { credential = ""; copiedConnectLine = false }
@@ -432,33 +429,9 @@ struct PhonePluginDetailView: View {
             if line != nil {
                 Text("This line is shown only once. To connect another workspace, get a new line.")
             } else if stations.hasOfflineConnectedStation {
-                Text("Some workspaces are offline. Task sync and Home card replies resume when they reconnect.")
+                Text("Some workspaces are offline. New tasks on them will resume when they reconnect.")
             }
         }
-
-        SettingsSection(Text("Notifications")) {
-            ForEach(StillfailNotificationLevel.allCases) { level in
-                let chosen = (chosenLevel ?? stations.notificationLevel) == level
-                Button { choose(level) } label: {
-                    StationLevelRow(title: notificationLevelTitle(level), detail: notificationLevelDescription(level)) {
-                        SettingsCheckmark(shown: chosen)
-                    }
-                }
-                .buttonStyle(SurfaceRowButtonStyle())
-                .accessibilityAddTraits(chosen ? .isSelected : [])
-                .accessibilityIdentifier("monoid-notification-level-" + level.rawValue)
-            }
-            .disabled(stations.notificationPending)
-            if stations.error == "notification_save_failed" || stations.notificationError != nil {
-                formError(stations.notificationError ?? String(localized: "Couldn’t save notification level. Try again."))
-            }
-        }
-    }
-
-    private func choose(_ level: StillfailNotificationLevel) {
-        guard level != (chosenLevel ?? stations.notificationLevel) else { return }
-        chosenLevel = level
-        Task { if !(await stations.setNotificationLevel(level)) { chosenLevel = nil } }
     }
 
     @ViewBuilder private func workspacesContent(_ plugin: PhonePlugin) -> some View {
@@ -566,24 +539,6 @@ struct PhonePluginDetailView: View {
                     .foregroundStyle(CommaTheme.textTertiary)
                     .lineLimit(typeSize.isAccessibilitySize ? nil : 1)
             }
-        }
-    }
-
-    private func notificationLevelTitle(_ level: StillfailNotificationLevel) -> LocalizedStringKey {
-        switch level {
-        case .off: "Off"
-        case .actionNeeded: "When action is needed"
-        case .issues: "Action needed and failures"
-        case .all: "All updates"
-        }
-    }
-
-    private func notificationLevelDescription(_ level: StillfailNotificationLevel) -> LocalizedStringKey {
-        switch level {
-        case .off: "No reminders for Monoid chats. You can still ask Comma about them anytime."
-        case .actionNeeded: "When a chat needs your approval, a sign-in, a choice, or a reply."
-        case .issues: "Also when a chat stops with an error."
-        case .all: "Also when a chat finishes and stays unread for 3 minutes."
         }
     }
 
@@ -727,27 +682,6 @@ struct PhonePluginDetailView: View {
 private struct StationsFollow: Equatable {
     let on: Bool
     let attempt: Int
-}
-
-/// A choice with a line saying what it means, then its checkmark.
-private struct StationLevelRow<Control: View>: View {
-    let title: LocalizedStringKey
-    let detail: LocalizedStringKey
-    @ViewBuilder let control: Control
-
-    var body: some View {
-        HStack(spacing: GroupedSurface.groupSpacing) {
-            VStack(alignment: .leading, spacing: GroupedSurface.groupSpacing / 2) {
-                Text(title).font(.body).foregroundStyle(CommaTheme.textPrimary)
-                Text(detail).font(.footnote).foregroundStyle(CommaTheme.textTertiary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .accessibilityElement(children: .combine)
-            control
-        }
-        .surfaceRowFrame()
-    }
 }
 
 /// A connected Monoid workspace's emoji or initial; one not yet connected has no name, so it shows a waiting glyph.

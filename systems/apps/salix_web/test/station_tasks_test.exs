@@ -330,12 +330,80 @@ defmodule SalixWeb.StationTasksTest do
     assert {:ok, "ember:c-1"} = StationTasks.invite(invitation)
 
     assert_received {:asked, ^run_id, "task.invite",
-                     %{"task" => "cnv_task", "start" => %{"model" => "gpt-5.4-mini"}}}
+                     %{"task" => "cnv_task", "start" => wire_start}}
+
+    assert wire_start["model"] == "gpt-5.4-mini"
+    refute Map.has_key?(wire_start, "memory")
 
     Station.answer(:refuse)
 
     assert {:error, {:station_refused, "no profile runs gpt-5.4-mini"}} =
              StationTasks.invite(invitation)
+  end
+
+  test "inviting a still.fail station attaches comma-managed memory snapshot on the wire",
+       context do
+    {:ok, router} =
+      SalixAgent.Control.create(
+        %{"group_id" => context.view.group_id, "name" => "Router", "role" => "router"},
+        context.view.tenant_id
+      )
+
+    {:ok, _} =
+      Salix.Control.Groups.update(context.view.group_id, %{
+        "router_agent_id" => router["agent_id"]
+      })
+
+    router_agent_id = router["agent_id"]
+
+    {:ok, event} =
+      SalixAgent.AgentWorkspace.prepare_write(
+        router_agent_id,
+        "/memory/semantic/user.md",
+        "User likes concise Chinese updates."
+      )
+
+    {:ok, _} =
+      SalixAgent.AgentActor.commit_workspace_operation(
+        router_agent_id,
+        "invite-mem-test:#{SystemsRuntime.Proc.unique_integer([:positive])}",
+        %{"ok" => true},
+        [event],
+        actor_type: "system"
+      )
+
+    sf_device = "sf-dev-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+    sf_view = %{context.view | device_id: sf_device}
+
+    run_id =
+      connect!(sf_view, %{
+        "device_kind" => "stillfail",
+        "capabilities" => %{"execution_boundary" => "stillfail-connect"}
+      })
+
+    invitation = %{
+      tenant_id: sf_view.tenant_id,
+      group_id: sf_view.group_id,
+      conversation_id: "cnv_task",
+      device_id: sf_device,
+      start: %{"requester" => "ann"}
+    }
+
+    assert {:ok, "ember:c-1"} = StationTasks.invite(invitation)
+
+    assert_received {:asked, ^run_id, "task.invite",
+                     %{
+                       "task" => "cnv_task",
+                       "start" => %{
+                         "memory" => %{
+                           "mode" => "comma",
+                           "content" => memory_content
+                         }
+                       }
+                     }}
+
+    assert memory_content =~ "### /memory/semantic/user.md"
+    assert memory_content =~ "User likes concise Chinese updates."
   end
 
   test "a station taking part is given the Task from its start, then each Message added",
@@ -1745,7 +1813,7 @@ defmodule SalixWeb.StationTasksTest do
     refute Map.has_key?(rec, "archive_retry_at")
   end
 
-  defp connect!(view) do
+  defp connect!(view, extra \\ %{}) do
     transport_id = "station-#{SystemsRuntime.Proc.unique_integer([:positive])}"
 
     proof =
@@ -1768,7 +1836,8 @@ defmodule SalixWeb.StationTasksTest do
           "connector_id" => "connector-" <> transport_id,
           "name" => "Laptop"
         }
-        |> Map.merge(proof),
+        |> Map.merge(proof)
+        |> Map.merge(extra),
         transport_id: transport_id
       )
 

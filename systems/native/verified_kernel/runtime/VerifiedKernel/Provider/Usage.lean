@@ -21,12 +21,16 @@ private def summary (prompt completion read write : Int) (reportedTotal : Term :
   obj [("prompt_tokens", i prompt), ("completion_tokens", i completion), ("total_tokens", i (total reportedTotal prompt completion)),
     ("cache_read_input_tokens", i read), ("cache_write_input_tokens", i write)]
 
+/-- Anthropic usage. Writes to the one-hour cache, priced apart from five-minute writes, are also
+reported on their own (`cache_write_1h_input_tokens`, part of `cache_write_input_tokens`). -/
 def anthropic (v : Term) : Term :=
   if !v.isMap then nil else
   let cc := get v "cache_creation"
   let write := if cc.isMap then count cc "ephemeral_5m_input_tokens" + count cc "ephemeral_1h_input_tokens" else count v "cache_creation_input_tokens"
+  let hour := if cc.isMap then count cc "ephemeral_1h_input_tokens" else 0
   let read := count v "cache_read_input_tokens"
-  summary (count v "input_tokens" + read + write) (count v "output_tokens") read write
+  let usage := summary (count v "input_tokens" + read + write) (count v "output_tokens") read write
+  if hour > 0 then usage.put (b "cache_write_1h_input_tokens") (i hour) else usage
 
 private def topWrite (v : Term) : Int :=
   let top := get v "cache_creation_input_tokens"

@@ -1399,8 +1399,6 @@ it("lists Monoid workspaces in the machine picker, runs on workspace default or 
                     stationCount: null,
                   },
                 ],
-                notificationLevel: "action_needed",
-                notificationPending: false,
                 error: null,
                 pending: null,
               }
@@ -1513,8 +1511,6 @@ it("allows submitting on a Monoid workspace with empty taskModels using Workspac
                     taskModels: {},
                   },
                 ],
-                notificationLevel: "action_needed",
-                notificationPending: false,
                 error: null,
                 pending: null,
               }
@@ -1719,8 +1715,6 @@ const monoidTopic = (connected = true) => ({
       },
     },
   ],
-  notificationLevel: "action_needed" as const,
-  notificationPending: false,
   error: null,
   pending: null,
 });
@@ -1731,8 +1725,6 @@ it("remembers the chosen Monoid workspace and model across reopening the dialog"
       | ReturnType<typeof monoidTopic>
       | {
           stations: null;
-          notificationLevel: "action_needed";
-          notificationPending: false;
           error: null;
           pending: null;
         }
@@ -1766,8 +1758,6 @@ it("remembers the chosen Monoid workspace and model across reopening the dialog"
   // Reopening waits on pluginStations if stations settles first, then restores Monoid and its model.
   const secondCore = makeCore({
     stations: null,
-    notificationLevel: "action_needed",
-    notificationPending: false,
     error: null,
     pending: null,
   });

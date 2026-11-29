@@ -220,14 +220,11 @@ import CommaCore
                         "connectedAt": "2026-11-24T22:00:00Z",
                     ],
                 ],
-                "notificationLevel": "issues",
-                "notificationPending": false,
                 "pending": NSNull(),
                 "error": NSNull(),
             ]
         }
         harness.core.on("plugin.station.disconnect") { _ in NSNull() }
-        harness.core.on("plugin.station.notificationLevel.set") { _ in NSNull() }
 
         let stations = PhonePluginStationsModel(scope: scope, plugin: "stillfail")
         let task = Task { await stations.follow() }
@@ -240,50 +237,12 @@ import CommaCore
         XCTAssertEqual(stations.stations?.first?.emoji, "🚀")
         XCTAssertEqual(stations.stations?.first?.stationCount, 3)
         XCTAssertTrue(stations.hasOfflineConnectedStation)
-        XCTAssertEqual(stations.notificationLevel, .issues)
 
         let disconnected = await stations.disconnect(try XCTUnwrap(stations.stations?.first))
         XCTAssertTrue(disconnected)
         let disconnectCall = try XCTUnwrap(harness.core.calls("plugin.station.disconnect").last)
         XCTAssertEqual(disconnectCall["plugin"] as? String, "stillfail")
         XCTAssertEqual(disconnectCall["station"] as? String, "st-1")
-
-        // No-op when selecting the already-active notification level.
-        let unchanged = await stations.setNotificationLevel(.issues)
-        XCTAssertFalse(unchanged)
-        XCTAssertTrue(harness.core.calls("plugin.station.notificationLevel.set").isEmpty)
-
-        let updated = await stations.setNotificationLevel(.all)
-        XCTAssertTrue(updated)
-        let levelCall = try XCTUnwrap(harness.core.calls("plugin.station.notificationLevel.set").last)
-        XCTAssertEqual(levelCall["plugin"] as? String, "stillfail")
-        XCTAssertEqual(levelCall["level"] as? String, "all")
-
-        // Failure surfaces feedback instead of failing silently.
-        harness.core.on("plugin.station.notificationLevel.set") { _ in throw CoreError(code: "failed", message: "Server error", status: 500) }
-        let failed = await stations.setNotificationLevel(.off)
-        XCTAssertFalse(failed)
-        XCTAssertNotNil(stations.notificationError)
-        XCTAssertNil(stations.actionError, "A failed level save is shown with the levels, not under the workspaces")
-
-        // While a save is already pending, further level changes are ignored.
-        harness.core.serve("pluginStations") { _ in
-            [
-                "stations": [],
-                "notificationLevel": "all",
-                "notificationPending": true,
-                "pending": NSNull(),
-                "error": NSNull(),
-            ]
-        }
-        let pendingStations = PhonePluginStationsModel(scope: scope, plugin: "stillfail")
-        let pendingTask = Task { await pendingStations.follow() }
-        defer { pendingTask.cancel() }
-        await until { pendingStations.notificationPending }
-        let callsBefore = harness.core.calls("plugin.station.notificationLevel.set").count
-        let blocked = await pendingStations.setNotificationLevel(.off)
-        XCTAssertFalse(blocked)
-        XCTAssertEqual(harness.core.calls("plugin.station.notificationLevel.set").count, callsBefore)
     }
 
     func testARoutersPluginInstallRequestReadsAsAnAddCardAndItsEnding() throws {

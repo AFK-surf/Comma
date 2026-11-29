@@ -201,4 +201,175 @@ defmodule SalixVerifiedKernel.ProviderTransportTest do
     assert second.id == "call-1"
     assert second.args == %{"tool" => "help"}
   end
+
+  describe "Claude prompt caching and Vertex AI" do
+    @tools [%{"name" => "t", "description" => "d", "input_schema" => %{"type" => "object"}}]
+    @messages [%{role: "system", content: "rules"}, %{role: "user", content: "hi"}]
+
+    defp anthropic(overrides),
+      do:
+        SalixVerifiedKernel.Provider.call(
+          :config,
+          {Map.merge(%{"protocol" => "anthropic", "max_tokens" => 64}, overrides), "k", nil}
+        )
+
+    defp markers(body) do
+      body = JSON.decode!(body)
+
+      for block <- body["system"] ++ Enum.flat_map(body["messages"], &List.wrap(&1["content"])),
+          is_map(block),
+          marker = block["cache_control"],
+          do: marker
+    end
+
+    test "a Claude prompt is cached for an hour, another model's for the default five minutes" do
+      for {model, marker} <- [
+            {"claude-sonnet-5-5", %{"type" => "ephemeral", "ttl" => "1h"}},
+            {"anthropic/claude-opus-5-5", %{"type" => "ephemeral", "ttl" => "1h"}},
+            {"MiniMax-M3", %{"type" => "ephemeral"}}
+          ] do
+        cfg = anthropic(%{"base_url" => "https://api.anthropic.com", "model" => model})
+        body = SalixVerifiedKernel.Provider.body("anthropic", cfg, @messages, @tools, "stream")
+        assert [_ | _] = found = markers(body)
+        assert Enum.all?(found, &(&1 == marker)), "#{model}: #{inspect(found)}"
+      end
+    end
+
+    test "Claude on Vertex AI through Cloudflare AI Gateway names the model in the path" do
+      base =
+        "https://gateway.ai.cloudflare.com/v1/acct/gw/google-vertex-ai/v1/projects/p/locations/us-east5"
+
+      cfg = anthropic(%{"base_url" => base, "model" => "claude-sonnet-5-5"})
+
+      body =
+        JSON.decode!(
+          SalixVerifiedKernel.Provider.body("anthropic", cfg, @messages, @tools, "stream")
+        )
+
+      assert body["anthropic_version"] == "vertex-2023-10-16"
+      refute Map.has_key?(body, "model")
+      assert body["stream"] == true
+
+      {url, headers} = SalixVerifiedKernel.Provider.endpoint("anthropic", cfg, "stream")
+      assert url == base <> "/publishers/anthropic/models/claude-sonnet-5-5:streamRawPredict"
+      assert {"cf-aig-authorization", "Bearer k"} in headers
+
+      refute Enum.any?(headers, fn {name, _} ->
+               name in ["x-api-key", "authorization", "anthropic-version"]
+             end)
+
+      {url, _headers} = SalixVerifiedKernel.Provider.endpoint("anthropic", cfg, "complete")
+      assert url == base <> "/publishers/anthropic/models/claude-sonnet-5-5:rawPredict"
+    end
+
+    test "Claude thinking asks for block binding, except on Vertex AI" do
+      vertex =
+        "https://gateway.ai.cloudflare.com/v1/acct/gw/google-vertex-ai/v1/projects/p/locations/us-east5"
+
+      for {base, binding?} <- [{"https://api.anthropic.com", true}, {vertex, false}],
+          mode <- ["stream", "complete"] do
+        cfg =
+          anthropic(%{
+            "base_url" => base,
+            "model" => "claude-sonnet-5-5",
+            "thinking" => %{"type" => "adaptive"}
+          })
+
+        thinking =
+          JSON.decode!(SalixVerifiedKernel.Provider.body("anthropic", cfg, @messages, [], mode))[
+            "thinking"
+          ]
+
+        assert thinking["type"] == "adaptive"
+        assert Map.has_key?(thinking, "block_binding") == binding?, "#{base} #{mode}"
+
+        {_url, headers} = SalixVerifiedKernel.Provider.endpoint("anthropic", cfg, mode)
+
+        assert {"anthropic-beta", "thinking-binding-controls-2026-08-01"} in headers == binding?,
+               "#{base} #{mode}: #{inspect(headers)}"
+      end
+    end
+
+    test "Vertex AI itself takes the key as a bearer token" do
+      base = "https://us-east5-aiplatform.googleapis.com/v1/projects/p/locations/us-east5"
+      cfg = anthropic(%{"base_url" => base, "model" => "claude-sonnet-5-5"})
+      {_url, headers} = SalixVerifiedKernel.Provider.endpoint("anthropic", cfg, "stream")
+      assert {"authorization", "Bearer k"} in headers
+    end
+
+    test "a streamed answer keeps the one-hour split its first event reports" do
+      # The usage of each event, as Claude on Vertex AI streamed it.
+      events = [
+        %{
+          "type" => "message_start",
+          "message" => %{
+            "model" => "claude-sonnet-5-5",
+            "content" => [],
+            "usage" => %{
+              "input_tokens" => 11,
+              "output_tokens" => 1,
+              "cache_read_input_tokens" => 0,
+              "cache_creation_input_tokens" => 7212,
+              "cache_creation" => %{
+                "ephemeral_1h_input_tokens" => 7212,
+                "ephemeral_5m_input_tokens" => 0
+              }
+            }
+          }
+        },
+        %{
+          "type" => "content_block_start",
+          "index" => 0,
+          "content_block" => %{"type" => "text", "text" => ""}
+        },
+        %{
+          "type" => "content_block_delta",
+          "index" => 0,
+          "delta" => %{"type" => "text_delta", "text" => "ok."}
+        },
+        %{"type" => "content_block_stop", "index" => 0},
+        %{
+          "type" => "message_delta",
+          "delta" => %{"stop_reason" => "end_turn"},
+          "usage" => %{
+            "input_tokens" => 11,
+            "output_tokens" => 4,
+            "cache_read_input_tokens" => 0,
+            "cache_creation_input_tokens" => 7212
+          }
+        },
+        %{"type" => "message_stop"}
+      ]
+
+      raw = Enum.map_join(events, &("data: " <> IO.iodata_to_binary(:json.encode(&1)) <> "\n\n"))
+
+      assert {:final, "ok.", %{"usage" => usage}} =
+               call(:decode_stream, {"anthropic", raw, "claude-sonnet-5-5"})
+
+      assert %{"cache_write_input_tokens" => 7212, "cache_write_1h_input_tokens" => 7212} = usage
+    end
+
+    test "one-hour cache writes are reported apart, within all cache writes" do
+      usage = %{
+        "input_tokens" => 10,
+        "output_tokens" => 2,
+        "cache_read_input_tokens" => 100,
+        "cache_creation" => %{
+          "ephemeral_5m_input_tokens" => 20,
+          "ephemeral_1h_input_tokens" => 30
+        }
+      }
+
+      assert %{
+               "prompt_tokens" => 160,
+               "cache_write_input_tokens" => 50,
+               "cache_write_1h_input_tokens" => 30
+             } = call(:usage, {:anthropic, usage})
+
+      refute Map.has_key?(
+               call(:usage, {:anthropic, Map.delete(usage, "cache_creation")}),
+               "cache_write_1h_input_tokens"
+             )
+    end
+  end
 end

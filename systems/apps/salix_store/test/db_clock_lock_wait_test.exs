@@ -48,7 +48,12 @@ defmodule SalixStore.DbClockLockWaitTest do
 
     await(
       context.holder_pid,
-      "EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = $1 AND state = 'active')"
+      """
+      EXISTS (
+        SELECT 1 FROM pg_stat_activity
+        WHERE pid = $1 AND state = 'active' AND wait_event = 'PgSleep'
+      )
+      """
     )
 
     refute DbClock.waiting_on_locks?()

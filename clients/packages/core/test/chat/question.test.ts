@@ -1031,6 +1031,32 @@ describe("an Agent's question card", () => {
     firstClient.close();
     firstCore.runner.shutdown();
 
+    // A plain legacy transcript stays unupgraded through an offline flush, too.
+    host.api.on("GET", base, offline());
+    const offlineCore = startTestCore(host, { replays: false });
+    offlineCore.observeSession(signedIn());
+    const offlineClient = new CoreClient(
+      inProcessOpener(offlineCore, host, "win_main"),
+      { schedule: () => undefined }
+    );
+    offlineClient.subscribe(
+      view,
+      () => undefined,
+      () => undefined
+    );
+    await host.time!.pass(1_500);
+    const offlineAccount = offlineCore.session.current()!;
+    expect(
+      offlineAccount.doc<{ canonical?: boolean }>("chat:grp_1/cnv_1")?.value.canonical
+    ).toBeUndefined();
+    expect(
+      offlineAccount
+        .items<{ messageId: string }>("chatMessages:grp_1/cnv_1")!
+        .map((m) => m.messageId)
+    ).toEqual(["m10"]);
+    offlineClient.close();
+    offlineCore.close();
+
     const seenGets: string[] = [];
     host.api.on("GET", base, (req) => {
       seenGets.push(req.path);

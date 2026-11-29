@@ -50,6 +50,7 @@ public final class BackgroundModeRuntime: ModeRuntime {
         let activeApp = args.apps.first
 
         guard useVirtualDesktop else {
+            configureCursorEffects()
             if !args.apps.isEmpty {
                 await virtualDesktop.launchAppsInBackgroundIfNeeded(named: args.apps)
             }
@@ -61,12 +62,8 @@ public final class BackgroundModeRuntime: ModeRuntime {
             let bounds = virtualDesktop.displayBounds
 
             if !bounds.isEmpty {
-                DaemonCursor.shared.emitClickRipples = true
-                DaemonCursor.shared.onPoseApplied = { pt in
-                    MainActor.assumeIsolated {
-                        VirtualDesktopClickRipple.shared.updateCursorBadge(at: pt, label: "Comma AI")
-                    }
-                }
+                refreshVirtualDesktopOverlayConfinement(bounds: bounds)
+                configureCursorEffects()
                 DaemonCursor.shared.parkOnVirtualDesktop(displayID: vdID, bounds: bounds)
             }
 
@@ -111,9 +108,54 @@ public final class BackgroundModeRuntime: ModeRuntime {
         }
     }
 
+    /// Enables the `Comma AI` cursor badge and click ripples for the active session
+    /// (elevated & display-clipped on the virtual desktop; target-window-anchored on
+    /// physical screens so unrelated foreground windows still occlude them naturally).
+    private func configureCursorEffects() {
+        DaemonCursor.shared.emitClickRipples = true
+        DaemonCursor.shared.onPoseApplied = { pt in
+            MainActor.assumeIsolated {
+                VirtualDesktopClickRipple.shared.updateCursorBadge(at: pt, label: "Comma AI")
+            }
+        }
+    }
+
+    /// Pure decision for whether the AI cursor & effects should be confined to
+    /// the isolated virtual display for a given target window frame.
+    ///
+    /// Returns `false` when operating on a physical-screen window (plain background
+    /// mode, after "Bring Windows Here", or when a window stayed on a physical screen)
+    /// so virtual-display confinement never hides the pointer on physical displays.
+    internal nonisolated static func shouldConfineCursorToVirtualDesktop(
+        virtualDesktopActive: Bool,
+        virtualDisplayBounds: CGRect,
+        targetWindowFrame: CGRect?
+    ) -> Bool {
+        guard virtualDesktopActive, !virtualDisplayBounds.isEmpty else {
+            return false
+        }
+        guard let targetWindowFrame, !targetWindowFrame.isEmpty else {
+            return true
+        }
+        return VirtualDesktopLayout.isFrame(targetWindowFrame, inside: virtualDisplayBounds)
+    }
+
+    private static func liveCGWindowBounds(for windowID: CGWindowID, fallback: CGRect) -> CGRect {
+        guard windowID != 0,
+              let info = CGWindowListCopyWindowInfo([.optionIncludingWindow], windowID) as? [[String: Any]],
+              let row = info.first,
+              let dict = row[kCGWindowBounds as String] as? NSDictionary,
+              let rect = CGRect(dictionaryRepresentation: dict),
+              !rect.isEmpty
+        else {
+            return fallback
+        }
+        return rect
+    }
+
     /// Turns off the virtual desktop and Notch island while keeping the session
     /// active in plain background mode (windows return to the main screen).
-    private func downgradeToPlainBackground() {
+    private func downgradeToPlainBackground(forDeactivation: Bool = false) {
         stopPreferencesWatcher()
         stopScreenParametersObserver()
         if #available(macOS 14.0, *) {
@@ -126,6 +168,9 @@ public final class BackgroundModeRuntime: ModeRuntime {
         DaemonCursor.shared.onPoseApplied = nil
         DaemonCursor.shared.tearDown()
         virtualDesktop.stop()
+        if !forDeactivation {
+            configureCursorEffects()
+        }
     }
 
     private func startScreenParametersObserver() {
@@ -148,6 +193,12 @@ public final class BackgroundModeRuntime: ModeRuntime {
         }
     }
 
+    private func refreshVirtualDesktopOverlayConfinement(bounds: CGRect) {
+        let appKitBounds = bounds.isEmpty ? nil : VirtualDesktopClickRipple.appKitRect(fromScreenRect: bounds)
+        VirtualDesktopClickRipple.shared.confinementAppKitBounds = appKitBounds
+        DaemonCursor.shared.confinementAppKitBounds = appKitBounds
+    }
+
     private func handleScreenParametersChanged() {
         guard virtualDesktop.isActive else { return }
         switch virtualDesktop.handleScreenParametersChanged() {
@@ -155,6 +206,10 @@ public final class BackgroundModeRuntime: ModeRuntime {
             backgroundBorderLogger.notice("Display topology changed; downgrading virtual desktop to plain background mode")
             downgradeToPlainBackground()
         case let .updated(bounds):
+            refreshVirtualDesktopOverlayConfinement(bounds: bounds)
+            if let attachedWindowID {
+                attachBorder(for: attachedWindowID, reason: "screen-params")
+            }
             if #available(macOS 14.0, *) {
                 notchController?.handleScreenParametersChanged(
                     virtualDisplayID: virtualDesktop.displayID,
@@ -162,10 +217,18 @@ public final class BackgroundModeRuntime: ModeRuntime {
                 )
             }
         case .unchanged:
+            // Primary display height or arrangement changes shift Quartz->AppKit Y coordinates
+            // even when the virtual display's own Quartz rect stayed unchanged; always refresh
+            // AppKit confinement bounds and border placement on screen-parameter changes.
+            let bounds = virtualDesktop.displayBounds
+            refreshVirtualDesktopOverlayConfinement(bounds: bounds)
+            if let attachedWindowID {
+                attachBorder(for: attachedWindowID, reason: "screen-params")
+            }
             if #available(macOS 14.0, *) {
                 notchController?.handleScreenParametersChanged(
                     virtualDisplayID: virtualDesktop.displayID,
-                    virtualDisplayBounds: virtualDesktop.displayBounds
+                    virtualDisplayBounds: bounds
                 )
             }
         }
@@ -210,7 +273,7 @@ public final class BackgroundModeRuntime: ModeRuntime {
     }
 
     public func deactivate() {
-        downgradeToPlainBackground()
+        downgradeToPlainBackground(forDeactivation: true)
         borderOverlay.detach()
         attachedWindowID = nil
     }
@@ -221,25 +284,125 @@ public final class BackgroundModeRuntime: ModeRuntime {
         }
     }
 
+    /// Resolves the snapshot output after migrating or resizing a window during
+    /// virtual-desktop isolation. Never returns the stale pre-migration snapshot ID
+    /// when recapture fails: callers must re-query `get_app_state` rather than reusing
+    /// outdated pre-migration bounds.
+    internal static func resolvePostMigrationOutput(
+        appName: String,
+        windowTitle: String,
+        insideVirtualDesktop: Bool = true,
+        recapture: () throws -> ComputerUseCommandOutput
+    ) -> ComputerUseCommandOutput {
+        do {
+            let refreshed = try recapture()
+            if refreshed.metadata != nil {
+                return refreshed
+            }
+            backgroundBorderLogger.warning(
+                "Post-migration recapture for \(appName, privacy: .public) (\"\(windowTitle, privacy: .public)\") returned no snapshot metadata"
+            )
+        } catch {
+            backgroundBorderLogger.warning(
+                "Post-migration recapture failed for \(appName, privacy: .public) (\"\(windowTitle, privacy: .public)\"): \(error.localizedDescription, privacy: .public)"
+            )
+        }
+        let changeSummary = insideVirtualDesktop
+            ? "moved \(appName) onto the virtual desktop"
+            : "changed \(appName)'s window geometry"
+        return ComputerUseCommandOutput(
+            text: "Action succeeded and \(changeSummary), but re-capturing its updated state failed; call get_app_state before the next coordinate action.",
+            metadata: nil
+        )
+    }
+
     public func dispatch(args: [String]) async -> DaemonResponse {
         if virtualDesktop.isActive, preferencesWatcher != nil, !ComputerUsePreferences.showInNotch() {
             downgradeToPlainBackground()
         }
+        let dispatchGeneration = virtualDesktop.currentSessionGeneration
+        let dispatchEpoch = virtualDesktop.migrationEpoch
         do {
             let command = try ComputerUseCLI.parse(arguments: args)
+            let preSnapshot = snapshotID(of: command).flatMap { try? ComputerUseSnapshotStore.load(snapshotID: $0) }
             if #available(macOS 14.0, *) {
-                recordCommandSummaryIfNeeded(command)
+                recordCommandSummaryIfNeeded(command, preSnapshot: preSnapshot)
             }
-            if let preWindowID = resolveWindowID(forCommand: command) {
-                attachBorder(for: preWindowID, reason: "pre-action")
+            if let preSnapshot {
+                let liveFrame = Self.liveCGWindowBounds(
+                    for: CGWindowID(preSnapshot.windowID),
+                    fallback: preSnapshot.windowFrame.cgRect
+                )
+                if Self.shouldConfineCursorToVirtualDesktop(
+                    virtualDesktopActive: virtualDesktop.isActive,
+                    virtualDisplayBounds: virtualDesktop.displayBounds,
+                    targetWindowFrame: liveFrame
+                ) {
+                    refreshVirtualDesktopOverlayConfinement(bounds: virtualDesktop.displayBounds)
+                } else {
+                    VirtualDesktopClickRipple.shared.confinementAppKitBounds = nil
+                    DaemonCursor.shared.confinementAppKitBounds = nil
+                }
+                attachBorder(for: CGWindowID(preSnapshot.windowID), reason: "pre-action")
+            } else if let preSnapshotID = snapshotID(of: command) {
+                backgroundBorderLogger.warning(
+                    "pre-action lookup skipped: snapshot \(preSnapshotID, privacy: .public) did not resolve to a CGWindowID"
+                )
             }
-            let output = try await execute(command: command)
-            if let post = output.metadata {
-                attachBorder(for: CGWindowID(post.windowID), reason: "post-action")
+            var output = try await execute(command: command)
+            if var post = output.metadata {
+                let epochUnchanged = virtualDesktop.currentSessionGeneration == dispatchGeneration
+                    && virtualDesktop.migrationEpoch == dispatchEpoch
+                var recaptureFailed = false
+                if virtualDesktop.isActive,
+                   epochUnchanged,
+                   !VirtualDesktopLayout.isFrame(post.windowFrame.cgRect, inside: virtualDesktop.displayBounds)
+                {
+                    let outcome = virtualDesktop.ensureWindowIDOnVirtualDesktop(
+                        pid: post.pid,
+                        windowID: CGWindowID(post.windowID),
+                        windowTitle: post.windowTitle,
+                        snapshotFrame: post.windowFrame.cgRect
+                    )
+                    if case let .geometryChanged(insideVirtualDesktop) = outcome {
+                        output = Self.resolvePostMigrationOutput(
+                            appName: post.appName,
+                            windowTitle: post.windowTitle,
+                            insideVirtualDesktop: insideVirtualDesktop
+                        ) {
+                            try ComputerUseAction.recaptureMigratedSnapshot(matching: post)
+                        }
+                        if let refreshedMeta = output.metadata {
+                            post = refreshedMeta
+                        } else {
+                            recaptureFailed = true
+                        }
+                    }
+                }
+                if recaptureFailed {
+                    borderOverlay.detach()
+                    attachedWindowID = nil
+                } else {
+                    if Self.shouldConfineCursorToVirtualDesktop(
+                        virtualDesktopActive: virtualDesktop.isActive,
+                        virtualDisplayBounds: virtualDesktop.displayBounds,
+                        targetWindowFrame: post.windowFrame.cgRect
+                    ) {
+                        refreshVirtualDesktopOverlayConfinement(bounds: virtualDesktop.displayBounds)
+                    }
+                    attachBorder(for: CGWindowID(post.windowID), reason: "post-action")
+                }
                 if #available(macOS 14.0, *) {
                     notchController?.setActiveApp(post.appName)
                 }
             }
+            // Ordinary background actions (click/type/scroll/drag) stay non-activating by
+            // construction via `BackgroundSkyLight.focusWithoutRaise` (without 0x02 defocus)
+            // and `SLEventPostToPid`. Do NOT heuristically restore focus at the end of
+            // `dispatch`: macOS cannot distinguish a user intentionally switching to the
+            // target app from the app self-activating during a multi-second action, so
+            // automatic focus restoration is scoped strictly to explicit lifecycle operations
+            // inside `VirtualDesktopManager` (launch, unhide, unminimize, synchronous migrate).
             return .success(output.text)
         } catch {
             return .failure("\(error)")
@@ -262,25 +425,10 @@ public final class BackgroundModeRuntime: ModeRuntime {
             } else {
                 await virtualDesktop.launchAppInBackgroundIfNeeded(named: app)
             }
-            let output = try ComputerUseAction.getAppState(
+            return try ComputerUseAction.getAppState(
                 appIdentifier: app,
                 windowTitle: title
             )
-            if virtualDesktop.isActive,
-               let meta = output.metadata,
-               !VirtualDesktopLayout.isFrame(meta.windowFrame.cgRect, inside: virtualDesktop.displayBounds),
-               virtualDesktop.ensureWindowIDOnVirtualDesktop(
-                   pid: meta.pid,
-                   windowID: CGWindowID(meta.windowID),
-                   windowTitle: meta.windowTitle
-               )
-            {
-                return try ComputerUseAction.getAppState(
-                    appIdentifier: app,
-                    windowTitle: title
-                )
-            }
-            return output
         case let .click(snapshotID, elementIndex, x, y):
             return try ComputerUseAction.click(
                 snapshotID: snapshotID,
@@ -346,11 +494,12 @@ public final class BackgroundModeRuntime: ModeRuntime {
     /// Puts the action about to run on the island's status line, named from
     /// the snapshot it acts on (element title or role, and app).
     @available(macOS 14.0, *)
-    private func recordCommandSummaryIfNeeded(_ command: ComputerUseCLICommand) {
+    private func recordCommandSummaryIfNeeded(
+        _ command: ComputerUseCLICommand,
+        preSnapshot: ComputerUseSnapshotMetadata?
+    ) {
         guard let notchController else { return }
-        var target = snapshotID(of: command)
-            .flatMap { try? ComputerUseSnapshotStore.load(snapshotID: $0) }
-            .map(NotchActivityText.Target.init(metadata:))
+        var target = preSnapshot.map(NotchActivityText.Target.init(metadata:))
         if case let .getAppState(app, _) = command {
             let runningApps = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy != .prohibited }
             if let idx = AppIdentifierMatcher.bestMatchIndex(
@@ -377,18 +526,10 @@ public final class BackgroundModeRuntime: ModeRuntime {
             )
         }
         attachedWindowID = windowID
-        borderOverlay.attach(toCGWindow: windowID)
-    }
-
-    private func resolveWindowID(forCommand command: ComputerUseCLICommand) -> CGWindowID? {
-        guard let snapshotID = snapshotID(of: command) else { return nil }
-        guard let windowID = BackgroundSnapshotLookup.cgWindowID(forSnapshot: snapshotID) else {
-            backgroundBorderLogger.warning(
-                "pre-action lookup skipped: snapshot \(snapshotID, privacy: .public) did not resolve to a CGWindowID"
-            )
-            return nil
-        }
-        return windowID
+        let clipBounds = (virtualDesktop.isActive && !virtualDesktop.displayBounds.isEmpty)
+            ? virtualDesktop.displayBounds
+            : nil
+        borderOverlay.attach(toCGWindow: windowID, clipToBounds: clipBounds)
     }
 
     private func snapshotID(of command: ComputerUseCLICommand) -> String? {

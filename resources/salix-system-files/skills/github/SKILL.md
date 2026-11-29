@@ -33,7 +33,7 @@ Existing Composio connections can still serve supported tasks. Their presence do
 - First try bare `gh` commands without injected credentials. Persistent environments may already have GitHub CLI auth configured; use managed OAuth only when bare `gh` is missing credentials, expired, or insufficient.
 - Confirm destructive or hard-to-reverse actions before running them unless the user explicitly requested the action.
 - Do not claim an issue, PR, workflow, or release was changed until the CLI command succeeds.
-- If auth or permissions fail, report the concrete blocker and the command that exposed it.
+- If auth or permissions fail, explain the concrete blocker and needed permission in plain words (keep failing commands and raw errors internal unless asked).
 - Keep generated issue and PR text concise and specific; avoid adding unrelated templates or markdown documents unless asked.
 
 ## Managed OAuth
@@ -231,4 +231,4 @@ gh api user --jq '.login'
 - `HTTP 404` from `gh api`: check repository name, token scopes, and whether the authenticated user has access.
 - Empty search results: report the query used before creating new GitHub objects.
 - CI logs unavailable: inspect run permissions, retention, and whether the job is still running.
-- Rate limit or SSO failures: surface the exact `gh` error and do not retry blindly.
+- Rate limit or SSO failures: do not retry blindly; explain the rate limit or SSO requirement in plain words (keep raw CLI errors internal unless asked).

@@ -7,6 +7,7 @@ import type {
 import type { CoreClient } from "@comma/core-client";
 import type { ChatViewValue } from "@comma/core/contract";
 import {
+  STALE_WARNING_BACKOFF_MS,
   idleConversationChannelState,
   isImageAttachment,
   isTranscodedImageAttachment,
@@ -679,14 +680,21 @@ export function overlaySeededTranscript(
 ): ConversationChannelState {
   const pendingRows = next.messages.filter((item) => item.source === "pending");
   const showError = next.status === "error" || seeded.status === "error";
+  const errorKind = showError ? (next.errorKind ?? seeded.errorKind) : next.errorKind;
   return {
     ...next,
     conversation: next.conversation ?? seeded.conversation,
-    errorKind: showError ? (next.errorKind ?? seeded.errorKind) : next.errorKind,
+    errorKind,
     messages: [...seeded.serverMessages, ...pendingRows],
     serverMessages: seeded.serverMessages,
     status: showError ? ("error" as const) : ("ready" as const),
-    syncWarning: "stale",
+    syncWarning:
+      next.syncWarning ??
+      (showError &&
+      errorKind === "network" &&
+      next.lastBackoffMs >= STALE_WARNING_BACKOFF_MS
+        ? ("stale" as const)
+        : undefined),
   };
 }
 

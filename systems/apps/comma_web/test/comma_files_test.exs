@@ -500,6 +500,31 @@ defmodule CommaWeb.CommaFilesTest do
     refute conn.resp_body =~ workspace["router_agent_id"]
   end
 
+  test "serves phone-resolution uploaded images up to 48 MP" do
+    %{workspace: workspace, session: session} =
+      create_fixture("files-phone-photo@example.com")
+
+    token = String.duplicate("P", 22)
+
+    for {name, content_type, body} <- [
+          {"phone-24mp.jpg", "image/jpeg", jpeg_image(5_712, 4_284, 0xC0)},
+          {"phone-48mp.png", "image/png", png_image(8_064, 6_048)}
+        ] do
+      path = "/uploads/#{token}-#{name}"
+      put_read_agent_file_result(workspace, path, {:ok, body})
+
+      conn =
+        session["token"]
+        |> image_conn(workspace["id"], path)
+        |> call()
+
+      assert conn.status == 200
+      assert conn.resp_body == body
+      assert get_resp_header(conn, "content-type") == [content_type]
+      settle_receive({:read_agent_file, _, ^path, 10_000_001})
+    end
+  end
+
   test "fails closed for missing, non-image, oversized, and invalid upload paths" do
     %{workspace: workspace, session: session} =
       create_fixture("files-image-invalid@example.com")
@@ -548,13 +573,14 @@ defmodule CommaWeb.CommaFilesTest do
     assert expect_json(mismatched, 404) == %{"error" => "not_found"}
     settle_receive({:read_agent_file, _, ^mismatched_path, 10_000_001})
 
-    for {extension, body} <- [
-          {"png", png_image(4_097, 1)},
-          {"jpg", jpeg_image(1, 4_097, 0xC0)},
-          {"gif", gif_image(4_097, 1)},
-          {"webp", webp_vp8x_image(1, 4_097)}
+    for {name, body} <- [
+          {"huge.png", png_image(8_193, 1)},
+          {"huge.jpg", jpeg_image(1, 8_193, 0xC0)},
+          {"huge.gif", gif_image(8_193, 1)},
+          {"huge.webp", webp_vp8x_image(1, 8_193)},
+          {"too-many-pixels.png", png_image(8_192, 8_192)}
         ] do
-      path = "/uploads/#{token}-huge.#{extension}"
+      path = "/uploads/#{token}-#{name}"
       put_read_agent_file_result(workspace, path, {:ok, body})
 
       huge =

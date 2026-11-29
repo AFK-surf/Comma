@@ -1195,19 +1195,31 @@ defmodule SalixWeb.StationTasks do
     claim_token = Keyword.get(opts, :claim_token)
     invite_id = Keyword.get(opts, :invite_id)
 
-    case admitted_run_with_caps(tenant, group, device) do
+    case admitted_run_with_device(tenant, group, device) do
       {:error, :device_offline} ->
         not_connected(group, device)
 
       {:error, _} = error ->
         error
 
-      {:ok, run_id, caps} ->
+      {:ok, run_id, caps, current} ->
         if multi? and not SalixStore.StationReadiness.multi_session_ready?(caps) do
           {:error, :station_outdated}
         else
           wire_start =
             if is_map(start), do: Map.delete(start, "connector_run_id"), else: start
+
+          wire_start =
+            if is_map(wire_start) and stillfail_device?(current, caps) do
+              _ = SalixStore.StillfailStations.ensure(tenant, group, device)
+
+              Map.put(wire_start, "memory", %{
+                "mode" => "comma",
+                "content" => SalixWeb.StationTaskMemory.snapshot(tenant, group)
+              })
+            else
+              wire_start
+            end
 
           params =
             %{"task" => conversation, "start" => wire_start}
@@ -6232,6 +6244,11 @@ defmodule SalixWeb.StationTasks do
   end
 
   defp admitted_run_with_caps(tenant, group, device) do
+    with {:ok, run, caps, _current} <- admitted_run_with_device(tenant, group, device),
+         do: {:ok, run, caps}
+  end
+
+  defp admitted_run_with_device(tenant, group, device) do
     with {:ok, %{"status" => "connected", "connector_run_id" => run} = current}
          when is_binary(run) <-
            SalixEnv.Registry.get_device(tenant, group, device),
@@ -6239,12 +6256,17 @@ defmodule SalixWeb.StationTasks do
            SalixEnv.StationConnection.authorize(
              SalixStore.ComputeStation.connection(tenant, group, current)
            ) do
-      {:ok, run, get_in(current, ["meta", "capabilities"]) || %{}}
+      {:ok, run, get_in(current, ["meta", "capabilities"]) || %{}, current}
     else
       {:error, :not_found} -> {:error, :device_offline}
       {:error, _} = error -> error
       _ -> {:error, :device_offline}
     end
+  end
+
+  defp stillfail_device?(current, caps) do
+    get_in(current, ["meta", "device_kind"]) == "stillfail" or
+      (is_map(caps) and caps["execution_boundary"] == "stillfail-connect")
   end
 
   defp online_run(tenant, group, device) do

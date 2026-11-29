@@ -9,7 +9,7 @@ import {
 } from "@comma/ui/components/provider-brand-logos";
 import { InboxIcon, WechatBrandIcon } from "@comma/ui/components/icons";
 
-/** Where a Task was asked for: a chat provider, an app that hands work to Comma (Linear), Monoid, Comma itself, or another person's Task request. */
+/** Where a Task was asked for or delegated to: a chat provider, an app that hands work to Comma (Linear), a connected Monoid station, Comma itself, or another person's Task request. */
 export const TASK_ORIGIN_KEYS = [
   "slack",
   "telegram",
@@ -30,6 +30,27 @@ export function taskOriginKey(origin: string | undefined): TaskOriginKey | undef
   return TASK_ORIGIN_KEYS.find((key) => key === origin);
 }
 
+/**
+ * Platform filter keys a Task matches. A Comma-initiated Task delegated to a
+ * Monoid (`still.fail`) station matches `"monoid"`; when asked from an external
+ * IM (such as Slack) and delegated to Monoid, it matches both.
+ */
+export function taskPlatformKeys(task: {
+  origin?: string | undefined;
+  runsOn?: { kind: "stillfail" } | undefined;
+}): TaskOriginKey[] {
+  const origin = taskOriginKey(task.origin);
+  if (task.runsOn?.kind === "stillfail") {
+    return origin &&
+      origin !== "comma" &&
+      origin !== "monoid" &&
+      origin !== "task_request"
+      ? [origin, "monoid"]
+      : ["monoid"];
+  }
+  return origin ? [origin] : [];
+}
+
 export function taskOriginLabel(messages: CommaMessages, key: TaskOriginKey): string {
   switch (key) {
     case "slack":
@@ -47,7 +68,7 @@ export function taskOriginLabel(messages: CommaMessages, key: TaskOriginKey): st
     case "linear":
       return messages.task_panel_origin_linear();
     case "monoid":
-      return "Monoid";
+      return messages.task_panel_origin_monoid();
     case "task_request":
       return messages.task_panel_origin_task_request();
     default:

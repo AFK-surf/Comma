@@ -1,6 +1,6 @@
 # Lean verified kernel
 
-This package owns the Session event reducers, their activity bookkeeping, IFC authorization, and AgentLoop control decisions.
+This package owns the Session event reducers, their activity bookkeeping, and AgentLoop control decisions.
 Elixir calls Lean through one ETF NIF. Elixir executes processes, effects, and the Actor loop.
 
 ## Source layout
@@ -10,8 +10,6 @@ Elixir calls Lean through one ETF NIF. Elixir executes processes, effects, and t
 `lakefile.toml` selects every module under `runtime/` and `proofs/` with Lake globs. There is no aggregate import list to update.
 Both trees keep the `VerifiedKernel` declaration namespaces. Proof module imports use the `VerifiedKernelProofs` prefix.
 Proofs import runtime modules. Runtime modules do not import proofs.
-`SalixAgent.IFC.Help` embeds `proofs/VerifiedKernelProofs/IFC/Model.lean` as tool documentation during Elixir compilation.
-Elixir does not execute this specification model.
 
 `lake build VerifiedKernel.Native` builds the runtime entry point. The NIF links only its executable import closure.
 `lake build` builds every runtime and proof module. `scripts/check.sh` also runs the axiom audit, native tests, and shared-library checks.
@@ -30,7 +28,7 @@ A build cache hit never skips the proof target or the axiom audit.
 
 The `agent_loop` domain has eight stateless operations: `activation`, `call_envelope`, `dependency_step`,
 `retry_admission`, `retry_failure`, `terminal_owner`, `terminal_reply_admission`, and `completion_wake`.
-`call_envelope` decodes the model's `call` envelope into one operation, its params, the IFC declaration,
+`call_envelope` decodes the model's `call` envelope into one operation, its params,
 and the reply intent, or returns the guidance for a malformed envelope.
 `terminal_reply_admission` admits one tool call against the scope from the `terminal_reply_context`
 query. `completion_wake` decides whether a settling background result wakes the session, continues it,
@@ -115,17 +113,17 @@ The standalone `systems/kernel_agent` uses the same queries.
 The proofs still treat these answers as host data under H2 and `Justified.host`.
 Runtime tests cover the queries. No theorem covers them.
 
-Compaction has its own host queries (`Session.CompactionHost`).
-The kernel decides when a session compacts, the window a request summarizes, the request, how the model answer reads, and the commit events.
-Production and `systems/kernel_agent` use the same queries. The host projects its model configuration, runs the model call, and commits the events.
-Runtime tests cover the queries. No theorem covers them.
+A handover has its own host queries (`Session.HandoverHost`).
+The kernel decides in one step whether a new context generation starts (`Session.HandoverPolicy`), where it starts, and its events. No model call runs.
+Production and `systems/kernel_agent` use the same queries. The host passes its cache facts and commits the events.
+`HandoverPolicy.trigger` is a pure function with theorems ([Handover and prompt cache](#handover-and-prompt-cache)). The decoding of the Session and the facts into its inputs has runtime tests, not theorems.
 
 Other host decisions are kernel queries too: crash repair (`Session.RepairHost`), the activation entry (`activation_plan`), write validation (`Session.WriteValidation`), and the activity revision of a fence (`Session.FenceStamp`).
 A host answers each with I/O and the facts that it owns.
 `session_step` (`Session.Drive`) sequences all of them and `loop_step` for one session, so a host only performs its effects.
 The production session actor (`SalixAgent.InternalSessionActor`) and the standalone `systems/kernel_agent` both run on it.
-The driver decides recovery, crash repair, the activation, the overlapped activation that starts the model call beside its fence, compaction, model rounds, and the failure of a model call.
-The actor keeps a waiting driver with its model call or summary, and continues it when the dependency answers.
+The driver decides recovery, crash repair, the activation, the overlapped activation that starts the model call beside its fence, handover, model rounds, and the failure of a model call.
+The actor keeps a waiting driver with its model call, and continues it when the dependency answers.
 The restart, activation, command-driver, and revision-fence proofs do not call these queries, and treat their answers as host data.
 Runtime tests cover the queries. No theorem covers them.
 
@@ -206,7 +204,7 @@ Anthropic messages are compared without cache markers, and one text block is equ
 Both bodies start with the projection of one durable history `D`.
 `D` is the stored prompt and the Session context of `s`, with attachments inlined.
 The theorem has these conditions:
-- The states agree on the compaction prefix, the live-window fields, and the stored prompt (`SameWindow`).
+- The states agree on the context prefix (the handover preamble or a legacy summary), the live-window fields, and the stored prompt (`SameWindow`).
 - The transcript of `s'` extends the transcript of `s` (`TranscriptExtends`). `TranscriptRuns.extends` gives this for completed `runTrusted` events other than `archive_advance`.
 - Attachment inlining reads the messages of `s` the same way at the watermark of `s'` (`AckFrame`). An unchanged watermark is sufficient.
 - The host gives the same answer to the same request in both dispatches (`HostAnswers`, `PrefetchSound`).
@@ -214,14 +212,22 @@ The theorem has these conditions:
 The messages after `D` need no condition: the context that `s'` adds and the delta messages.
 `VerifiedKernelProofs.RequestPrefix.Events` removes the state conditions for runs of events.
 `runs_share_prefix` requires only that `s'` follows `s` by completed `runTrusted` events whose types are not in `prefixEventTypes`.
-This closed list has five event types:
+This closed list has six event types:
 - `session_system_prompt` writes the stored prompt.
-- `compaction` and `provider_compaction` write the compaction prefix and watermark.
+- `handover`, and the legacy `compaction` and `provider_compaction`, write the context prefix, the generation, and the watermark.
 - `ack` writes the watermark that attachment inlining reads.
 - `archive_advance` removes a transcript prefix.
-Every other reducer keeps the stored prompt, the compaction fields, and the acknowledgment watermark (`inner_prefix_kept`), and appends to the transcript.
+Every other reducer keeps the stored prompt, the context-prefix fields, the generation, and the acknowledgment watermark (`inner_prefix_kept`), and appends to the transcript.
 `Keeps` proves that the request builder leaves an answered-ahead journal unchanged.
 The theorem is about the body before UTF-8 scrubbing and JSON encoding. It does not cover the provider cache itself.
+
+### Handover and prompt cache
+
+- `RequestPrefix.CacheEpoch`: `SessionEpoch` is the generation, watermark, handover preamble, and stored prompt. `runs_keep_epoch` shows that a `PrefixRuns` run keeps it with `SameWindow`; `same_epoch_share_prefix` closes `dispatch_prefix` for two dispatches of one epoch with one request configuration (`RequestEpoch`). That the runtime writes a `handover` event only when `HandoverPolicy.trigger` answers is a host property with runtime tests.
+- `Provider.AnthropicBreakpoints`: `cacheMarker_cases` (the one-hour or the five-minute marker), `cacheMarker_model` (it reads only the model), `cache_head_breakpoint` (the marked system text and tools do not depend on the messages), `cache_system_breakpoint`, and `cache_breakpoints_durable` (message markers lie below the durable bound and erase to the original messages).
+- `Session.HandoverPolicy`: `trigger_fenced`, `no_call_no_automatic`, and `no_handover_loop` (no automatic reason without a call of the current generation); `cold_override`, `cold_override_ignores_group`, `cold_override_on`, `cold_override_off` (a Session's choice wins); `cold_zero_threshold`; `coldWorth_cost_monotone`, `cold_cost_monotone`, `automatic_cost_monotone`, `trigger_cost_monotone` (a higher reread cost keeps a decision); `manual_first`, `clear_first`, `overflow_first`.
+- `Session.WorkHandover`: `historyHandover_keeps_work` (queue, ids and acknowledgment, transcript, dedupe ledger, reply acknowledgment and obligations, records, running background calls, and the wait are unchanged). Every frame family that covers `historyCompaction` covers `historyHandover` too.
+The time to live, prices, thresholds, and caps are inputs (`CacheFacts`), never constants of a proof.
 Other provider definitions have termination checks and runtime tests, not functional correctness proofs.
 These proofs do not establish provider compliance, callback delivery, network progress, or a fixed runtime bound.
 Site-proxy translation and media APIs are separate from this agent-loop boundary.
@@ -433,7 +439,7 @@ mix test apps/salix_agent/test/activation_latency_test.exs --include activation_
 ```
 
 Start a disposable local PostgreSQL server on that port first. Test setup resets test tables.
-Do not point this command at a shared database. The actor test uses fake S3, IFC off,
+Do not point this command at a shared database. The actor test uses fake S3
 and an immediate model response. It measures the runtime activation phase after admission
 has loaded the resident revision. It excludes cold loading, admission, and model latency.
 No cloud access is required. Host speed affects timings. A local pass does not establish
@@ -613,7 +619,6 @@ The Lean name is the Elixir name without `?`. The wire name is the Elixir name.
 | `obligation_admission_full?` | `{payload, limit}` | boolean | `ProviderReplyObligation.admission_full?/3` |
 | `normalize_obligation` | raw target | target map or `nil` | `ProviderReplyObligation.normalize/1` |
 | `obligation_key` | target | binary | `ProviderReplyObligation.key/1` |
-| `should_compact?` | `{threshold or nil, context_tokens or nil, model or nil}` | boolean | `Compaction.should_compact?/2` |
 | `prepare_prompt_snapshot` | configured prompt or `nil` | `{events, effective_prompt}` | `Round.prepare_prompt_snapshot/2` |
 | `provider_states` | | map | `ContextProviders.provider_states/1` |
 | `fork_inline_result_seqs` | attrs | sorted list of integers | `State.fork_inline_result_seqs/2` |
@@ -643,27 +648,25 @@ The Lean name is the Elixir name without `?`. The wire name is the Elixir name.
 | `terminal_reply_running?` | | boolean | `TerminalReply.running?/1` |
 | `onboarding_source_message_id` | source id binary | integer or `nil` | `TerminalReply.settle_onboarding/3` |
 | `onboarding_send_completed?` | last_ack integer | boolean | `TerminalReply.settle_onboarding/3` |
-| `compaction_live_messages` | | list of messages | `Compaction.live_messages/1`: the live window, with each project knowledge block kept only where its content first appears |
-| `request_live_messages` | | list of messages | `Compaction.live_messages/1` for the provider request context |
+| `compaction_live_messages` | | list of messages | the live window, with each project knowledge block kept only where its content first appears |
+| `request_live_messages` | | list of messages | the live window for the provider request context |
 | `request_conversation_tail` | non-negative integer limit | list of messages | the newest `limit` user and assistant messages with text from `request_live_messages`. Tool and runtime messages are left out |
-| `compaction_context_prefix` | | list of zero or one message | the prefix of `Compaction.context/1` |
-| `provider_compaction_items` | | list of items or `nil` | `Compaction.provider_compaction_items/1` |
-| `unfinished_activation_start_id` | list of messages | integer or `nil` | `Compaction.unfinished_activation_start_id/2` |
-| `auto_compaction_block_result` | `{fingerprint, last_id, now}` | `nil`, or a string-keyed map with `"reason"` (`"compaction_recovery_active"` or `"compaction_backoff"` with `"next_retry_at"`) | `Compaction.auto_compaction_block_result/3` |
-| `async_result_record` | seq integer | record map or `nil` | window lookup in `Compaction.resolve_async_result_for_request/3` |
+| `compaction_context_prefix` | | list of zero or one message | the context prefix: the handover preamble, or a legacy summary or provider compaction |
+| `provider_compaction_items` | | list of items or `nil` | the items of a legacy provider compaction |
+| `unfinished_activation_start_id` | list of messages | integer or `nil` | the earliest message a new generation must keep |
+| `async_result_record` | seq integer | record map or `nil` | window lookup for a request's stored result |
 | `adopted_llm_context?` | | boolean | `ContextProviders.adopted_llm_context?/1` |
 | `latest_user_input_message` | | message or `nil` | the session read in `TimeContext.prepare/3` |
 | `repair_scan` | | string-keyed map: `"missing_calls"` (list of `%{id, name, args, source_call}`), `"running_async"` (records), `"last_message_role"`, `"last_message_id"`, `"visible_reply_intent?"` | the transcript scan of `Repair.plan_session/2` |
 | `terminal_results_from_backup` | | list of `{tool_call_id, call, expected_seq}` | `SessionFormat1BackupPrune.terminal_results_from_backup/1` |
-| `ifc_context` | `{source_message_id, source_message_ids, trusted_origin}` | wire context map (`items`, `input_refs`, `requester`, `source_scope`, `consumed_refs`, `request`) | `IFC.Context.build/2` |
-| `ifc_organization_scopes` | `{source_message_ids, kind}` | list of scope maps | `IFC.Context.organization_scopes/3` |
+| `organization_scopes` | `{source_message_ids, kind}` | list of scope maps | `OrganizationScopes.of/3` |
 | `project_knowledge_question` | | `{:ok, question, activation_ids}` or `:none` | `ProjectKnowledgeContext.fresh_question/1` |
 | `project_knowledge_activation_boundary` | | integer | the `next_message_id` resolution in `ProjectKnowledgeContext.activation_id/2` |
 | `project_knowledge_committed?` | runtime message id | boolean | `ProjectKnowledgeContext.already_committed?/2` |
 | `visible_reply_async_completion_facts` | tool result map | string-keyed map: `"exhausted?"`, `"phase"` (`:clean` or `{:repair_required, n}`), `"scheduled"` (`:not_scheduled` or `{:scheduled, :completed \| :pending \| :failed}`), `"next_hwm"`, `"repair_revision"`, `"repair_diagnostic_hwm"` | the state reads of `VisibleReplyPolicy.async_completion_events/4` |
 
 Queries read these `:salix_agent` configuration keys: `llm_failure_activation_cap`, `runaway_unsettled_round_cap`,
-`repeated_tool_result_cap`, `input_round_cap`, and `compaction_threshold`. `should_compact?` uses its `threshold` argument before the configuration.
+`repeated_tool_result_cap`, and `input_round_cap`.
 
 ### Profiling the resident kernel
 
@@ -679,32 +682,6 @@ The snapshot is the plain ETF `SalixAgent.InternalSession.persist/1` returns (or
 
 Run `lake env lean --run scripts/bench-tool-history.lean` to compare Chat Completions projection time for distinct and reused tool-call IDs.
 These are interpreter microbenchmarks, not native NIF or end-to-end latency.
-
-## IFC domain
-
-The `:ifc` domain owns authorization, label operations, membership evaluation,
-request validation, receipt checks, and compaction labels.
-`SalixIFC` keeps public structs, input constructors, and the durable string codec.
-The facade sends `{1, :ifc, 1, operation, arguments_tuple}` through the same NIF.
-IFC does not request observations. Its caller supplies time in `Facts.now`.
-
-The schema permits explicit IFC records and canonical MapSets, not custom protocols.
-Malformed authorization input returns `{:deny, %SalixIFC.Reason{clause: :invalid_input}}`.
-Unknown membership never supplies permission. A separate affirmative clause can still allow a source.
-
-The IFC proofs cover permission conjunction, sealed declassification, read permission
-for each declassification clause, unknown rejection, request integrity, consumed refs,
-and validation failure through the complete decision pipeline.
-Lattice laws and compaction restriction have property tests, not complete Lean proofs.
-The independent `IFC.System` module proves semantic label laws, authorization properties,
-and consent/receipt invariants over arbitrary finite traces.
-`IFC.SystemRefinement` proves the executed clause selector's branch conditions.
-`IFC.FullRefinement` proves admission soundness for the complete `decideChecked` pipeline against `IFC.DecisionContract`.
-`IFC.SemanticRefinement` proves concrete reader, identity, label, policy, receipt, and source-selection correspondence to independent system authorization.
-`IFC.Transfer` controls receipt consumption. `IFC.TransferSystem` connects completed claims and checked admission to a reachable dispatch.
-`IFC.CheckedExecution` proves payload and final low-state equality for evolving result stores, including reactive scheduling from the current low view.
-These proofs do not impose cumulative model labels or prove the codec, resolver, database, timing, or external delivery.
-See the [IFC contract and proof boundaries](../../../docs/verification.md).
 
 ## Session commands and projections
 
@@ -723,13 +700,13 @@ The command protocol uses the query transport. It adds no NIF entry point or dyn
 | `finish_output` / `finish_tool_batch` | Provider observations | Complete commit batch and post-commit instructions |
 | `async_completion_events` / `recovered_completion_events` | Tool observations and candidate events | Completion batch with repair and notification rules |
 | `tool_continuation` | Independent runtime observations and opaque checkpoint | AgentLoop's next action |
-| `provider_context` | None | Compaction prefix and live messages, with runtime-page sizing, source annotations, and public-summary projection |
+| `provider_context` | None | Context prefix (handover preamble or legacy summary) and live messages, with runtime-page sizing, source annotations, and public-summary projection |
 | `provider_dispatch` | Delta, trusted origin, disclosure, protocol, config, tools, mode | Final provider JSON from the resident Session, with external attachment observations |
 | `provider_request_part` | Named projection and its data | Shared prompt, activation-message, or source-annotation projection |
 | `settle_tool_batch` | Events, tool results, guidance candidates, tracking flag, and Router authority | Complete settlement batch |
 | `terminal_settlement` / `onboarding_settlement` / `onboarding_async_settlement` | Tool results, candidate events, and external authority where required | Terminal acknowledgment and idle events |
 | `round_view` / `round_request` | None, or the round's role, Router fact, notice flag, nonce, and request arguments | Activation sources, current source, and visible-reply presentation, or the provider request with its round facts |
-| `loop_record` | A `build_record` spec and the host's trace, model, label, role, and source facts | The record, and a tool turn's terminal-reply scope |
+| `loop_record` | A `build_record` spec and the host's trace, model, role, and source facts | The record, and a tool turn's terminal-reply scope |
 | `tool_batch_events` / `result_obligation_events` | Tool results, checkpoint, and trace ids, or one result and its call record | The batch's events and high-water mark, or one result's obligation events |
 | `call_envelopes` / `notice_reply_scope` | A `run_tools` effect's calls and whether the LLM tool envelope is on, or a notice's assistant id | Each call through the envelope, or the notice's scope |
 | `restart_plan` / `resume_restart` | Live dependency ids and recovery mode, then continuation and observation | Closed external request or complete recovery batch |
@@ -737,20 +714,17 @@ The command protocol uses the query transport. It adds no NIF entry point or dyn
 | `capability_observation` | A `capability` request's record. Reads `{:reconcile_capability, id, result}` through the query reader | `{observation, reason}`: the observation for `resume_restart`, and the failure reason when reconciliation exhausted its retry budget |
 | `restart_encode` | An `encode_missing` or `encode_external` request of `restart_plan` | The request's result events |
 | `session_repair` | `%{"live" => tool_call_ids, "checkpoint" => recovery}`. Reads as `session_step` does | `{:ok, events, next_message_id}`: the crash repair that `session_step` runs, for a host outside a processing entry (`Repair.plan_session/2`), or `{:error, reason}` |
-| `session_step` | `{machine, event, nil}`. Reads `{:held, key}`, `:clock`, `:nonce`, crash-repair reads, `{:restart, request, guard_events}`, and the request reads of `round_request` through the query reader | `{machine, effect}`: the next effect of a whole session (recovery, repair, activation, compaction, model rounds, and the agent loop). The machine's `"held"` map holds the held values that the step changed. `SalixVerifiedKernel.SessionStep` keeps them on the host |
-| `activation_plan` | `{prompt, compaction_facts}` | Whether the session compacts first, the `activate` arguments, and whether the activation must land before the model call |
+| `session_step` | `{machine, event, nil}`. Reads `{:held, key}`, `:clock`, `:nonce`, crash-repair reads, `{:restart, request, guard_events}`, and the request reads of `round_request` through the query reader | `{machine, effect}`: the next effect of a whole session (recovery, repair, activation, handover, model rounds, and the agent loop). The machine's `"held"` map holds the held values that the step changed. `SalixVerifiedKernel.SessionStep` keeps them on the host |
+| `activation_plan` | `{prompt, cache_facts}` | Whether the session hands over first, the `activate` arguments, and whether the activation must land before the model call |
 | `activation_facts` / `round_facts` | None, or `{config, snapshot \| :current, guard}` | The wait-extension ceiling, or the facts of a round |
 | `validate_events` | A write's events | `:ok` or `{:error, reason}` |
 | `activity_revision` | The next activity signature and a fresh revision | The activity revision of the write |
 | `wait_timeout_event` | Timer identity and source, or no arguments for expiry reconciliation | Timeout queue event or `nil` |
 | `llm_retry_metadata` | Classified failure metadata and acknowledged high-water mark | Metadata with an eligible retry deadline |
-| `compaction_admission` / `compaction_failure_events` | Request coordinates or classified failure facts | Admission result or failure and recovery batch |
-| `compaction_snapshot` | `{request_messages, last_id}` | Request coordinates and covered view |
-| `check_compaction_snapshot` | `{snapshot, current_messages, last_id}` | Admission or stale-view error |
-| `compaction_required?` / `context_overflow_pending?` | Model configuration facts, or none | Whether automatic compaction must run before the next round |
-| `compaction_prepare` | Mode and facts: model configuration or its error, overrides, strategy candidates, overflow recovery, and source id | A settled result and its events, a failure to commit, or a plan |
-| `compaction_request` | Plan, model configuration, and prompt, with an optional protocol, config, and tools | `:skip`, or the summary or provider-compaction request |
-| `compaction_outcome` / `compaction_commit` | Plan and model answer, then plan, outcome, and refreshed prompt | A result with its events or an outcome that needs the fence, then the commit batch or a stale-view error |
+| `compaction_admission` | `{explicit, last_id}` | Admission result |
+| `compaction_required?` / `handover_reason` / `context_overflow_pending?` | Cache facts, or none | Whether a handover must run before the next round; its reason or `nil`; a pending overflow recovery |
+| `compaction_prepare` | Mode (`:handover`, `:compact`, `:clear`, or `:maybe_compact`) and cache facts with an optional source id | `{:done, result, events}`: a `handover` event first when a generation starts |
+| `last_model_call` | None | The generation, time, and prompt tokens of the newest model call, or `nil` |
 | `compaction_result_events` / `context_overflow_failure` / `compaction_window` | Status, reason, and source id; a reason; a model configuration | A result and its events; the overflow failure metadata; the context window |
 | `archive_window_records` / `archive_window` | None | Ordered records, with sequence-gap rejection for the window |
 | `archive_match_prefix` | `{landed_records, captured_prefix}` | Exact decoded-fact match or divergence/stale-window error, using trusted ETF encoding observations |
@@ -763,7 +737,7 @@ The host answers the capability request with `capability_observation` and the mi
 It encodes recovered and failed background-tool results and envelope guidance itself, with the code that its live completion paths share.
 Settlement queries own terminal binding checks, onboarding completion, guidance budgets, acknowledgments, and idle transitions.
 The host supplies current Router authority, process liveness, and timer delivery. The provider domain supplies agent-loop provider error classifications.
-Lean selects wait timeout events, activation retries, and compaction failure backoff or recovery.
+Lean selects wait timeout events, activation retries, and handovers.
 After a staged write, the driver resumes against its working revision and must cross the durable fence before confirmation.
 A failed fence restores the baseline and cannot trigger a success notification or draft cleanup.
 
@@ -778,8 +752,7 @@ The request projection shows a user-reportable failure by its public summary and
 One output plan selects settlement, provider rejection, repair continuation, and exhaustion. The host does not select a finalizer from repair phase.
 External tool adapters keep callable-tool and provider-schema validation.
 Tool-result encodings and telemetry observations are host responsibilities.
-Request projection reuses IFC reference generation for source annotations.
-Later result reads preserve earlier reader pages. History reduction uses the compaction boundary.
+Later result reads preserve earlier reader pages. History reduction uses the generation boundary (`compacted_through`).
 Lean fits runtime reader pages and checks attachment provenance and activation scope before it requests external data.
 An inbound attachment is never model input. Lean asks the host for it as a workspace file, whatever type the sender declared, and the host answers with a note that gives its name and VFS path.
 Only a tool read asks for image bytes. The host refuses that read unless the agent template accepts image input.
@@ -855,7 +828,7 @@ See [accepted work and durable confirmation](../../../docs/verification.md#accep
 
 `Session/AppendOnly.lean` and `Session/AppendOnly/*.lean` prove that the transcript only grows.
 `inner_extends`, `prepare_extends`, `run_done_extends`, and `runTrusted_done_extends` state that every event except `archive_advance` keeps the `messages` list as a prefix of the next one.
-Compaction events (`compaction`, `provider_compaction`, `session_compact_result`, `compaction_failure`, `compaction_recovery`) are included: they move watermarks and summaries and never rewrite messages.
+Handover and legacy compaction events (`handover`, `compaction`, `provider_compaction`, `session_compact_result`, `compaction_failure`, `compaction_recovery`) are included: they move watermarks and context prefixes and never rewrite messages.
 `archiveAdvance_suffix` covers the excluded archive event: for a transcript of plain messages with nondecreasing integer `seq` stamps, `archive_advance` keeps a suffix, and every removed message has `seq` at or below the event's `archived_through`.
 The `messages` field must already be a list.
 `Session/AppendOnly/Seq*.lean` and `Session/AppendOnly/Sorted.lean` prove that the `seq` stamps stay sorted.

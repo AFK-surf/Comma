@@ -61,25 +61,15 @@ def runtimeCallId (m : Term) : KernelM Term := do
   let digest := ByteDigest.base64Url (ByteDigest.sha256Bytes (bytes key)).toList
   return .binary ("rtm_".toUTF8 ++ ⟨(digest.take 16).toArray⟩)
 
--- An IFC source marker (`[src:…]` and a newline) moves to `ref`; JSON content is decoded.
+-- JSON content is decoded.
 def runtimeContent (content : Term) : KernelM (List (String × Term)) := do
   let content ← str content
-  let raw := bytes content
-  let (ref, body) := Id.run do
-    if raw.size < 6 || raw.extract 0 5 != "[src:".toUTF8 then return (nil, raw)
-    for index in [5:raw.size] do
-      if raw[index]! == 93 then
-        if index + 1 < raw.size && raw[index + 1]! == 10 then
-          return (Term.binary (raw.extract 1 index), raw.extract (index + 2) raw.size)
-        return (nil, raw)
-      if raw[index]! == 10 then return (nil, raw)
-    return (nil, raw)
-  let body := Term.binary body
+  let body := Term.binary (bytes content)
   let value := match decode body with
     | some (.map xs) => Term.map xs
     | some (.list xs) => Term.list xs
     | _ => body
-  return (if ref == nil then [] else [("ref", ref)]) ++ [("content", value)]
+  return [("content", value)]
 
 def runtimePayload (m : Term) : KernelM Term := do
   let jsonFields := ["tool_call_ids", "failed_tool_calls", "pending_external_callback_tool_calls", "failed_llm_call", "source_refs"]
@@ -139,11 +129,11 @@ user turn: a system message must precede an assistant turn. -/
 def systemReply : Term := obj [("role", b "assistant"), ("content", b "[Noted.]")]
 
 /-- A runtime message whose content comes from outside the runtime: a tool
-result, retrieved knowledge, provider context, or labelled source content. -/
+result, retrieved knowledge, or provider context. -/
 def untrusted (m : Term) : Bool :=
   openaiRole m == b "runtime" &&
     (member (field m "type") ["tool_call_completed", "tool_call_failed", "tool_call_handoff", "project_knowledge"] ||
-      field m "content_kind" == b "model_context" || (field m "ifc").isMap)
+      field m "content_kind" == b "model_context")
 
 /-- An Anthropic system message: a system-authored message that is not `untrusted`. -/
 def systemMessage (m : Term) : Bool :=

@@ -75,20 +75,12 @@ def traceFields (event : Term) (names : List String) : KernelM Term :=
 def messageTrace (event : Term) : KernelM Term :=
   traceFields event ["execution_timing", "model", "input_tokens", "output_tokens", "cache_read_input_tokens",
     "cache_write_input_tokens", "request_summary_sequence", "request_compacted_through", "request_input_through",
-    "turn_id", "round_id", "request_id", "trace_id"]
+    "turn_id", "round_id", "request_id", "trace_id", "profile_id", "protocol"]
 
 def toolTrace (event : Term) : KernelM Term :=
   traceFields event ["execution_timing", "tool_name", "status", "duration_ms", "input", "output", "error_class",
     "error_message", "guidance_reason", "diagnostic_visibility", "public_summary", "repair_outcome", "visible_reply_origin",
     "turn_id", "round_id", "request_id", "trace_id", "started_at", "completed_at"]
-
-def putIfc (message event : Term) : KernelM Term := do
-  let upper ← Data.event event "ifc_view_label"
-  let message := if upper.isList then message.put (a "ifc_view_label") upper else message
-  let ifc ← Data.event event "ifc"
-  match ifc with
-  | .map (_ :: _) => put message (a "ifc") ifc
-  | _ => pure message
 
 def migrationVersion (version : Term) : Term :=
   if version.isInteger then i (max (integerValue version) 0)

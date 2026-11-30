@@ -43,6 +43,7 @@ export class FileStreams {
   #accountKey: string | null | undefined = undefined;
   /** The lease the shown URLs were opened under; kept while none is given (a session change under way). */
   #leaseKey: string | null = null;
+  activeWorkspaceId: (() => string | undefined) | undefined;
 
   constructor(ctx: Ctx) {
     this.#ctx = ctx;
@@ -102,7 +103,7 @@ export class FileStreams {
   #start(topic: Topic, shown: string | null = null): void {
     const ports = this.#ports;
     const key = topicKey(topic);
-    const request = streamRequest(topic, this.#ctx);
+    const request = streamRequest(topic, this.#ctx, this.activeWorkspaceId);
     if (!this.#ctx.session.current() || !request) {
       this.#release(shown);
       this.#set(key, topic, { status: "failed" });
@@ -220,14 +221,15 @@ function hostedConversation(topic: Topic): string | null {
 
 function streamRequest(
   topic: Topic,
-  ctx: Ctx
+  ctx: Ctx,
+  activeWorkspaceId?: () => string | undefined
 ): { path: string; type: string; attachment: boolean } | null {
   const type = String(topic.type);
   if (!MEDIA_TYPE.test(type)) return null;
   try {
     const parsed = fileSourceSchema.safeParse(JSON.parse(String(topic.source)));
     if (!parsed.success) return null;
-    const request = fileRequest(parsed.data, ctx);
+    const request = fileRequest(parsed.data, ctx, activeWorkspaceId);
     return request.method === "GET"
       ? { path: request.path, type, attachment: hasMediaUrl(parsed.data) }
       : null;

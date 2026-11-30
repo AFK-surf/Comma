@@ -50,6 +50,7 @@ export type ChatCoordinatorOptions = {
   env: ChatEnv;
   createApi?: () => CommaApiClient;
   createSessionBoundApi?: () => ChatSessionBoundApi;
+  activeWorkspaceId?: () => string | null | undefined;
   getClientDeviceId?: (workspaceId: string) => string | undefined;
   locale?: CommaLocale;
   onCanonicalMessagesAppended?: (input: {

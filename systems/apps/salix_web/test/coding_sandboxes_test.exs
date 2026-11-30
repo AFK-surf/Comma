@@ -124,6 +124,9 @@ defmodule SalixWeb.CodingSandboxesTest do
 
     def owner(_group, _conversation), do: {:ok, "usr_owner"}
 
+    def task(_group, _conversation),
+      do: {:ok, %{"created_by_agent_id" => "agt_router"}}
+
     def status(_group, _conversation) do
       case SystemsRuntime.Agent.get(__MODULE__, &Map.get(&1, :unreadable)) do
         nil ->
@@ -746,16 +749,47 @@ defmodule SalixWeb.CodingSandboxesTest do
              )
   end
 
-  test "a Worker in its Task creates sandbox Tasks for machine work, delegated to the Router, whose results go to the Task's own parent; such a Task creates none",
-       %{reservation: r} do
+  defmodule InterruptedAfterSandbox do
+    @moduledoc "Reserves the Task and its sandbox as the product does, then stops before the Task is written."
+    @product Salix.Bindings.AgentConversations
+    defdelegate session_model(scope, choice), to: @product
+    defdelegate runs_on(scope, request), to: @product
+    defdelegate personal_computers(scope), to: @product
+    defdelegate external_choice_messages(scope, origin, limit), to: @product
+    defdelegate task_worker(scope), to: @product
+    defdelegate default_task_model(scope), to: @product
+    defdelegate platform_routing(), to: @product
+    defdelegate select_model(context, policy, content), to: @product
+    defdelegate task_status_changed(conversation), to: @product
+
+    def create_task_conversation(group_id, delegator, target, attrs) do
+      {:ok, id, _attrs} =
+        SalixIM.ConversationServer.reserve_task_conversation(group_id, delegator, target, attrs)
+
+      :ok =
+        CodingSandboxes.reserve(%{
+          tenant_id: SalixStore.Ids.tenant_id_from_group!(group_id),
+          group_id: group_id,
+          conversation_id: id,
+          repo: nil,
+          agent_id: target,
+          start: %{}
+        })
+
+      {:error, :interrupted}
+    end
+  end
+
+  # The Router, the conversation the user asked in, and the Router's Task made
+  # from it, inside Salix, with this Worker (as `SalixIM.Provider.Internal`
+  # makes it from a trusted origin); and the Worker's `internal.task.create`.
+  defp worker_in_task!(r) do
     {router, r} = router_task!(r)
     SystemsRuntime.put_env(:salix_im, :task_create_mod, Salix.Bindings.AgentConversations)
     SystemsRuntime.put_env(:salix_web, :coding_test_github_token, {"ghu_unknown", nil})
 
-    # The Cloud VM is retired here: a Worker's machine work goes to a sandbox Task.
     sandboxes_mod = SystemsRuntime.get_env(:salix_agent, :sandboxes_mod)
     SystemsRuntime.put_env(:salix_agent, :sandboxes_mod, SalixWeb.L4ES)
-    SystemsRuntime.put_env(:salix_agent, :cloud_vm_retired, true)
 
     on_exit(fn ->
       SystemsRuntime.delete_env(:salix_agent, :cloud_vm_retired)
@@ -765,31 +799,62 @@ defmodule SalixWeb.CodingSandboxesTest do
         else: SystemsRuntime.delete_env(:salix_agent, :sandboxes_mod)
     end)
 
-    # The conversation the user asked in, and the Router's Task made from it,
-    # inside Salix, with this Worker (as `SalixIM.Provider.Internal` makes it
-    # from a trusted origin).
     {:ok, %{"conversation_id" => home}} =
       SalixIM.ConversationServer.create_group_conversation(r.group_id, %{
         "kind" => "agent_task",
         "title" => "Where the user asked"
       })
 
+    create = fn agent, params, task ->
+      SalixIM.Provider.call_api(agent, "internal", "internal.task.create", %{
+        "connect_id" => "internal",
+        "tool_call_id" =>
+          "worker-" <> Integer.to_string(SystemsRuntime.Proc.unique_integer([:positive])),
+        "params" => params,
+        "tool_context" => %{"task_conversation_id" => task}
+      })
+    end
+
+    %{
+      r: r,
+      router: router,
+      home: home,
+      parent: worker_parent_task!(r, router, home, "create-parent"),
+      create: create
+    }
+  end
+
+  # `refs` adds to the Task's source refs (nil takes one out); `extra` to
+  # its create.
+  defp worker_parent_task!(r, router, home, request_id, refs \\ %{}, extra \\ %{}) do
     command = "Summarize the videos in /inbox."
 
-    parent_attrs = %{
-      "content" => command,
-      "client_request_id" => "create-parent",
-      "schedule" => %{"schedule_id" => nil, "command" => command},
-      "source_refs" => %{"parent_conversation_id" => home, "origin_agent_id" => router},
-      "initial_message_attrs" => %{
-        "kind" => "message",
-        "actor_type" => "agent",
-        "agent_id" => router,
+    parent_attrs =
+      Map.merge(extra, %{
         "content" => command,
-        "metadata" => %{"message_type" => "task_command"},
-        "client_request_id" => "delegate-create-parent"
-      }
-    }
+        "client_request_id" => request_id,
+        "schedule" => %{"schedule_id" => nil, "command" => command},
+        "source_refs" =>
+          %{
+            "parent_conversation_id" => home,
+            "origin_agent_id" => router,
+            "origin_chat" => %{
+              "provider" => "internal",
+              "conversation_kind" => "user_chat",
+              "conversation_id" => home
+            }
+          }
+          |> Map.merge(refs)
+          |> Map.reject(fn {_key, value} -> is_nil(value) end),
+        "initial_message_attrs" => %{
+          "kind" => "message",
+          "actor_type" => "agent",
+          "agent_id" => router,
+          "content" => command,
+          "metadata" => %{"message_type" => "task_command"},
+          "client_request_id" => "delegate-" <> request_id
+        }
+      })
 
     {:ok, parent} =
       SalixIM.ConversationServer.reserve_task_conversation_id(
@@ -808,33 +873,35 @@ defmodule SalixWeb.CodingSandboxesTest do
         parent_attrs
       )
 
-    create = fn agent, params, task ->
-      SalixIM.Provider.call_api(agent, "internal", "internal.task.create", %{
-        "connect_id" => "internal",
-        "tool_call_id" =>
-          "worker-" <> Integer.to_string(SystemsRuntime.Proc.unique_integer([:positive])),
-        "params" => params,
-        "tool_context" => %{"task_conversation_id" => task}
-      })
-    end
+    parent
+  end
+
+  test "a Worker in its Task creates child Tasks in a sandbox or inside Salix, delegated to the Router, whose results go to the Task's own parent; such a Task creates none",
+       %{reservation: r} do
+    %{r: r, router: router, home: home, parent: parent, create: create} = worker_in_task!(r)
 
     machine_work = %{
       "content" => "Convert the videos to MP4.",
       "runs_on" => %{"kind" => "sandbox"}
     }
 
-    # The Worker's Task: a sandbox of its own, its parent the conversation the
-    # Worker's Task came from (where the Router delivers its result), the
-    # Worker's Task its origin, the Router its delegator.
+    # The Group's Cloud VM is not retired: a Worker still creates a child Task.
+    # A sandbox of its own, its parent the conversation the Worker's Task came
+    # from (where the Router delivers its result), the Worker's Task its
+    # origin, the Router its delegator.
     assert {:ok, %{"conversation_id" => child}} = create.(r.agent_id, machine_work, parent)
     {:ok, task} = SalixIM.Conversations.get_group_conversation(r.group_id, child)
     assert task["runs_on"] == %{"kind" => "sandbox", "device_id" => Store.device_id(child)}
     assert task["source_refs"]["parent_conversation_id"] == home
     assert task["source_refs"]["origin_task_conversation_id"] == parent
     assert task["source_refs"]["origin_agent_id"] == r.agent_id
+    refute Map.has_key?(task["source_refs"], "report_to")
 
     {:ok, %{"participants" => participants}} =
       SalixIM.Conversations.list_group_conversation_participants(r.group_id, child)
+
+    assert %{"notification_filter" => %{"messages" => "all"}} =
+             Enum.find(participants, &(&1["agent_id"] == router))
 
     assert Enum.any?(
              participants,
@@ -844,17 +911,44 @@ defmodule SalixWeb.CodingSandboxesTest do
     [child_worker] =
       for %{"role_label" => "worker", "agent_id" => id} <- participants, do: id
 
-    # Two levels: the Worker's Task creates none.
+    # Two levels: the Worker's Task creates none, in a sandbox or inside Salix.
     assert {:error, "task_depth: " <> _} = create.(child_worker, machine_work, child)
+    assert {:error, "task_depth: " <> _} = create.(child_worker, %{"content" => "More."}, child)
 
-    # Only a plain sandbox Task, from within the Worker's own Task.
-    assert {:error, refusal} =
-             create.(r.agent_id, %{machine_work | "runs_on" => %{"kind" => "salix"}}, parent)
+    # Inside Salix: named, or by leaving runs_on out without a repository.
+    for params <- [
+          %{machine_work | "runs_on" => %{"kind" => "salix"}},
+          Map.delete(machine_work, "runs_on")
+        ] do
+      assert {:ok, %{"conversation_id" => salix_child}} = create.(r.agent_id, params, parent)
+      {:ok, salix_task} = SalixIM.Conversations.get_group_conversation(r.group_id, salix_child)
+      refute match?(%{"kind" => "sandbox"}, salix_task["runs_on"])
+      assert salix_task["source_refs"]["origin_task_conversation_id"] == parent
+    end
 
-    assert refusal =~ "runs in a sandbox"
+    # Only a plain Task in a sandbox or inside Salix, from within the Worker's own Task.
+    for runs_on <- [
+          %{"kind" => "station", "device_id" => "dev-a"},
+          %{"kind" => "cloud_vm"},
+          %{"kind" => "default"}
+        ] do
+      assert {:error, refusal} =
+               create.(r.agent_id, %{machine_work | "runs_on" => runs_on}, parent)
 
-    assert {:error, refusal} = create.(r.agent_id, Map.put(machine_work, "loop", %{}), parent)
-    assert refusal =~ "not loop"
+      assert refusal =~ "runs in a sandbox or inside Salix"
+    end
+
+    for {key, value} <- [
+          {"loop", %{}},
+          {"schedule", %{"cron" => "0 9 * * *", "timezone" => "UTC"}},
+          {"agent_id", child_worker},
+          {"mini_app", %{"app_id" => "app_1"}},
+          {"triage_delegation_ref", "ref"},
+          {"execution_requests", []}
+        ] do
+      assert {:error, refusal} = create.(r.agent_id, Map.put(machine_work, key, value), parent)
+      assert refusal =~ "not #{key}"
+    end
 
     assert {:error, "a Worker creates a Task only from within its own Task"} =
              create.(r.agent_id, machine_work, SalixStore.Ids.new_conversation_id())
@@ -862,11 +956,582 @@ defmodule SalixWeb.CodingSandboxesTest do
     assert {:error, "a Worker creates a Task only from within its own Task"} =
              create.(r.agent_id, machine_work, nil)
 
-    # Where the Cloud VM is not retired, a Worker creates no Task: env.exec reaches the Cloud VM.
-    SystemsRuntime.delete_env(:salix_agent, :cloud_vm_retired)
+    # Where the Cloud VM is retired, the same.
+    SystemsRuntime.put_env(:salix_agent, :cloud_vm_retired, true)
+    assert {:ok, %{"conversation_id" => _}} = create.(r.agent_id, machine_work, parent)
+  end
 
-    assert {:error, "a Worker creates no Task here: the Group's Cloud VM is not retired" <> _} =
-             create.(r.agent_id, machine_work, parent)
+  test "a Worker's dedup_key names one child Task within its Task, and report_to parent_task keeps the Router silent",
+       %{reservation: r} do
+    %{r: r, router: router, home: home, parent: parent, create: create} = worker_in_task!(r)
+
+    quiet = %{
+      "content" => "Convert the videos to MP4.",
+      "runs_on" => %{"kind" => "sandbox"},
+      "dedup_key" => " convert-videos ",
+      "report_to" => "parent_task"
+    }
+
+    assert {:ok, %{"conversation_id" => child, "inserted" => true}} =
+             create.(r.agent_id, quiet, parent)
+
+    # Asked again in a later turn (another tool call), with the key as given
+    # or trimmed: the same Task, not another.
+    assert {:ok, %{"conversation_id" => ^child, "deduplicated" => true, "inserted" => false}} =
+             create.(r.agent_id, quiet, parent)
+
+    assert {:ok, %{"conversation_id" => ^child}} =
+             create.(r.agent_id, %{quiet | "dedup_key" => "convert-videos"}, parent)
+
+    # The same key for different work is refused, naming the Task it made.
+    assert {:error, conflict} = create.(r.agent_id, %{quiet | "content" => "Other work."}, parent)
+
+    assert %{"error" => "task_dedup_conflict", "existing_task" => %{"conversation_id" => ^child}} =
+             Jason.decode!(conflict)
+
+    # Another Task's Worker may use the same key for its own child Task.
+    other_parent = worker_parent_task!(r, router, home, "create-other-parent")
+    assert {:ok, %{"conversation_id" => other_child}} = create.(r.agent_id, quiet, other_parent)
+    refute other_child == child
+
+    # Reported to the Worker's Task: the Router delegates it silently.
+    {:ok, task} = SalixIM.Conversations.get_group_conversation(r.group_id, child)
+    assert task["source_refs"]["report_to"] == "parent_task"
+    assert task["source_refs"]["origin_task_conversation_id"] == parent
+
+    {:ok, %{"participants" => participants}} =
+      SalixIM.Conversations.list_group_conversation_participants(r.group_id, child)
+
+    assert %{
+             "role_label" => "delegator",
+             "notification_filter" => %{"messages" => "none", "statuses" => "none"}
+           } = Enum.find(participants, &(&1["agent_id"] == router))
+
+    for bad <- ["   ", String.duplicate("k", 129), "convert\nvideos", <<0xFF>>, 7] do
+      assert {:error, "dedup_key " <> _} =
+               create.(r.agent_id, %{quiet | "dedup_key" => bad}, parent)
+    end
+
+    assert {:error, ~s(report_to must be "router" or "parent_task")} =
+             create.(r.agent_id, %{quiet | "report_to" => "home"}, parent)
+
+    # A Router names neither.
+    assert {:error, "dedup_key and report_to are for a Task that a Worker creates"} =
+             SalixIM.Provider.call_api(router, "internal", "internal.task.create", %{
+               "connect_id" => "internal",
+               "tool_call_id" => "router-dedup",
+               "params" => Map.put(quiet, "runs_on", %{"kind" => "sandbox"})
+             })
+  end
+
+  # The Worker's round in its Task, as the runtime gives it: a trusted origin
+  # in the Task and the source Message the round answers.
+  defp round_context(r, task, nth \\ 0) do
+    {:ok, messages} =
+      SalixIM.Conversations.list_group_conversation_messages(r.group_id, task, limit: 5)
+
+    command = Enum.at(messages, nth)
+
+    {:ok, %{"participants" => participants}} =
+      SalixIM.Conversations.list_group_conversation_participants(r.group_id, task)
+
+    worker = Enum.find(participants, &SalixIM.TaskSessionSlots.primary_worker?/1)
+
+    {:ok, source} =
+      SalixIM.ConversationSourceIdentity.encode(
+        task,
+        command["message_id"],
+        worker["participant_id"]
+      )
+
+    %{
+      "trusted_origin" => %{
+        "provider" => "internal",
+        "conversation_kind" => "agent_task",
+        "agent_group_id" => r.group_id,
+        "conversation_id" => task,
+        "message_id" => command["message_id"],
+        "participant_id" => worker["participant_id"]
+      },
+      "source_message_id" => source
+    }
+  end
+
+  test "a Worker's child Task made in its round names the conversation its Task was asked in, not the Worker's Task",
+       %{reservation: r} do
+    %{r: r, home: home, parent: parent} = worker_in_task!(r)
+
+    assert {:ok, %{"conversation_id" => child}} =
+             SalixIM.Provider.call_api(r.agent_id, "internal", "internal.task.create", %{
+               "connect_id" => "internal",
+               "tool_call_id" => "worker-round-child",
+               "params" => %{"content" => "Draft the notes.", "runs_on" => %{"kind" => "salix"}},
+               "tool_context" => round_context(r, parent)
+             })
+
+    {:ok, task} = SalixIM.Conversations.get_group_conversation(r.group_id, child)
+    refs = task["source_refs"]
+    assert refs["parent_conversation_id"] == home
+    # The Worker's Task names no Message of the conversation it came from, so
+    # neither does its child: none of the Worker's own Task's Messages.
+    refute Map.has_key?(refs, "parent_message_id")
+    assert refs["origin_task_conversation_id"] == parent
+
+    assert refs["origin_chat"] == %{
+             "provider" => "internal",
+             "conversation_kind" => "user_chat",
+             "conversation_id" => home
+           }
+  end
+
+  test "a Worker's child Task names the Router Session of the Worker's Task and answers its reply source",
+       %{reservation: r} do
+    %{r: r, router: router, home: home, create: create} = worker_in_task!(r)
+    router_session = SalixStore.Ids.new_session_id()
+
+    reply_source = %{
+      "provider" => "slack",
+      "connect_id" => "imc_slack",
+      "channel_id" => "C1",
+      "thread_ts" => "1700000000.000100",
+      "source_message_id" => "slack-source-1"
+    }
+
+    parent =
+      worker_parent_task!(
+        r,
+        router,
+        home,
+        "routed-parent",
+        %{"origin_session_id" => router_session, "task_reply_source" => reply_source},
+        %{"origin_session_id" => router_session}
+      )
+
+    router_session_of = fn task ->
+      {:ok, %{"participants" => participants}} =
+        SalixIM.Conversations.list_group_conversation_participants(r.group_id, task)
+
+      get_in(Enum.find(participants, &(&1["agent_id"] == router)), ["payload", "session_id"])
+    end
+
+    assert {:ok, %{"conversation_id" => child}} =
+             create.(
+               r.agent_id,
+               %{"content" => "Draft the notes.", "runs_on" => %{"kind" => "salix"}},
+               parent
+             )
+
+    {:ok, %{"source_refs" => refs}} =
+      SalixIM.Conversations.get_group_conversation(r.group_id, child)
+
+    assert refs["origin_session_id"] == router_session
+    assert refs["task_reply_source"] == reply_source
+    # The Router takes part in both through the same Session.
+    assert router_session_of.(child) == router_session_of.(parent)
+  end
+
+  test "a dedup_key create from a Worker's Task with no parent of its own is made again from a later round, in its sandbox",
+       %{reservation: r} do
+    %{r: r, router: router, home: home} = worker_in_task!(r)
+    {:ok, _limit} = SalixWeb.L4ES.put_sandbox_limit(r.tenant_id, 1)
+    on_exit(fn -> SalixWeb.L4ES.put_sandbox_limit(r.tenant_id, nil) end)
+
+    root =
+      worker_parent_task!(r, router, home, "root-parent", %{
+        "parent_conversation_id" => nil,
+        "origin_chat" => nil
+      })
+
+    # A second Message the Worker's next round answers.
+    {:ok, _} =
+      SalixIM.ConversationServer.append_group_conversation_agent_message(
+        r.group_id,
+        root,
+        router,
+        %{
+          "kind" => "message",
+          "actor_type" => "agent",
+          "agent_id" => router,
+          "content" => "Also keep the originals.",
+          "client_request_id" => "root-follow-up"
+        }
+      )
+
+    work = %{
+      "content" => "Convert the videos.",
+      "runs_on" => %{"kind" => "sandbox"},
+      "dedup_key" => "convert"
+    }
+
+    create_in = fn round, params ->
+      SalixIM.Provider.call_api(r.agent_id, "internal", "internal.task.create", %{
+        "connect_id" => "internal",
+        "tool_call_id" => "worker-round-#{round}",
+        "params" => params,
+        "tool_context" => round_context(r, root, round)
+      })
+    end
+
+    SystemsRuntime.put_env(:salix_im, :task_create_mod, InterruptedAfterSandbox)
+    assert {:error, ":interrupted"} = create_in.(0, work)
+    SystemsRuntime.put_env(:salix_im, :task_create_mod, Salix.Bindings.AgentConversations)
+
+    assert {:ok, %{"conversation_id" => child, "inserted" => true}} = create_in.(1, work)
+    assert SalixStore.CodingSandboxes.live_count(r.tenant_id, r.group_id) == 1
+
+    {:ok, %{"source_refs" => refs}} =
+      SalixIM.Conversations.get_group_conversation(r.group_id, child)
+
+    assert refs["parent_conversation_id"] == root
+    refute Map.has_key?(refs, "parent_message_id")
+
+    assert {:error, conflict} = create_in.(1, %{work | "content" => "Other work."})
+
+    assert %{"error" => "task_dedup_conflict", "existing_task" => %{"conversation_id" => ^child}} =
+             Jason.decode!(conflict)
+  end
+
+  test "a Loop's Worker creates a child Task inside Salix where the Cloud VM is not retired and no sandbox is set up",
+       %{reservation: r} do
+    # Exercise host calls directly without the runtime adopting the placeholder ELF.
+    # Suspend before `worker_in_task!/1` starts the Worker's Server so no in-flight
+    # adoption for `r.agent_id` can bump the loop's incarnation or fail-load it.
+    :ok = :sys.suspend(SalixAgent.Loops.Reconciler, :infinity)
+    on_exit(:loop_reconciler_cleanup, fn -> :sys.resume(SalixAgent.Loops.Reconciler) end)
+
+    %{r: r, parent: parent} = worker_in_task!(r)
+    SystemsRuntime.delete_env(:salix_agent, :sandboxes_mod)
+    previous = SystemsRuntime.get_env(:salix_agent, :im_provider_mod)
+    SystemsRuntime.put_env(:salix_agent, :im_provider_mod, SalixIM.Provider)
+
+    on_exit(fn ->
+      if previous,
+        do: SystemsRuntime.put_env(:salix_agent, :im_provider_mod, previous),
+        else: SystemsRuntime.delete_env(:salix_agent, :im_provider_mod)
+    end)
+
+    refute SalixAgent.Sandboxes.enabled?()
+    refute SalixAgent.Sandboxes.cloud_vm_retired?(r.group_id)
+
+    elf = <<0x7F, ?E, ?L, ?F, 1, 2, 3>>
+    {:ok, event} = SalixAgent.AgentWorkspace.prepare_write(r.agent_id, "/loops/main.elf", elf)
+
+    {:ok, _} =
+      SalixAgent.AgentWorkspace.seed_operation(r.agent_id, "child-task-loop", %{}, [event])
+
+    {:ok, loop} =
+      SalixAgent.Loops.create(
+        %{
+          agent_id: r.agent_id,
+          session_id: SalixStore.Ids.new_session_id(),
+          role: "worker",
+          trusted_origin: %{
+            "provider" => "internal",
+            "conversation_kind" => "agent_task",
+            "conversation_id" => parent
+          }
+        },
+        %{"path" => "/loops/main.elf"}
+      )
+
+    on_exit(:loop_reconciler_cleanup, fn ->
+      _ = SalixStore.Loops.delete_agent_owned(loop["loop_id"], r.agent_id)
+      :sys.resume(SalixAgent.Loops.Reconciler)
+    end)
+
+    {:ok, record} = SalixStore.Loops.get(loop["loop_id"])
+    assert record["task_conversation_id"] == parent
+
+    ref = %{
+      loop_id: record["id"],
+      incarnation: record["incarnation"],
+      agent_id: record["agent_id"],
+      session_id: record["session_id"],
+      tenant_id: record["tenant_id"],
+      group_id: record["group_id"],
+      task_conversation_id: record["task_conversation_id"],
+      name: record["name"],
+      creator: SalixAgent.Loops.creator(record)
+    }
+
+    # The Loop's real host-call entry: its disclosure offers the creation.
+    assert {:ok, %{"content" => content}} =
+             SalixAgent.Loops.Capabilities.call(ref, "im_api.internal.task.create", %{
+               "connect_id" => "internal",
+               "content" => "Summarize this run's findings.",
+               "dedup_key" => "run-1"
+             })
+
+    assert %{"conversation_id" => child} = Jason.decode!(content)
+    {:ok, task} = SalixIM.Conversations.get_group_conversation(r.group_id, child)
+    refute match?(%{"kind" => "sandbox"}, task["runs_on"])
+    assert task["source_refs"]["origin_task_conversation_id"] == parent
+  end
+
+  test "a child Task's report refs cannot be changed by a generic update, and they hold its depth",
+       %{reservation: r} do
+    %{r: r, router: router, home: home, parent: parent, create: create} = worker_in_task!(r)
+    other = worker_parent_task!(r, router, home, "create-other-task")
+
+    assert {:ok, %{"conversation_id" => child}} =
+             create.(
+               r.agent_id,
+               %{
+                 "content" => "Convert the videos.",
+                 "runs_on" => %{"kind" => "sandbox"},
+                 "dedup_key" => "convert",
+                 "report_to" => "parent_task"
+               },
+               parent
+             )
+
+    {:ok, %{"source_refs" => refs}} =
+      SalixIM.Conversations.get_group_conversation(r.group_id, child)
+
+    for changed <- [
+          Map.put(refs, "origin_task_conversation_id", other),
+          Map.put(refs, "report_to", "router"),
+          Map.delete(refs, "report_to"),
+          Map.put(refs, "dedup", %{"key" => "other", "command_digest" => "x"})
+        ] do
+      assert {:error, {:bad_request, message}} =
+               SalixIM.ConversationServer.update_group_conversation(r.group_id, child, %{
+                 "source_refs" => changed
+               })
+
+      assert message =~ "are product-owned"
+    end
+
+    # The same refs kept verbatim are no change.
+    assert {:ok, _} =
+             SalixIM.ConversationServer.update_group_conversation(r.group_id, child, %{
+               "source_refs" => refs
+             })
+
+    # A Task with an origin Task creates none, whoever its maker was; one
+    # from before that whose maker is gone creates none either.
+    origin_only =
+      worker_parent_task!(r, router, home, "origin-only", %{
+        "origin_task_conversation_id" => parent
+      })
+
+    gone_maker =
+      worker_parent_task!(r, router, home, "gone-maker", %{
+        "origin_agent_id" => SalixStore.Ids.new_agent_id(r.group_id)
+      })
+
+    for task <- [origin_only, gone_maker] do
+      assert {:error, "task_depth: " <> _} =
+               create.(
+                 r.agent_id,
+                 %{"content" => "More.", "runs_on" => %{"kind" => "salix"}},
+                 task
+               )
+    end
+  end
+
+  # As an older node's actor could take it: a generic update that replaces a
+  # Task's source refs (no protected keys there).
+  defp replace_source_refs_as_older_node!(r, task, refs) do
+    previous = SystemsRuntime.get_env(:salix_im, :protected_source_ref_contracts)
+    SystemsRuntime.put_env(:salix_im, :protected_source_ref_contracts, [])
+
+    try do
+      {:ok, _} =
+        SalixIM.ConversationServer.update_group_conversation(r.group_id, task, %{
+          "source_refs" => refs
+        })
+    after
+      SystemsRuntime.put_env(:salix_im, :protected_source_ref_contracts, previous)
+    end
+
+    {:ok, %{"source_refs" => stored}} =
+      SalixIM.Conversations.get_group_conversation(r.group_id, task)
+
+    assert stored == refs
+  end
+
+  test "a Worker's child Task holds its depth and its dedup_key command by its own record, whatever its source refs become",
+       %{reservation: r} do
+    %{r: r, parent: parent, create: create} = worker_in_task!(r)
+
+    work = %{
+      "content" => "Convert the videos.",
+      "runs_on" => %{"kind" => "salix"},
+      "dedup_key" => "convert"
+    }
+
+    assert {:ok, %{"conversation_id" => routed}} = create.(r.agent_id, work, parent)
+
+    assert {:ok, %{"conversation_id" => reporting}} =
+             create.(
+               r.agent_id,
+               %{work | "dedup_key" => "report"} |> Map.put("report_to", "parent_task"),
+               parent
+             )
+
+    {:ok, task} = SalixIM.Conversations.get_group_conversation(r.group_id, routed)
+
+    assert task["worker_child_task"] == %{
+             "origin_task_conversation_id" => parent,
+             "report_to" => "router",
+             "dedup" => %{
+               "key" => "convert",
+               "command_digest" => task["source_refs"]["dedup"]["command_digest"]
+             }
+           }
+
+    # Their provenance refs lost, or another command's digest written there.
+    replace_source_refs_as_older_node!(r, routed, %{
+      "dedup" => %{"key" => "convert", "command_digest" => "another-command"}
+    })
+
+    replace_source_refs_as_older_node!(r, reporting, %{})
+
+    for child <- [routed, reporting] do
+      {:ok, %{"participants" => participants}} =
+        SalixIM.Conversations.list_group_conversation_participants(r.group_id, child)
+
+      [child_worker] = for %{"role_label" => "worker", "agent_id" => id} <- participants, do: id
+
+      assert {:error, "task_depth: " <> _} =
+               create.(
+                 child_worker,
+                 %{"content" => "More.", "runs_on" => %{"kind" => "salix"}},
+                 child
+               )
+    end
+
+    assert {:ok, %{"conversation_id" => ^routed, "deduplicated" => true}} =
+             create.(r.agent_id, work, parent)
+
+    assert {:error, conflict} = create.(r.agent_id, %{work | "content" => "Other work."}, parent)
+    assert %{"error" => "task_dedup_conflict"} = Jason.decode!(conflict)
+
+    # The Worker's own Task, made by the Router, still creates them.
+    assert {:ok, _} =
+             create.(
+               r.agent_id,
+               %{"content" => "One more.", "runs_on" => %{"kind" => "salix"}},
+               parent
+             )
+  end
+
+  test "a dedup_key create that was interrupted after its reservation is made again; a deleted one is not",
+       %{reservation: r} do
+    %{r: r, parent: parent, create: create} = worker_in_task!(r)
+
+    defmodule InterruptedCreate do
+      @moduledoc "Reserves the Task as the product does, then stops before making it."
+      @product Salix.Bindings.AgentConversations
+      defdelegate session_model(scope, choice), to: @product
+      defdelegate runs_on(scope, request), to: @product
+      defdelegate personal_computers(scope), to: @product
+      defdelegate external_choice_messages(scope, origin, limit), to: @product
+      defdelegate task_worker(scope), to: @product
+      defdelegate default_task_model(scope), to: @product
+      defdelegate platform_routing(), to: @product
+      defdelegate select_model(context, policy, content), to: @product
+      defdelegate task_status_changed(conversation), to: @product
+
+      def create_task_conversation(group_id, delegator, target, attrs) do
+        {:ok, _id, _attrs} =
+          SalixIM.ConversationServer.reserve_task_conversation(group_id, delegator, target, attrs)
+
+        {:error, :interrupted}
+      end
+    end
+
+    work = %{
+      "content" => "Convert the videos.",
+      "title" => "Convert",
+      "runs_on" => %{"kind" => "sandbox"},
+      "dedup_key" => "convert"
+    }
+
+    SystemsRuntime.put_env(:salix_im, :task_create_mod, InterruptedCreate)
+    assert {:error, ":interrupted"} = create.(r.agent_id, work, parent)
+
+    SystemsRuntime.put_env(:salix_im, :task_create_mod, Salix.Bindings.AgentConversations)
+
+    assert {:ok, %{"conversation_id" => child, "inserted" => true}} =
+             create.(r.agent_id, work, parent)
+
+    # Found again: where it is and its status, with no claim that anything was
+    # sent now, and the title this call gave, not the Task's own since.
+    {:ok, _} =
+      SalixIM.ConversationServer.update_group_conversation(r.group_id, child, %{
+        "title" => "Renamed by someone"
+      })
+
+    assert {:ok, again} = create.(r.agent_id, work, parent)
+    assert %{"conversation_id" => ^child, "deduplicated" => true, "title" => "Convert"} = again
+    refute Map.has_key?(again, "sent")
+    assert again["delivery_status"] == "exists"
+
+    # A place with more in it than its kind is refused.
+    assert {:error, refusal} =
+             create.(
+               r.agent_id,
+               %{work | "runs_on" => %{"kind" => "sandbox", "repo" => %{"owner" => "acme"}}},
+               parent
+             )
+
+    assert refusal =~ "nothing else in it"
+
+    # A deleted Task is not made again under its key.
+    :ok = SalixIM.ConversationServer.delete_group_conversation(r.group_id, child)
+    assert {:error, _gone} = create.(r.agent_id, work, parent)
+    assert {:error, :not_found} = SalixIM.Conversations.get_group_conversation(r.group_id, child)
+  end
+
+  test "a dedup_key create interrupted after its sandbox took the Group's last place is made again from another Session, in that sandbox",
+       %{reservation: r} do
+    %{r: r, parent: parent} = worker_in_task!(r)
+    {:ok, _limit} = SalixWeb.L4ES.put_sandbox_limit(r.tenant_id, 1)
+    on_exit(fn -> SalixWeb.L4ES.put_sandbox_limit(r.tenant_id, nil) end)
+
+    work = %{
+      "content" => "Convert the videos.",
+      "runs_on" => %{"kind" => "sandbox"},
+      "dedup_key" => "convert"
+    }
+
+    create_in = fn session ->
+      SalixIM.Provider.call_api(r.agent_id, "internal", "internal.task.create", %{
+        "connect_id" => "internal",
+        "tool_call_id" => "worker-" <> session,
+        "params" => work,
+        "tool_context" => %{"task_conversation_id" => parent, "session_id" => session}
+      })
+    end
+
+    SystemsRuntime.put_env(:salix_im, :task_create_mod, InterruptedAfterSandbox)
+    assert {:error, ":interrupted"} = create_in.(SalixStore.Ids.new_session_id())
+    assert SalixStore.CodingSandboxes.live_count(r.tenant_id, r.group_id) == 1
+
+    # Another Session of the Worker asks again: the same command, under the
+    # same reservation, in the sandbox it holds already.
+    SystemsRuntime.put_env(:salix_im, :task_create_mod, Salix.Bindings.AgentConversations)
+
+    assert {:ok, %{"conversation_id" => child, "inserted" => true}} =
+             create_in.(SalixStore.Ids.new_session_id())
+
+    assert SalixStore.CodingSandboxes.live_count(r.tenant_id, r.group_id) == 1
+
+    assert {:ok, %{spec: %{"conversation_id" => ^child}}} =
+             SalixStore.CodingSandboxes.get_by_conversation(r.tenant_id, child)
+
+    # A different Task still finds the Group's one place taken.
+    assert {:error, refusal} =
+             SalixIM.Provider.call_api(r.agent_id, "internal", "internal.task.create", %{
+               "connect_id" => "internal",
+               "tool_call_id" => "worker-other",
+               "params" => %{work | "dedup_key" => "other"},
+               "tool_context" => %{"task_conversation_id" => parent}
+             })
+
+    assert refusal =~ "sandbox"
   end
 
   test "the Router replaces a coding Task's ACL through L4ES and a restart keeps it",
@@ -1555,6 +2220,110 @@ defmodule SalixWeb.CodingSandboxesTest do
     assert Task.messages() == []
   end
 
+  # A station that restarted reports a Session it has not loaded since as idle
+  # with no time, and one it no longer holds as `gone`: Salix times the quiet
+  # itself, and a busy answer starts that clock again.
+  test "a sandbox whose station gives no idle time stops 2 hours after Salix first saw it quiet",
+       %{reservation: r} do
+    :ok = CodingSandboxes.reserve(r)
+    due!(r)
+    connect!(r)
+    unloaded = %{"state" => "idle", "pending" => 0, "for_ms" => nil}
+
+    Station.status(unloaded)
+    assert quiet_ready_after?(r, 0)
+    assert quiet_ready_after?(r, 3_600_000)
+
+    Station.status(%{"state" => "idle", "pending" => 0, "for_ms" => 1_000})
+    assert quiet_ready_after?(r, 60_000)
+    assert workload(r).spec["quiet_at"] == nil
+
+    Station.status(unloaded)
+    assert quiet_ready_after?(r, 0)
+    assert is_integer(workload(r).spec["quiet_at"])
+
+    Station.status(%{"state" => "running", "pending" => 0, "for_ms" => 1_000})
+    assert quiet_ready_after?(r, 60_000)
+    assert workload(r).spec["quiet_at"] == nil
+
+    Station.status(%{"state" => "gone", "pending" => 0, "for_ms" => nil})
+    assert quiet_ready_after?(r, 0)
+    assert quiet_ready_after?(r, 7_199_000)
+    refute_received {:l4es, "STOP", _, _, _}
+
+    Station.status(unloaded)
+    refute quiet_ready_after?(r, 1_000)
+    assert workload(r).spec["state"] == "stopped"
+    assert_received {:l4es, "STOP", _, _, _}
+  end
+
+  # Where its Sessions stand cannot be read: that alone stops nothing, but a
+  # Task that ended ends its sandbox, and a sandbox with no Session of the
+  # Task bound to it any more is timed as quiet.
+  test "a sandbox whose Sessions cannot be read stops once its Task ended", %{reservation: r} do
+    :ok = CodingSandboxes.reserve(r)
+    due!(r)
+    connect!(r)
+    Station.status(%{})
+
+    assert quiet_ready_after?(r, 3 * 3_600_000)
+    assert workload(r).spec["quiet_at"] == nil
+    refute_received {:l4es, "STOP", _, _, _}
+
+    Task.set_status("completed")
+    refute quiet_ready_after?(r, 0)
+    assert workload(r).spec["state"] == "ended"
+    assert_received {:l4es, "STOP", _, _, _}
+  end
+
+  test "a sandbox no Session of its Task is bound to any more stops 2 hours later",
+       %{reservation: r} do
+    :ok = CodingSandboxes.reserve(r)
+    due!(r)
+    connect!(r)
+    Station.status(%{})
+    assert {:ok, [_ | _]} = StationTaskSessions.of_task(r.group_id, r.conversation_id)
+    :ok = StationTaskSessions.leave(r.group_id, r.conversation_id, r.device_id)
+
+    assert quiet_ready_after?(r, 0)
+    assert quiet_ready_after?(r, 7_199_000)
+    refute_received {:l4es, "STOP", _, _, _}
+
+    refute quiet_ready_after?(r, 1_000)
+    stopped = workload(r)
+    assert stopped.spec["state"] == "stopped"
+    assert_received {:l4es, "STOP", _, _, _}
+
+    # The station gave the Task up: a reply starts no sandbox it would not be
+    # given to.
+    reply!(r)
+    :ok = CodingSandboxes.appended(r.group_id, r.conversation_id)
+    assert workload(r).generation == stopped.generation
+    assert workload(r).spec["state"] == "stopped"
+  end
+
+  test "a Session that gives its idle time bounds the quiet of a Task whose other Session gives none" do
+    status = %{
+      state: :idle,
+      pending: 0,
+      for_ms: nil,
+      slots: [%{slot: "lead", for_ms: 500}, %{slot: "qa", for_ms: nil}]
+    }
+
+    assert CodingSandboxes.quiet_ms(status, 3 * 3_600_000) == 500
+
+    assert CodingSandboxes.quiet_ms(%{status | slots: [%{slot: "qa", for_ms: nil}]}, 60_000) ==
+             60_000
+
+    assert CodingSandboxes.quiet_ms(%{state: :gone, pending: 0, for_ms: nil}, -5) == 0
+  end
+
+  defp quiet_ready_after?(r, ms) do
+    SystemsClock.advance(ms)
+    {:ok, _} = Registry.heartbeat(workload(r).spec["connector_run_id"])
+    ready_after?(r, 0)
+  end
+
   # The sandbox is made, connects, and is stopped as idle: the Workload stopped.
   defp idle_stopped!(r) do
     :ok = CodingSandboxes.reserve(r)
@@ -1961,16 +2730,17 @@ defmodule SalixWeb.CodingSandboxesTest do
 
     # The Router ends the Task and posts its last word right after: the Task's
     # actor publishes the status (`task_status/3`) and gives the stations the
-    # Message (`appended/2`) before any check runs. A person's follow-up on the
-    # ended Task asks for no sandbox either, whichever way it ended.
+    # Message (which wakes the stopped sandbox it is given to) before any check
+    # runs. A person's follow-up on the ended Task asks for no sandbox either,
+    # whichever way it ended.
     for status <- ~w(completed cancelled failed archived) do
       Task.set_status(status)
       :ok = CodingSandboxes.task_status(r.group_id, "cnv_code", status)
       worker_message!(r, "Done: the API is faster.")
-      :ok = CodingSandboxes.appended(r.group_id, "cnv_code")
+      :ok = CodingSandboxes.wake(r.group_id, r.device_id)
       assert workload(r).generation == stopped.generation
       reply!(r, "Thanks")
-      :ok = CodingSandboxes.appended(r.group_id, "cnv_code")
+      :ok = CodingSandboxes.wake(r.group_id, r.device_id)
       assert workload(r).generation == stopped.generation
     end
 
@@ -2098,6 +2868,25 @@ defmodule SalixWeb.CodingSandboxesTest do
 
     reply!(r)
     worker_message!(r, [%{"type" => "milestone", "title" => "Reading"}])
+    assert reopen!(r).generation == ended.generation + 1
+  end
+
+  test "a child Task's report is work for a reopened Task: its sandbox wakes", %{reservation: r} do
+    ended = ended!(r)
+
+    {:ok, _} =
+      Task.append(r.group_id, r.conversation_id, nil, %{
+        "kind" => "message",
+        "actor_type" => "system",
+        "content" => "The child Task you created is now ready_for_review.",
+        "metadata" => %{
+          "message_type" => SalixIM.ChildTaskReport.message_type(),
+          "child_task_status" => "ready_for_review"
+        },
+        "client_request_id" => "child-task-report"
+      })
+
+    assert {:ok, true} = StationTasks.worker_owes_answer?(r.group_id, "cnv_code", r.agent_id)
     assert reopen!(r).generation == ended.generation + 1
   end
 
@@ -2862,5 +3651,266 @@ defmodule SalixWeb.CodingSandboxesTest do
   test "without L4ES no sandbox is reserved", %{reservation: r} do
     SystemsRuntime.delete_env(:salix_web, :l4es)
     assert {:error, :sandbox_unavailable} = CodingSandboxes.reserve(r)
+  end
+
+  test "a parked coding sandbox wakes on task_loop_wake and delivers the wake message via task.put",
+       %{reservation: r} do
+    :ok = CodingSandboxes.reserve(r)
+    w1 = due!(r)
+    connect!(r)
+    assert workload(r).spec["state"] == "ready"
+
+    # Park the sandbox as stopped (simulating an idle/parked sandbox).
+    {:ok, _} =
+      Store.update(w1.id, fn current ->
+        {:ok, Map.merge(current.spec, %{"state" => "stopped", "sandbox" => nil})}
+      end)
+
+    # An ordinary system message is passed over by worker_owes_answer?, while
+    # task_loop_wake counts as unanswered work for the Worker.
+    {:ok, _} =
+      Task.append(r.group_id, "cnv_code", nil, %{
+        "kind" => "message",
+        "actor_type" => "system",
+        "content" => "ordinary system status",
+        "client_request_id" => "sys-ordinary"
+      })
+
+    assert {:ok, false} = StationTasks.worker_owes_answer?(r.group_id, "cnv_code", r.agent_id)
+
+    {:ok, _} =
+      Task.append(r.group_id, "cnv_code", nil, %{
+        "kind" => "message",
+        "actor_type" => "system",
+        "content" => "Loop wake: PR #99 opened",
+        "metadata" => %{"message_type" => "task_loop_wake", "loop_id" => "lop_99"},
+        "delivery_filter" => %{"participant_ids" => ["ptp_worker"]},
+        "client_request_id" => "loop-wake-99"
+      })
+
+    assert {:ok, true} = StationTasks.worker_owes_answer?(r.group_id, "cnv_code", r.agent_id)
+
+    # Reopening or appending wakes the parked sandbox to a new generation.
+    :ok = CodingSandboxes.task_status(r.group_id, "cnv_code", "active")
+    CodingSandboxes.check_due()
+    w2 = workload(r)
+    assert w2.generation == w1.generation + 1
+
+    # Once the new generation starts and connects, task.put delivers the wake message.
+    _ = due!(r)
+    connect!(r)
+    :ok = StationTasks.appended(r.group_id, "cnv_code")
+    settle()
+
+    assert_received {:asked, "task.put", %{"messages" => put_messages}}
+
+    assert Enum.any?(put_messages, fn msg ->
+             msg["text"] == "Loop wake: PR #99 opened" and
+               msg["author"] == %{"kind" => "ember", "id" => "system"}
+           end)
+  end
+
+  test "completed sandbox Loop Task is reclaimed immediately as ended even with a trailing task_loop_wake",
+       %{reservation: r} do
+    :ok = CodingSandboxes.reserve(r)
+    w1 = due!(r)
+    connect!(r)
+    assert workload(r).spec["state"] == "ready"
+
+    {:ok, _} =
+      Task.append(r.group_id, "cnv_code", nil, %{
+        "kind" => "message",
+        "actor_type" => "system",
+        "content" => "Final loop wake",
+        "metadata" => %{"message_type" => "task_loop_wake", "loop_id" => "lop_final"},
+        "client_request_id" => "wake-final"
+      })
+
+    Task.set_status("completed")
+    :ok = CodingSandboxes.task_status(r.group_id, "cnv_code", "completed")
+
+    assert due!(r).spec["state"] == "ended"
+    assert_received {:l4es, "STOP", _, _, _}
+
+    # A completed Task is not woken again even with a trailing task_loop_wake.
+    :ok = CodingSandboxes.wake(r.group_id, Store.device_id("cnv_code"))
+    assert workload(r).generation == w1.generation
+    assert workload(r).spec["state"] == "ended"
+  end
+
+  test "active Loop sandbox parks after 3 minutes despite a Router receipt note, but stays ready on a real task_command",
+       %{reservation: r} do
+    defmodule ActiveTaskLoops do
+      @behaviour SalixIM.Ports.TaskLoops
+      @impl true
+      def request_task_loop(_), do: {:error, :unused}
+      @impl true
+      def task_loops(_group_id, ids) do
+        {:ok,
+         Map.new(ids, fn id ->
+           {id,
+            %{
+              "loop_id" => "lop_idle_3m",
+              "status" => "active",
+              "trigger" => %{"events" => "PR review"},
+              "run_count" => 0
+            }}
+         end)}
+      end
+
+      @impl true
+      def end_task_loops(_group_id, _id, _reason), do: :ok
+      @impl true
+      def delete_task_loops(_group_id, _id), do: {:ok, 0}
+    end
+
+    previous_loops = SystemsRuntime.get_env(:salix_im, :task_loops_mod)
+    SystemsRuntime.put_env(:salix_im, :task_loops_mod, ActiveTaskLoops)
+
+    on_exit(fn ->
+      if previous_loops,
+        do: SystemsRuntime.put_env(:salix_im, :task_loops_mod, previous_loops),
+        else: SystemsRuntime.delete_env(:salix_im, :task_loops_mod)
+    end)
+
+    :ok = CodingSandboxes.reserve(r)
+    due!(r)
+    connect!(r)
+
+    # Worker finished setup, then Router posted an ordinary acknowledgement note.
+    {:ok, _} =
+      Task.append(r.group_id, "cnv_code", r.agent_id, %{
+        "kind" => "message",
+        "actor_type" => "agent",
+        "agent_id" => r.agent_id,
+        "content" => "Loop active.",
+        "metadata" => %{"declared" => "all_done"},
+        "client_request_id" => "worker-setup"
+      })
+
+    {:ok, _} =
+      Task.append(r.group_id, "cnv_code", "agt_router", %{
+        "kind" => "message",
+        "actor_type" => "agent",
+        "agent_id" => "agt_router",
+        "content" => "Thanks, relayed to user.",
+        "client_request_id" => "router-ack"
+      })
+
+    # Real task_command keeps sandbox ready at 3 minutes...
+    {:ok, _} =
+      Task.append(r.group_id, "cnv_code", "agt_router", %{
+        "kind" => "message",
+        "actor_type" => "agent",
+        "agent_id" => "agt_router",
+        "content" => "Also check lint errors.",
+        "metadata" => %{"message_type" => "task_command"},
+        "client_request_id" => "router-cmd"
+      })
+
+    Station.status(%{"state" => "idle", "pending" => 0, "for_ms" => 180_000})
+    assert due!(r).spec["state"] == "ready"
+    refute_received {:l4es, "STOP", _, _, _}
+
+    # ...while once Worker answers and Router only posts a non-command receipt, 3 minutes parks it.
+    {:ok, _} =
+      Task.append(r.group_id, "cnv_code", r.agent_id, %{
+        "kind" => "message",
+        "actor_type" => "agent",
+        "agent_id" => r.agent_id,
+        "content" => "Updated loop to check lint too.",
+        "metadata" => %{"declared" => "all_done"},
+        "client_request_id" => "worker-cmd-done"
+      })
+
+    {:ok, _} =
+      Task.append(r.group_id, "cnv_code", "agt_router", %{
+        "kind" => "message",
+        "actor_type" => "agent",
+        "agent_id" => "agt_router",
+        "content" => "Got it, informed user.",
+        "client_request_id" => "router-ack-2"
+      })
+
+    assert due!(r).spec["state"] == "stopped"
+    assert_received {:l4es, "STOP", _, _, _}
+  end
+
+  test "restarting a completed sandbox Loop Task back to active wakes a new generation and parks as stopped after 3 minutes idle",
+       %{reservation: r} do
+    defmodule RestartedActiveTaskLoops do
+      @behaviour SalixIM.Ports.TaskLoops
+      @impl true
+      def request_task_loop(_), do: {:error, :unused}
+      @impl true
+      def task_loops(_group_id, ids) do
+        {:ok,
+         Map.new(ids, fn id ->
+           {id,
+            %{
+              "loop_id" => "lop_restarted",
+              "status" => "active",
+              "trigger" => %{"events" => "PR review"},
+              "run_count" => 0
+            }}
+         end)}
+      end
+
+      @impl true
+      def end_task_loops(_group_id, _id, _reason), do: :ok
+      @impl true
+      def delete_task_loops(_group_id, _id), do: {:ok, 0}
+    end
+
+    previous_loops = SystemsRuntime.get_env(:salix_im, :task_loops_mod)
+    SystemsRuntime.put_env(:salix_im, :task_loops_mod, RestartedActiveTaskLoops)
+
+    on_exit(fn ->
+      if previous_loops,
+        do: SystemsRuntime.put_env(:salix_im, :task_loops_mod, previous_loops),
+        else: SystemsRuntime.delete_env(:salix_im, :task_loops_mod)
+    end)
+
+    :ok = CodingSandboxes.reserve(r)
+    w1 = due!(r)
+    connect!(r)
+
+    # First generation completes and is reclaimed as ended.
+    Task.set_status("completed")
+    :ok = CodingSandboxes.task_status(r.group_id, "cnv_code", "completed")
+    assert due!(r).spec["state"] == "ended"
+    assert_received {:l4es, "STOP", _, _, _}
+
+    # Restarting the Loop Task sets it active and appends a new command -> wakes gen 2.
+    Task.set_status("active")
+
+    {:ok, _} =
+      Task.append(r.group_id, "cnv_code", "agt_router", %{
+        "kind" => "message",
+        "actor_type" => "agent",
+        "agent_id" => "agt_router",
+        "content" => "Resume watching PRs.",
+        "metadata" => %{"message_type" => "task_command"},
+        "client_request_id" => "router-restart-cmd"
+      })
+
+    :ok = CodingSandboxes.wake(r.group_id, Store.device_id("cnv_code"))
+    assert workload(r).generation == w1.generation + 1
+    _w2 = due!(r)
+    connect!(r)
+
+    {:ok, _} =
+      Task.append(r.group_id, "cnv_code", r.agent_id, %{
+        "kind" => "message",
+        "actor_type" => "agent",
+        "agent_id" => r.agent_id,
+        "content" => "Restarted loop active.",
+        "metadata" => %{"declared" => "all_done"},
+        "client_request_id" => "worker-restarted"
+      })
+
+    Station.status(%{"state" => "idle", "pending" => 0, "for_ms" => 180_000})
+    assert due!(r).spec["state"] == "stopped"
+    assert_received {:l4es, "STOP", _, _, _}
   end
 end

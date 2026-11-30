@@ -113,17 +113,34 @@ defmodule BillingCore.Metering.PendingChargeWorker do
     stuck_sweeps = if no_progress?, do: state.stuck_sweeps + 1, else: 0
 
     if stuck_sweeps >= state.stuck_sweep_threshold do
+      # Says why the last sweep made no progress: how many rows lack a price
+      # and how many failed, and the commonest missing price and failure. The
+      # quoted values stay one per field so the message keeps one shape.
       Logger.warning(
         "billing pending charge backlog made no progress" <>
           " sweeps=#{stuck_sweeps}" <>
           " selected=#{Map.get(summary, :selected_count, 0)}" <>
-          " pending=#{Map.get(summary, :pending_count, 0)}"
+          " pending=#{Map.get(summary, :pending_count, 0)}" <>
+          " backed_off=#{Map.get(summary, :backed_off_count, 0)}" <>
+          " failed=#{Map.get(summary, :failed_count, 0)}" <>
+          " top_unpriced=#{top(summary, :unpriced)}" <>
+          " top_failed=#{top(summary, :failed_reasons)}"
       )
 
       %{state | stuck_sweeps: 0}
     else
       %{state | stuck_sweeps: stuck_sweeps}
     end
+  end
+
+  # The commonest key and its count, as `"name"/count`, or `"none"/0`.
+  defp top(summary, key) do
+    {name, count} =
+      summary
+      |> Map.get(key, %{})
+      |> Enum.max_by(fn {name, count} -> {count, name} end, fn -> {"none", 0} end)
+
+    inspect(to_string(name)) <> "/#{count}"
   end
 
   defp config(key, default) do

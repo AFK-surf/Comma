@@ -1,9 +1,10 @@
 import { CoreClient } from "@comma/core-kernel/client";
 import { describe, expect, it } from "vitest";
-import type { TaskMembersValue } from "../src/contract.ts";
+import type { CollaborationsValue, TaskMembersValue } from "../src/contract.ts";
 import {
   FakeHost,
   inProcessOpener,
+  json,
   signedIn,
   startTestCore,
 } from "../src/testing/index.ts";
@@ -54,5 +55,85 @@ describe("People › a Task together's members", () => {
     });
     await t.time.pass(100);
     expect(t.shown()?.members).toMatchObject([{ ...member, status: "removed" }]);
+  });
+});
+
+const invite = (id: string, workspaceId: string) => ({
+  id,
+  status: "invited",
+  title: id,
+  task: { id: `t_${id}`, group_id: `g_${id}`, workspace_id: workspaceId },
+  host: { id: "u9", name: "Host", email: null },
+  members: [],
+  invited_at: 1,
+});
+
+const titles = (value: CollaborationsValue | undefined) =>
+  value?.items?.map((item) => item.title) ?? null;
+const asked = (api: FakeHost["api"]) =>
+  api
+    .seen("GET", "/v1/comma/collaborations")
+    .map((r) => new URL(r.path, "http://x").searchParams.get("workspace_id"));
+
+describe("People › Tasks together per workspace", () => {
+  function setupDomains() {
+    const host = new FakeHost();
+    host.api.on("GET", "/v1/comma/workspaces", {
+      data: [
+        { id: "ws_personal", group_id: "g_p", name: "Personal", kind: "standard" },
+        {
+          id: "ws_team",
+          group_id: "g_t",
+          name: "Acme",
+          kind: "team",
+          org_id: "org_acme",
+        },
+      ],
+    });
+    // As the server answers: without `workspace_id` it lists the Personal domain's.
+    host.api.on("GET", "/v1/comma/collaborations", (request) => {
+      const ws = new URL(request.path, "http://x").searchParams.get("workspace_id");
+      return json(200, {
+        data:
+          ws === "ws_team"
+            ? [invite("team", "ws_other_team")]
+            : [invite("personal", "ws_x")],
+      });
+    });
+    const core = startTestCore(host);
+    const client = new CoreClient(inProcessOpener(core, host), {
+      schedule: () => undefined,
+    });
+    let value: CollaborationsValue | undefined;
+    client.subscribe(
+      { topic: "collaborations" },
+      (v) => (value = v as CollaborationsValue),
+      () => undefined
+    );
+    core.observeSession(signedIn());
+    return { client, time: host.time!, api: host.api, shown: () => value };
+  }
+
+  it("a Team workspace shows its own invites, never the Personal ones", async () => {
+    const t = setupDomains();
+    await t.time.pass(100);
+    expect(asked(t.api)).toEqual(["ws_personal"]);
+    expect(titles(t.shown())).toEqual(["personal"]);
+
+    const answer = t.api.hold("GET", "/v1/comma/collaborations");
+    await t.client.call("workspace.select", { workspace: "ws_team" });
+    await t.time.pass(100);
+    // Before the Team list arrives: the Personal invites are gone.
+    expect(titles(t.shown())).toBeNull();
+    answer();
+    await t.time.pass(100);
+    expect(asked(t.api)).toEqual(["ws_personal", "ws_team"]);
+    expect(titles(t.shown())).toEqual(["team"]);
+
+    // Back in Personal, its list shows again and is read once more.
+    await t.client.call("workspace.select", { workspace: "ws_personal" });
+    await t.time.pass(100);
+    expect(titles(t.shown())).toEqual(["personal"]);
+    expect(asked(t.api)).toEqual(["ws_personal", "ws_team", "ws_personal"]);
   });
 });

@@ -5,6 +5,7 @@ defmodule Comma.Data.TaskRequestGrant do
   @primary_key {:id, :string, autogenerate: false}
   schema "comma_task_request_grants" do
     field(:workspace_id, :string)
+    field(:org_id, :string)
     field(:created_by, :string)
     field(:grantee_user_id, :string)
     field(:invite_token, :string, redact: true)
@@ -31,6 +32,7 @@ defmodule Comma.Data.TaskRequest do
   schema "comma_task_requests" do
     field(:grant_id, :string)
     field(:workspace_id, :string)
+    field(:org_id, :string)
     field(:sender_user_id, :string)
     field(:client_request_id, :string)
     field(:title, :string)

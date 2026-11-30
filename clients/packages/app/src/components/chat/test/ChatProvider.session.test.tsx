@@ -823,6 +823,55 @@ describe("ChatProvider session ownership", () => {
     );
     expect(views.subscribed).toBe(0);
   });
+
+  it("keeps the chat session alive across transient workspace loading (core takeover) and isolates on settled switches", async () => {
+    core = scriptedChat();
+    core.emit("workspace", {
+      status: "ready",
+      selected: true,
+      workspace: { id: "ws_a", groupId: "grp_a", name: "Personal" },
+    });
+    const contexts: ChatContextValue[] = [];
+    render(
+      <ChatProvider productLease={testProductLease}>
+        <RegistryProbe onContext={(context) => contexts.push(context)} />
+      </ChatProvider>
+    );
+    await flush();
+    const initialContext = contexts.at(-1)!;
+    const leaseA = initialContext.retain("ws_a", "grp_strict", "cnv_strict");
+
+    // Transient loading during web core takeover or core restart must not tear down the session.
+    core.emit("workspace", { status: "loading", selected: false, workspace: null });
+    await flush();
+    expect(contexts.at(-1)).toBe(initialContext);
+
+    core.emit("workspace", {
+      status: "ready",
+      selected: true,
+      workspace: { id: "ws_a", groupId: "grp_a", name: "Personal" },
+    });
+    await flush();
+    expect(contexts.at(-1)).toBe(initialContext);
+
+    // A settled switch to another workspace isolates the chat session synchronously.
+    core.emit("workspace", {
+      status: "ready",
+      selected: true,
+      workspace: { id: "ws_b", groupId: "grp_b", name: "Team B" },
+    });
+    await flush();
+    const contextB = contexts.at(-1)!;
+    expect(contextB).not.toBe(initialContext);
+
+    // A settled loss of all workspaces (`ready` + `null`) also isolates the session.
+    core.emit("workspace", { status: "ready", selected: true, workspace: null });
+    await flush();
+    const contextNone = contexts.at(-1)!;
+    expect(contextNone).not.toBe(contextB);
+
+    leaseA.release();
+  });
 });
 
 function RegistryProbe({

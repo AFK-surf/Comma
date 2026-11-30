@@ -264,25 +264,6 @@ defmodule SalixAgent.MigrationToolsTest do
     assert AgentWorkspace.list(ctx.agent_id, "/imports/") == []
   end
 
-  test "where IFC labels files, the import keeps the zip's audience and creates no skill",
-       %{ctx: ctx} do
-    ctx =
-      ctx |> Map.put(:ifc, %{"items" => []}) |> Map.put(:ifc_evidence, %{"sources_label" => []})
-
-    seed!(ctx, "/uploads/o.zip", zip(@openclaw))
-    out = run!(ctx, "migration.import", %{"path" => "/uploads/o.zip"})
-
-    assert out["skills"] == []
-    assert {:error, _} = SkillProjection.get_skill(ctx, "notion-sync")
-
-    # The upload carried no audience, so what came out of it is private to the Agent.
-    assert AgentWorkspace.label(ctx.agent_id, out["import"] <> "/files/workspace/SOUL.md") ==
-             AgentWorkspace.label(ctx.agent_id, "/memory/episodes/2026-09-30.md")
-
-    assert AgentWorkspace.label(ctx.agent_id, out["import"] <> "/files/workspace/SOUL.md") ==
-             SalixAgent.IFC.FileLabels.join_private([])
-  end
-
   test "a zip larger than the 10 MiB full-read cap is imported", %{ctx: ctx} do
     part = noise(5_600_000, 1)
 

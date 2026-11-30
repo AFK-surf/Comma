@@ -13,10 +13,11 @@ defmodule CommaWeb.MiniAppManagement do
   def call(%{tenant_id: tenant, group_id: group, agent_id: router}, action, params) do
     with %Workspace{
            status: "active",
-           kind: "standard",
+           kind: kind,
            salix_tenant_id: ^tenant,
            salix_router_agent_id: ^router
-         } = workspace <-
+         } = workspace
+         when kind in ["standard", "team"] <-
            Repo.get_by(Workspace, salix_group_id: group) || {:error, :not_found},
          {:ok, user} <- owner(workspace),
          {:ok, _, _} <- MiniApps.member(user, caller(workspace), workspace.id, access(action)),

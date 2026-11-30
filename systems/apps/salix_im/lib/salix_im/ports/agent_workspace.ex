@@ -29,18 +29,6 @@ defmodule SalixIM.Ports.AgentWorkspace do
   @callback put_ref(agent_id :: String.t(), path :: String.t(), ref :: map()) ::
               {:ok, %{path: String.t(), size: non_neg_integer()}} | {:error, term()}
 
-  @callback put_ref(String.t(), String.t(), map(), keyword()) :: {:ok, map()} | {:error, term()}
-  @callback label_for_ref(String.t(), String.t(), map()) :: [String.t()] | nil
-  @optional_callbacks put_ref: 4, label_for_ref: 3
-
-  def label_for_ref(agent_id, path, ref) do
-    mod = impl()
-
-    if SystemsRuntime.Proc.ensure_loaded?(mod) and function_exported?(mod, :label_for_ref, 3),
-      do: mod.label_for_ref(agent_id, path, ref),
-      else: nil
-  end
-
   @callback file_ref(agent_id :: String.t(), path :: String.t()) ::
               {:ok, map()} | {:error, term()}
 
@@ -101,19 +89,7 @@ defmodule SalixIM.Ports.AgentWorkspace do
   """
   @spec put_ref(String.t() | nil, term(), map(), keyword()) :: {:ok, map()} | {:error, term()}
   def put_ref(agent_id, path, ref, opts \\ []) do
-    mod = impl()
-
-    result =
-      if SystemsRuntime.Proc.ensure_loaded?(mod) and function_exported?(mod, :put_ref, 4) do
-        mod.put_ref(
-          to_string(agent_id || ""),
-          to_string(path || ""),
-          ref,
-          Keyword.take(opts, [:ifc_label])
-        )
-      else
-        mod.put_ref(to_string(agent_id || ""), to_string(path || ""), ref)
-      end
+    result = impl().put_ref(to_string(agent_id || ""), to_string(path || ""), ref)
 
     case result do
       {:error, reason} ->

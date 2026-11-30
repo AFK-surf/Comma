@@ -21,6 +21,8 @@ const participantIssueDetailSchema = lazySchema(() =>
       reset_at: z.number().positive().optional(),
       credits: z.literal(true).optional(),
       trigger: z.enum(["background", "voice_call"]).optional(),
+      exhaustion_scope: z.enum(["team_member_cap", "team_pool_exhausted"]).optional(),
+      workspace_id: z.string().min(1).optional(),
     })
     .optional()
     .catch(undefined)

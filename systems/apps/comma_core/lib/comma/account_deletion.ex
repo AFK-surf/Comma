@@ -34,7 +34,16 @@ defmodule Comma.AccountDeletion do
   require Logger
 
   alias Comma.Accounts.{Repository, Sessions, User, UserAvatar}
-  alias Comma.Data.Workspace
+
+  alias Comma.Data.{
+    TaskCollaborator,
+    TaskRequest,
+    TaskRequestGrant,
+    TeamBindingWatermark,
+    Workspace,
+    WorkspaceMembership
+  }
+
   alias Comma.{AuthChallenges, Operations, Repo}
   alias Ecto.Multi
 
@@ -48,6 +57,9 @@ defmodule Comma.AccountDeletion do
   # Rows that exist only for the account, by table and the column naming it.
   # Auth Sessions and Workspace memberships stay: revoked sessions fence old
   # credentials, and memberships name the Groups that station revocations reach.
+  # Personal-domain rows deleted on account deletion. Company-domain rows
+  # (`kind == "team"` workspaces, org-scoped grants/requests/collaborations)
+  # are preserved and suspended separately in `delete_locked/3`.
   @owned_rows [
     {"comma_user_identities", :user_id},
     {"comma_telegram_dm_links", :owner_user_id},
@@ -55,19 +67,14 @@ defmodule Comma.AccountDeletion do
     {"comma_telegram_oidc_attempts", :owner_user_id},
     {"comma_imessage_dm_links", :owner_user_id},
     {"comma_imessage_dm_claim_codes", :owner_user_id},
+    {"comma_im_guest_claims", :consumed_by_user_id},
+    {"comma_im_guest_peers", :converted_user_id},
     {"comma_line_dm_links", :owner_user_id},
     {"comma_line_dm_claim_codes", :owner_user_id},
     {"comma_linear_install_attempts", :owner_user_id},
     {"comma_linear_members", :user_id},
     {"comma_recommendation_profiles", :user_id},
     {"comma_member_source_consents", :user_id},
-    {"comma_task_shares", :created_by},
-    {"comma_document_shares", :created_by},
-    {"comma_task_requests", :sender_user_id},
-    {"comma_task_request_grants", :grantee_user_id},
-    {"comma_task_request_grants", :created_by},
-    {"comma_task_collaborators", :user_id},
-    {"comma_task_collaborators", :host_user_id},
     {"comma_provider_user_links", :user_id},
     {"comma_task_panel_dismissals", :user_id},
     {"comma_assistant_chat_bindings", :user_id},
@@ -96,7 +103,8 @@ defmodule Comma.AccountDeletion do
       scheduled_at = DateTime.add(SystemsClock.timestamp(:utc_datetime_usec), @grace_seconds)
 
       case Repo.transaction(fn -> schedule_locked(user_id, scheduled_at) end) do
-        {:ok, scheduled_at} ->
+        {:ok, {scheduled_at, revocations}} ->
+          Comma.Stations.Revocations.publish(revocations)
           Comma.Stations.Revocations.publish_since(user_id, since)
           {:ok, scheduled_at}
 
@@ -204,7 +212,7 @@ defmodule Comma.AccountDeletion do
     accounts =
       Repo.all(
         from(w in Workspace,
-          where: w.owner_user_id == ^user_id and w.status != "deleted",
+          where: w.owner_user_id == ^user_id and w.kind != "team" and w.status != "deleted",
           select: w.billing_owner_id
         )
       )
@@ -233,10 +241,28 @@ defmodule Comma.AccountDeletion do
       Repo.rollback(:forbidden)
     end
 
+    # Acquire per-group Comma.Repo credential lifecycle locks in deterministic
+    # sorted order before revoking sessions/user state and advancing SalixStore
+    # revocation watermarks so concurrent credential issuance blocks until this
+    # outer Comma.Repo transaction commits and cannot escape revocation.
+    groups =
+      Repo.all(
+        from(m in WorkspaceMembership,
+          join: w in Workspace,
+          on: w.id == m.workspace_id,
+          where: m.user_id == ^user_id and not is_nil(w.salix_group_id),
+          distinct: true,
+          select: {w.salix_tenant_id, w.salix_group_id}
+        )
+      )
+      |> Enum.sort_by(&elem(&1, 1))
+
+    Enum.each(groups, fn {_tenant_id, group_id} ->
+      Comma.Stations.Members.lock_group_cred_lifecycle!(group_id)
+    end)
+
     {:ok, _count} =
       Sessions.revoke_all(user_id, repo: Repo, reason: "user_deletion_scheduled")
-
-    _ = Comma.Stations.Revocations.user_revoked(Repo, user_id)
 
     user
     |> Ecto.Changeset.change(
@@ -245,7 +271,26 @@ defmodule Comma.AccountDeletion do
     )
     |> Repo.update!()
 
-    scheduled_at
+    revocation_now = SystemsClock.system_time(:second)
+
+    revocations =
+      Enum.flat_map(groups, fn {tenant_id, group_id} ->
+        if is_binary(tenant_id) and is_binary(group_id) do
+          {_rev_at, revs} =
+            SalixStore.Stations.Revocations.revoke_member_monotonic!(
+              tenant_id,
+              group_id,
+              user_id,
+              revocation_now
+            )
+
+          revs
+        else
+          []
+        end
+      end)
+
+    {scheduled_at, revocations}
   end
 
   # A sign-in that took the deletion back holds the same row lock, so the
@@ -272,21 +317,61 @@ defmodule Comma.AccountDeletion do
     {:ok, _count} = Sessions.revoke_all(user_id, repo: Repo, reason: "user_deleted")
     _ = Comma.Stations.Revocations.user_revoked(Repo, user_id)
 
-    workspace_ids =
+    # Acquire `(org_id, bft_user_id)` advisory locks in deterministic sorted
+    # order BEFORE locking `comma_workspaces FOR UPDATE`, matching
+    # `Comma.TeamWorkspaces` lock order (`User -> advisory_lock -> Workspace`).
+    team_binding_keys =
+      Repo.all(
+        from(w in Workspace,
+          where:
+            w.owner_user_id == ^user_id and w.kind == "team" and
+              w.status not in ["suspended", "deleted"] and
+              not is_nil(w.org_id) and not is_nil(w.bft_user_id),
+          select: {w.org_id, w.bft_user_id}
+        )
+      )
+      |> Enum.uniq()
+      |> Enum.sort()
+
+    Enum.each(team_binding_keys, fn {org_id, bft_user_id} ->
+      Comma.TeamWorkspaces.advisory_lock_binding!(org_id, bft_user_id)
+    end)
+
+    # Partition workspaces by domain: personal workspaces are deleted;
+    # company-owned (`kind == "team"`) workspaces are suspended and preserved.
+    owned_workspaces =
       Repo.all(
         from(w in Workspace,
           where: w.owner_user_id == ^user_id and w.status != "deleted",
-          lock: "FOR UPDATE",
-          select: w.id
+          order_by: [asc: w.id],
+          lock: "FOR UPDATE"
         )
       )
 
-    from(w in Workspace, where: w.id in ^workspace_ids)
-    |> Repo.update_all(set: [status: "deleted", updated_at: now])
+    {team_workspaces, personal_workspaces} =
+      Enum.split_with(owned_workspaces, &(&1.kind == "team"))
 
-    for workspace_id <- workspace_ids do
-      {:ok, _count} = Comma.MiniApps.delete_workspace_apps(workspace_id)
+    workspace_ids = Enum.map(personal_workspaces, & &1.id)
+
+    active_team_workspaces =
+      Enum.filter(team_workspaces, &(&1.status not in ["suspended", "deleted"]))
+
+    if workspace_ids != [] do
+      from(w in Workspace, where: w.id in ^workspace_ids)
+      |> Repo.update_all(set: [status: "deleted", updated_at: now])
+
+      for workspace_id <- workspace_ids do
+        {:ok, _count} = Comma.MiniApps.delete_workspace_apps(workspace_id)
+      end
     end
+
+    # Only suspend currently active/provisioning team workspaces. Historical
+    # already-suspended seats are left untouched so we never overwrite a
+    # rebound successor's binding watermark.
+    team_guest_collaborator_ids =
+      Enum.flat_map(active_team_workspaces, fn team_ws ->
+        suspend_team_workspace_on_account_deletion!(team_ws, user_id, now)
+      end)
 
     avatar_ids =
       Repo.all(
@@ -301,22 +386,30 @@ defmodule Comma.AccountDeletion do
 
     collaboration_groups =
       Repo.all(
-        from(c in Comma.Data.TaskCollaborator,
+        from(c in TaskCollaborator,
           join: w in Workspace,
           on: w.id == c.workspace_id,
-          where: c.host_user_id == ^user_id and c.group_id != w.salix_group_id,
+          where:
+            c.host_user_id == ^user_id and w.kind != "team" and c.group_id != w.salix_group_id,
           distinct: true,
           select: %{"salix_tenant_id" => w.salix_tenant_id, "group_id" => c.group_id}
         )
       )
 
-    guest_collaborator_ids =
+    personal_guest_collaborator_ids =
       Repo.all(
-        from(c in Comma.Data.TaskCollaborator,
-          where: c.host_user_id == ^user_id and is_nil(c.user_id),
+        from(c in TaskCollaborator,
+          join: w in Workspace,
+          on: w.id == c.workspace_id,
+          where: c.host_user_id == ^user_id and w.kind != "team" and is_nil(c.user_id),
           select: c.id
         )
       )
+
+    guest_collaborator_ids =
+      Enum.uniq(personal_guest_collaborator_ids ++ team_guest_collaborator_ids)
+
+    delete_personal_domain_rows!(user_id)
 
     for {table, column} <- @owned_rows do
       from(r in table, where: field(r, ^column) == ^user_id) |> Repo.delete_all()
@@ -363,6 +456,192 @@ defmodule Comma.AccountDeletion do
       {:ok, _changes} -> {avatar_ids, guest_collaborator_ids}
       {:error, _step, reason, _changes} -> Repo.rollback(reason)
     end
+  end
+
+  defp suspend_team_workspace_on_account_deletion!(%Workspace{} = team_ws, user_id, now) do
+    observed_version = max(team_ws.binding_version || 0, 1)
+    binding_id = team_ws.binding_id || "account_deleted:" <> team_ws.id
+
+    # `(org_id, bft_user_id)` advisory lock was already acquired in sorted order
+    # before locking `comma_workspaces`; re-calling here is a re-entrant no-op
+    # that also covers any seat that transitioned in between.
+    watermark_matches? =
+      if is_binary(team_ws.org_id) and is_binary(team_ws.bft_user_id) do
+        Comma.TeamWorkspaces.advisory_lock_binding!(team_ws.org_id, team_ws.bft_user_id)
+
+        wm =
+          Repo.one(
+            from(w in TeamBindingWatermark,
+              where: w.org_id == ^team_ws.org_id and w.bft_user_id == ^team_ws.bft_user_id,
+              lock: "FOR UPDATE"
+            )
+          )
+
+        is_nil(wm) or wm.target_workspace_id == team_ws.id
+      else
+        true
+      end
+
+    team_ws
+    |> Ecto.Changeset.change(status: "suspended", updated_at: now)
+    |> Repo.update!()
+
+    from(m in WorkspaceMembership,
+      where: m.workspace_id == ^team_ws.id and m.user_id == ^user_id
+    )
+    |> Repo.update_all(set: [status: "removed", updated_at: now])
+
+    if watermark_matches? and is_binary(team_ws.org_id) and is_binary(team_ws.bft_user_id) do
+      # Guard against stale overwrite: only write if no row exists or the row
+      # still points to this exact workspace and is not ahead in version.
+      Ecto.Adapters.SQL.query!(
+        Repo,
+        """
+        INSERT INTO comma_team_binding_watermarks (
+          org_id, bft_user_id, binding_id, last_version, last_op,
+          target_comma_user_id, target_workspace_id, updated_at
+        )
+        VALUES ($1, $2, $3, $4, 'suspend', $5, $6, $7)
+        ON CONFLICT (org_id, bft_user_id) DO UPDATE SET
+          binding_id = EXCLUDED.binding_id,
+          last_version = GREATEST(comma_team_binding_watermarks.last_version, EXCLUDED.last_version),
+          last_op = 'suspend',
+          target_comma_user_id = EXCLUDED.target_comma_user_id,
+          target_workspace_id = EXCLUDED.target_workspace_id,
+          updated_at = EXCLUDED.updated_at
+        WHERE comma_team_binding_watermarks.target_workspace_id IS NOT DISTINCT FROM EXCLUDED.target_workspace_id
+          AND comma_team_binding_watermarks.last_version <= EXCLUDED.last_version
+        """,
+        [
+          team_ws.org_id,
+          team_ws.bft_user_id,
+          binding_id,
+          observed_version,
+          user_id,
+          team_ws.id,
+          now
+        ]
+      )
+    end
+
+    from(g in TaskRequestGrant,
+      where:
+        g.org_id == ^team_ws.org_id and
+          (g.workspace_id == ^team_ws.id or g.grantee_user_id == ^user_id) and
+          g.status != "revoked"
+    )
+    |> Repo.update_all(set: [status: "revoked", revoked_at: now, updated_at: now])
+
+    collab_ids =
+      Repo.all(
+        from(c in TaskCollaborator,
+          join: w in Workspace,
+          on: w.id == c.workspace_id,
+          where:
+            w.kind == "team" and w.org_id == ^team_ws.org_id and c.user_id == ^user_id and
+              c.status in ["invited", "active"],
+          select: c.id
+        )
+      )
+
+    if collab_ids != [] do
+      from(c in TaskCollaborator, where: c.id in ^collab_ids)
+      |> Repo.update_all(set: [status: "removed", decided_at: now, updated_at: now])
+
+      from(s in Comma.Data.CollaborationGuestSession,
+        where: s.collaborator_id in ^collab_ids and is_nil(s.revoked_at)
+      )
+      |> Repo.update_all(set: [revoked_at: now, updated_at: now])
+    end
+
+    removed_member_user_ids = if(collab_ids != [], do: [user_id], else: [])
+
+    if is_binary(team_ws.salix_group_id) do
+      Comma.Stations.Members.lock_group_cred_lifecycle!(team_ws.salix_group_id)
+    end
+
+    revocation_now = SystemsClock.system_time(:second)
+
+    suspended_at =
+      if is_binary(team_ws.salix_tenant_id) and is_binary(team_ws.salix_group_id) and
+           is_binary(user_id) do
+        {at, _revs} =
+          SalixStore.Stations.Revocations.revoke_member_monotonic!(
+            team_ws.salix_tenant_id,
+            team_ws.salix_group_id,
+            user_id,
+            revocation_now
+          )
+
+        at
+      else
+        revocation_now
+      end
+
+    Oban.insert!(
+      Comma.Oban,
+      Comma.Workers.TeamWorkspaceSuspension.new(%{
+        "workspace_id" => team_ws.id,
+        "user_id" => user_id,
+        "binding_id" => binding_id,
+        "binding_version" => observed_version,
+        "suspended_at" => suspended_at,
+        "guest_collaborator_ids" => collab_ids,
+        "removed_member_user_ids" => removed_member_user_ids
+      })
+    )
+
+    if watermark_matches? and is_binary(team_ws.org_id) and is_binary(team_ws.bft_user_id) do
+      Oban.insert!(
+        Comma.Oban,
+        Comma.Workers.NotifyBftAccountDeleted.new(%{
+          "org_id" => team_ws.org_id,
+          "bft_user_id" => team_ws.bft_user_id,
+          "comma_user_id" => user_id,
+          "workspace_id" => team_ws.id,
+          "binding_id" => binding_id,
+          "binding_version" => observed_version
+        })
+      )
+    end
+
+    collab_ids
+  end
+
+  defp delete_personal_domain_rows!(user_id) do
+    from(r in TaskRequest, where: r.sender_user_id == ^user_id and is_nil(r.org_id))
+    |> Repo.delete_all()
+
+    from(g in TaskRequestGrant,
+      where: (g.grantee_user_id == ^user_id or g.created_by == ^user_id) and is_nil(g.org_id)
+    )
+    |> Repo.delete_all()
+
+    personal_collab_ids =
+      Repo.all(
+        from(c in TaskCollaborator,
+          join: w in Workspace,
+          on: w.id == c.workspace_id,
+          where: w.kind != "team" and (c.user_id == ^user_id or c.host_user_id == ^user_id),
+          select: c.id
+        )
+      )
+
+    if personal_collab_ids != [] do
+      from(c in TaskCollaborator, where: c.id in ^personal_collab_ids) |> Repo.delete_all()
+    end
+
+    team_ws_subquery = from(w in Workspace, where: w.kind == "team", select: w.id)
+
+    from(s in "comma_task_shares",
+      where: s.created_by == ^user_id and s.workspace_id not in subquery(team_ws_subquery)
+    )
+    |> Repo.delete_all()
+
+    from(s in "comma_document_shares",
+      where: s.created_by == ^user_id and s.workspace_id not in subquery(team_ws_subquery)
+    )
+    |> Repo.delete_all()
   end
 
   defp placeholder_email do

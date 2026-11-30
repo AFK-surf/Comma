@@ -110,6 +110,20 @@ export class TasksArchive {
   #accountKey: string | null = null;
   /** Tasks Comma's server does not keep: changed where they are kept. */
   hosted: HostedTasks | undefined;
+  /** Told as soon as an archive is staged optimistically before the server answers. */
+  onArchiveStaged: ((groupId: string, conversationId: string) => void) | undefined;
+  /** Told once a staged archive settles (committed or rolled back). */
+  onArchiveSettled:
+    | ((groupId: string, conversationId: string, committed: boolean) => void)
+    | undefined;
+  /** Told once the server commits archiving or unarchiving a Task. */
+  onArchiveChanged:
+    | ((
+        groupId: string,
+        conversationId: string,
+        action: "archive" | "unarchive"
+      ) => void)
+    | undefined;
 
   constructor(
     ctx: Ctx,
@@ -332,6 +346,8 @@ export class TasksArchive {
               version,
             })
           : undefined;
+      if (stage !== undefined) this.onArchiveStaged?.(group, conversation);
+      let settled = false;
       return ctx.session.account().pipe(
         Effect.flatMap((account) =>
           ctx.api.request(
@@ -344,23 +360,40 @@ export class TasksArchive {
         ),
         Effect.tap((committed) =>
           Effect.sync(() => {
-            if (stage !== undefined) this.#tasks.settle(stage, true);
+            if (stage !== undefined) {
+              settled = true;
+              this.#tasks.settle(stage, true);
+              this.onArchiveSettled?.(group, conversation, true);
+            }
             this.#summaries.invalidate();
             this.#summaries.record(committed);
             if (action === "unarchive") this.#drop(conversation);
+            this.onArchiveChanged?.(group, conversation, action);
             this.#reconcile(conversation);
           })
         ),
         Effect.tapError((error) =>
           Effect.sync(() => {
-            if (stage !== undefined) this.#tasks.settle(stage, false);
+            if (stage !== undefined) {
+              settled = true;
+              this.#tasks.settle(stage, false);
+              this.onArchiveSettled?.(group, conversation, false);
+            }
             if (error.status === 409) {
               this.#summaries.invalidate();
               this.#reconcile(conversation);
             }
           })
         ),
-        Effect.ensuring(Effect.sync(() => this.#changing.delete(key))),
+        Effect.ensuring(
+          Effect.sync(() => {
+            if (stage !== undefined && !settled) {
+              this.#tasks.settle(stage, false);
+              this.onArchiveSettled?.(group, conversation, false);
+            }
+            this.#changing.delete(key);
+          })
+        ),
         Effect.as(true)
       );
     });

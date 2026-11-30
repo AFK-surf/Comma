@@ -117,7 +117,7 @@ effects.
   Responses), and the recovery file that the recovery summary names. This
   runtime has no provider that compacts.
 - Waits (`wait_for`), background tools, speculative dispatch, planned
-  admission, streaming, attachments, IFC, Task workers, and provider IM.
+  admission, streaming, attachments, Task workers, and provider IM.
 - The fast activation path and the overlapped activation. The runtime uses
   only the full processing path.
 - Ownership fences. One process owns the session. A CAS conflict is a crash.

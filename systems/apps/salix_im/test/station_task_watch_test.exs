@@ -1077,6 +1077,107 @@ defmodule SalixIM.StationTaskWatchTest do
     refute_received {:telemetry, _, _, _}
   end
 
+  # A Worker's Task inside Salix, and a child Task of it on a station that
+  # reports back to it (`SalixIM.Provider.Internal`, `report_to: "parent_task"`).
+  defp reporting_child(ctx, request_id) do
+    {parent, _parent_watch, _parent_worker} = start_task(ctx, request_id <> "-parent", false)
+
+    {child, watch, _worker_pid} =
+      start_task(ctx, request_id, true,
+        source_refs: %{
+          "report_to" => "parent_task",
+          "origin_task_conversation_id" => parent,
+          "origin_agent_id" => ctx.worker_id
+        },
+        worker_child_task: %{
+          "origin_task_conversation_id" => parent,
+          "report_to" => "parent_task"
+        }
+      )
+
+    {parent, child, watch}
+  end
+
+  defp child_reports(ctx, parent) do
+    {:ok, reports} =
+      messages_of_type(ctx, parent, SalixIM.ChildTaskReport.message_type())
+
+    reports
+  end
+
+  # The Router of the child Task is given none of its Messages.
+  defp router_told_nothing(ctx, child) do
+    assert {:ok, %{"participants" => participants}} =
+             Conversations.list_group_conversation_participants(ctx.group_id, child)
+
+    router = Enum.find(participants, &(&1["agent_id"] == ctx.router_id))
+    assert router["notification_filter"] == %{"messages" => "none", "statuses" => "none"}
+
+    assert {:ok, messages} =
+             Conversations.list_group_conversation_messages(ctx.group_id, child, limit: 20)
+
+    refute Enum.any?(messages, &ConversationMessage.targets_participant?(router, &1))
+  end
+
+  test "a child Task that reports to its parent Task tells its parent's Worker, not its Router, of a runtime that cannot start",
+       ctx do
+    {parent, child, _watch} = reporting_child(ctx, "cannot-start-child")
+    Stations.answer(@given)
+
+    Stations.session(
+      {:ok,
+       %{
+         state: :cannot_start,
+         pending: 1,
+         for_ms: 0,
+         last_failure: "the machine login's token runs out"
+       }}
+    )
+
+    settle_after(1_500)
+
+    assert [report] = child_reports(ctx, parent)
+
+    assert %{
+             "child_task_conversation_id" => ^child,
+             "child_task_status" => "active",
+             "child_task_issue" => "cannot_start"
+           } = report["metadata"]
+
+    assert {:ok, %{"participants" => parent_participants}} =
+             Conversations.list_group_conversation_participants(ctx.group_id, parent)
+
+    parent_worker = Enum.find(parent_participants, &SalixIM.TaskSessionSlots.primary_worker?/1)
+    assert ConversationMessage.targets_participant?(parent_worker, report)
+    assert text(report["content"]) =~ "cannot start yet (cannot_start)"
+
+    # The child Task records that it told, so the stage is not told again.
+    router_pid = router_participant(ctx, child)
+    assert [{@notify, [^router_pid], %{"reason" => "cannot_start"}}] = watch_messages(ctx, child)
+    router_told_nothing(ctx, child)
+
+    settle_after(3_000)
+    assert [_one] = child_reports(ctx, parent)
+    assert length(watch_messages(ctx, child)) == 1
+  end
+
+  test "a child Task whose station left tells its parent's Worker once, not its Router", ctx do
+    vm = SalixStore.RuntimeIds.cloud_vm_device_id(ctx.group_id)
+    {parent, child, watch} = reporting_child(%{ctx | device_id: vm}, "left-child")
+
+    settle_after(1_000)
+
+    assert [%{"metadata" => %{"child_task_issue" => "station_left"}} = report] =
+             child_reports(ctx, parent)
+
+    assert text(report["content"]) =~ child
+    assert %{pending: nil} = :sys.get_state(watch, :infinity)
+    router_told_nothing(ctx, child)
+
+    settle_after(3_000)
+    assert [_one] = child_reports(ctx, parent)
+  end
+
   test "a station that leaves after the Router was told is not told again", ctx do
     {conversation_id, watch, worker_pid} = start_task(ctx, "left-after-told-task")
     Stations.answer(@given)
@@ -1251,6 +1352,18 @@ defmodule SalixIM.StationTaskWatchTest do
           do: Map.put(attrs, "runs_on", %{"kind" => "station", "device_id" => ctx.device_id}),
           else: attrs
       end)
+      |> then(fn attrs ->
+        case Keyword.get(opts, :source_refs) do
+          nil -> attrs
+          refs -> Map.put(attrs, "source_refs", refs)
+        end
+      end)
+      |> then(fn attrs ->
+        case Keyword.get(opts, :worker_child_task) do
+          nil -> attrs
+          record -> Map.put(attrs, "worker_child_task", record)
+        end
+      end)
 
     assert {:ok, conversation_id} =
              ConversationServer.reserve_task_conversation_id(
@@ -1411,6 +1524,76 @@ defmodule SalixIM.StationTaskWatchTest do
         "metadata" => metadata
       }
     )
+  end
+
+  test "active Loop Task ignores Router receipt notes in StationTaskWatch, while real task_loop_wake is tracked and notifies with loop_state",
+       ctx do
+    Stations.answer({:ok, %{place: :sandbox, connected?: true, sent: 1}})
+    Stations.session({:ok, %{state: :idle, pending: 0, for_ms: 0}})
+
+    {task, _pid, worker_pid} = start_task(ctx, "watch-loop-active")
+
+    SalixIM.TestSupport.TaskLoops.install(%{
+      task => %{
+        "loop_id" => "lop_watch_1",
+        "status" => "active",
+        "trigger" => %{"events" => "PR review"},
+        "run_count" => 0
+      }
+    })
+
+    # Worker replies after setting up the Loop.
+    assert {:ok, _} = station_post(ctx, task, worker_pid, "Loop registered.", "all_done")
+    settle()
+
+    # Router posts an ordinary acknowledgement note (not a task_command):
+    # while the Loop is active, this must NOT count as a new unanswered delegation.
+    assert {:ok, _} =
+             ConversationServer.append_group_conversation_agent_message(
+               ctx.group_id,
+               task,
+               ctx.router_id,
+               %{
+                 "content" => "Noted, relayed to user.",
+                 "client_request_id" => "router-ack-1"
+               }
+             )
+
+    SystemsClock.advance(20_000)
+    settle()
+    assert watch_messages(ctx, task) == []
+
+    # A real task_loop_wake IS a delegation the Worker owes a reply for.
+    assert {:ok, %{"participants" => participants}} =
+             Conversations.list_group_conversation_participants(ctx.group_id, task)
+
+    worker = Enum.find(participants, &(&1["participant_id"] == worker_pid))
+    session_id = get_in(worker, ["payload", "session_id"])
+
+    assert {:ok, :created} =
+             ConversationServer.task_loop_wake(
+               ctx.group_id,
+               task,
+               %{
+                 "id" => "lop_watch_1",
+                 "agent_id" => ctx.worker_id,
+                 "session_id" => session_id,
+                 "name" => "pr-watcher"
+               },
+               %{content: "New PR #7 comment", dedup_key: "pr-7-1"},
+               "loop:lop_watch_1:pr-7-1"
+             )
+
+    Stations.answer({:ok, %{place: :sandbox, connected?: true, sent: 10}})
+    Stations.session({:ok, %{state: :idle, pending: 0, for_ms: 5_000, last_failure: nil}})
+    SystemsClock.advance(5_000)
+    settle()
+    SystemsClock.advance(15_000)
+    settle()
+
+    assert {:ok, [notify_msg]} = messages_of_type(ctx, task, @notify)
+    body = text(notify_msg["content"])
+    assert body =~ "keep the Task active so its Background Loop stays scheduled"
   end
 end
 

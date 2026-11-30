@@ -1,6 +1,5 @@
 import VerifiedKernelProofs.Session.WorkLedgerOrigins
 import VerifiedKernelProofs.Session.WorkSemanticExecution
-import VerifiedKernelProofs.IFC.Transfer
 import VerifiedKernelProofs.AgentLoop.Dispatch
 import VerifiedKernelProofs.Provider.Dispatch
 

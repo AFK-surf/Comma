@@ -73,7 +73,8 @@ defmodule BillingCommerce.ManualGrants do
     source_type = required(attrs, :source_type)
     _idempotency_key = required(attrs, :idempotency_key)
 
-    with :ok <- validate_source_type(source_type),
+    with :ok <- forbid_team_managed_account(account_id),
+         :ok <- validate_source_type(source_type),
          {:ok, operator} <- operator_snapshot(attrs[:operator] || attrs["operator"]),
          {:ok, period} <- explicit_period(attrs),
          {:ok, package_version} <-
@@ -420,6 +421,12 @@ defmodule BillingCommerce.ManualGrants do
   end
 
   defp operator_snapshot(_operator), do: {:error, :operator_id_required}
+
+  defp forbid_team_managed_account(account_id) do
+    if BillingCore.TeamWorkspacePools.team_managed_account?(account_id),
+      do: {:error, :team_workspace_billing_forbidden},
+      else: :ok
+  end
 
   defp validate_source_type(source_type) when source_type in @manual_source_types, do: :ok
   defp validate_source_type(_source_type), do: {:error, :invalid_manual_source_type}

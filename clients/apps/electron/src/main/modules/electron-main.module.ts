@@ -891,6 +891,8 @@ export async function createElectronMainContext(
   let publishedSessionGeneration = 0;
   let coreHost: CoreHostService | undefined;
   let localDrive: LocalDriveSource | undefined;
+  let activeWorkspaceKind: "standard" | "guest" | "team" | undefined;
+  let stopWorkspaceKindWatch: (() => void) | undefined;
   let localFileStore: LocalFileSnapshotStore | undefined;
   let computeNodeSession: AccountComputeNodeService | undefined;
 
@@ -1009,8 +1011,9 @@ export async function createElectronMainContext(
         // Asked by the client core, outside any native call: never cut short by one.
         renderImagePreview: (input) =>
           localFilePicker.renderImagePreview(input, new AbortController().signal),
-        // Set once the Drive node below exists; until then the core's reads say Drive is unavailable.
-        localDrive: () => localDrive,
+        // Default personal local Drive auto-mount is strictly fail-closed to `kind === "standard"` workspaces
+        // so personal directories are never exposed to organization-managed team workspaces even during cold boot.
+        localDrive: () => (activeWorkspaceKind === "standard" ? localDrive : undefined),
         // Set once the snapshot store below is open; a pick needs it first anyway.
         localFileUpload: (localFileRef) => {
           if (!localFileStore)
@@ -1025,6 +1028,32 @@ export async function createElectronMainContext(
       })
     : undefined;
   coreHost?.start();
+  if (coreHost) {
+    stopWorkspaceKindWatch = coreHost.client().subscribe(
+      { topic: "workspace" },
+      (value) => {
+        const parsed = value as {
+          status?: unknown;
+          workspace?: { kind?: unknown } | null;
+        } | null;
+        const kind = parsed?.workspace?.kind;
+        const nextKind =
+          parsed?.status === "ready" && parsed.workspace
+            ? kind === "team" || kind === "guest"
+              ? kind
+              : "standard"
+            : undefined;
+        if (nextKind !== activeWorkspaceKind) {
+          activeWorkspaceKind = nextKind;
+          if (nextKind !== "standard") {
+            (localDrive as SynchronicityProvider | undefined)?.abortStreams?.();
+          }
+          coreHost.driveChanged();
+        }
+      },
+      () => undefined
+    );
+  }
   // The first windows depend on the session (the onboarding hold): wait for the core's startup probe, bounded so a
   // core that cannot start leaves Main usable (its gate stays shut). The onboarding is kept per user, so a startup
   // seed's placeholder user is not yet an answer.
@@ -1732,6 +1761,30 @@ export async function createElectronMainContext(
     }
   );
 
+  const rawSynchronicity = deps.synchronicityProvider ?? synchronicity;
+  const guardedSynchronicity = new Proxy(rawSynchronicity, {
+    get(target, prop, receiver) {
+      const value = Reflect.get(target, prop, receiver);
+      if (typeof value !== "function") return value;
+      // Allow lifecycle/subscription hooks, gate all renderer-facing Drive operations to standard workspaces.
+      if (
+        prop === "start" ||
+        prop === "stop" ||
+        prop === "subscribeChanges" ||
+        prop === "abortStreams"
+      ) {
+        return value.bind(target);
+      }
+      return (...args: unknown[]) => {
+        if (activeWorkspaceKind !== "standard") {
+          return Promise.reject(
+            new Error("Local Drive is unavailable in this workspace.")
+          );
+        }
+        return value.apply(target, args);
+      };
+    },
+  });
   return {
     appPreferences,
     airdrop,
@@ -1749,7 +1802,7 @@ export async function createElectronMainContext(
     clipboard,
     connectorRuntime,
     files: fileDownloads,
-    synchronicity: deps.synchronicityProvider ?? synchronicity,
+    synchronicity: guardedSynchronicity,
     macApps,
     blender,
     gateway,
@@ -1793,6 +1846,7 @@ export async function createElectronMainContext(
       await connectorRuntime.close();
       stopDriveChanges?.();
       stopNetworkRecovery?.();
+      stopWorkspaceKindWatch?.();
       await synchronicity.close();
       await clientControlApi.close();
       await macApps.stop();

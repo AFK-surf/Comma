@@ -37,33 +37,42 @@ defmodule BillingCore.Accounts do
       product_owner_id = attrs[:product_owner_id] || attrs["product_owner_id"] || "unknown"
       enforce_owner_identity? = enforce_product_owner_identity?(attrs)
 
-      with :ok <-
-             validate_existing_account(
-               repo,
-               sql,
-               account_id,
-               required_surface || surface,
-               product_owner_type,
-               product_owner_id,
-               enforce_owner_identity?
-             ) do
-        result =
-          sql.query!(
-            repo,
-            account_upsert_sql(enforce_owner_identity?),
-            [
-              account_id,
-              surface,
-              product_owner_type,
-              product_owner_id
-            ]
-          )
+      expected_surface = required_surface || surface
 
-        if result.num_rows == 0 do
-          account_conflict(repo, sql, attrs, enforce_owner_identity?)
-        else
+      case lookup_existing_account(repo, sql, account_id) do
+        {:ok, existing_surface, _existing_type, _existing_id, _has_balance}
+        when existing_surface != expected_surface or existing_surface != surface ->
+          {:error, :billing_account_surface_mismatch}
+
+        {:ok, _existing_surface, existing_type, existing_id, _has_balance}
+        when enforce_owner_identity? and
+               (existing_type != product_owner_type or existing_id != product_owner_id) ->
+          {:error, :billing_account_owner_mismatch}
+
+        {:ok, _existing_surface, ^product_owner_type, ^product_owner_id, true} ->
+          :ok
+
+        {:ok, _existing_surface, ^product_owner_type, ^product_owner_id, false} ->
           ensure_balance(repo, sql, account_id)
-        end
+
+        _ ->
+          result =
+            sql.query!(
+              repo,
+              account_upsert_sql(enforce_owner_identity?),
+              [
+                account_id,
+                surface,
+                product_owner_type,
+                product_owner_id
+              ]
+            )
+
+          if result.num_rows == 0 do
+            account_conflict(repo, sql, attrs, enforce_owner_identity?)
+          else
+            ensure_balance(repo, sql, account_id)
+          end
       end
     else
       {:error, :missing_billing_account_id}
@@ -98,52 +107,36 @@ defmodule BillingCore.Accounts do
     """
   end
 
-  defp validate_existing_account(
-         repo,
-         sql,
-         account_id,
-         surface,
-         product_owner_type,
-         product_owner_id,
-         true
-       ) do
-    validate_existing_identity(
-      repo,
-      sql,
-      account_id,
-      surface,
-      product_owner_type,
-      product_owner_id
-    )
-  end
+  defp lookup_existing_account(repo, sql, account_id) do
+    result =
+      sql.query!(
+        repo,
+        """
+        SELECT a.surface, a.product_owner_type, a.product_owner_id,
+               (cb.billing_account_id IS NOT NULL) AS has_balance
+        FROM billing_accounts a
+        LEFT JOIN credit_balances cb ON cb.billing_account_id = a.id
+        WHERE a.id = $1
+        """,
+        [account_id]
+      )
 
-  defp validate_existing_account(repo, sql, account_id, surface, _owner_type, _owner_id, false) do
-    validate_existing_surface(repo, sql, account_id, surface)
+    case result.rows do
+      [[surface, owner_type, owner_id, has_balance]] ->
+        {:ok, surface, owner_type, owner_id, has_balance == true}
+
+      [] ->
+        :not_found
+
+      _ ->
+        :fallback
+    end
   end
 
   defp account_conflict(repo, sql, attrs, true), do: verify_account(repo, sql, attrs)
 
   defp account_conflict(_repo, _sql, _attrs, false),
     do: {:error, :billing_account_surface_mismatch}
-
-  defp validate_existing_surface(repo, sql, account_id, surface) do
-    result =
-      sql.query!(
-        repo,
-        """
-        SELECT surface
-        FROM billing_accounts
-        WHERE id = $1
-        """,
-        [account_id]
-      )
-
-    case result.rows do
-      [] -> :ok
-      [[^surface]] -> :ok
-      [[_other]] -> {:error, :billing_account_surface_mismatch}
-    end
-  end
 
   defp ensure_balance(repo, sql, account_id) do
     # Projection/cache row only; active credit_grants remain the balance truth.
@@ -158,40 +151,6 @@ defmodule BillingCore.Accounts do
     )
 
     :ok
-  end
-
-  defp validate_existing_identity(
-         repo,
-         sql,
-         account_id,
-         surface,
-         product_owner_type,
-         product_owner_id
-       ) do
-    result =
-      sql.query!(
-        repo,
-        """
-        SELECT surface, product_owner_type, product_owner_id
-        FROM billing_accounts
-        WHERE id = $1
-        """,
-        [account_id]
-      )
-
-    case result.rows do
-      [] ->
-        :ok
-
-      [[^surface, ^product_owner_type, ^product_owner_id]] ->
-        :ok
-
-      [[other_surface, _other_type, _other_id]] when other_surface != surface ->
-        {:error, :billing_account_surface_mismatch}
-
-      [[_surface, _other_type, _other_id]] ->
-        {:error, :billing_account_owner_mismatch}
-    end
   end
 
   defp verify_account(repo, sql, attrs) do

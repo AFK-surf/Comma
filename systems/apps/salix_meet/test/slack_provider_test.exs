@@ -892,13 +892,11 @@ defmodule SalixMeet.SlackProviderTest do
       {:ok, source_plan: plan, source_channel: channel}
     end
 
-    test "IFC off reads a public original with the fixed connection and a 30 message bound", %{
+    test "reads a public original with the fixed connection and a 30 message bound", %{
       tenant_id: tenant_id,
       group_id: group_id,
       source_plan: plan
     } do
-      assert SalixAgent.IFC.mode_for(tenant_id, group_id) == :off
-
       MockSlack.respond("conversations.history", %{
         "ok" => true,
         "messages" => [%{"ts" => "1787019000.000100", "text" => "PUBLIC ORIGINAL"}],

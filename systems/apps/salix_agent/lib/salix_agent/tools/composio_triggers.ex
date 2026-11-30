@@ -253,8 +253,8 @@ defmodule SalixAgent.Tools.ComposioTriggers do
     end
   end
 
-  defp result({:ok, data}, ctx),
-    do: SalixAgent.IFC.ConnectorLabels.group_audience(Jason.encode!(data), ctx)
+  defp result({:ok, data}, _ctx),
+    do: Jason.encode!(data)
 
   defp result({:error, reason}, _ctx),
     do: raise("Composio trigger operation failed: #{inspect(reason)}")

@@ -132,6 +132,8 @@ export interface AuthRequest {
   path: string;
   headers: [string, string][];
   body: Uint8Array | null;
+  /** Public unauthenticated endpoint: omit cookies, session headers, and referrers. */
+  anonymous?: true;
   /** The Cookie transport (the web): the session the Cookie is expected to name. */
   expectedSessionId?: string;
   /**

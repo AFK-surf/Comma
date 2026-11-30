@@ -253,8 +253,8 @@ def Term.flatKeyEq : List Term → List Term → Bool
   | _, _ => false
 
 /-- `entry == key` for a map key: an atom or binary key compares only with an
-entry key of its own kind, and a tuple of atoms and binaries (an IFC audience
-atom) compares element by element, without the depth-bounded walk. -/
+entry key of its own kind, and a tuple of atoms and binaries (a composite
+key) compares element by element, without the depth-bounded walk. -/
 @[inline] def Term.keyEq (key entry : Term) : Bool :=
   match key, entry with
   | .atom _, _ | .binary _, _ => Term.scalarKeyEq key entry

@@ -60,7 +60,7 @@ function BillingHarness() {
   return <SettingsPanel sections={[...category.sections]} title={category.label} />;
 }
 
-function renderBilling(plans: BillingPlan[]) {
+function renderBilling(plans: BillingPlan[], summary: Record<string, unknown> = {}) {
   const core = createScriptedCore({
     values: (topic) => {
       if (topic.topic === "workspace") {
@@ -77,6 +77,7 @@ function renderBilling(plans: BillingPlan[]) {
           summary: {
             current_credits: 12_000_000,
             active_grants: [],
+            ...summary,
           },
           allowance: null,
         };
@@ -144,5 +145,37 @@ describe("useUsageBillingCategory Comma for Teams section", () => {
     renderBilling([]);
     expect(await screen.findByText("No subscription plans available.")).toBeVisible();
     expect(screen.queryByText("Comma for Teams")).not.toBeInTheDocument();
+  });
+});
+
+describe("useUsageBillingCategory in a team workspace", () => {
+  it("shows each allowance fact as its own segment", async () => {
+    const { container } = renderBilling([], {
+      managed_by_org: true,
+      org_name: "Acme",
+      team_pool: {
+        org_name: "Acme",
+        purchased_seats: 5,
+        pool_total_credits: 100_000_000,
+        pool_used_credits: 40_000_000,
+        pool_remaining_credits: 60_000_000,
+        member_cap_credits: 20_000_000,
+        member_used_credits: 5_000_000,
+        member_remaining_credits: 15_000_000,
+        period_end: "2026-12-31T00:00:00Z",
+      },
+    });
+    expect(await screen.findByText("Managed by Acme")).toBeVisible();
+    const facts = [...container.querySelectorAll('[data-slot="team-usage-facts"]')].map(
+      (row) => [...row.children].map((fact) => fact.textContent)
+    );
+    expect(facts).toEqual([
+      ["$15 remaining", expect.stringMatching(/^Resets /u)],
+      [
+        "5 purchased seats",
+        "$60 remaining in pool",
+        expect.stringMatching(/^Resets /u),
+      ],
+    ]);
   });
 });

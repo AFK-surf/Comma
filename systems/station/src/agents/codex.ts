@@ -14,7 +14,7 @@ import { LiveFromCodex, chars, type CodexLiveState } from "./live.ts";
 import { linkCodexAuth, type Env } from "./machine-logins.ts";
 import { AgentProcess, ackedOffset, debug, findRunner, linesBefore, outFile, runnerId } from "./process.ts";
 import { accessKind, codexOverrides, expandRoute, isMachine, profileEnv, profileFast, profileModel, profileVia } from "./profiles.ts";
-import { cleanEnv, type AgentDriver, type AgentSession, type FailureReason, type OpenOptions, type Profile, type RuntimeEvent, type TurnOutcome } from "./runtime.ts";
+import { RuntimeStartError, cleanEnv, type AgentDriver, type AgentSession, type FailureReason, type OpenOptions, type Profile, type RuntimeEvent, type TurnOutcome } from "./runtime.ts";
 import type { RunnerInfo } from "./runner.ts";
 import { wall } from "../ops/fibers.ts";
 import { Duration } from "effect";
@@ -87,9 +87,11 @@ export function hostSkillsOff(root: string): { path: string; enabled: false }[] 
   return found.sort(comparePaths).map((path) => ({ path, enabled: false as const }));
 }
 
-export function classifyCodexError(info: unknown): FailureReason {
+/// What a failed Codex turn says. A ChatGPT login refused before any request (its workspace routing discovery answered
+/// 401) carries no `unauthorized` code, only its message.
+export function classifyCodexError(info: unknown, message = ""): FailureReason {
   const code = typeof info === "string" ? info : info && typeof info === "object" && !Array.isArray(info) ? Object.keys(info)[0] : undefined;
-  if (code === "unauthorized") return "auth";
+  if (code === "unauthorized" || /\bunauthorized \(401\)/i.test(message)) return "auth";
   if (code === "usageLimitExceeded" || code === "rateLimitExceeded" || code === "serverOverloaded") return "rate_limit";
   return "model";
 }
@@ -180,10 +182,10 @@ class Host {
   /// When the login it was started with runs out, if it was lent by another station.
   lentUntil: number | null = null;
 
-  static async start(profile: Profile, command: string, data: string, env: Env, caBundle: string, lent?: CodexDriverOptions["lent"]): Promise<Host> {
+  static async start(profile: Profile, command: string, data: string, env: Env, caBundle: string, lent?: CodexDriverOptions["lent"], rejected = false): Promise<Host> {
     mkdirSync(profile.home, { recursive: true });
     if (isMachine(profile)) linkCodexAuth(profile.home, env);
-    const until = lent?.borrowed(profile) ? await lent.write(profile) : null;
+    const until = lent?.borrowed(profile) ? await lent.write(profile, rejected) : null;
     const childEnv: Record<string, string> = { ...cleanEnv(SCRUBBED), ...expandRoute(profileEnv(profile, "codex"), profile.id) };
     childEnv.CODEX_HOME = profile.home;
     withCaBundle(childEnv, caBundle);
@@ -373,8 +375,9 @@ export type CodexDriverOptions = {
   /// A profile as the config says now (settings), for what a turn reads of it; the opened one otherwise.
   currentProfile?: (id: string) => Profile | undefined;
   /// Another station's subscription, borrowed (share/index.ts): its home's auth.json written with tokens lent by the
-  /// station signed in on it (none Codex could renew with); when they run out.
-  lent?: { borrowed(profile: Profile): boolean; write(profile: Profile): Promise<number> };
+  /// station signed in on it (none Codex could renew with); when they run out. `rejected`: the login lent before was
+  /// refused, and the lender renews it.
+  lent?: { borrowed(profile: Profile): boolean; write(profile: Profile, rejected: boolean): Promise<number> };
 };
 
 /// A borrowed login this close to its end is replaced (its app-server started again, once idle).
@@ -399,6 +402,8 @@ export class CodexDriver implements AgentDriver {
   private readonly caBundle: string;
   readonly options: CodexDriverOptions;
   private hosts = new Map<string, Host>();
+  /// Profiles whose borrowed login a turn was refused with, not lent anew since (`refusedLogin`).
+  private refused = new Set<string>();
   private hostQueue: Promise<unknown> = Promise.resolve();
 
   constructor(options: CodexDriverOptions) {
@@ -423,10 +428,18 @@ export class CodexDriver implements AgentDriver {
     return this.hosts.get(profileId)?.alive() === true;
   }
 
-  /// Whether `session`'s app-server is outdated for `profile` (see `Host.outdated`) and no turn runs on the session:
-  /// opened again (`resume`), it goes on in a process started with the profile as it is now.
+  /// Whether `session`'s app-server is outdated for `profile` (see `Host.outdated`), or runs on a lent login that was
+  /// refused, and no turn runs on the session: opened again (`resume`), it goes on in a process started with the
+  /// profile (and login) as it is now.
   stale(session: AgentSession, profile: Profile): boolean {
-    return session instanceof CodexSession && session.staleFor(profile);
+    if (!(session instanceof CodexSession)) return false;
+    return session.staleFor(profile) || (this.refused.has(profile.id) && !session.busy());
+  }
+
+  /// A turn was refused for the login `profile` borrows (Codex answered 401): its app-server is started again on a
+  /// login lent anew, and the lender is told the one refused, until a lend after it succeeds.
+  refusedLogin(profile: Profile) {
+    if (this.options.lent?.borrowed(profile)) this.refused.add(profile.id);
   }
 
   /// One at a time, as Rust's hosts mutex: starting, replacing and taking up hosts.
@@ -451,6 +464,14 @@ export class CodexDriver implements AgentDriver {
         // and on. Asking first is for another change.
         if (current && current.alive() && current.lentUntil !== null && current.lentUntil - wall.now() < LENT_RENEW_MS && current.threads.size === 0) {
           log.info("agents::codex", "its borrowed login runs out; restarting its codex app-server", { profile: profile.id });
+          this.hosts.delete(profile.id);
+          await current.proc.kill(5000);
+        }
+        // Its lent login refused (a turn failed with 401): a new process on a login lent anew, once the turns on it end
+        // (they run on the refused login too). Its loaded threads are taken up again (`resume`) by their next turn.
+        if (current && current.alive() && this.refused.has(profile.id)) {
+          if (current.busy.size > 0) return { drains: current };
+          log.info("agents::codex", "its borrowed login was refused; restarting its codex app-server on one lent anew", { profile: profile.id });
           this.hosts.delete(profile.id);
           await current.proc.kill(5000);
         }
@@ -481,7 +502,18 @@ export class CodexDriver implements AgentDriver {
     if (alive) await alive.proc.released();
     // One an earlier station left running (its threads may be taken up yet) is taken up rather than replaced.
     const left = await findRunner(this.data, runnerId("codex", profile.id));
-    const host = left ? await this.takeUp(profile, left) : await Host.start(profile, this.command, this.data, this.env, this.caBundle, this.options.lent);
+    let host: Host;
+    if (left) host = await this.takeUp(profile, left);
+    else {
+      const refused = this.refused.has(profile.id);
+      try {
+        host = await Host.start(profile, this.command, this.data, this.env, this.caBundle, this.options.lent, refused);
+      } catch (error) {
+        throw new RuntimeStartError((error as Error).message);
+      }
+      // Lent anew: the login refused is the lender's no more.
+      if (refused) this.refused.delete(profile.id);
+    }
     // Taken up on a borrowed login: when that one runs out, as its auth.json says.
     if (left && this.options.lent?.borrowed(profile)) host.lentUntil = lentExpiry(profile.home);
     this.hosts.set(profile.id, host);
@@ -710,11 +742,10 @@ export class CodexSession implements AgentSession {
         if (status === "interrupted") outcome = { kind: "aborted" };
         else if (status === "failed") {
           const error = turn?.error ?? null;
-          outcome = {
-            kind: "failed",
-            reason: classifyCodexError(error?.codexErrorInfo ?? null),
-            message: chars(typeof error?.message === "string" ? error.message : "turn failed", 1000),
-          };
+          const message = typeof error?.message === "string" ? error.message : "turn failed";
+          const reason = classifyCodexError(error?.codexErrorInfo ?? null, message);
+          if (reason === "auth") this.driver.refusedLogin(this.profile);
+          outcome = { kind: "failed", reason, message: chars(message, 1000) };
         } else outcome = { kind: "completed" };
         this.endTurn(outcome);
       } else if (method === "error" && params?.willRetry !== true) {

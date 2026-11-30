@@ -15,6 +15,7 @@ defmodule SalixVoice.Application do
     children = [
       %{id: SalixVoice.PG, start: {:pg, :start_link, [SalixVoice.PG]}},
       {SystemsRuntime.TaskSupervisor, name: SalixVoice.TaskSupervisor},
+      SalixVoice.MeteringSpool,
       {SystemsRuntime.DynamicSupervisor, name: SalixVoice.CallSupervisor, strategy: :one_for_one}
     ]
 

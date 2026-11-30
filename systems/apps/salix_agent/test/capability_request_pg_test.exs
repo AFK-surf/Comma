@@ -223,51 +223,6 @@ defmodule SalixAgent.CapabilityRequestPGTest do
     refute first.record["request_id"] == second.record["request_id"]
   end
 
-  test "IFC decision with lost acknowledgement never grants a recovery receipt", ctx do
-    initial =
-      record(ctx, "ifc-unknown")
-      |> Map.merge(%{
-        "request_type" => "ifc_declassify",
-        "request_payload" => %{
-          "ifc_declassify" => %{
-            "requester" => "provider_user|cnx1|U_A",
-            "source_atoms" => ["scope|cnx1|@U_A"],
-            "destination_atoms" => ["space|cnx1"],
-            "summary" => "share a fact"
-          }
-        }
-      })
-
-    assert {:ok, row} = PG.execute(PG.prepare_insert(initial))
-
-    decided =
-      Map.merge(initial, %{
-        "status" => "completed",
-        "response_payload" => %{"approved" => true},
-        "settlement_deadline_ms" => SystemsClock.system_time(:millisecond) + 30_000
-      })
-
-    pending = PG.prepare_update(row, decided)
-    Repo.query!(pending.sql, pending.params)
-
-    assert {:error, {:conflict, :already_settled}} =
-             CapabilityRequests.decide_declassification(
-               group(ctx),
-               initial["request_id"],
-               %{"approved" => true},
-               tenant(ctx)
-             )
-
-    assert {:ok, before_deadline} = reconcile(decided)
-    refute is_map(before_deadline["result"])
-    SystemsClock.advance(30_000)
-    assert {:ok, after_deadline} = reconcile(decided)
-    assert after_deadline["result"]["error_class"] == "capability_receipt_result_unknown"
-
-    assert %{rows: [[0]]} =
-             Repo.query!("SELECT count(*) FROM ifc_receipts WHERE group_id=$1", [group(ctx)])
-  end
-
   defp reconcile(request) do
     CapabilityRequests.reconcile_capability_request(
       request["source_agent_id"],

@@ -37,6 +37,12 @@ defmodule SalixIM.TaskConversationInput do
     content = trim(attrs["content"])
 
     with true <- content != "",
+         {:ok, worker_child} <-
+           SalixIM.ChildTaskReport.validate_worker_child(
+             attrs["worker_child_task"],
+             conversation_id
+           ),
+         attrs = put_present(attrs, "worker_child_task", worker_child),
          {:ok, published} <- creation_snapshot(group_id, conversation_id),
          :ok <- validate_schedule(schedule, content),
          initial when is_map(initial) <- attrs["initial_message_attrs"],
@@ -121,6 +127,7 @@ defmodule SalixIM.TaskConversationInput do
                "initial_message" => initial,
                "initial_delivery" => Keyword.get(opts, :initial_delivery, :command)
              }
+             |> put_present("worker_child_task", attrs["worker_child_task"])
              |> put_present("initial_wake", attrs["initial_wake"])
              |> Map.put("initial_worker_slots", initial_worker_slots(attrs["sessions"]))
              |> then(fn spec ->
@@ -383,12 +390,17 @@ defmodule SalixIM.TaskConversationInput do
              origin_session_id: attrs["origin_session_id"],
              notification_filter:
                cond do
-                 investigation != nil -> %{"messages" => "none", "statuses" => "none"}
+                 investigation != nil ->
+                   %{"messages" => "none", "statuses" => "none"}
+
                  # A Collaborative Task is shared with people outside the Group:
                  # the host's Router, whose Session holds the host's private
                  # context, receives none of it.
-                 collaboration?(conversation) -> %{"messages" => "none", "statuses" => "none"}
-                 true -> %{"messages" => "all", "statuses" => "none"}
+                 collaboration?(conversation) ->
+                   %{"messages" => "none", "statuses" => "none"}
+
+                 true ->
+                   %{"messages" => "all", "statuses" => "none"}
                end
            ) do
       {:ok, [delegator_participant]}
@@ -939,7 +951,7 @@ defmodule SalixIM.TaskConversationInput do
 
   def canonical_person(%{"source_refs" => %{"ifc_requester" => principal}})
       when is_binary(principal) do
-    case SalixIFC.Codec.decode_principal(principal) do
+    case SalixAgent.Principal.decode(principal) do
       {:ok, {:comma_user, user}} when is_binary(user) and user != "" -> user
       _ -> nil
     end

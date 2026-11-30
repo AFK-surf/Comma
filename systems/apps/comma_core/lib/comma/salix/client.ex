@@ -26,7 +26,9 @@ defmodule Comma.Salix.Client do
   @callback update_workspace_vm(workspace :: map(), vm :: map()) :: :ok | {:error, term()}
   @callback ensure_guest_tenant(tenant_id :: String.t(), dependency_max_children :: pos_integer()) ::
               :ok | {:error, term()}
-  @optional_callbacks ensure_guest_tenant: 2
+  @callback list_router_session_transcript(workspace :: map(), opts :: keyword()) ::
+              {:ok, [map()]} | {:error, term()}
+  @optional_callbacks ensure_guest_tenant: 2, list_router_session_transcript: 2
   @callback create_group_conversation(workspace :: map(), attrs :: map()) ::
               {:ok, map()} | {:error, term()}
   @callback enter_meeting_task(map(), String.t(), map()) :: {:ok, map()} | {:error, term()}
@@ -663,6 +665,9 @@ defmodule Comma.Salix.Client do
 
   def retire_workspace_scope(workspace),
     do: call_optional(:retire_workspace_scope, [workspace])
+
+  def suspend_workspace_scope(workspace),
+    do: call_optional(:suspend_workspace_scope, [workspace])
 
   def retire_collaboration_group(group),
     do: call_optional(:retire_collaboration_group, [group])

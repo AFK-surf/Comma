@@ -29,30 +29,34 @@ defmodule Comma.PluginInstallAttempts do
   defp with_lock_transaction(workspace_id, plugin_id, operation, rollback_errors?) do
     now = SystemsClock.utc_now()
 
-    Repo.transaction(fn ->
-      %PluginInstallAttempt{
-        workspace_id: workspace_id,
-        plugin_id: plugin_id,
-        generation: 0,
-        inserted_at: now,
-        updated_at: now
-      }
-      |> Repo.insert(on_conflict: :nothing, conflict_target: [:workspace_id, :plugin_id])
+    # An install in `operation` wakes its waiting Router only after this
+    # transaction commits (`Comma.Plugins.settling_installs_after_commit/1`).
+    Comma.Plugins.settling_installs_after_commit(fn ->
+      Repo.transaction(fn ->
+        %PluginInstallAttempt{
+          workspace_id: workspace_id,
+          plugin_id: plugin_id,
+          generation: 0,
+          inserted_at: now,
+          updated_at: now
+        }
+        |> Repo.insert(on_conflict: :nothing, conflict_target: [:workspace_id, :plugin_id])
 
-      attempt =
-        Repo.one!(
-          from(attempt in PluginInstallAttempt,
-            where:
-              attempt.workspace_id == ^workspace_id and
-                attempt.plugin_id == ^plugin_id,
-            lock: "FOR UPDATE"
+        attempt =
+          Repo.one!(
+            from(attempt in PluginInstallAttempt,
+              where:
+                attempt.workspace_id == ^workspace_id and
+                  attempt.plugin_id == ^plugin_id,
+              lock: "FOR UPDATE"
+            )
           )
-        )
 
-      case operation.(attempt) do
-        {:error, reason} when rollback_errors? -> Repo.rollback(reason)
-        result -> result
-      end
+        case operation.(attempt) do
+          {:error, reason} when rollback_errors? -> Repo.rollback(reason)
+          result -> result
+        end
+      end)
     end)
     |> case do
       {:ok, result} -> result

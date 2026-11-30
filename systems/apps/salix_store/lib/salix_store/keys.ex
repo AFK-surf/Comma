@@ -620,6 +620,9 @@ defmodule SalixStore.Keys do
   def ctl_im_wechat_poll_lease(connect_id),
     do: "ctl/im_wechat_poll_leases/#{connect_id}.json"
 
+  def ctl_im_telegram_poll_lease(connect_id),
+    do: "ctl/im_telegram_poll_leases/#{connect_id}.json"
+
   def ctl_im_telegram_event_receipt(connect_id, event_id),
     do: "ctl/im_telegram_event_receipts/#{connect_id}/#{Crypto.hex(event_id)}.json"
 

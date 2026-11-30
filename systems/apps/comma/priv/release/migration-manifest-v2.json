@@ -7216,6 +7216,42 @@
       ]
     },
     {
+      "id": "billing-20261127000101",
+      "owner": "billing_core",
+      "store": "postgres",
+      "version": 20261127000101,
+      "phase": "expand",
+      "source": "systems/apps/billing_core/priv/repo/migrations/20261127000101_create_team_workspace_pools.exs",
+      "checksum": "sha256:e0cacea8fe264890b9a187d810c3dac49852e4b0c63763d58ed6067c662e9c2e",
+      "postconditions": [
+        "billing_core.migration-ledger/20261127000101=team-workspace-pools-tables-and-indexes-ready"
+      ]
+    },
+    {
+      "id": "comma-20261127000201",
+      "owner": "comma_core",
+      "store": "postgres",
+      "version": 20261127000201,
+      "phase": "expand",
+      "source": "systems/apps/comma_core/priv/repo/migrations/20261127000201_add_team_workspaces.exs",
+      "checksum": "sha256:240f0291fc731f58b06881b1be8182da62f6fa1115144d4ce8b726d5028d781c",
+      "postconditions": [
+        "comma_core.migration-ledger/20261127000201=team-workspaces-and-watermarks-ready"
+      ]
+    },
+    {
+      "id": "bridge-20261127050000",
+      "owner": "bridge_for_teams",
+      "store": "postgres",
+      "version": 20261127050000,
+      "phase": "expand",
+      "source": "systems/apps/bridge_for_teams_core/priv/repo/migrations/20261127050000_create_org_member_comma_bindings.exs",
+      "checksum": "sha256:82145bcaa5b944bdf169df39f3e37a8f18b769b30f9e4a5e0df95ea004b3e313",
+      "postconditions": [
+        "bridge_for_teams.migration-ledger/20261127050000=applied-and-schema-ready"
+      ]
+    },
+    {
       "id": "billing-20261128000101",
       "owner": "billing_core",
       "store": "postgres",
@@ -7256,6 +7292,45 @@
       },
       "postconditions": [
         "billing_core.meter_pricing_catalog/cloudflare-ai-gateway:claude=anthropic-prices-seeded"
+      ]
+    },
+    {
+      "id": "comma-20261130040000",
+      "owner": "comma_core",
+      "store": "postgres",
+      "version": 20261130040000,
+      "source": "systems/apps/comma_core/priv/repo/migrations/20261130040000_add_comma_im_guest_mode.exs",
+      "checksum": "sha256:27cdce48646f276af4165b73d5cdfb463c569ef0cc298f5c809d976e41a861c4",
+      "postconditions": [
+        "postgres.comma_guest_policy=im-guest-columns-added",
+        "postgres.comma_im_guest_peers=present",
+        "postgres.comma_im_guest_claims=present",
+        "postgres.comma_im_guest_entry_tokens=present"
+      ]
+    },
+    {
+      "id": "salix-20261130050000",
+      "owner": "salix_store",
+      "store": "postgres",
+      "version": 20261130050000,
+      "source": "systems/apps/salix_store/priv/release_migrations/20261130050000_drop_ifc_tables.exs",
+      "checksum": "sha256:563a7a664170ea5e3f1c7526092dbf76e0add23b316fb580010313caa58faa49",
+      "phase": "contract",
+      "compatibility": {
+        "oldRuntimeRead": false,
+        "oldRuntimeWrite": false
+      },
+      "safety": {
+        "destructive": true,
+        "backupRequired": true
+      },
+      "postconditions": [
+        "postgres.table/ifc_principal_facts=absent",
+        "postgres.table/ifc_receipts=absent",
+        "postgres.table/ifc_scope_facts=absent",
+        "postgres.table/ifc_scope_labels=absent",
+        "postgres.table/ifc_scope_members=absent",
+        "postgres.table/ifc_tag_clearances=absent"
       ]
     }
   ],
@@ -7403,6 +7478,10 @@
     {
       "before": "comma-20261019120000",
       "after": "comma-20261114040000"
+    },
+    {
+      "before": "comma-20261001000000",
+      "after": "comma-20261130040000"
     }
   ]
 }

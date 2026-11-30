@@ -7,7 +7,7 @@ import type { BftSession, BftWizardStep } from "./api";
  * `/orgs/:org/operations/:tab` bookmarks), `/orgs/:org/members`,
  * `/orgs/:org/fin` (Runners), `/orgs/:org/plugins`, the Settings pages,
  * the Meetings pages, `/orgs/:org/daily-brief`, the Slack triage pages, the
- * Feishu / Lark triage pages, `/orgs/:org/information-flow` (Data policy),
+ * Feishu / Lark triage pages, `/orgs/:org/data-policy` (Data policy),
  * `/orgs/:org/projects`, every page of an Agent Swarm: Overview, Agents,
  * Devices, Plugins, Skills, Tasks, Connections and Settings
  * (`/orgs/:org/projects/:id[/agents|/devices|/plugins|/skills|/stillfail|/tasks|/connections|/settings]`,
@@ -119,7 +119,7 @@ const orgPages = {
   fin: "org-runners",
   projects: "org-swarms",
   plugins: "org-plugins",
-  "information-flow": "org-data-policy",
+  "data-policy": "org-data-policy",
   "daily-brief": "org-daily-brief",
 } as const;
 
@@ -164,7 +164,7 @@ export function matchRoute(pathname: string): BftRoute {
       };
     }
     const page =
-      /^\/orgs\/([^/]+)\/(members|fin|projects|plugins|information-flow|daily-brief)$/.exec(
+      /^\/orgs\/([^/]+)\/(members|fin|projects|plugins|data-policy|daily-brief)$/.exec(
         path
       );
     if (page?.[1] && page[2]) {

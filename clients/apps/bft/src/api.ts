@@ -34,7 +34,7 @@ export const orgContextSchema = z.object({
   capabilities: z.object({
     operations: z.boolean(),
     triage: z.boolean(),
-    information_flow: z.boolean(),
+    data_policy: z.boolean(),
     meetings: z.boolean(),
     daily_brief: z.boolean().catch(false),
     settings: z.boolean(),
@@ -205,6 +205,56 @@ export const onboardingSchema = z.object({
   oauth_reminded: z.boolean().catch(false),
 });
 
+export const teamWorkspaceBindingStatuses = [
+  "pending_signup",
+  "pending_acceptance",
+  "provisioning",
+  "active",
+  "suspended",
+  "unbound",
+] as const;
+
+export type BftTeamWorkspaceBindingStatus =
+  (typeof teamWorkspaceBindingStatuses)[number];
+
+const nullableNonNegInt = z.number().int().nonnegative().nullable().optional();
+
+export const memberTeamWorkspaceSchema = z.object({
+  binding_id: nullableText.optional().default(null),
+  binding_version: nullableNonNegInt.default(null),
+  status: z.enum(teamWorkspaceBindingStatuses).nullable().optional().catch(null),
+  team_workspace_id: nullableText.optional().default(null),
+  comma_email: nullableText.optional().default(null),
+  comma_user_id: nullableText.optional().default(null),
+  cap_credits: nullableNonNegInt,
+  cap_is_custom: z.boolean().optional().default(false),
+  used_credits: nullableNonNegInt,
+  remaining_credits: nullableNonNegInt,
+  effective_remaining_credits: nullableNonNegInt,
+});
+
+export type BftMemberTeamWorkspace = z.infer<typeof memberTeamWorkspaceSchema>;
+
+export const teamWorkspacePoolSchema = z.object({
+  exists: z.boolean().catch(false),
+  pool_billing_account_id: nullableText.optional().default(null),
+  purchased_seats: z.number().int().nonnegative().catch(0),
+  member_count: z.number().int().nonnegative().catch(0),
+  over_purchased_seats: z.boolean().catch(false),
+  cft_billed_separately: z.boolean().catch(true),
+  default_member_cap_credits: z.number().int().nonnegative().catch(80_000_000),
+  credits_per_seat: z.number().int().nonnegative().catch(80_000_000),
+  window_id: nullableText.optional().default(null),
+  period_start: nullableText.optional().default(null),
+  period_end: nullableText.optional().default(null),
+  // Admin-only fields; omitted or null for non-admin viewers.
+  granted_credits: nullableNonNegInt,
+  used_credits: nullableNonNegInt,
+  remaining_credits: nullableNonNegInt,
+});
+
+export type BftTeamPoolSummary = z.infer<typeof teamWorkspacePoolSchema>;
+
 export const memberSchema = z.object({
   user_id: z.string(),
   name: nullableText,
@@ -215,6 +265,7 @@ export const memberSchema = z.object({
   joined_at: nullableText,
   sso: z.boolean().catch(false),
   sso_provider: nullableText,
+  team_workspace: memberTeamWorkspaceSchema.nullable().optional(),
 });
 
 /** Every Members endpoint, reads and writes alike, answers with this page. */
@@ -226,6 +277,7 @@ export const membersSchema = z.object({
     can_grant_owner: z.boolean().catch(false),
   }),
   members: z.array(memberSchema),
+  team_workspace_pool: teamWorkspacePoolSchema.nullable().optional(),
 });
 
 export const runnerStatuses = [
@@ -780,8 +832,6 @@ export const catalogSwarmSchema = z.object({
   id: z.string(),
   name: z.string(),
   department_id: nullableText,
-  /** Information-flow control is on: a searching Swarm with it off cannot search this one. */
-  ifc_on: z.boolean().catch(false),
 });
 
 /** One Agent Swarm row; a create answers with the new row. */
@@ -1338,8 +1388,6 @@ export const swarmCrossSearchSchema = z.object({
   inherited_targets: z.array(searchTargetSchema).catch([]),
   explicit_targets: z.array(searchTargetSchema).catch([]),
   departments: z.array(z.object({ id: z.string(), name: z.string() })).catch([]),
-  /** This Swarm has information-flow control on; null when unknown. */
-  ifc_on: z.boolean().nullable().catch(null),
   catalog_swarms: z.array(catalogSwarmSchema).catch([]),
 });
 
@@ -1363,7 +1411,6 @@ export const swarmSettingsSchema = z.object({
     inherited_targets: [],
     explicit_targets: [],
     departments: [],
-    ifc_on: null,
     catalog_swarms: [],
   }),
   task_model: swarmTaskModelSchema.catch({
@@ -2299,18 +2346,6 @@ export const dailyBriefMemberSwarmSchema = z.object({
   project_id: nullableText,
 });
 
-const dataPolicyScopeSchema = z.object({
-  scope_id: z.string(),
-  kind: nullableText,
-  display_name: nullableText,
-  observed_at: nullableText,
-  tags: z.array(z.string()).catch([]),
-  audience_mode: z.string().catch("space"),
-  sealed: z.boolean().catch(false),
-  classified: z.boolean().catch(false),
-});
-
-/** Information-flow settings of one Agent Swarm, by chat workspace. */
 /** A person of one connect: provider user id, name and email when known. */
 export const dataPolicyPersonSchema = z.object({
   id: z.string(),
@@ -2326,56 +2361,26 @@ export const dataPolicyDescribedSchema = z.object({
   people: z.record(z.string(), dataPolicyPersonSchema).catch({}),
 });
 
+/**
+ * Who may make one Agent Swarm's assistant change its memory, who may have it
+ * search other Agent Swarms, and its chat workspaces.
+ */
 export const dataPolicySchema = z.object({
-  mode: z
-    .enum(["off", "audit", "enforce", "hard", "easy"])
-    .catch("off")
-    .transform((mode) => (mode === "enforce" ? "hard" : mode)),
-  language: z.enum(["zh", "en"]).catch("zh"),
-  audience_modes: z.array(z.string()).catch(["space", "members"]),
-  // People who read everything in the Agent Swarm that is not sealed.
-  supervisors: z.array(z.object({ connect_id: z.string(), id: z.string() })).catch([]),
-  // Who may make the assistant change its memory: anyone until `restricted`,
-  // then only `writers`.
+  // Anyone until `restricted`, then only `writers`.
   memory_writers: z
     .object({
       restricted: z.boolean().catch(false),
       writers: z.array(z.object({ connect_id: z.string(), id: z.string() })).catch([]),
     })
     .catch({ restricted: false, writers: [] }),
+  supervisors: z.array(z.object({ connect_id: z.string(), id: z.string() })).catch([]),
   connects: z.array(
     z.object({
       connect_id: z.string(),
       provider: nullableText,
       name: nullableText,
-      available: z.boolean().catch(false),
-      // Each list holds at most 200 rows; more exist when this is set.
-      truncated: z.boolean().catch(false),
-      scopes: z.array(dataPolicyScopeSchema).catch([]),
-      clearances: z
-        .array(z.object({ tag: z.string(), principals: z.array(z.string()) }))
-        .catch([]),
-      principals: z
-        .array(
-          z.object({ id: z.string(), observed: nullableText, override: nullableText })
-        )
-        .catch([]),
     })
   ),
-  // The SSH hosts the Agent trusts; a host with a tag is used only for people
-  // cleared for that tag, and what it returns reaches only them.
-  ssh_hosts_available: z.boolean().catch(false),
-  ssh_hosts: z
-    .array(
-      z.object({
-        name: z.string(),
-        key_type: nullableText,
-        fingerprint: z.string(),
-        first_seen_at: nullableText,
-        tag: nullableText,
-      })
-    )
-    .catch([]),
 });
 
 /** A Slack source (connect) of a router Agent, as Slack triage shows it. */
@@ -3022,7 +3027,6 @@ export type BftDailyBriefChannels = z.infer<typeof dailyBriefChannelsSchema>;
 export type BftDailyBriefRun = BftDailyBrief["runs"][number];
 export type BftDataPolicy = z.infer<typeof dataPolicySchema>;
 export type BftDataPolicyConnect = BftDataPolicy["connects"][number];
-export type BftDataPolicyScope = z.infer<typeof dataPolicyScopeSchema>;
 export type BftDataPolicyPerson = z.infer<typeof dataPolicyPersonSchema>;
 export type BftTriageOverview = z.infer<typeof triageOverviewSchema>;
 export type BftTriageAgent = BftTriageOverview["agents"][number];
@@ -3084,26 +3088,12 @@ export type BftMeetingSettingsDraft =
     };
 /** One Data policy change; every change answers with the settings read again. */
 export type BftDataPolicyChange =
-  | { kind: "group"; mode?: string; language?: string }
-  | { kind: "supervisors"; supervisors: { connect_id: string; id: string }[] }
   | {
       kind: "memory_writers";
       restricted: boolean;
       writers: { connect_id: string; id: string }[];
     }
-  | {
-      kind: "classify";
-      connect: string;
-      scope: string;
-      tags: string[];
-      audience_mode: string;
-      sealed: boolean;
-    }
-  | { kind: "reset"; connect: string; scope: string }
-  | { kind: "grant"; connect: string; tag: string; user: string }
-  | { kind: "withdraw"; connect: string; tag: string; principal: string }
-  | { kind: "place"; connect: string; user: string; placement: string }
-  | { kind: "ssh_host"; fingerprint: string; tag: string };
+  | { kind: "supervisors"; supervisors: { connect_id: string; id: string }[] };
 /** A new skill from the Skills page. */
 export interface BftSkillDraft {
   name: string;
@@ -4060,6 +4050,13 @@ export interface BftApi {
   ): Promise<BftMembers>;
   changeMemberRole(org: string, userId: string, role: BftOrgRole): Promise<BftMembers>;
   removeMember(org: string, userId: string): Promise<BftMembers>;
+  bindMemberComma(org: string, userId: string, commaEmail: string): Promise<BftMembers>;
+  unbindMemberComma(org: string, userId: string): Promise<BftMembers>;
+  updateMemberCreditCap(
+    org: string,
+    userId: string,
+    input: { cap_credits?: number; reset_to_default?: boolean }
+  ): Promise<BftMembers>;
   /** One page of 25 runners; `cursor` continues a page. */
   runners(
     org: string,
@@ -5230,79 +5227,20 @@ export function createBftApi(options: BftApiOptions = {}): BftApi {
         ),
         dataPolicyDescribedSchema
       ).then((result) => result.people),
-    changeDataPolicy: (org, project, change) => {
-      const connect = (rest: string) =>
-        "connect" in change
-          ? dataPolicyPath(
-              org,
-              project,
-              `/connects/${encodeURIComponent(change.connect)}${rest}`
-            )
-          : "";
-      const segment = encodeURIComponent;
-      switch (change.kind) {
-        case "group":
-          return send("PATCH", dataPolicyPath(org, project), dataPolicySchema, {
-            mode: change.mode,
-            language: change.language,
-          });
-        case "supervisors":
-          return send("PATCH", dataPolicyPath(org, project), dataPolicySchema, {
-            supervisors: change.supervisors,
-          });
-        case "memory_writers":
-          return send("PATCH", dataPolicyPath(org, project), dataPolicySchema, {
-            memory_writers: { restricted: change.restricted, writers: change.writers },
-          });
-        case "classify":
-          return send(
-            "PUT",
-            connect(`/scopes/${segment(change.scope)}`),
-            dataPolicySchema,
-            {
-              tags: change.tags,
-              audience_mode: change.audience_mode,
-              sealed: change.sealed,
+    changeDataPolicy: (org, project, change) =>
+      send(
+        "PATCH",
+        dataPolicyPath(org, project),
+        dataPolicySchema,
+        change.kind === "supervisors"
+          ? { supervisors: change.supervisors }
+          : {
+              memory_writers: {
+                restricted: change.restricted,
+                writers: change.writers,
+              },
             }
-          );
-        case "reset":
-          return send(
-            "DELETE",
-            connect(`/scopes/${segment(change.scope)}`),
-            dataPolicySchema
-          );
-        case "grant":
-          return send("POST", connect("/clearances"), dataPolicySchema, {
-            tag: change.tag,
-            user: change.user,
-          });
-        case "withdraw":
-          // In the body: a tag such as `.` or `..` does not survive as a path segment.
-          return send("DELETE", connect("/clearances"), dataPolicySchema, {
-            tag: change.tag,
-            principal: change.principal,
-          });
-        case "place":
-          return send(
-            "PUT",
-            connect(`/placements/${segment(change.user)}`),
-            dataPolicySchema,
-            {
-              placement: change.placement,
-            }
-          );
-        case "ssh_host":
-          return send(
-            "PUT",
-            dataPolicyPath(org, project, "/ssh-hosts"),
-            dataPolicySchema,
-            {
-              fingerprint: change.fingerprint,
-              tag: change.tag,
-            }
-          );
-      }
-    },
+      ),
     health: (org, signal) => getJson(`${orgPath(org)}/health`, healthSchema, signal),
     audit: (org, cursor, signal) =>
       getJson(withCursor(`${orgPath(org)}/audit`, cursor), auditPageSchema, signal),
@@ -5313,6 +5251,14 @@ export function createBftApi(options: BftApiOptions = {}): BftApi {
       send("PATCH", membersPath(org, userId), membersSchema, { role }),
     removeMember: (org, userId) =>
       send("DELETE", membersPath(org, userId), membersSchema),
+    bindMemberComma: (org, userId, commaEmail) =>
+      send("PUT", `${membersPath(org, userId)}/comma-binding`, membersSchema, {
+        comma_email: commaEmail,
+      }),
+    unbindMemberComma: (org, userId) =>
+      send("DELETE", `${membersPath(org, userId)}/comma-binding`, membersSchema),
+    updateMemberCreditCap: (org, userId, input) =>
+      send("PATCH", `${membersPath(org, userId)}/credit-cap`, membersSchema, input),
     runners: (org, cursor, signal) =>
       getJson(withCursor(runnersPath(org), cursor), runnersPageSchema, signal),
     runnerOnboarding: (org, signal) =>

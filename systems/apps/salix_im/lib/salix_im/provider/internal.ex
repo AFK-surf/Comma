@@ -165,8 +165,11 @@ defmodule SalixIM.Provider.Internal do
        do: SalixIM.Triage.Investigation.complete(scope, params)
 
   defp call_api(%{agent: %{"role" => "router"}} = scope, "internal.task.create", params)
-       when is_map(params),
-       do: create_task(scope, params, scope.agent_id)
+       when is_map(params) do
+    if Enum.any?(~w(dedup_key report_to), &Map.has_key?(params, &1)),
+      do: {:error, "dedup_key and report_to are for a Task that a Worker creates"},
+      else: create_task(scope, params, scope.agent_id)
+  end
 
   # A Collaborative Task's Worker (`purpose: "collaboration_worker"`) may spawn
   # isolated sandbox sub-tasks (`runs_on: {"kind": "sandbox"}`). Its isolated
@@ -196,27 +199,26 @@ defmodule SalixIM.Provider.Internal do
     end
   end
 
-  # A Worker creates sandbox Tasks for work that needs a machine, where its
-  # Group's Cloud VM is retired (`SalixIM.Sandboxes.cloud_vm_retired?/1`; until then
-  # its env.exec reaches the Cloud VM): from within its own Task, and
-  # only when a Router made that Task, so a Task a Worker created creates no
-  # Task (one level). The Group's Router delegates the new Task: it takes the
-  # result and tells the requester, as for a Task of its own. The new Task's
+  # A Worker creates a child Task from within its own Task, in any Group: a
+  # sandbox Task for machine work, or a Task inside Salix. Only when a Router
+  # made the Worker's Task, so a Task a Worker created creates no Task (one
+  # level). The Group's Router delegates the new Task. By default
+  # (`report_to: "router"`) it takes the result and tells the requester, as
+  # for a Task of its own. With `report_to: "parent_task"` the Router is a
+  # silent delegator, and the child Task's review or end status is reported
+  # back into the Worker's Task (`SalixIM.ChildTaskReport`). The new Task's
   # parent is the conversation the Worker's Task was made from (the Router
   # delivers results to a Task's parent), so its owner is that conversation's;
-  # the Worker's Task is kept as its origin. How many a Worker creates is not
+  # the Worker's Task is kept as its origin. A `dedup_key` makes the create
+  # idempotent within the Worker's Task. How many a Worker creates is not
   # counted: the Group's live-sandbox limit and its credits bound it.
   defp call_api(%{agent: %{"role" => "worker"}} = scope, "internal.task.create", params)
        when is_map(params) do
-    with :ok <- worker_task_create_enabled(scope.group_id),
-         :ok <- worker_task_create_params(params),
+    with {:ok, params, child} <- worker_task_create_params(params),
          {:ok, task_id, task} <- worker_task(scope),
          :ok <- worker_task_depth(task),
          {:ok, router_agent_id} <- group_router(scope) do
-      create_task(scope, params, router_agent_id,
-        parent: worker_task_parent(task_id, task),
-        origin: task_id
-      )
+      create_worker_task(scope, params, router_agent_id, task_id, task, child)
     else
       {:error, reason} -> {:error, control_error(reason)}
     end
@@ -1038,7 +1040,10 @@ defmodule SalixIM.Provider.Internal do
 
   defp create_task(scope, params, delegator_agent_id, opts \\ []) do
     with {:ok, command} <- task_create_command(scope, params),
-         command = put_source_refs(command, opts[:parent], opts[:origin]) do
+         command =
+           command
+           |> put_source_refs(opts[:parent], opts[:origin])
+           |> put_child_task_refs(opts) do
       case TaskCreate.create_task_conversation(
              scope.group_id,
              delegator_agent_id,
@@ -1052,7 +1057,7 @@ defmodule SalixIM.Provider.Internal do
                do: {:ok, put_terminal_url(response, scope.group_id, command.attrs["runs_on"])}
 
         {:error, {:conflict, _} = reason} ->
-          task_create_conflict(scope, command, reason)
+          task_create_conflict(scope, command, reason, opts)
 
         {:error, reason} ->
           {:error, control_error(reason)}
@@ -1170,10 +1175,9 @@ defmodule SalixIM.Provider.Internal do
         |> put_present("origin_session_id", session_id)
         |> Map.merge(provenance_refs)
         |> Map.merge(SalixIM.TaskReplySource.source_refs(scope, tool_context))
-        |> Map.merge(task_ifc_refs(scope, tool_context))
+        |> Map.merge(task_requester_refs(scope, tool_context))
         |> Map.merge(task_origin_chat_refs(tool_context))
         |> Map.merge(execution_refs)
-        |> Map.merge(SalixIM.TaskContinuation.source_refs(scope, tool_context, params))
         |> put_present("task_request_id", params["task_request_id"])
 
       attrs =
@@ -1241,7 +1245,7 @@ defmodule SalixIM.Provider.Internal do
           |> Map.put(
             "source_refs",
             triage.source_refs
-            |> Map.merge(task_ifc_refs(scope, tool_context))
+            |> Map.merge(task_requester_refs(scope, tool_context))
             |> Map.merge(task_origin_chat_refs(tool_context))
           )
         else
@@ -1259,7 +1263,7 @@ defmodule SalixIM.Provider.Internal do
     end
   end
 
-  defp task_create_conflict(scope, %{triage: %{request_id: request_id}}, _reason) do
+  defp task_create_conflict(scope, %{triage: %{request_id: request_id}}, _reason, _opts) do
     existing =
       case SalixIM.ConversationServer.lookup_task_create_request(scope.group_id, request_id) do
         {:ok, result} -> result
@@ -1275,7 +1279,21 @@ defmodule SalixIM.Provider.Internal do
      })}
   end
 
-  defp task_create_conflict(_scope, _command, reason), do: {:error, control_error(reason)}
+  # Two creates with one `dedup_key` raced: the one that lost finds the other's Task.
+  defp task_create_conflict(scope, _command, reason, opts) do
+    case opts[:request_id] &&
+           existing_worker_task(scope, opts[:request_id], opts[:command_digest], opts[:title]) do
+      result when result in [nil, :not_created] ->
+        {:error, control_error(reason)}
+
+      {:reserved, _reserved_id} ->
+        {:error,
+         "the Task for this dedup_key is still being made, or was deleted; call again, or use another dedup_key for new work"}
+
+      result ->
+        result
+    end
+  end
 
   # A Task made for a Task request says so in its source refs, once the product
   # knows the request: its result can report only that request.
@@ -1360,27 +1378,31 @@ defmodule SalixIM.Provider.Internal do
     end
   end
 
-  # A Loop runs only inside Salix (`SalixIM.TaskPlacement`). A Loop Task made
-  # on a station before that has a station Worker, which cannot create a new
-  # Loop, so it gets none.
+  # A Loop runs inside Salix or on a sandbox (`SalixIM.TaskPlacement`). A Loop
+  # Task made on a non-sandbox station has a station Worker without Salix tools,
+  # so it cannot create a new Loop.
   defp restart_inside_salix(scope, id, conversation) do
-    case SalixIM.ConversationServer.group_conversation_station_worker?(
-           scope.group_id,
-           id,
-           conversation["task_worker_agent_id"]
-         ) do
-      {:ok, true} ->
-        {:error, {:bad_request, TaskPlacement.message({:runs_on, :station_for_loop, :task})}}
+    if match?(%{"kind" => "sandbox"}, conversation["runs_on"]) do
+      :ok
+    else
+      case SalixIM.ConversationServer.group_conversation_station_worker?(
+             scope.group_id,
+             id,
+             conversation["task_worker_agent_id"]
+           ) do
+        {:ok, true} ->
+          {:error, {:bad_request, TaskPlacement.message({:runs_on, :station_for_loop, :task})}}
 
-      {:ok, false} ->
-        :ok
+        {:ok, false} ->
+          :ok
 
-      # No Worker: the restart refuses that itself.
-      {:error, :not_found} ->
-        :ok
+        # No Worker: the restart refuses that itself.
+        {:error, :not_found} ->
+          :ok
 
-      {:error, _reason} = error ->
-        error
+        {:error, _reason} = error ->
+          error
+      end
     end
   end
 
@@ -1436,47 +1458,22 @@ defmodule SalixIM.Provider.Internal do
     end
   end
 
-  # A Task's audience is decided when it is created and stored with it, as
-  # server-owned `source_refs` keys the model can neither read nor set
-  # (docs/verification.md):
-  #
-  #   * `ifc_provenance` — the join of the sources the Router declared, so a
-  #     Worker's report inherits what the Task was made from;
-  #   * `ifc_members` — the people it is shared with, which starts as the
-  #     person who asked for it;
-  #   * `ifc_requester` — the person whose Task it is, whom its sandbox's
-  #     station acts for (`SalixWeb.StationTasks`). A Task a Worker or a
-  #     station creates belongs to the person its parent Task belongs to.
-  #
-  # With the Group's check off the Task carries no audience, but still its
-  # person: its sandbox's credentials are theirs, whatever the check's mode.
-  defp task_ifc_refs(scope, tool_context) do
-    case context_value(tool_context, "ifc_evidence") do
-      %{} = evidence ->
-        members =
-          if evidence["requester"] == "system",
-            do: [],
-            else: list_of_strings(List.wrap(evidence["requester"]))
-
-        %{}
-        |> put_present("ifc_provenance", list_of_strings(evidence["sources_label"]))
-        |> put_present("ifc_members", members)
-        |> put_present("ifc_requester", task_requester(scope, tool_context, evidence))
-
-      _absent ->
-        requester = SalixAgent.IFC.unchecked_creator(tool_context)
-
-        put_present(
-          %{},
-          "ifc_requester",
-          task_requester(scope, tool_context, %{"requester" => requester})
-        )
-    end
+  # The person whose Task it is, stored with it as the server-owned
+  # `source_refs` key `ifc_requester` (`SalixIM.TaskRequesterRefs`), which the
+  # model can neither read nor set: whom its sandbox's station acts for
+  # (`SalixWeb.StationTasks`). A Task a Worker or a station creates belongs to
+  # the person its parent Task belongs to.
+  defp task_requester_refs(scope, tool_context) do
+    put_present(
+      %{},
+      "ifc_requester",
+      task_requester(scope, tool_context, SalixAgent.Principal.creator(tool_context))
+    )
   end
 
   # The chat a Task was asked for in, sealed from the runtime's trusted origin
   # (never from model arguments) as the protected `origin_chat` key
-  # (`SalixIM.IFCSourceRefs`). Cross-Group search reads it to keep Tasks asked
+  # (`SalixIM.TaskRequesterRefs`). Cross-Group search reads it to keep Tasks asked
   # for in a private chat out of other Groups' reach.
   defp task_origin_chat_refs(tool_context) do
     case context_value(tool_context, "trusted_origin") do
@@ -1533,23 +1530,13 @@ defmodule SalixIM.Provider.Internal do
     end)
   end
 
-  defp task_requester(scope, tool_context, evidence) do
-    with requester when is_binary(requester) <- evidence["requester"],
-         {:ok, principal} <- SalixIFC.Codec.decode_principal(requester) do
-      case person(principal) do
-        nil -> parent_task_requester(scope, tool_context)
-        person -> SalixIFC.Codec.encode_principal!(person)
-      end
-    else
-      _ -> nil
-    end
-  end
+  # A person's own request names them; anything else (a Worker's turn in its
+  # Task) creates a child that belongs to its parent Task's person.
+  defp task_requester(_scope, _tool_context, requester) when is_binary(requester),
+    do: requester
 
-  # A station acts for a person through the delegated-principal wrapper.
-  defp person({:comma_user, _user} = person), do: person
-  defp person({:provider_user, _connect, _user} = person), do: person
-  defp person({:schedule, _id, inner}), do: person(inner)
-  defp person(_principal), do: nil
+  defp task_requester(scope, tool_context, _requester),
+    do: parent_task_requester(scope, tool_context)
 
   defp parent_task_requester(scope, tool_context) do
     with origin when is_map(origin) <- context_value(tool_context, "trusted_origin"),
@@ -1566,15 +1553,6 @@ defmodule SalixIM.Provider.Internal do
       _ -> nil
     end
   end
-
-  defp list_of_strings(values) when is_list(values) do
-    case Enum.filter(values, &(is_binary(&1) and &1 != "")) do
-      [] -> nil
-      strings -> strings
-    end
-  end
-
-  defp list_of_strings(_values), do: nil
 
   # When the human Message that started the current turn was sent, or nil when
   # no human Message started it. Only the runtime seals the trusted origin; a
@@ -1725,7 +1703,7 @@ defmodule SalixIM.Provider.Internal do
     end
   end
 
-  @worker_task_params ~w(content title runs_on repo model files)
+  @worker_task_params ~w(content title runs_on repo model files dedup_key report_to)
   @collaboration_task_params ~w(content title runs_on repo mini_app model files)
   @max_task_create_files 20
   @collaboration_task_root "/task/"
@@ -2041,27 +2019,19 @@ defmodule SalixIM.Provider.Internal do
     put_in(block, ["file_ref", "path"], target_path)
   end
 
-  defp worker_task_create_enabled(group_id) do
-    if SalixIM.Sandboxes.cloud_vm_retired?(group_id),
-      do: :ok,
-      else:
-        {:error,
-         "a Worker creates no Task here: the Group's Cloud VM is not retired; run machine " <>
-           "work there with env.exec, or report what the work needs to the Router"}
-  end
-
-  # A Worker's Task is a sandbox Task of the plainest kind: no Loop, Schedule,
-  # labels, Triage handoff, execution grant, app or Worker choice.
+  # A Worker's Task is a plain Task in a sandbox or inside Salix: no Loop,
+  # Schedule, labels, Triage handoff, execution grant, app or Worker choice.
+  # An omitted place is a sandbox for a repository and Salix otherwise, never
+  # the Group's default place (`SalixIM.TaskPlacement`), which may be a
+  # person's computer. `dedup_key` and `report_to` say how the Task is made
+  # and reported; they are taken out of the Task's own parameters.
   defp worker_task_create_params(params) do
     case Map.keys(params) -- @worker_task_params do
       [] ->
-        case params["runs_on"] do
-          %{"kind" => "sandbox"} ->
-            :ok
-
-          _other ->
-            {:error,
-             ~s(a Worker's Task runs in a sandbox: give runs_on {"kind":"sandbox"}, with repo {owner, name} for a repository)}
+        with {:ok, dedup_key} <- worker_dedup_key(params["dedup_key"]),
+             {:ok, report_to} <- worker_report_to(params["report_to"]),
+             {:ok, params} <- worker_task_place(Map.drop(params, ~w(dedup_key report_to))) do
+          {:ok, params, %{dedup_key: dedup_key, report_to: report_to}}
         end
 
       extra ->
@@ -2069,6 +2039,299 @@ defmodule SalixIM.Provider.Internal do
          "a Worker's Task takes #{Enum.join(@worker_task_params, ", ")} only, not " <>
            Enum.join(Enum.sort(extra), ", ")}
     end
+  end
+
+  # Where the Worker's Task was asked for, and how it is answered: its child's
+  # too (`put_inherited_refs/4`).
+  @inherited_refs ~w(parent_conversation_id parent_message_id origin_chat origin_session_id task_reply_source)
+
+  defp put_inherited_refs(command, %{} = task, parent, task_id) when is_binary(parent) do
+    task_refs = task["source_refs"] || %{}
+
+    # A Worker's Task with no parent of its own is the parent: no Message of
+    # it names the request (the round's Message would change from one round
+    # to the next, and the same command with it).
+    message = if parent == task_id, do: nil, else: task_refs["parent_message_id"]
+
+    command
+    |> update_in([:attrs, "source_refs"], fn refs ->
+      refs
+      |> Map.drop(@inherited_refs)
+      |> Map.put("parent_conversation_id", parent)
+      |> put_present("parent_message_id", message)
+      |> Map.merge(
+        Map.take(task_refs, @inherited_refs -- ~w(parent_conversation_id parent_message_id))
+      )
+    end)
+    # The Router Session that delegated the Worker's Task delegates its child
+    # too, whichever Session of the Worker asks: a create asked again from
+    # another Session is the same command.
+    |> update_in([:attrs], fn attrs ->
+      case task_refs["origin_session_id"] do
+        session when is_binary(session) and session != "" ->
+          Map.put(attrs, "origin_session_id", session)
+
+        _none ->
+          Map.delete(attrs, "origin_session_id")
+      end
+    end)
+    |> put_in(
+      [:attrs, "conversation_metadata"],
+      case get_in(task, ["metadata", "origin"]) do
+        %{} = origin -> %{"origin" => origin}
+        _none -> %{}
+      end
+    )
+  end
+
+  defp put_inherited_refs(command, _task, _parent, _task_id), do: command
+
+  defp worker_task_place(%{"runs_on" => nil} = params),
+    do: worker_task_place(Map.delete(params, "runs_on"))
+
+  defp worker_task_place(params) when not is_map_key(params, "runs_on"),
+    do:
+      {:ok,
+       Map.put(params, "runs_on", %{
+         "kind" => if(is_nil(params["repo"]), do: "salix", else: "sandbox")
+       })}
+
+  defp worker_task_place(%{"runs_on" => %{"kind" => kind} = runs_on} = params)
+       when kind in ["sandbox", "salix"] and map_size(runs_on) == 1,
+       do: {:ok, params}
+
+  defp worker_task_place(_params),
+    do:
+      {:error,
+       ~s|a Worker's Task runs in a sandbox or inside Salix: give runs_on {"kind":"sandbox"} or {"kind":"salix"} and nothing else in it (repo {owner, name} goes beside runs_on), or leave runs_on out|}
+
+  @max_dedup_key_bytes 128
+
+  defp worker_dedup_key(nil), do: {:ok, nil}
+
+  defp worker_dedup_key(key) when is_binary(key) do
+    key = if String.valid?(key), do: String.trim(key), else: :invalid
+
+    cond do
+      key == :invalid ->
+        {:error, "dedup_key must be valid UTF-8"}
+
+      key == "" ->
+        {:error, "dedup_key must not be blank"}
+
+      byte_size(key) > @max_dedup_key_bytes ->
+        {:error, "dedup_key must be at most #{@max_dedup_key_bytes} bytes"}
+
+      String.match?(key, ~r/\p{Cc}/u) ->
+        {:error, "dedup_key must not contain control characters"}
+
+      true ->
+        {:ok, key}
+    end
+  end
+
+  defp worker_dedup_key(_key), do: {:error, "dedup_key must be a string"}
+
+  defp worker_report_to(nil), do: {:ok, "router"}
+
+  defp worker_report_to(report_to) when report_to in ["router", "parent_task"],
+    do: {:ok, report_to}
+
+  defp worker_report_to(_report_to),
+    do: {:error, ~s(report_to must be "router" or "parent_task")}
+
+  # A `dedup_key` names one Task within the Worker's Task: the request id of
+  # the create (`SalixIM.ConversationServer.reserve_task_conversation/4`) is
+  # made from the two, so another Worker's Task never shares it. A create
+  # asked again finds the Task it made; one with the same key and a different
+  # command is refused, as a reused request id is.
+  defp create_worker_task(scope, params, router_agent_id, task_id, task, child) do
+    request_id = child.dedup_key && "worker-task:" <> task_id <> ":" <> child.dedup_key
+    digest = child.dedup_key && worker_task_digest(params, child.report_to)
+
+    opts = [
+      parent: worker_task_parent(task_id, task),
+      origin: task_id,
+      origin_task: task,
+      report_to: child.report_to,
+      dedup_key: child.dedup_key,
+      request_id: request_id,
+      command_digest: digest,
+      title: params["title"]
+    ]
+
+    case request_id && existing_worker_task(scope, request_id, digest, params["title"]) do
+      # Not made yet, or reserved and not made (an earlier create was
+      # interrupted): the create made again finds its reservation
+      # (`SalixIM.ConversationServer.reserve_task_conversation/4`).
+      result when result in [nil, :not_created] ->
+        create_task(scope, params, router_agent_id, opts)
+
+      # Its sandbox, when one was made, is this Task's own and takes no
+      # second place under the Group's limit (`SalixIM.TaskPlacement`).
+      {:reserved, reserved_id} ->
+        create_task(
+          Map.put(scope, :reserved_conversation_id, reserved_id),
+          params,
+          router_agent_id,
+          opts
+        )
+
+      result ->
+        result
+    end
+  end
+
+  defp worker_task_digest(params, report_to) do
+    params
+    |> Map.take(~w(content title runs_on repo model files))
+    |> Map.put("report_to", report_to)
+    |> :erlang.term_to_binary([:deterministic])
+    |> then(&:crypto.hash(:sha256, &1))
+    |> Base.url_encode64(padding: false)
+  end
+
+  defp existing_worker_task(scope, request_id, digest, title) do
+    case SalixIM.ConversationServer.lookup_task_create_request(scope.group_id, request_id) do
+      {:ok, %{"disposition" => "not_created"}} ->
+        :not_created
+
+      {:ok, %{"disposition" => "created", "conversation_id" => id}} ->
+        case get_conversation(scope.group_id, id) do
+          {:ok, %{"kind" => "agent_task"} = task} ->
+            # The child's immutable record decides; a Task from before it, its
+            # provenance refs.
+            stored_digest =
+              case SalixIM.ChildTaskReport.dedup_digest(task) do
+                {:ok, stored} -> stored
+                :legacy -> get_in(task, ["source_refs", "dedup", "command_digest"])
+              end
+
+            if stored_digest == digest,
+              do: {:ok, deduplicated_task_response(task, title)},
+              else: {:error, dedup_conflict(id)}
+
+          _unreadable ->
+            {:error, "the Task made for this dedup_key cannot be read now; call again"}
+        end
+
+      # Reserved, and no Task under it: a create that was interrupted, or a
+      # Task that was deleted. The create is made again; a deleted Task is
+      # not made again (`SalixIM.ConversationStore` keeps its tombstone).
+      {:ok, %{"disposition" => "reserved_task_unavailable"}} ->
+        case SalixIM.ConversationCreateRequests.read(scope.group_id, request_id) do
+          {:ok, %{"conversation_id" => reserved_id}} when is_binary(reserved_id) ->
+            {:reserved, reserved_id}
+
+          _unreadable ->
+            {:error, "the Task made for this dedup_key cannot be read now; call again"}
+        end
+
+      {:ok, _other} ->
+        {:error, "the Task made for this dedup_key cannot be read now; call again"}
+
+      {:error, reason} ->
+        {:error, control_error(reason)}
+    end
+  end
+
+  defp dedup_conflict(conversation_id) do
+    Jason.encode!(%{
+      "error" => "task_dedup_conflict",
+      "message" =>
+        "This dedup_key already made a Task in this Task with a different command. " <>
+          "Do not create a replacement; continue with the existing Task, or use another " <>
+          "dedup_key for different work.",
+      "existing_task" => %{"conversation_id" => conversation_id}
+    })
+  end
+
+  # The Task found again: where it is and its status, as a create answers;
+  # its title as this call gave it (the same command), never the Task's own,
+  # which may have changed since.
+  defp deduplicated_task_response(task, title) do
+    id = task["conversation_id"]
+
+    %{
+      "created" => true,
+      "inserted" => false,
+      "deduplicated" => true,
+      "conversation_id" => id,
+      "conversation_ref" => %{
+        "type" => "conversation_ref",
+        "conversation_id" => id,
+        "kind" => "agent_task",
+        "presentation" => "inline"
+      },
+      "conversation_kind" => "agent_task",
+      "response_delivery" => "ordinary_conversation_message",
+      "response_conversation_id" => id,
+      "delivery_status" => "exists",
+      "next_action" => task_create_next_action()
+    }
+    |> put_present("agent_id", task["task_worker_agent_id"])
+    |> put_present("status", task["status"])
+    |> put_present("title", title)
+  end
+
+  # How a Worker's Task is reported and named again (`create_worker_task/6`),
+  # and where it was asked for: the Worker's own Task is only its origin. Its
+  # parent, the parent's Message, the chat it was asked in, the Router Session
+  # and reply source that answer it are those of the Worker's Task
+  # (`worker_task_parent/2`), so the Router delivers its result where the work
+  # was asked for, and a private chat's privacy follows it. The request's
+  # display origin is the Worker's Task's too. None of them depends on the
+  # Worker's round or Session, so a `dedup_key` create asked again from
+  # another one is the same command. Only `ifc_requester` stays the round's:
+  # it is who asks now (`SalixIM.TaskRequesterRefs`).
+  defp put_child_task_refs(command, opts) do
+    command
+    |> put_inherited_refs(opts[:origin_task], opts[:parent], opts[:origin])
+    |> then(fn command ->
+      # The Task create's own, immutable record of the child
+      # (`SalixIM.ChildTaskReport`): where it reports, that it creates no
+      # Task, and its `dedup_key` command. `source_refs` keep the same as
+      # provenance.
+      case opts[:report_to] do
+        report_to when report_to in ["router", "parent_task"] ->
+          record =
+            %{"origin_task_conversation_id" => opts[:origin], "report_to" => report_to}
+            |> then(fn record ->
+              if is_binary(opts[:request_id]),
+                do:
+                  Map.put(record, "dedup", %{
+                    "key" => opts[:dedup_key],
+                    "command_digest" => opts[:command_digest]
+                  }),
+                else: record
+            end)
+
+          command
+          |> then(fn command ->
+            if report_to == "parent_task",
+              do: put_in(command, [:attrs, "source_refs", "report_to"], "parent_task"),
+              else: command
+          end)
+          |> put_in([:attrs, "worker_child_task"], record)
+
+        _collaboration ->
+          command
+      end
+    end)
+    |> then(fn command ->
+      case opts[:request_id] do
+        request_id when is_binary(request_id) ->
+          command
+          |> put_in([:attrs, "client_request_id"], request_id)
+          |> put_in([:attrs, "source_refs", "dedup"], %{
+            "key" => opts[:dedup_key],
+            "command_digest" => opts[:command_digest]
+          })
+
+        _none ->
+          command
+      end
+    end)
   end
 
   # The Task the Worker is in: named by the station or Loop that calls for it
@@ -2119,23 +2382,47 @@ defmodule SalixIM.Provider.Internal do
     end
   end
 
-  # A Task made by a Worker creates no Task: the chain is one level deep.
-  defp worker_task_depth(task) do
-    case get_in(task, ["source_refs", "origin_agent_id"]) do
-      origin when is_binary(origin) and origin != "" ->
-        case GroupDirectory.get_agent(origin) do
-          {:ok, %{"role" => "worker"}} ->
-            {:error,
-             "task_depth: a Worker created this Task, so it creates no Task; report what the work needs to the Router instead"}
+  # A Task made by a Worker creates no Task: the chain is one level deep. Such
+  # a Task carries the immutable `worker_child_task` (`SalixIM.ChildTaskReport`).
+  # One made before that names the Worker's Task as its origin in its source
+  # refs; one from before that names only the Agent that made it, and when that
+  # Agent cannot be read, the Task creates none: an unknown maker is no Router.
+  @task_depth_refusal "task_depth: a Worker created this Task, so it creates no Task; report what the work needs to the Router instead"
 
-          _router_or_gone ->
+  defp worker_task_depth(task) do
+    refs = task["source_refs"] || %{}
+
+    cond do
+      # The Task's immutable record of a Worker's child (`SalixIM.ChildTaskReport`).
+      SalixIM.ChildTaskReport.worker_child?(task) ->
+        {:error, @task_depth_refusal}
+
+      # A Task from before that record: its provenance refs.
+      present_ref?(refs["origin_task_conversation_id"]) ->
+        {:error, @task_depth_refusal}
+
+      present_ref?(refs["origin_agent_id"]) ->
+        case GroupDirectory.get_agent(refs["origin_agent_id"]) do
+          {:ok, %{"role" => "worker"}} ->
+            {:error, @task_depth_refusal}
+
+          {:ok, %{"role" => role}} when is_binary(role) ->
             :ok
+
+          {:error, :not_found} ->
+            {:error,
+             "task_depth: the Agent that created this Task is gone, so it creates no Task; report what the work needs to the Router instead"}
+
+          _unreadable ->
+            {:error, "task_depth: who created this Task cannot be read now; call again"}
         end
 
-      _none ->
+      true ->
         :ok
     end
   end
+
+  defp present_ref?(value), do: is_binary(value) and String.trim(value) != ""
 
   defp group_router(scope) do
     case GroupDirectory.get_group(scope.group_id) do
@@ -2205,18 +2492,12 @@ defmodule SalixIM.Provider.Internal do
        ~s(runs_on.kind is required: {"kind":"sandbox"} with repo for code changes to a GitHub repository, {"kind":"default"} for the configured defaults, or salix, cloud_vm or station)}
 
   # Where the Task runs and its Session's model (`SalixIM.TaskPlacement`).
-  # The sources the creator declared (`ifc_sources`) decide whether the Task
-  # may go to a station or the Cloud VM in a Group that enforces IFC.
   defp task_create_placement(scope, target_agent_id, params, loop?) do
     tool_context = SalixIM.Provider.current_tool_context()
 
     scope =
       scope
       |> Map.put(:trusted_origin, context_value(tool_context, "trusted_origin"))
-      |> Map.put(
-        :ifc_sources,
-        (context_value(tool_context, "ifc_evidence") || %{})["sources_label"]
-      )
       |> put_computer_choice(tool_context)
 
     case TaskPlacement.resolve(scope, target_agent_id, params, loop?) do

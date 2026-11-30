@@ -254,7 +254,7 @@ def onboardingSendTools : List Term :=
   [b "im_api.slack.post_message", b "im_api.slack.post_channel_message",
    b "im_api.feishu.send_message", b "im_api.lark.send_message"]
 
-/-- `SalixAgent.IFC.ChannelOnboarding.origin?/1`: the bot joined a place. Slack
+/-- The bot joined a place. Slack
 names a channel (`member_joined_channel`); Feishu and Lark name a chat
 (`im.chat.member.bot.added_v1`). -/
 def channelOnboardingOrigin (origin : Term) : KernelM Bool := do
@@ -439,19 +439,6 @@ def sourceScope (state : Term) : KernelM Term := do
   if (← ReplyQuery.currentSourceMessageIds state) != sources then return nil
   return .map [(b "source_message_id", source), (b "context_source_message_ids", ← currentSourceIds state),
     (b "trusted_origin", origin)]
-
-/-- Exact authenticated human reply domains, separately retained for intersection. -/
-def projectionOrigins (state : Term) : KernelM Term := do
-  let messages ← currentUserMessages state
-  let requests ← messages.filterM humanRequest
-  let mut origins : List Term := []
-  for message in requests do
-    let origin := valueOf message "trusted_origin"
-    let source := valueOf message "source_message_id"
-    if textKey origin "source_message_id" != source ||
-      (← replyTargets origin) == list [] then return list []
-    origins := origins ++ [origin]
-  return list origins
 
 /-- The destination half of `bindingMatches` for a human source scope. -/
 private def sourceBindingMatches (state args : Term) : KernelM Bool := do
@@ -658,7 +645,6 @@ def table : OpTable :=
    ("wait_expired?", fun state _ => waitExpired state),
    ("completion_target", completionTarget),
    ("terminal_reply_source_scope", fun state _ => sourceScope state),
-   ("ifc_projection_origins", fun state _ => projectionOrigins state),
    ("terminal_reply_targets", fun state _ => do
      let scope ← sourceScope state
      replyTargets (scope.get (b "trusted_origin"))),

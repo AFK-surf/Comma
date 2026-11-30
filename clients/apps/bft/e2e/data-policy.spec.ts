@@ -11,41 +11,10 @@ import {
 test.use({ deviceScaleFactor: 2 });
 
 const policy = (overrides: Record<string, unknown> = {}) => ({
-  mode: "audit",
-  language: "zh",
-  audience_modes: ["space", "members"],
+  memory_writers: { restricted: false, writers: [] },
   connects: [
-    {
-      connect_id: "cnx1",
-      provider: "slack",
-      name: "Acme",
-      available: true,
-      truncated: false,
-      scopes: [
-        {
-          scope_id: "C_LEGAL",
-          kind: "room",
-          display_name: "legal",
-          observed_at: "2026-09-08T00:00:00Z",
-          tags: [],
-          audience_mode: "space",
-          sealed: false,
-          classified: false,
-        },
-      ],
-      clearances: [{ tag: "counsel", principals: ["provider_user|cnx1|U01ABC"] }],
-      principals: [{ id: "U_GUEST", observed: "external", override: "internal" }],
-    },
-    {
-      connect_id: "cnx2",
-      provider: "feishu",
-      name: "Broken",
-      available: false,
-      truncated: false,
-      scopes: [],
-      clearances: [],
-      principals: [],
-    },
+    { connect_id: "cnx1", provider: "slack", name: "Acme" },
+    { connect_id: "cnx2", provider: "feishu", name: "Acme China" },
   ],
   ...overrides,
 });
@@ -62,7 +31,7 @@ async function openPolicy(
       return ok(policy());
     return write(request);
   });
-  await page.goto("/orgs/acme/information-flow");
+  await page.goto("/orgs/acme/data-policy");
   await expect(
     page.getByRole("heading", { level: 1, name: "Data policy" })
   ).toBeVisible();
@@ -71,213 +40,6 @@ async function openPolicy(
 
 const writes = (requests: RecordedRequest[]) =>
   requests.filter((request) => request.method !== "GET");
-
-test("shows each workspace's conversations, clearances and placements", async ({
-  page,
-}) => {
-  await openPolicy(page);
-
-  await expect(
-    page.getByText("Decisions are being recorded and nothing is being refused.", {
-      exact: false,
-    })
-  ).toBeVisible();
-  await expect(
-    page.getByRole("button", { name: /legal Private channel/ })
-  ).toContainText("Default");
-  // The clearance shows the person; the encoded key stays out of sight.
-  await expect(page.getByText("U01ABC", { exact: true })).toBeVisible();
-  await expect(page.getByText("provider_user|cnx1|U01ABC")).toHaveCount(0);
-  await expect(page.getByText("Provider says: outside")).toBeVisible();
-  // One unavailable workspace degrades one section.
-  await expect(page.getByRole("region", { name: "Broken" })).toContainText(
-    "could not be read just now"
-  );
-});
-
-test("mode and language are written with the page's CSRF token", async ({ page }) => {
-  const requests = await openPolicy(page, (request) =>
-    ok(
-      policy({ mode: (request.body as { mode?: string } | undefined)?.mode ?? "audit" })
-    )
-  );
-
-  await page
-    .getByRole("button", { name: /When the assistant would carry something across/ })
-    .click();
-  await page.getByRole("option", { name: "Hard: full IFC policy" }).click();
-  await expect(
-    page.getByText("The assistant is refusing to carry information")
-  ).toBeVisible();
-  await page
-    .getByRole("button", { name: /Language the assistant explains a refusal in/ })
-    .click();
-  await page.getByRole("option", { name: "English" }).click();
-
-  expect(writes(requests)).toMatchObject([
-    {
-      method: "PATCH",
-      path: "/orgs/acme/data-policy/p-1",
-      csrf,
-      body: { mode: "hard" },
-    },
-    {
-      method: "PATCH",
-      path: "/orgs/acme/data-policy/p-1",
-      csrf,
-      body: { language: "en" },
-    },
-  ]);
-});
-
-test("easy selection is shown and saved independently of hard", async ({
-  page,
-}, testInfo) => {
-  const requests = await openPolicy(page, (request) =>
-    ok(
-      policy({ mode: (request.body as { mode?: string } | undefined)?.mode ?? "audit" })
-    )
-  );
-  await page
-    .getByRole("button", { name: /When the assistant would carry something across/ })
-    .click();
-  await page.getByRole("option", { name: "Easy: check IM access" }).click();
-  await expect(
-    page.getByText("Channel sharing also requires the bot to be a member.", {
-      exact: false,
-    })
-  ).toBeVisible();
-  expect(writes(requests)).toMatchObject([{ method: "PATCH", body: { mode: "easy" } }]);
-  await expect(page.getByRole("option")).toHaveCount(0);
-  await page.screenshot({
-    path: testInfo.outputPath("easy-mode.png"),
-    fullPage: true,
-    animations: "disabled",
-  });
-});
-
-test("classifies a conversation, grants and withdraws a clearance, and clears a placement", async ({
-  page,
-}) => {
-  const requests = await openPolicy(page);
-
-  await page.getByRole("button", { name: /legal Private channel/ }).click();
-  const classify = page.getByRole("dialog", { name: "Classify legal" });
-  await classify.getByLabel("Tags").fill("counsel, board, ");
-  await classify.getByRole("button", { name: /Audience/ }).click();
-  await page.getByRole("option", { name: "Only this conversation's members" }).click();
-  await classify.getByRole("button", { name: /Leaving this conversation/ }).click();
-  await page
-    .getByRole("option", { name: "Sealed: never leaves, even confirmed" })
-    .click();
-  await classify.getByRole("button", { name: "Save" }).click();
-  await expect(classify).toHaveCount(0);
-
-  await page.getByRole("button", { name: "Grant clearance" }).first().click();
-  const grant = page.getByRole("dialog", { name: "Grant clearance" });
-  await grant.getByLabel("Tag").fill("board");
-  await grant.getByLabel("Provider user id").fill("U02XYZ");
-  await grant.getByRole("button", { name: "Grant clearance" }).click();
-  await expect(grant).toHaveCount(0);
-
-  await page.getByRole("button", { name: "Withdraw U01ABC from counsel" }).click();
-  await page.getByRole("button", { name: "Placement of U_GUEST" }).click();
-  await page.getByRole("option", { name: "Use the provider's answer" }).click();
-
-  await expect.poll(() => writes(requests).length).toBe(4);
-  expect(writes(requests)).toMatchObject([
-    {
-      method: "PUT",
-      path: "/orgs/acme/data-policy/p-1/connects/cnx1/scopes/C_LEGAL",
-      csrf,
-      body: { tags: ["counsel", "board"], audience_mode: "members", sealed: true },
-    },
-    {
-      method: "POST",
-      path: "/orgs/acme/data-policy/p-1/connects/cnx1/clearances",
-      body: { tag: "board", user: "U02XYZ" },
-    },
-    {
-      method: "DELETE",
-      path: "/orgs/acme/data-policy/p-1/connects/cnx1/clearances",
-      body: { tag: "counsel", principal: "provider_user|cnx1|U01ABC" },
-    },
-    {
-      method: "PUT",
-      path: "/orgs/acme/data-policy/p-1/connects/cnx1/placements/U_GUEST",
-      body: { placement: "" },
-    },
-  ]);
-});
-
-test("a dot tag is withdrawn through the clearances route", async ({ page }) => {
-  const base = policy();
-  const dotted = {
-    ...base,
-    connects: base.connects.map((connect, index) =>
-      index === 0
-        ? {
-            ...connect,
-            clearances: [{ tag: "..", principals: ["provider_user|cnx1|U01ABC"] }],
-          }
-        : connect
-    ),
-  };
-  await injectCsrfToken(page);
-  const requests = await routeApi(page, (request) => {
-    if (request.path === "/orgs/acme/context") return ok(context);
-    return ok(dotted);
-  });
-  await page.goto("/orgs/acme/information-flow");
-  await page.getByRole("button", { name: "Withdraw U01ABC from .." }).click();
-  await expect.poll(() => writes(requests).length).toBe(1);
-  expect(writes(requests)[0]).toMatchObject({
-    method: "DELETE",
-    path: "/orgs/acme/data-policy/p-1/connects/cnx1/clearances",
-    body: { tag: "..", principal: "provider_user|cnx1|U01ABC" },
-  });
-});
-
-test("a fresh read replaces a write's copy after switching swarms", async ({
-  page,
-}) => {
-  await injectCsrfToken(page);
-  let reads = 0;
-  await routeApi(page, (request) => {
-    if (request.path === "/orgs/acme/context")
-      return ok({
-        ...context,
-        projects: [
-          { id: "p-1", name: "Support Desk" },
-          { id: "p-2", name: "Sales Assistant" },
-        ],
-      });
-    if (request.path === "/orgs/acme/data-policy/p-1" && request.method === "GET")
-      // Someone else turns checking off after this page's first read.
-      return ok(policy({ mode: (reads += 1) === 1 ? "audit" : "off" }));
-    if (request.path === "/orgs/acme/data-policy/p-2") return ok(policy());
-    return ok(policy({ mode: "enforce" }));
-  });
-  await page.goto("/orgs/acme/information-flow");
-
-  await page
-    .getByRole("button", { name: /When the assistant would carry something across/ })
-    .click();
-  await page.getByRole("option", { name: "Hard: full IFC policy" }).click();
-  await expect(
-    page.getByText("The assistant is refusing to carry information")
-  ).toBeVisible();
-
-  await page.getByRole("button", { name: "Agent Swarm" }).click();
-  await page.getByRole("option", { name: "Sales Assistant" }).click();
-  await expect(page.getByText("Decisions are being recorded")).toBeVisible();
-  await page.getByRole("button", { name: "Agent Swarm" }).click();
-  await page.getByRole("option", { name: "Support Desk" }).click();
-  await expect(page.getByText("Nothing on this page has any effect")).toBeVisible();
-  await expect(
-    page.getByText("The assistant is refusing to carry information")
-  ).toHaveCount(0);
-});
 
 test("memory changes can be limited to named people", async ({ page }) => {
   const requests = await openPolicy(page, (request) =>
@@ -316,25 +78,33 @@ test("memory changes can be limited to named people", async ({ page }) => {
   ]);
 });
 
-test("a refused change shows the server's message", async ({ page }) => {
-  await openPolicy(page, () => ({
-    status: 422,
-    body: {
-      ok: false,
-      error: {
-        code: "invalid_data_policy",
-        message: "A tag cannot be empty or contain the | character.",
-      },
-    },
-  }));
-  await page.getByRole("button", { name: "Grant clearance" }).first().click();
-  const grant = page.getByRole("dialog", { name: "Grant clearance" });
-  await grant.getByLabel("Tag").fill("a|b");
-  await grant.getByLabel("Provider user id").fill("U1");
-  await grant.getByRole("button", { name: "Grant clearance" }).click();
-  await expect(
-    grant.getByText("A tag cannot be empty or contain the | character.")
-  ).toBeVisible();
+test("a writer shows by name and the encoded key stays out of sight", async ({
+  page,
+}) => {
+  await injectCsrfToken(page);
+  await routeApi(page, (request) => {
+    if (request.path === "/orgs/acme/context") return ok(context);
+    if (request.path === "/orgs/acme/data-policy/p-1")
+      return ok(
+        policy({
+          memory_writers: {
+            restricted: true,
+            writers: [{ connect_id: "cnx1", id: "U01ABC" }],
+          },
+        })
+      );
+    if (request.path === "/orgs/acme/data-policy/p-1/connects/cnx1/people")
+      return ok({
+        people: {
+          U01ABC: { id: "U01ABC", name: "Maya Chen", email: "maya@example.com" },
+        },
+      });
+    return ok({ people: {} });
+  });
+  await page.goto("/orgs/acme/data-policy");
+
+  await expect(page.getByText("Maya Chen", { exact: true })).toBeVisible();
+  await expect(page.getByText("provider_user|cnx1|U01ABC")).toHaveCount(0);
 });
 
 test("members see the admins-only state and nothing is requested", async ({ page }) => {
@@ -343,11 +113,11 @@ test("members see the admins-only state and nothing is requested", async ({ page
       ? ok({
           ...context,
           org: { ...context.org, role: "member" },
-          capabilities: { ...context.capabilities, information_flow: false },
+          capabilities: { ...context.capabilities, data_policy: false },
         })
       : undefined
   );
-  await page.goto("/orgs/acme/information-flow");
+  await page.goto("/orgs/acme/data-policy");
   await expect(page.getByRole("heading", { name: "Admins only" })).toBeVisible();
   expect(
     requests.filter((request) => request.path.includes("data-policy"))
@@ -357,7 +127,9 @@ test("members see the admins-only state and nothing is requested", async ({ page
 test("fits a 900px window without sideways scrolling", async ({ page }) => {
   await page.setViewportSize({ width: 900, height: 700 });
   await openPolicy(page);
-  await expect(page.getByText("Provider says: outside")).toBeVisible();
+  await expect(
+    page.getByRole("region", { name: "Who may change memory" })
+  ).toBeVisible();
   const overflow = await page.evaluate(
     () => document.documentElement.scrollWidth - document.documentElement.clientWidth
   );

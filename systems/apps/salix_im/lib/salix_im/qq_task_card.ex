@@ -117,6 +117,14 @@ defmodule SalixIM.QQTaskCard do
       %{"state" => "active"} ->
         "working"
 
+      %{
+        "state" => "error",
+        "issue" => "insufficient_credits",
+        "issue_detail" => %{"exhaustion_scope" => scope}
+      }
+      when scope in ~w(team_member_cap team_pool team_pool_exhausted) ->
+        "blocked:" <> scope
+
       %{"state" => "error", "issue" => issue} ->
         "blocked:" <> safe_issue(issue)
 
@@ -147,12 +155,16 @@ defmodule SalixIM.QQTaskCard do
   defp description("blocked:" <> issue), do: {"任务执行受阻", issue_hint(issue)}
 
   defp safe_issue(issue)
-       when issue in ~w(authentication_required model_unavailable quota_exhausted provider_quota_exhausted rate_limited insufficient_credits account_inactive missing_account runtime_failed recovery_exhausted),
+       when issue in ~w(authentication_required model_unavailable quota_exhausted provider_quota_exhausted rate_limited insufficient_credits team_member_cap team_pool team_pool_exhausted account_inactive missing_account runtime_failed recovery_exhausted),
        do: issue
 
   defp safe_issue(_issue), do: "runtime_error"
   defp issue_hint("authentication_required"), do: "Worker 需要重新登录或授权，任务尚未完成。"
   defp issue_hint("provider_quota_exhausted"), do: "模型服务的额度不足，需要补充额度或提高限额。"
+  defp issue_hint("team_member_cap"), do: "本月团队工作空间个人额度已用完，请联系组织管理员调整限额。"
+
+  defp issue_hint(scope) when scope in ~w(team_pool team_pool_exhausted),
+    do: "组织共享工作空间额度池已耗尽，请联系组织管理员处理。"
 
   defp issue_hint(issue) when issue in ~w(insufficient_credits quota_exhausted),
     do: "执行额度不足，需要检查账户额度。"

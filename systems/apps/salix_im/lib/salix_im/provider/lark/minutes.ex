@@ -10,15 +10,12 @@ defmodule SalixIM.Provider.Lark.Minutes do
   owner for access.
 
   Request shapes follow the official
-  [larksuite/cli](https://github.com/larksuite/cli) `minutes` shortcuts. Each
-  read carries the label that `SalixIM.IFC.ReadLabels.for_document/2`
-  derives from the recording's collaborators and link setting.
+  [larksuite/cli](https://github.com/larksuite/cli) `minutes` shortcuts.
   """
 
   import SalixIM.Provider.Util, only: [str: 1, int_or: 2, maybe_put: 3]
 
   alias SalixIM.LarkFiles
-  alias SalixIM.IFC.ReadLabels
   alias SalixIM.Ports.AgentWorkspace
   alias SalixIM.Provider.Lark.{API, Docs}
 
@@ -48,7 +45,7 @@ defmodule SalixIM.Provider.Lark.Minutes do
         }
 
       with {:ok, result} <- with_artifacts(agent_id, connect, token, include, result) do
-        {:ok, labelled(result, connect, token)}
+        {:ok, result}
       end
     end
   end
@@ -79,7 +76,7 @@ defmodule SalixIM.Provider.Lark.Minutes do
          {:ok, data} <- minutes_get(connect, "/minutes/v1/minutes/#{token}/media"),
          {:ok, url} <- download_url(data),
          {:ok, staged} <- LarkFiles.stage_minute_media(agent_id, token, url) do
-      {:ok, labelled(Map.put(staged, "minute_token", token), connect, token)}
+      {:ok, Map.put(staged, "minute_token", token)}
     end
   end
 
@@ -187,15 +184,6 @@ defmodule SalixIM.Provider.Lark.Minutes do
     case URI.parse(url) do
       %URI{scheme: "https", host: host} when is_binary(host) and host != "" -> {:ok, url}
       _ -> {:error, "Lark returned no usable download_url for this recording"}
-    end
-  end
-
-  defp labelled(result, connect, token) do
-    target = %{perm_token: token, perm_type: "minutes"}
-
-    case ReadLabels.for_document(connect, fn -> Docs.permission_audience(connect, target) end) do
-      nil -> result
-      ifc -> Map.put(result, "__ifc__", ifc)
     end
   end
 

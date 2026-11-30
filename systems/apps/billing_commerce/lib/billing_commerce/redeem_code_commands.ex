@@ -157,6 +157,7 @@ defmodule BillingCommerce.RedeemCodeCommands do
          {:ok, code_id} <- required_string(attrs, :id, 320, :invalid_redeem_request),
          {:ok, billing_account_id} <-
            required_string(attrs, :billing_account_id, 320, :invalid_redeem_request),
+         :ok <- forbid_team_managed_account(billing_account_id),
          {:ok, product_owner_type} <-
            required_string(attrs, :product_owner_type, 100, :invalid_redeem_request),
          true <- product_owner_type == "workspace",
@@ -280,6 +281,7 @@ defmodule BillingCommerce.RedeemCodeCommands do
     with {:ok, selector} <- redeem_selector(attrs),
          {:ok, billing_account_id} <-
            required_string(attrs, :billing_account_id, 320, :invalid_redeem_request),
+         :ok <- forbid_team_managed_account(billing_account_id),
          {:ok, surface} <- required_string(attrs, :surface, 100, :invalid_redeem_request),
          {:ok, product_owner_type} <-
            required_string(attrs, :product_owner_type, 100, :invalid_redeem_request),
@@ -568,6 +570,12 @@ defmodule BillingCommerce.RedeemCodeCommands do
       :error ->
         Map.fetch(attrs, to_string(key))
     end
+  end
+
+  defp forbid_team_managed_account(account_id) do
+    if BillingCore.TeamWorkspacePools.team_managed_account?(account_id),
+      do: {:error, :team_workspace_billing_forbidden},
+      else: :ok
   end
 
   defp internal_option(attrs, key), do: Map.get(attrs, key)

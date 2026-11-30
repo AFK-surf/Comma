@@ -210,7 +210,7 @@ defmodule SalixIM.TriageInvestigationRuntimeTest do
   end
 
   defmodule CapturedWorker do
-    # Replace only model output. The real Session, tools, IFC, Task and result
+    # Replace only model output. The real Session, tools, Task and result
     # Participant execute the captured decision. No second tool loop belongs here.
     def complete(messages, _tools, _opts) do
       {round, fixture} =
@@ -254,11 +254,7 @@ defmodule SalixIM.TriageInvestigationRuntimeTest do
     def complete_stream(messages, tools, _on_delta, opts), do: complete(messages, tools, opts)
 
     defp call(id, tool, params) do
-      args = %{"tool" => tool, "params" => params}
-      # The captured private reason is fixture text, not a claim derived from
-      # the source body. The snapshot ID is a control locator, not disclosure.
-      args = if id == "complete", do: Map.put(args, "ifc", %{"sources" => []}), else: args
-      {:assistant, "", [%{id: id, name: "call", args: args}]}
+      {:assistant, "", [%{id: id, name: "call", args: %{"tool" => tool, "params" => params}}]}
     end
   end
 
@@ -388,7 +384,6 @@ defmodule SalixIM.TriageInvestigationRuntimeTest do
       {:salix_im, :conversation_delivery_retry_backoff_ms, 100},
       {:salix_store, :s3_backend, SalixStore.S3.Fake},
       {:salix_agent, :llm, Ports},
-      {:salix_agent, :ifc_facts_mod, SalixIM.IFC.Facts},
       {:salix_im, :agent_delivery_mod, Ports},
       {:salix_agent, :conversation_source_mod, Source},
       {:salix_im, :triage_delegation_mod, Ports},
@@ -554,7 +549,6 @@ defmodule SalixIM.TriageInvestigationRuntimeTest do
     assert [{_, payload, opts}] = context.()
     assert opts[:no_wake] == true
     assert payload[:trusted_origin]["task_conversation_id"] == f.task
-    assert payload[:trusted_origin]["ifc"]["integrity"] == "data"
     assert String.contains?(payload[:content], "Original question")
     assert String.contains?(payload[:content], decision["text"])
 
@@ -584,15 +578,13 @@ defmodule SalixIM.TriageInvestigationRuntimeTest do
   test "a Triage Worker reads its Router memory on demand without acquiring writes or owner selection" do
     f = fixture!()
     path = "/memory/semantic/environments/staging.md"
-    label = ["scope|T_TEST|C_TEST"]
-    seed_memory!(f.router["agent_id"], path, "Known incident\nCheck the original log", label)
-    seed_memory!(f.worker, path, "Worker's unrelated file", ["public"])
+    seed_memory!(f.router["agent_id"], path, "Known incident\nCheck the original log")
+    seed_memory!(f.worker, path, "Worker's unrelated file")
 
     assert {:ok, result} = api(f, "internal.triage.read_memory", %{"path" => path})
     assert result["exists"]
     assert result["content"] == "     1→Known incident\n     2→Check the original log\n"
     assert result["total_lines"] == 2
-    assert result["__ifc__"] == %{"label" => label}
 
     assert {:ok, slice} =
              api(f, "internal.triage.read_memory", %{
@@ -625,10 +617,6 @@ defmodule SalixIM.TriageInvestigationRuntimeTest do
     assert {:error, _} =
              api(%{f | origin: %{}}, "internal.triage.read_memory", %{"path" => path})
 
-    seed_memory!(f.router["agent_id"], path, "Unlabelled older note", nil)
-    assert {:ok, private} = api(f, "internal.triage.read_memory", %{"path" => path})
-    assert private["__ifc__"] == %{"label" => ["agent_private"]}
-
     assert {:ok, %{"exists" => false}} =
              api(f, "internal.triage.read_memory", %{"path" => "/memory/not-present.md"})
 
@@ -652,17 +640,16 @@ defmodule SalixIM.TriageInvestigationRuntimeTest do
   test "an ordinary Worker Task does not grant Router memory access" do
     f = fixture!(ordinary: true)
     path = "/memory/semantic/user.md"
-    seed_memory!(f.router["agent_id"], path, "Router note", ["public"])
+    seed_memory!(f.router["agent_id"], path, "Router note")
     assert {:error, _} = api(f, "internal.triage.read_memory", %{"path" => path})
   end
 
-  test "the canonical command grants only this Worker and IFC separates public reply from private silence" do
+  test "the canonical command grants only this Worker its research and its Task" do
     f = fixture!()
     {_, command, opts} = Enum.find(inputs(), fn {id, _, _} -> id == f.worker end)
     origin = command.trusted_origin
-    assert origin["ifc"]["integrity"] == "command"
-    assert origin["ifc"]["principal"] == "agent|" <> f.worker
-    assert origin["ifc"]["label"] == ["task|" <> f.task]
+    assert origin["authority"]["integrity"] == "command"
+    assert origin["authority"]["principal"] == "agent|" <> f.worker
     ctx = tool_ctx(f, command, opts)
     read = %{id: "read", name: "im_api.internal.triage.read_source", args: %{}}
     assert :ok = InvestigationAuthority.authorize_call(read, ctx)
@@ -673,9 +660,6 @@ defmodule SalixIM.TriageInvestigationRuntimeTest do
         args: %{"path" => "/memory/index.md"}
     }
 
-    assert {:read, %{}} =
-             SalixAgent.IFC.Destination.describe(memory_read.name, memory_read.args, ctx)
-
     assert :ok = InvestigationAuthority.authorize_call(memory_read, ctx)
 
     station_tasks_read = %{
@@ -684,18 +668,17 @@ defmodule SalixIM.TriageInvestigationRuntimeTest do
         args: %{"source" => "stillfail", "query" => "rollout"}
     }
 
-    assert {:read, %{}} =
-             SalixAgent.IFC.Destination.describe(
-               station_tasks_read.name,
-               station_tasks_read.args,
-               ctx
-             )
-
     assert :ok = InvestigationAuthority.authorize_call(station_tasks_read, ctx)
 
     discovery = %{read | name: "mcp.list", args: %{"kind" => "tools"}}
     assert :ok = InvestigationAuthority.authorize_call(discovery, ctx)
-    assert [{:execute, _}] = SalixAgent.IFC.Check.authorize([{:execute, discovery}], ctx)
+
+    for {name, args} <- [
+          {"web.search", %{"query" => "public product documentation"}},
+          {"web.read_pages", %{"urls" => ["https://example.com/docs"]}}
+        ] do
+      assert :ok = InvestigationAuthority.authorize_call(%{read | name: name, args: args}, ctx)
+    end
 
     assert {:error, :triage_investigation_scope_denied} =
              InvestigationAuthority.authorize_call(%{read | name: "mcp.diagnostics.lookup"}, ctx)
@@ -718,66 +701,6 @@ defmodule SalixIM.TriageInvestigationRuntimeTest do
                },
                ctx
              )
-
-    source = read_source!(f)
-
-    memory_path = "/memory/scoped/private-incident.md"
-
-    seed_memory!(f.router["agent_id"], memory_path, "Private working evidence", [
-      "task|" <> f.task
-    ])
-
-    assert {:ok, memory} = api(f, "internal.triage.read_memory", %{"path" => memory_path})
-
-    private = %{
-      role: "tool",
-      id: "private-read",
-      content: memory["content"],
-      ifc: memory["__ifc__"]
-    }
-
-    public = %{
-      role: "tool",
-      id: "public-read",
-      content: "Public channel evidence",
-      ifc: source["__ifc__"]
-    }
-
-    wire =
-      SalixAgent.IFC.Context.build(
-        %{
-          messages: [
-            command
-            |> Map.put(:id, "initial-command")
-            |> Map.put(:source_message_id, opts[:source_message_id]),
-            private,
-            public,
-            %{
-              role: "tool",
-              id: "web-public",
-              content: "Public documentation",
-              ifc: %{"label" => ["public"]}
-            }
-          ]
-        },
-        source_message_id: opts[:source_message_id],
-        source_message_ids: [opts[:source_message_id]],
-        trusted_origin: origin
-      )
-
-    ctx = Map.put(ctx, :ifc, wire)
-
-    call = %{
-      id: "result",
-      name: "im_api.internal.triage.complete",
-      args: %{
-        "source_snapshot" => source["source_snapshot"],
-        "decision" => %{"kind" => "reply", "text" => "Answer", "source_refs" => []}
-      },
-      ifc: %{"sources" => [SalixAgent.IFC.result_ref("public-read")]}
-    }
-
-    assert [{:execute, _}] = SalixAgent.IFC.Check.authorize([{:execute, call}], ctx)
 
     for {name, args} <- [
           {"web.search", %{"query" => "public product documentation"}},
@@ -806,15 +729,7 @@ defmodule SalixIM.TriageInvestigationRuntimeTest do
              "arguments" => %{"query" => "release"}
            }}
         ] do
-      research = %{call | name: name, args: args, ifc: %{"sources" => []}}
-      assert :ok = InvestigationAuthority.authorize_call(research, ctx)
-      assert [{:execute, _}] = SalixAgent.IFC.Check.authorize([{:execute, research}], ctx)
-
-      private_research =
-        put_in(research, [:ifc, "sources"], [SalixAgent.IFC.result_ref("private-read")])
-
-      assert [{:blocked, _}] =
-               SalixAgent.IFC.Check.authorize([{:execute, private_research}], ctx)
+      assert :ok = InvestigationAuthority.authorize_call(%{read | name: name, args: args}, ctx)
     end
 
     for {name, args} <- [
@@ -835,36 +750,8 @@ defmodule SalixIM.TriageInvestigationRuntimeTest do
           {"composio.delete_connection", %{"connected_account_id" => "ca_1"}},
           {"composio.request_connection", %{"toolkit" => "github"}}
         ] do
-      denied = %{call | name: name, args: args, ifc: %{"sources" => []}}
-
       assert {:error, :triage_investigation_scope_denied} =
-               InvestigationAuthority.authorize_call(denied, ctx)
-    end
-
-    private_reply = put_in(call, [:ifc, "sources"], [SalixAgent.IFC.result_ref("private-read")])
-    assert [{:blocked, _}] = SalixAgent.IFC.Check.authorize([{:execute, private_reply}], ctx)
-
-    silence =
-      put_in(private_reply, [:args, "decision"], %{
-        "kind" => "silence",
-        "reason" => "Private evidence makes an answer inappropriate",
-        "source_refs" => []
-      })
-
-    assert [{:execute, _}] = SalixAgent.IFC.Check.authorize([{:execute, silence}], ctx)
-
-    for kind <- ~w(silence reaction reply) do
-      shared_write =
-        silence
-        |> put_in([:args, "decision", "kind"], kind)
-        |> put_in([:args, "decision", "context_candidates"], [%{"value" => "Private evidence"}])
-
-      assert [{:blocked, _}] = SalixAgent.IFC.Check.authorize([{:execute, shared_write}], ctx)
-
-      public_write =
-        put_in(shared_write, [:ifc, "sources"], [SalixAgent.IFC.result_ref("web-public")])
-
-      assert [{:execute, _}] = SalixAgent.IFC.Check.authorize([{:execute, public_write}], ctx)
+               InvestigationAuthority.authorize_call(%{read | name: name, args: args}, ctx)
     end
 
     assert Agent.get(Ports, & &1.posts) == %{}
@@ -978,7 +865,6 @@ defmodule SalixIM.TriageInvestigationRuntimeTest do
     f = create_fixture_task!(f, [])
     assert {:ok, context} = api(f, "internal.triage.read_context", %{})
     assert context["entries"] == sources
-    assert context["__ifc__"] == %{"label" => ["group|" <> f.group]}
     source = read_source!(f)
 
     candidates = [
@@ -1391,6 +1277,57 @@ defmodule SalixIM.TriageInvestigationRuntimeTest do
     assert_completed(f)
   end
 
+  test "internal.triage.read_source strips raw Slack payload JSON while keeping compact file and reaction metadata" do
+    f = fixture!()
+
+    raw_payload =
+      Jason.encode!(%{
+        "type" => "message",
+        "text" => "Please inspect this log",
+        "blocks" => [
+          %{
+            "type" => "rich_text",
+            "elements" => [
+              %{
+                "type" => "rich_text_section",
+                "elements" => [%{"type" => "text", "text" => String.duplicate("x", 4000)}]
+              }
+            ]
+          }
+        ],
+        "files" => [
+          %{
+            "id" => "F_LOG1",
+            "name" => "error.log",
+            "mimetype" => "text/plain",
+            "url_private" => "https://files.slack.com/private/secret",
+            "thumb_tiny" => "base64-noise"
+          }
+        ],
+        "reactions" => [
+          %{"name" => "eyes", "count" => 1, "users" => ["U_PEER"]}
+        ]
+      })
+
+    Agent.update(Ports, fn state ->
+      [msg | rest] = state.page.messages
+      updated = Map.put(msg, "payload", raw_payload)
+      put_in(state, [:page, :messages], [updated | rest])
+    end)
+
+    source = read_source!(f)
+    assert [msg] = source["messages"]
+    refute Map.has_key?(msg, "payload")
+    assert msg["source_ref"] =~ "slack://T_TEST/C_TEST/"
+
+    assert [%{"id" => "F_LOG1", "name" => "error.log"}] =
+             Enum.map(msg["files"], &Map.take(&1, ["id", "name"]))
+
+    refute Map.has_key?(hd(msg["files"]), "url_private")
+    refute Map.has_key?(hd(msg["files"]), "thumb_tiny")
+    assert [%{"name" => "eyes", "count" => 1, "users" => ["U_PEER"]}] = msg["reactions"]
+  end
+
   test "internal.triage.read_source degrades gracefully on one-sided or full channel history failure" do
     f = fixture!()
     SystemsRuntime.put_env(:salix_im, :slack_triage_clickhouse_reader_mod, HistoryPorts)
@@ -1708,8 +1645,7 @@ defmodule SalixIM.TriageInvestigationRuntimeTest do
     group = router["group_id"]
 
     SalixAgent.TestSupport.create_control_group!(group, %{
-      "router_agent_id" => router["agent_id"],
-      "ifc" => %{"mode" => "enforce"}
+      "router_agent_id" => router["agent_id"]
     })
 
     {:ok, session} = RuntimeIds.persisted_router_session_id(router)
@@ -1755,10 +1691,6 @@ defmodule SalixIM.TriageInvestigationRuntimeTest do
         "channel_id" => "C_TEST",
         "channel_name" => "test"
       })
-
-    SalixStore.IFC.observe_scope(router["tenant_id"], group, connect["connect_id"], "C_TEST", %{
-      kind: "public"
-    })
 
     {:ok, authority} =
       SalixIM.ProviderConnects.get_slack_triage_authority(
@@ -1917,7 +1849,6 @@ defmodule SalixIM.TriageInvestigationRuntimeTest do
       group_id: f.group,
       agent_id: f.worker,
       session_id: f.session,
-      ifc_mode: :enforce,
       source_message_ids: [opts[:source_message_id]],
       trusted_origin: command.trusted_origin
     }
@@ -1930,9 +1861,8 @@ defmodule SalixIM.TriageInvestigationRuntimeTest do
     })
   end
 
-  defp seed_memory!(agent, path, content, label) do
+  defp seed_memory!(agent, path, content) do
     {:ok, event} = SalixAgent.AgentWorkspace.prepare_write(agent, path, content)
-    event = if label, do: Map.put(event, "ifc_label", label), else: event
 
     assert {:ok, _} =
              SalixAgent.AgentWorkspace.seed_operation(

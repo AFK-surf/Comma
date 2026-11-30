@@ -10,7 +10,7 @@ export const context = {
   capabilities: {
     operations: true,
     triage: true,
-    information_flow: true,
+    data_policy: true,
     meetings: true,
     daily_brief: true,
     settings: true,

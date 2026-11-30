@@ -64,8 +64,8 @@ defmodule SalixAgent.Loops do
   """
 
   alias SalixAgent.Control
-  alias SalixAgent.{AgentWorkspace, EnvDispatch, FileBackend, StorageAuthorization}
-  alias SalixAgent.Loops.{Capabilities, Host, Reconciler, TaskOwner}
+  alias SalixAgent.{AgentWorkspace, EnvDispatch, FileBackend}
+  alias SalixAgent.Loops.{Capabilities, Host, Reconciler, TaskOwner, WebhookCompactor}
   alias SalixAgent.Spinfoam.Build
   alias SalixStore.Ids
   alias SalixStore.Loops, as: Store
@@ -153,7 +153,7 @@ defmodule SalixAgent.Loops do
 
   defp finish_build(ctx, %{elf: elf} = report, path) do
     with {:ok, event} <-
-           FileBackend.prepare_write(StorageAuthorization.replacing_content(ctx), path, elf) do
+           FileBackend.prepare_write(ctx, path, elf) do
       emit("loop_build", "ok")
 
       {:ok,
@@ -242,7 +242,9 @@ defmodule SalixAgent.Loops do
         "elf_sha256" => sha256_hex(elf),
         "elf_path" => path,
         "config" => config,
-        "ifc" => ifc_authority(ctx)
+        # The person this Loop acts for, recorded at creation because at run
+        # time there is no activation to ask. The column keeps its stored name.
+        "ifc" => put_present(%{}, "creator", SalixAgent.Principal.creator(ctx))
       }
 
       # A replacement keeps the name and config the call leaves out.
@@ -364,7 +366,12 @@ defmodule SalixAgent.Loops do
   @spec scope(ctx()) :: {:ok, owner()} | {:error, term()}
   def scope(%{agent_id: agent_id} = ctx) do
     with {:ok, task} <- round_task(ctx) do
-      {:ok, %{agent_id: agent_id, task: task, session_id: Map.get(ctx, :session_id)}}
+      {:ok,
+       %{
+         agent_id: agent_id,
+         task: task,
+         session_id: Map.get(ctx, :session_id) || Map.get(ctx, :task_worker_session_id)
+       }}
     end
   end
 
@@ -380,13 +387,19 @@ defmodule SalixAgent.Loops do
   @spec round_task(ctx()) :: {:ok, String.t() | nil} | {:error, term()}
   def round_task(%{agent_id: _} = ctx) do
     with true <- Map.get(ctx, :role) == "worker",
-         {:ok, nil} <- origin_task(ctx) do
+         {:ok, nil} <- origin_task(ctx),
+         {:ok, nil} <- station_task(ctx) do
       session_task(ctx)
     else
       false -> {:ok, nil}
       result -> result
     end
   end
+
+  defp station_task(%{task_conversation_id: id}) when is_binary(id) and id != "",
+    do: {:ok, id}
+
+  defp station_task(_ctx), do: {:ok, nil}
 
   defp origin_task(ctx) do
     [Map.get(ctx, :trusted_origin) | List.wrap(Map.get(ctx, :trusted_origins))]
@@ -434,46 +447,33 @@ defmodule SalixAgent.Loops do
     with {:ok, records} <- list_records(owner), do: {:ok, Enum.map(records, &public/1)}
   end
 
-  @doc """
-  `list/1` with the audience label of each Loop, as recorded at creation
-  (`nil` when none was recorded).
-  """
-  @spec list_labelled(owner()) :: {:ok, [{map(), [String.t()] | nil}]} | {:error, term()}
-  def list_labelled(owner) do
-    with {:ok, records} <- list_records(owner),
-         do: {:ok, Enum.map(records, &{public(&1), audience(&1)})}
-  end
-
   defp list_records(owner) do
     with {:ok, records} <- Store.list_by_agent(owner_agent(owner)),
          do: {:ok, Enum.filter(records, &in_scope?(&1, owner))}
   end
 
+  @doc """
+  The person a Loop acts for, encoded (`SalixAgent.Principal`), from its row
+  or loop ref, or `nil` when nobody asked for it. The row stores it in its
+  `ifc` column.
+  """
+  @spec creator(map()) :: String.t() | nil
+  def creator(%{creator: creator}), do: creator
+  def creator(%{"creator" => creator}), do: creator
+
+  def creator(%{} = record) do
+    case record["ifc"] || record[:ifc] do
+      %{"creator" => creator} when is_binary(creator) -> creator
+      _none -> nil
+    end
+  end
+
+  def creator(_record), do: nil
+
   @spec get(owner(), String.t()) :: {:ok, map()} | {:error, term()}
   def get(owner, loop_id) when is_binary(loop_id) do
-    with {:ok, view, _label} <- get_labelled(owner, loop_id), do: {:ok, view}
-  end
-
-  @doc """
-  `get/2` with the Loop's audience label: the label of the sources its creator
-  declared (`ifc_authority/1`). It is the label every wake and lifecycle
-  notice of the Loop carries, so the facts `loop.get` returns (config, status,
-  failure) read as what those notices already said. `nil` when none was
-  recorded.
-  """
-  @spec get_labelled(owner(), String.t()) ::
-          {:ok, map(), [String.t()] | nil} | {:error, term()}
-  def get_labelled(owner, loop_id) when is_binary(loop_id) do
-    with {:ok, record} <- owned(loop_id, owner) do
-      {:ok, record |> public() |> Map.merge(runtime_view(record)), audience(record)}
-    end
-  end
-
-  defp audience(record) do
-    case record["ifc"] do
-      %{"label" => label} when is_list(label) -> label
-      _other -> nil
-    end
+    with {:ok, record} <- owned(loop_id, owner),
+         do: {:ok, record |> public() |> Map.merge(runtime_view(record))}
   end
 
   @spec pause(owner(), String.t(), String.t()) :: {:ok, map()} | {:error, term()}
@@ -1027,7 +1027,7 @@ defmodule SalixAgent.Loops do
 
     result =
       with {:ok, record} <- Store.get_by_webhook_secret(secret),
-           {:ok, normalized} <- normalize_event(event) do
+           {:ok, normalized} <- normalize_event(compact_webhook_event(event)) do
         deliver_to_owner(record, normalized)
       end
 
@@ -1066,7 +1066,7 @@ defmodule SalixAgent.Loops do
     result =
       with {:ok, row} <- Store.get(id),
            true <- row["composio_trigger"] == binding,
-           {:ok, normalized} <- normalize_event(event) do
+           {:ok, normalized} <- normalize_event(compact_webhook_event(event)) do
         deliver_to_owner(row, normalized)
       else
         false -> {:error, :binding_changed}
@@ -1150,12 +1150,153 @@ defmodule SalixAgent.Loops do
   defp deliver_to_owner(%{"status" => "active"} = record, event) do
     with {:ok, reply} <-
            Store.admit_event(record, event, now_ms(), @max_pending_events, @event_deadline_ms) do
-      Reconciler.adopt(record["agent_id"])
+      if reply["duplicate"] != true or reply["pending"] == true do
+        wake_owner(record["agent_id"])
+      end
+
       {:ok, reply}
     end
   end
 
   defp deliver_to_owner(%{"status" => status}, _event), do: {:error, {:not_active, status}}
+
+  defp wake_owner(agent_id) when is_binary(agent_id) do
+    if locally_owned_and_served?(agent_id) do
+      Reconciler.adopt(agent_id)
+    else
+      wake_remote_owner_async(agent_id)
+    end
+  end
+
+  defp locally_owned_and_served?(agent_id) do
+    match?({:ok, _}, SalixAgent.OwnershipCell.fetch(agent_id)) and
+      case SystemsRuntime.Registry.lookup(SalixAgent.Registry, agent_id) do
+        [{pid, _}] -> SystemsRuntime.Proc.alive?(pid)
+        [] -> false
+      end
+  end
+
+  @max_owner_wake_runs 3
+
+  defp wake_remote_owner_async(agent_id) do
+    if SystemsRuntime.Proc.whereis(SalixAgent.Loops.OwnerWakeTaskSup) do
+      case lookup_owner_wake(agent_id) do
+        [{pid, _}] ->
+          SystemsRuntime.Proc.send(pid, :again)
+
+        [] ->
+          _ =
+            SystemsRuntime.TaskSupervisor.start_child(
+              SalixAgent.Loops.OwnerWakeTaskSup,
+              fn -> wake_remote_owner(agent_id) end
+            )
+      end
+    end
+
+    :ok
+  rescue
+    _ -> :ok
+  catch
+    :exit, _ -> :ok
+  end
+
+  defp lookup_owner_wake(agent_id) do
+    if SystemsRuntime.Proc.whereis(SalixAgent.Loops.OwnerWakeRegistry) do
+      SystemsRuntime.Registry.lookup(SalixAgent.Loops.OwnerWakeRegistry, agent_id)
+    else
+      []
+    end
+  end
+
+  defp wake_remote_owner(agent_id) do
+    case register_owner_wake(agent_id) do
+      :claimed ->
+        run_owner_wake_loop(agent_id, @max_owner_wake_runs)
+
+      {:already, pid} ->
+        SystemsRuntime.Proc.send(pid, :again)
+        :ok
+    end
+  end
+
+  defp register_owner_wake(agent_id) do
+    case SystemsRuntime.Proc.whereis(SalixAgent.Loops.OwnerWakeRegistry) do
+      nil ->
+        :claimed
+
+      _pid ->
+        case SystemsRuntime.Registry.register(
+               SalixAgent.Loops.OwnerWakeRegistry,
+               agent_id,
+               :wake
+             ) do
+          {:ok, _} -> :claimed
+          {:error, {:already_registered, pid}} -> {:already, pid}
+        end
+    end
+  end
+
+  defp run_owner_wake_loop(_agent_id, 0), do: :ok
+
+  defp run_owner_wake_loop(agent_id, remaining) do
+    _ = run_owner_wake_once(agent_id)
+
+    if remaining > 1 and drain_again() do
+      run_owner_wake_loop(agent_id, remaining - 1)
+    else
+      :ok
+    end
+  end
+
+  defp run_owner_wake_once(agent_id) do
+    try do
+      case SalixAgent.Placement.ensure_started(agent_id, create: false) do
+        {:ok, _pid} ->
+          _ =
+            SalixAgent.Placement.run_on_owner(
+              agent_id,
+              {Reconciler, :adopt, [agent_id]},
+              5_000
+            )
+
+          :ok
+
+        _ ->
+          :ok
+      end
+    rescue
+      _ -> :ok
+    catch
+      :exit, _ -> :ok
+    end
+  end
+
+  defp drain_again(seen \\ false) do
+    receive do
+      :again -> drain_again(true)
+    after
+      0 -> seen
+    end
+  end
+
+  defp compact_webhook_event(%{"compacted" => true} = event), do: event
+
+  defp compact_webhook_event(event) when is_map(event) do
+    payload = Map.get(event, "payload", Map.get(event, :payload, %{}))
+    headers = Map.get(event, "headers", Map.get(event, :headers, %{}))
+    topic = text(event["topic"] || event[:topic])
+    event_id = text(event["event_id"] || event[:event_id])
+
+    if is_map(payload) or is_list(payload) or is_binary(payload) or is_number(payload) or
+         is_boolean(payload) do
+      compacted =
+        WebhookCompactor.compact(payload, headers, event_id: event_id, topic: topic)
+
+      Map.put(event, "payload", compacted)
+    else
+      event
+    end
+  end
 
   @max_event_id_bytes 128
   @max_topic_bytes 128
@@ -1166,27 +1307,39 @@ defmodule SalixAgent.Loops do
     payload = event["payload"] || event[:payload] || %{}
     supplied = text(event["event_id"] || event[:event_id])
 
-    event_id =
-      if supplied == "",
-        do: "sha256:" <> (payload |> Jason.encode!() |> sha256_hex()),
-        else: supplied
+    valid_payload? =
+      is_map(payload) or is_list(payload) or is_binary(payload) or is_number(payload) or
+        is_boolean(payload)
 
-    cond do
-      topic == "" or byte_size(topic) > @max_topic_bytes ->
-        {:error, {:invalid_event, "topic"}}
+    if not valid_payload? do
+      {:error, {:invalid_event, "payload"}}
+    else
+      case Jason.encode(payload) do
+        {:error, _} ->
+          {:error, {:invalid_event, "payload"}}
 
-      byte_size(event_id) > @max_event_id_bytes ->
-        {:error, {:invalid_event, "event_id"}}
+        {:ok, encoded_payload} ->
+          event_id =
+            if supplied == "",
+              do: "sha256:" <> sha256_hex(encoded_payload),
+              else: supplied
 
-      not (is_map(payload) or is_list(payload) or is_binary(payload) or is_number(payload) or
-               is_boolean(payload)) ->
-        {:error, {:invalid_event, "payload"}}
+          envelope = %{"event_id" => event_id, "topic" => topic, "payload" => payload}
 
-      byte_size(Jason.encode!(payload)) > @max_event_bytes ->
-        {:error, {:invalid_event, "payload_too_large"}}
+          cond do
+            topic == "" or byte_size(topic) > @max_topic_bytes ->
+              {:error, {:invalid_event, "topic"}}
 
-      true ->
-        {:ok, %{"event_id" => event_id, "topic" => topic, "payload" => payload}}
+            byte_size(event_id) > @max_event_id_bytes ->
+              {:error, {:invalid_event, "event_id"}}
+
+            byte_size(encoded_payload) > @max_event_bytes ->
+              {:error, {:invalid_event, "payload_too_large"}}
+
+            true ->
+              {:ok, envelope}
+          end
+      end
     end
   end
 
@@ -1827,7 +1980,8 @@ defmodule SalixAgent.Loops do
   end
 
   defp require_session_id(ctx) do
-    case Map.get(ctx, :session_id) || Map.get(ctx, "session_id") do
+    case Map.get(ctx, :session_id) || Map.get(ctx, "session_id") ||
+           Map.get(ctx, :task_worker_session_id) do
       sid when is_binary(sid) ->
         sid = String.trim(sid)
         if Ids.valid_session_id?(sid), do: {:ok, sid}, else: {:error, :invalid_session_id}
@@ -1921,21 +2075,6 @@ defmodule SalixAgent.Loops do
       {:ok, encoded} when byte_size(encoded) <= limit -> :ok
       {:ok, _} -> {:error, too_large}
       {:error, _} -> {:error, not_encodable}
-    end
-  end
-
-  # Who asked for this Loop and what its inputs were labelled: recorded at
-  # creation exactly as `schedule.create` records it, because at run time
-  # there is no activation to ask (docs/verification.md §8).
-  defp ifc_authority(ctx) do
-    case Map.get(ctx, :ifc_evidence) do
-      %{} = evidence ->
-        %{}
-        |> put_present("creator", evidence["requester"])
-        |> put_present("label", evidence["sources_label"])
-
-      _absent ->
-        put_present(%{}, "creator", SalixAgent.IFC.unchecked_creator(ctx))
     end
   end
 

@@ -94,11 +94,6 @@ defmodule BridgeForTeamsWeb.DashboardAPIController do
         {:ok, checkout} ->
           {:ok, Map.take(checkout, ["url"])}
 
-        {:error, :teams_seats_below_members} ->
-          teams_renew_seat_error(
-            {:invalid_seats_min, max(100, Memberships.count_org_members(org.id))}
-          )
-
         {:error, reason} ->
           teams_renew_error(reason)
       end
@@ -143,10 +138,9 @@ defmodule BridgeForTeamsWeb.DashboardAPIController do
   end
 
   defp teams_renew_error(:teams_seats_below_minimum) do
-    {:error, 422, "teams_seats_below_minimum",
-     "Seat count must cover all current members and licensed seats.",
+    {:error, 422, "teams_seats_below_minimum", "Seat count must cover all licensed seats.",
      %{
-       "fields" => %{"seats" => ["Seat count must cover all current members and licensed seats."]}
+       "fields" => %{"seats" => ["Seat count must cover all licensed seats."]}
      }}
   end
 
@@ -206,7 +200,7 @@ defmodule BridgeForTeamsWeb.DashboardAPIController do
         "capabilities" => %{
           "operations" => admin?,
           "triage" => admin?,
-          "information_flow" => admin?,
+          "data_policy" => admin?,
           "meetings" => admin?,
           "daily_brief" => admin?,
           "settings" => admin?
@@ -1233,22 +1227,9 @@ defmodule BridgeForTeamsWeb.DashboardAPIController do
           DashboardDataPolicy.people(org, id, connect_id, params)
         end)
 
-  def update_data_policy(conn, params), do: data_policy_change(conn, params, :group)
-  def classify_data_policy_scope(conn, params), do: data_policy_change(conn, params, :classify)
-  def reset_data_policy_scope(conn, params), do: data_policy_change(conn, params, :reset)
-  def grant_data_policy_clearance(conn, params), do: data_policy_change(conn, params, :grant)
-
-  def withdraw_data_policy_clearance(conn, params),
-    do: data_policy_change(conn, params, :withdraw)
-
-  def place_data_policy_principal(conn, params), do: data_policy_change(conn, params, :place)
-
-  def restrict_data_policy_ssh_host(conn, params),
-    do: data_policy_change(conn, params, :ssh_host)
-
-  defp data_policy_change(conn, %{"org" => slug, "project_id" => id} = params, change) do
+  def update_data_policy(conn, %{"org" => slug, "project_id" => id} = params) do
     admin_action(conn, slug, fn org, _user ->
-      DashboardDataPolicy.change(org, id, change, params)
+      DashboardDataPolicy.change(org, id, params)
     end)
   end
 
@@ -1407,15 +1388,39 @@ defmodule BridgeForTeamsWeb.DashboardAPIController do
     member_write(conn, slug, &DashboardMembers.remove(&1, &2, &3, target))
   end
 
+  def bind_member_comma(conn, %{"org" => slug, "user_id" => target} = params) do
+    member_write(conn, slug, &DashboardMembers.bind_comma(&1, &2, &3, target, params))
+  end
+
+  def unbind_member_comma(conn, %{"org" => slug, "user_id" => target}) do
+    member_write(conn, slug, &DashboardMembers.unbind_comma(&1, &2, &3, target))
+  end
+
+  def update_member_credit_cap(conn, %{"org" => slug, "user_id" => target} = params) do
+    member_write(conn, slug, &DashboardMembers.update_credit_cap(&1, &2, &3, target, params))
+  end
+
   defp member_write(conn, slug, write) do
     user = conn.assigns.current_user
 
-    with {:ok, org, role} <- member_org(slug, user),
-         :ok <- write.(org, user, role) do
-      send_members(conn, org, user, role)
+    with {:ok, org, role} <- member_org(slug, user) do
+      case write.(org, user, role) do
+        :ok ->
+          send_members(conn, org, user, role)
+
+        {:ok, sync_status} when is_binary(sync_status) ->
+          data =
+            org
+            |> DashboardMembers.page(user, role)
+            |> Map.put("sync_status", sync_status)
+
+          JSON.send_json(conn, %{"ok" => true, "data" => data})
+
+        {:error, status, code, message, details} ->
+          send_error(conn, status, code, message, details)
+      end
     else
       :not_found -> org_not_found(conn)
-      {:error, status, code, message, details} -> send_error(conn, status, code, message, details)
     end
   end
 

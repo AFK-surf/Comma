@@ -2,9 +2,10 @@ defmodule SalixMeet.MeetingGroupProjectionAuditor do
   @moduledoc """
   Bounded, read-only drift detector for the sealed meeting group projection.
 
-  Each tick checks at most one S3 LIST page and never repairs PostgreSQL. A
-  mismatch therefore remains visible until a newly versioned online release
-  backfill is deliberately run.
+  Each tick checks at most one S3 LIST page against the projection rows in
+  the same key range and never repairs PostgreSQL. A failed page is checked
+  again on the next tick, so a real mismatch remains visible until a newly
+  versioned online release backfill is deliberately run.
   """
 
   use SystemsRuntime.Server
@@ -33,7 +34,7 @@ defmodule SalixMeet.MeetingGroupProjectionAuditor do
       interval_ms: Keyword.get(opts, :interval_ms, @default_interval_ms),
       page_size: Keyword.get(opts, :page_size, @default_page_size),
       continuation_token: nil,
-      projected_count: 0,
+      after_meeting_id: nil,
       timer_ref: nil
     }
 
@@ -57,22 +58,24 @@ defmodule SalixMeet.MeetingGroupProjectionAuditor do
 
   defp audit_page(state) do
     opts =
-      [page_size: state.page_size, projected_count: state.projected_count]
-      |> maybe_put_continuation_token(state.continuation_token)
+      [page_size: state.page_size]
+      |> maybe_put(:continuation_token, state.continuation_token)
+      |> maybe_put(:after_meeting_id, state.after_meeting_id)
 
     case Release.audit_group_projection_page(opts) do
-      {:ok, page} ->
-        next_count = if is_nil(page.continuation_token), do: 0, else: page.projected_count
+      {:ok, %{continuation_token: nil}} ->
+        {:ok, %{state | continuation_token: nil, after_meeting_id: nil}}
 
+      {:ok, page} ->
         {:ok,
          %{
            state
            | continuation_token: page.continuation_token,
-             projected_count: next_count
+             after_meeting_id: page.after_meeting_id
          }}
 
       {:error, :meeting_source_unsealed} ->
-        {:ok, %{state | continuation_token: nil, projected_count: 0}}
+        {:ok, %{state | continuation_token: nil, after_meeting_id: nil}}
 
       {:error, _reason} = error ->
         {error, state}
@@ -84,10 +87,8 @@ defmodule SalixMeet.MeetingGroupProjectionAuditor do
     %{state | timer_ref: SystemsClock.send_after(SystemsRuntime.Proc.self(), :audit, interval_ms)}
   end
 
-  defp maybe_put_continuation_token(opts, nil), do: opts
-
-  defp maybe_put_continuation_token(opts, token),
-    do: Keyword.put(opts, :continuation_token, token)
+  defp maybe_put(opts, _key, nil), do: opts
+  defp maybe_put(opts, key, value), do: Keyword.put(opts, key, value)
 
   defp observe(:ok) do
     SystemsRuntime.Telemetry.execute(

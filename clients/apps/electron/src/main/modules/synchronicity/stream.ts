@@ -38,6 +38,7 @@ interface OpenStream {
 
 export class DriveStreamRegistry {
   readonly #streams = new Map<string, OpenStream>();
+  readonly #active = new Set<AbortController>();
 
   open(stream: OpenStream): string {
     const token = randomUUID();
@@ -46,6 +47,15 @@ export class DriveStreamRegistry {
       this.#streams.delete(this.#streams.keys().next().value!);
     }
     return `${driveStreamScheme}://stream/${token}`;
+  }
+
+  /** Revokes all open stream tokens and aborts every in-flight local Drive stream body. */
+  abortAll(): void {
+    this.#streams.clear();
+    for (const controller of this.#active) {
+      controller.abort(new Error("Local Drive stream closed on workspace switch."));
+    }
+    this.#active.clear();
   }
 
   async serve(request: Request, source: DriveStreamSource): Promise<Response> {
@@ -63,11 +73,30 @@ export class DriveStreamRegistry {
         status: 416,
       });
     }
+    const controller = new AbortController();
+    this.#active.add(controller);
+    const cleanup = () => this.#active.delete(controller);
     const unchanged = async () => {
+      if (!this.#streams.has(token) || controller.signal.aborted) return false;
       const current = await source.resolve(stream.reference);
+      if (!this.#streams.has(token) || controller.signal.aborted) return false;
       return current.contentRoot === stream.contentRoot && current.size === stream.size;
     };
-    if (!(await unchanged())) return new Response(null, { status: 409 });
+    let stillValid = false;
+    try {
+      stillValid = await unchanged();
+    } catch (error) {
+      cleanup();
+      throw error;
+    }
+    if (!this.#streams.has(token) || controller.signal.aborted) {
+      cleanup();
+      return new Response(null, { status: 404 });
+    }
+    if (!stillValid) {
+      cleanup();
+      return new Response(null, { status: 409 });
+    }
     const start = range?.start ?? 0;
     const length = range ? range.end - range.start + 1 : stream.size;
     const headers: Record<string, string> = {
@@ -82,12 +111,15 @@ export class DriveStreamRegistry {
       headers["content-range"] = `bytes ${range.start}-${range.end}/${stream.size}`;
     const status = range ? 206 : 200;
     if (request.method === "HEAD" || length === 0) {
+      cleanup();
       return new Response(null, { headers, status });
     }
     const body = exactBytes(
       source.read(stream.reference, start, length),
       length,
-      unchanged
+      unchanged,
+      controller.signal,
+      cleanup
     );
     return new Response(body, { headers, status });
   }
@@ -126,14 +158,60 @@ export function parseByteRange(
 function exactBytes(
   chunks: AsyncIterable<Uint8Array>,
   length: number,
-  unchanged: () => Promise<boolean>
+  unchanged: () => Promise<boolean>,
+  signal: AbortSignal,
+  onDone: () => void
 ): ReadableStream<Uint8Array> {
   const iterator = chunks[Symbol.asyncIterator]();
   let received = 0;
+  let finished = false;
+  const finish = () => {
+    if (finished) return;
+    finished = true;
+    onDone();
+  };
   return new ReadableStream<Uint8Array>({
+    start(controller) {
+      if (signal.aborted) {
+        finish();
+        controller.error(signal.reason ?? new Error("Drive stream aborted"));
+        void iterator.return?.();
+        return;
+      }
+      signal.addEventListener(
+        "abort",
+        () => {
+          finish();
+          try {
+            controller.error(signal.reason ?? new Error("Drive stream aborted"));
+          } catch {
+            // Stream already closed or errored.
+          }
+          void iterator.return?.();
+        },
+        { once: true }
+      );
+    },
     async pull(controller) {
+      if (signal.aborted) {
+        finish();
+        controller.error(signal.reason ?? new Error("Drive stream aborted"));
+        await iterator.return?.();
+        return;
+      }
       const next = await iterator.next();
+      if (signal.aborted) {
+        finish();
+        try {
+          controller.error(signal.reason ?? new Error("Drive stream aborted"));
+        } catch {
+          // Already errored by abort listener.
+        }
+        await iterator.return?.();
+        return;
+      }
       if (next.done) {
+        finish();
         if (received !== length) {
           controller.error(
             new Error("Drive stream ended before its range was complete")
@@ -147,12 +225,14 @@ function exactBytes(
       }
       received += next.value.byteLength;
       if (received > length) {
+        finish();
         controller.error(new Error("Drive stream exceeded its range"));
         return;
       }
       if (next.value.byteLength > 0) controller.enqueue(next.value);
     },
     async cancel() {
+      finish();
       await iterator.return?.();
     },
   });

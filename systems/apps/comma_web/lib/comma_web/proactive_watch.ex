@@ -319,8 +319,8 @@ defmodule CommaWeb.ProactiveWatch do
              true <- workspace["id"] == binding["workspace_id"],
              true <- row["agent_id"] == workspace["router_agent_id"],
              true <-
-               get_in(row, ["ifc", "creator"]) ==
-                 SalixIFC.Codec.encode_principal!({:comma_user, binding["user_id"]}),
+               SalixAgent.Loops.creator(row) ==
+                 SalixAgent.Principal.encode!({:comma_user, binding["user_id"]}),
              {:ok, agent} <- SalixAgent.Control.get(row["agent_id"]),
              true <- row["session_id"] == agent["router_session_id"],
              :ok <- current_consent(binding),
@@ -543,7 +543,7 @@ defmodule CommaWeb.ProactiveWatch do
     end
   end
 
-  # Use the same disclosure, IFC, archive and provider implementation as an
+  # Use the same disclosure, archive and provider implementation as an
   # ordinary Agent call. Product enrollment adds consent; it does not fork tools.
   defp execute(spec, ctx) do
     ctx = Map.merge(ctx, %{role: "router", runtime_kind: :internal, llm_tool_envelope: false})
@@ -887,7 +887,8 @@ defmodule CommaWeb.ProactiveWatch do
           },
           "poll_interval_ms" => args["poll_interval_ms"] || 0
         },
-        "ifc" => %{"creator" => SalixIFC.Codec.encode_principal!({:comma_user, user})},
+        # The person the Loop acts for; the column keeps its stored name.
+        "ifc" => %{"creator" => SalixAgent.Principal.encode!({:comma_user, user})},
         "status" => "paused",
         "updated_at" => SystemsClock.system_time(:millisecond)
       }

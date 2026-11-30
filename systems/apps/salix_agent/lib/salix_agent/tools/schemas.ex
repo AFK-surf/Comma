@@ -35,8 +35,7 @@ defmodule SalixAgent.Tools.Schemas do
       "properties" => %{
         "tool" => %{
           "type" => "string",
-          "description" =>
-            "Canonical tool name, dynamic operation id, or ifc for information-flow rules."
+          "description" => "Canonical tool name or dynamic operation id."
         }
       },
       "required" => ["tool"]
@@ -615,14 +614,24 @@ defmodule SalixAgent.Tools.Schemas do
         "dispatch_revision" => %{"type" => "string"},
         "connect_id" => %{"type" => "string"},
         "user_id" => %{"type" => "string"},
-        "report" => %{"type" => "string", "minLength" => 0, "maxLength" => 4_000}
+        "report" => %{"type" => "string", "minLength" => 0, "maxLength" => 4_000},
+        "sources" => %{
+          "type" => "array",
+          "minItems" => 1,
+          "maxItems" => 32,
+          "uniqueItems" => true,
+          "items" => %{"type" => "string", "pattern" => "^[^#]+(#[0-9]+)?$"},
+          "description" =>
+            "The read_recipient and read_shared_source results this report uses, as their tool call ids, with #<index> for one message of a page."
+        }
       },
       "required" => [
         "meeting_plan_id",
         "dispatch_revision",
         "connect_id",
         "user_id",
-        "report"
+        "report",
+        "sources"
       ]
     },
     "meeting.preparation.read_shared_source" => %{

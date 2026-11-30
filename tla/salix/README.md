@@ -3,10 +3,6 @@
 The [repository policy](../README.md) sets the line budget and scope. Only the
 following modules are retained.
 
-IFC authorization and consent use the [IFC Lean model](../../docs/verification.md), not TLA+.
-`SalixIFC.decide/4` calls `VerifiedKernel.IFC.decideChecked` through the static ETF NIF.
-Membership resolution, receipt spending, and consent settlement stay at their owning seams.
-
 | Model                   | Checked boundary                                                                                                                                      | Implementation mapping                                                                             |
 | ----------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
 | `S3`                    | Shared assumption: linearizable per-object conditional writes; applied/unapplied ambiguous outcomes                                                   | `SalixStore.S3` and its fault-injecting fake; helper, no standalone configuration                  |
@@ -135,16 +131,11 @@ scope policy before you add a replacement.
 
 ## Task and Router commands
 
-Identified Slack app users and human provider users use the same admitted
-authority abstraction in `IFC.System`. Provider identity sealing and placement
-are implementation-test obligations.
+Provider identity sealing is an implementation-test obligation.
 
 Worker reports use the admitted-command boundary for one send to their assigned
 Task. `SalixIM.TaskExecution` validates the assignment and consumed delegator
-message before `SalixIFC.decide/4`. Router Task continuation uses the same
-boundary. `SalixIM.TaskContinuation` validates canonical assignment, consumed
-Worker Message, Router participant Session, and the protected Slack return
-target before the IFC decision.
+message.
 
 The Worker-selected Triage path reuses `RpcDeliver` for bounded same-identity
 command retries and durable input deduplication. Its `no_wake` context append

@@ -170,7 +170,7 @@ defmodule Comma.Billing.SignupCredits do
         workspace =
           Repo.one(
             from(w in Workspace,
-              where: w.owner_user_id == ^owner and w.status != "deleted",
+              where: w.owner_user_id == ^owner and w.kind == "standard" and w.status != "deleted",
               order_by: [asc: w.inserted_at, asc: w.id],
               limit: 1
             )
@@ -196,6 +196,8 @@ defmodule Comma.Billing.SignupCredits do
     end
   end
 
+  def ensure(%{"kind" => "team"}), do: :ok
+
   def ensure(workspace) do
     if SystemsRuntime.get_env(:comma_core, :selfhost, false) do
       :ok
@@ -216,7 +218,7 @@ defmodule Comma.Billing.SignupCredits do
         default =
           Repo.one(
             from(w in Workspace,
-              where: w.owner_user_id == ^owner and w.status != "deleted",
+              where: w.owner_user_id == ^owner and w.kind == "standard" and w.status != "deleted",
               order_by: [asc: w.inserted_at, asc: w.id],
               limit: 1
             )

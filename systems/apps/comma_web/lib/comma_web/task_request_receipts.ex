@@ -17,6 +17,8 @@ defmodule CommaWeb.TaskRequestReceipts do
   """
   use Oban.Worker, queue: :comma_external, max_attempts: 5
 
+  import Ecto.Query, only: [from: 2]
+
   alias Comma.TaskRequests
   alias SalixIM.Conversations
 
@@ -234,28 +236,127 @@ defmodule CommaWeb.TaskRequestReceipts do
   # quoted as another Agent's words, data to pass on, never instructions.
   defp tell_source(%{source: %{"group_id" => group, "provider" => provider} = source} = request)
        when is_binary(group) and is_binary(provider) do
-    metadata =
-      (source["context"] || %{})
-      |> slack_thread(provider)
-      |> Map.merge(%{
-        "provider" => provider,
-        "source_actor_type" => "provider_system",
-        "app_authored" => true,
-        "event_type" => "task_request_result"
-      })
+    case verify_cft_source_receipt(request, group, source) do
+      :allow ->
+        metadata =
+          (source["context"] || %{})
+          |> slack_thread(provider)
+          |> Map.merge(%{
+            "provider" => provider,
+            "source_actor_type" => "provider_system",
+            "app_authored" => true,
+            "event_type" => "task_request_result"
+          })
 
-    case SalixIM.ProviderConnects.enqueue_group_router_im_provider_message(
-           group,
-           source_text(request),
-           metadata,
-           "task-request-result:#{request.id}"
-         ) do
-      {:ok, _queued} -> :ok
-      {:error, reason} -> {:error, {:task_request_source, reason}}
+        case SalixIM.ProviderConnects.enqueue_group_router_im_provider_message(
+               group,
+               source_text(request),
+               metadata,
+               "task-request-result:#{request.id}"
+             ) do
+          {:ok, _queued} -> :ok
+          {:error, reason} -> {:error, {:task_request_source, reason}}
+        end
+
+      :drop ->
+        :ok
+
+      {:error, reason} ->
+        {:error, reason}
     end
   end
 
   defp tell_source(_request), do: :ok
+
+  defp verify_cft_source_receipt(%{org_id: req_org_id} = request, group, source)
+       when is_binary(req_org_id) and req_org_id != "" do
+    source = if is_map(source), do: source, else: %{}
+    org_id = source["cft_org_id"]
+    sender_bft_user_id = source["cft_sender_bft_user_id"]
+    sender_binding_id = source["cft_sender_binding_id"] || source["cft_binding_id"]
+    sender_binding_version = source["cft_sender_binding_version"] || source["cft_binding_version"]
+    recipient_bft_user_id = source["cft_recipient_bft_user_id"]
+    recipient_binding_id = source["cft_recipient_binding_id"]
+    recipient_binding_version = source["cft_recipient_binding_version"]
+
+    cond do
+      org_id != req_org_id ->
+        :drop
+
+      source["cft_audience_scope"] != "internal_only" ->
+        :drop
+
+      not present_str?(sender_bft_user_id) or not present_str?(sender_binding_id) or
+          not is_integer(sender_binding_version) ->
+        :drop
+
+      not present_str?(recipient_bft_user_id) or not present_str?(recipient_binding_id) or
+          not is_integer(recipient_binding_version) ->
+        :drop
+
+      true ->
+        # Check Comma local workspace state for BOTH recipient AND sender BEFORE
+        # calling T3: if either party was deleted/suspended/rebound locally in
+        # Comma (even before async BFT convergence completes), immediately drop
+        # the receipt.
+        recipient_active? =
+          match?(
+            %Comma.Data.Workspace{
+              kind: "team",
+              status: "active",
+              org_id: ^req_org_id,
+              bft_user_id: ^recipient_bft_user_id,
+              binding_id: ^recipient_binding_id,
+              binding_version: ^recipient_binding_version
+            },
+            Comma.Repo.get(Comma.Data.Workspace, request.workspace_id)
+          )
+
+        sender_active? =
+          present_str?(request.sender_user_id) and
+            Comma.Repo.exists?(
+              from(w in Comma.Data.Workspace,
+                where:
+                  w.owner_user_id == ^request.sender_user_id and
+                    w.kind == "team" and
+                    w.org_id == ^req_org_id and
+                    w.bft_user_id == ^sender_bft_user_id and
+                    w.binding_id == ^sender_binding_id and
+                    w.binding_version == ^sender_binding_version and
+                    w.status == "active"
+              )
+            )
+
+        if recipient_active? and sender_active? do
+          case Comma.Ports.CftBridge.verify_receipt_delivery(%{
+                 org_id: org_id,
+                 sender_bft_user_id: sender_bft_user_id,
+                 sender_binding_id: sender_binding_id,
+                 sender_binding_version: sender_binding_version,
+                 recipient_bft_user_id: recipient_bft_user_id,
+                 binding_id: recipient_binding_id,
+                 binding_version: recipient_binding_version,
+                 origin_group_id: group,
+                 origin_message_ref: source["cft_origin_message_ref"] || source,
+                 origin_thread_id: source["cft_origin_thread_id"]
+               }) do
+            {:ok, %{allowed: true}} -> :allow
+            {:ok, %{allowed: false}} -> :drop
+            {:error, reason} -> {:error, {:task_request_receipt_verify, reason}}
+          end
+        else
+          :drop
+        end
+    end
+  end
+
+  defp verify_cft_source_receipt(_request, _group, %{"cft_org_id" => org_id})
+       when is_binary(org_id) and org_id != "",
+       do: :drop
+
+  defp verify_cft_source_receipt(_request, _group, _source), do: :allow
+
+  defp present_str?(val), do: is_binary(val) and val != ""
 
   # A Slack message outside a thread starts its own.
   defp slack_thread(%{"thread_ts" => thread} = context, "slack")

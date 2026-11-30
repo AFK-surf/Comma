@@ -181,14 +181,6 @@ defmodule BridgeForTeams.TriageDelegationProviderTest do
     assert {:ok, prepared} = TriageDelegation.prepare(original, original.delegation, ref)
     assert {:ok, %{"disposition" => "routed"}} = TriageDelegation.commit(prepared)
     context = handoff_context!(router_id, session_id, ref)
-    # This test starts at Provider admission, after the server's IFC decision.
-    # Its evidence must survive the Triage-specific immutable source mapping.
-    ifc_evidence = %{
-      "sources_label" => ["scope|#{authority["connect_id"]}|#{authority["approved_channel_id"]}"],
-      "requester" => "provider_user|#{authority["connect_id"]}|U_SOURCE"
-    }
-
-    context = Map.put(context, "ifc_evidence", ifc_evidence)
     assert_no_task!(group_id, ref)
 
     params = %{
@@ -241,9 +233,6 @@ defmodule BridgeForTeams.TriageDelegationProviderTest do
              create_task(router_id, params, context, "first-create")
 
     assert_single_task!(group_id, conversation_id, message_id, original, params)
-    assert {:ok, task} = Conversations.get_group_conversation(group_id, conversation_id)
-    assert task["source_refs"]["ifc_provenance"] == ifc_evidence["sources_label"]
-    assert task["source_refs"]["ifc_members"] == [ifc_evidence["requester"]]
 
     assert {:ok, %{"conversation_id" => ^conversation_id, "message_id" => ^message_id}} =
              create_task(router_id, params, context, "lost-reply-retry")
@@ -258,9 +247,7 @@ defmodule BridgeForTeams.TriageDelegationProviderTest do
     refute rotated_session_id == session_id
     assert {:ok, %{"disposition" => "routed"}} = TriageDelegation.commit(prepared)
 
-    rotated_context =
-      handoff_context!(router_id, rotated_session_id, ref)
-      |> Map.put("ifc_evidence", ifc_evidence)
+    rotated_context = handoff_context!(router_id, rotated_session_id, ref)
 
     assert rotated_context["trusted_origin"] == context["trusted_origin"]
 

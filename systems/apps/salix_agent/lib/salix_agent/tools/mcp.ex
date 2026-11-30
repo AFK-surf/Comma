@@ -8,7 +8,6 @@ defmodule SalixAgent.Tools.MCP do
   """
 
   alias SalixAgent.{CapabilityRequestStore, Waits}
-  alias SalixAgent.IFC.ConnectorLabels
 
   @normal_auto_wait_seconds SalixAgent.Tools.AsyncPolicy.normal_tool_auto_wait_seconds()
   @user_interaction_auto_wait_seconds SalixAgent.Tools.AsyncPolicy.user_interaction_tool_auto_wait_seconds()
@@ -124,8 +123,106 @@ defmodule SalixAgent.Tools.MCP do
 
   def definition_create(args, ctx) do
     args = stringify(args)
-    call_provider!(ctx, :create_definition, [args], "definition")
+
+    case builtin_plugin_for(args, ctx) do
+      nil ->
+        call_provider!(ctx, :create_definition, [args], "definition")
+
+      plugin ->
+        role = ctx[:role] || ctx["role"]
+
+        install_hint =
+          if is_binary(role) and role != "router" do
+            "Do not create a duplicate MCP definition: report that this Workspace needs the built-in plugin #{plugin["name"]} (#{plugin["id"]}) installed."
+          else
+            "Do not create a duplicate MCP definition: call " <>
+              "plugin.request_install(plugin_id: \"#{plugin["id"]}\", reason: ...) so the user installs it."
+          end
+
+        message =
+          "#{plugin["url"]} is the official MCP server of the built-in Comma plugin #{plugin["name"]} (#{plugin["id"]}), " <>
+            "which this Workspace has not installed. " <> install_hint
+
+        {:tool_failure,
+         Jason.encode!(%{
+           "code" => "builtin_plugin_mcp",
+           "message" => message,
+           "plugin" => %{"id" => plugin["id"], "name" => plugin["name"]}
+         }), "builtin_plugin_mcp", "user_reportable", message, []}
+    end
   end
+
+  # The uninstalled built-in plugin whose official MCP URL the new definition
+  # repeats, or nil. Only a Router's Workspace has a product catalog
+  # (`SalixAgent.PluginCatalog`); without one, or when a read fails, nothing
+  # is blocked.
+  defp builtin_plugin_for(args, ctx) do
+    urls = definition_urls(args)
+
+    with [_ | _] <- urls,
+         {:ok, %{tenant: tenant, group_id: group_id}} <-
+           SalixAgent.OAuthStore.agent_oauth_context(ctx_agent_id(ctx)),
+         {:ok, %{"uninstalled" => [_ | _] = uninstalled}} <-
+           SalixAgent.PluginCatalog.fetch(tenant, group_id),
+         {:ok, definitions} <- seam!().list_definitions(ctx_agent_id(ctx)) do
+      url_by_mcp_id =
+        Enum.reduce(definitions, %{}, fn definition, acc ->
+          Map.put(acc, definition["mcp_id"], definition_remote_urls(definition))
+        end)
+
+      Enum.find_value(uninstalled, fn plugin ->
+        plugin["mcp_ids"]
+        |> Enum.flat_map(&Map.get(url_by_mcp_id, &1, []))
+        |> Enum.find(&(&1 in urls))
+        |> case do
+          nil -> nil
+          url -> Map.put(plugin, "url", url)
+        end
+      end)
+    else
+      _no_match -> nil
+    end
+  rescue
+    _error -> nil
+  catch
+    :exit, _reason -> nil
+  end
+
+  # Every remote URL the create arguments name, normalized
+  # (`SalixAgent.PluginCatalog.normalize_url/1`).
+  defp definition_urls(args) do
+    metadata = args["server_metadata"] || args["server_json"]
+
+    servers =
+      case args["mcpServers"] do
+        %{} = servers -> Map.values(servers)
+        _ -> []
+      end
+
+    ([args["url"], args["remote_url"]] ++
+       remote_urls(args) ++
+       remote_urls(metadata) ++
+       Enum.map(
+         servers,
+         &(is_map(&1) && (&1["url"] || &1["serverUrl"] || &1["httpUrl"] || &1["baseUrl"]))
+       ))
+    |> Enum.map(&SalixAgent.PluginCatalog.normalize_url/1)
+    |> Enum.reject(&is_nil/1)
+    |> Enum.uniq()
+  end
+
+  defp definition_remote_urls(definition) when is_map(definition) do
+    (remote_urls(definition["server_metadata"]) ++ remote_urls(definition))
+    |> Enum.map(&SalixAgent.PluginCatalog.normalize_url/1)
+    |> Enum.reject(&is_nil/1)
+  end
+
+  defp definition_remote_urls(_definition), do: []
+
+  defp remote_urls(%{"remotes" => remotes}) when is_list(remotes),
+    do: Enum.map(remotes, &(is_map(&1) && &1["url"]))
+
+  defp remote_urls(_metadata), do: []
 
   def connect(args, ctx) do
     args = stringify(args)
@@ -208,7 +305,7 @@ defmodule SalixAgent.Tools.MCP do
     end
   end
 
-  def list(args, ctx), do: ConnectorLabels.group_audience(do_list(args, ctx), ctx)
+  def list(args, ctx), do: do_list(args, ctx)
 
   defp do_list(args, ctx) do
     args = stringify(args || %{})
@@ -235,7 +332,7 @@ defmodule SalixAgent.Tools.MCP do
     end
   end
 
-  def get(args, ctx), do: ConnectorLabels.group_audience(do_get(args, ctx), ctx)
+  def get(args, ctx), do: do_get(args, ctx)
 
   defp do_get(args, ctx) do
     args = stringify(args || %{})
@@ -260,11 +357,8 @@ defmodule SalixAgent.Tools.MCP do
     end
   end
 
-  # What a binding returned belongs to the Group that configured it, not to
-  # whatever this round happened to declare
-  # (docs/verification.md).
   def call_dynamic_operation("mcp." <> _rest = operation_id, args, ctx) when is_map(args),
-    do: ConnectorLabels.group_audience(do_call_dynamic_operation(operation_id, args, ctx), ctx)
+    do: do_call_dynamic_operation(operation_id, args, ctx)
 
   defp do_call_dynamic_operation("mcp." <> rest, args, ctx) do
     case String.split(rest, ".", parts: 2) do
@@ -393,13 +487,7 @@ defmodule SalixAgent.Tools.MCP do
     with {:ok, body} <- Base.decode64(data, ignore: :whitespace),
          path = "/artifacts/mcp-" <> SystemsRuntime.Proc.uuid() <> image_extension(mime),
          {:ok, event} <-
-           SalixAgent.FileBackend.prepare_write(
-             ctx
-             |> ConnectorLabels.file_ctx()
-             |> SalixAgent.StorageAuthorization.replacing_content(),
-             path,
-             body
-           ) do
+           SalixAgent.FileBackend.prepare_write(ctx, path, body) do
       {:ok,
        %{
          "type" => "image",

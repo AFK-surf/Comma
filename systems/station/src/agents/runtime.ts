@@ -92,6 +92,10 @@ export interface AgentDriver {
   detach(): void;
 }
 
+/// A driver could not start the process a session runs in (its login not lent, say): opening the session afresh would
+/// fail the same way, so the resumed session is not given up for it.
+export class RuntimeStartError extends Error {}
+
 /// A random UUID (v4), as runtimes take for session ids.
 export const uuid = () => crypto.randomUUID();
 

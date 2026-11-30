@@ -53,6 +53,7 @@ export class Downloads {
   readonly #asked = new Map<string, number>();
   readonly #permits = Semaphore.makeUnsafe(2);
   #accountKey: string | null | undefined = undefined;
+  activeWorkspaceId: (() => string | undefined) | undefined;
 
   constructor(ctx: Ctx) {
     this.#ctx = ctx;
@@ -191,7 +192,7 @@ export class Downloads {
       return;
     }
     const path = `${account.dbName}/${key}/${safeName(name)}`;
-    const request = fileRequest(source, this.#ctx);
+    const request = fileRequest(source, this.#ctx, this.activeWorkspaceId);
     const running: Omit<Running, "fiber"> & { fiber?: Running["fiber"] } = {
       received: 0,
       total: expect?.size ?? null,

@@ -3,6 +3,8 @@ defmodule BillingCommerce.CycleScheduler do
 
   use SystemsRuntime.Server
 
+  require Logger
+
   alias BillingCommerce.Subscriptions
 
   def start_link(opts) do
@@ -23,6 +25,16 @@ defmodule BillingCommerce.CycleScheduler do
   @impl true
   def handle_info(:run, state) do
     _ = Subscriptions.run_due_cycles(%{limit: state.limit})
+
+    try do
+      _ = BillingCommerce.TeamWorkspacePool.run_due_team_pool_allocations(%{limit: state.limit})
+    rescue
+      error ->
+        Logger.error(
+          "team workspace pool scheduler sweep failed: #{Exception.format(:error, error, __STACKTRACE__)}"
+        )
+    end
+
     schedule(state.interval_ms)
     {:noreply, state}
   end

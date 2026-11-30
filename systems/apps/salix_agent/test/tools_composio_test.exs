@@ -300,8 +300,7 @@ defmodule SalixAgent.Tools.ComposioTest do
       |> Map.merge(%{
         role: "worker",
         runtime_kind: :internal,
-        llm_tool_envelope: true,
-        ifc_mode: :off
+        llm_tool_envelope: true
       })
       |> SalixAgent.TestSupport.with_plugin_projection()
 

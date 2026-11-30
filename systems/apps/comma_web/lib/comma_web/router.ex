@@ -545,6 +545,75 @@ defmodule CommaWeb.Router do
     end)
   end
 
+  get "/v1/comma/public/im-guest/claims/:token" do
+    conn = put_resp_header(conn, "cache-control", "no-store")
+
+    case CommaWeb.IMGuestIntegration.preview_claim(token) do
+      {:ok, preview} -> send_json(conn, 200, preview)
+      {:error, :im_guest_claim_invalid} -> send_error(conn, 404, :im_guest_claim_invalid)
+    end
+  end
+
+  post "/v1/comma/public/im-guest/telegram-entry" do
+    conn = put_resp_header(conn, "cache-control", "no-store")
+
+    context = %{
+      "remote_ip" => remote_ip_string(conn.remote_ip),
+      "origin" => List.first(get_req_header(conn, "origin"))
+    }
+
+    case CommaWeb.IMGuestIntegration.issue_telegram_entry(conn.body_params || %{}, context) do
+      {:ok, entry} ->
+        send_json(conn, 200, entry)
+
+      {:error, :rate_limited, retry_after} ->
+        send_rate_limited(conn, retry_after)
+
+      {:error, :captcha_rejected} ->
+        send_error(conn, 403, :captcha_rejected)
+
+      {:error, reason}
+      when reason in [:captcha_unavailable, :im_guest_unavailable, :telegram_unavailable] ->
+        send_error(conn, 403, reason)
+
+      {:error, _reason} ->
+        send_error(conn, 503, :im_guest_unavailable)
+    end
+  end
+
+  post "/v1/comma/integrations/im-guest/claim" do
+    with_user(conn, fn user, session ->
+      case CommaWeb.IMGuestIntegration.redeem_claim(user, session, conn.body_params || %{}) do
+        {:ok, result} ->
+          send_json(conn, 200, result)
+
+        {:error, :forbidden} ->
+          send_error(conn, 403, :forbidden)
+
+        {:error, :guest_forbidden} ->
+          send_error(conn, 403, :guest_forbidden)
+
+        {:error, :im_guest_claim_invalid} ->
+          send_error(conn, 404, :im_guest_claim_invalid)
+
+        {:error, {:channel_already_linked, provider}} ->
+          send_json(conn, 409, %{"error" => "channel_already_linked", "provider" => provider})
+
+        {:error, :workspace_provisioning} ->
+          send_error(conn, 409, :workspace_provisioning)
+
+        {:error, reason} when reason in [:imessage_link_busy, :telegram_link_busy] ->
+          send_error(conn, 409, reason)
+
+        {:error, :not_found} ->
+          send_error(conn, 404, :not_found)
+
+        {:error, _reason} ->
+          send_error(conn, 503, :im_guest_unavailable)
+      end
+    end)
+  end
+
   post "/v1/comma/auth/google/attempt" do
     case Comma.GoogleAuth.start_attempt(auth_request_attrs(conn)) do
       {:ok, attempt} -> send_json(conn, 200, attempt)
@@ -781,6 +850,82 @@ defmodule CommaWeb.Router do
     end)
   end
 
+  get "/v1/comma/me/team-workspace-invitations" do
+    with_profile_management(conn, fn user, _session ->
+      if is_binary(user["email"]) and user["email"] != "" and
+           not Comma.GuestMode.guest_email?(user["email"]) do
+        _ =
+          Comma.Ports.CftBridge.claim_pending_bindings(user["id"], String.downcase(user["email"]))
+      end
+
+      {:ok, payload} = Comma.TeamWorkspaces.list_pending_invitations(user["id"])
+      send_json(conn, 200, payload)
+    end)
+  end
+
+  post "/v1/comma/me/team-workspace-invitations/:binding_id/accept" do
+    with_profile_management(conn, fn user, _session ->
+      version = (conn.body_params || %{})["binding_version"]
+
+      case Comma.TeamWorkspaces.accept_invitation(user["id"], binding_id, version) do
+        {:ok, workspace} ->
+          send_json(conn, 200, %{"workspace" => workspace})
+
+        {:error, :stale_binding_version} ->
+          send_error(conn, 409, :stale_binding_version)
+
+        {:error, :bft_subsystem_unavailable} ->
+          send_error(conn, 503, :bft_subsystem_unavailable)
+
+        {:error, reason} ->
+          comma_error(conn, reason)
+      end
+    end)
+  end
+
+  post "/v1/comma/me/team-workspace-invitations/:binding_id/decline" do
+    with_profile_management(conn, fn user, _session ->
+      version = (conn.body_params || %{})["binding_version"]
+
+      case Comma.TeamWorkspaces.decline_invitation(user["id"], binding_id, version) do
+        :ok ->
+          send_json(conn, 200, %{"status" => "declined"})
+
+        {:error, :stale_binding_version} ->
+          send_error(conn, 409, :stale_binding_version)
+
+        {:error, :bft_subsystem_unavailable} ->
+          send_error(conn, 503, :bft_subsystem_unavailable)
+
+        {:error, reason} ->
+          comma_error(conn, reason)
+      end
+    end)
+  end
+
+  get "/v1/comma/workspaces/:workspace_id/team-colleagues" do
+    with_user(conn, fn user, session ->
+      case Comma.TeamWorkspaces.list_colleagues(user, session, workspace_id) do
+        {:ok, payload} -> send_json(conn, 200, payload)
+        {:error, reason} -> comma_error(conn, reason)
+      end
+    end)
+  end
+
+  post "/v1/comma/workspaces/:workspace_id/team-colleagues/connect" do
+    with_user(conn, fn user, session ->
+      target_ws_id =
+        (conn.body_params || %{})["colleague_workspace_id"] ||
+          (conn.body_params || %{})["target_workspace_id"] ||
+          (conn.body_params || %{})["workspace_id"]
+
+      case Comma.TeamWorkspaces.connect_colleague(user, session, workspace_id, target_ws_id) do
+        {:ok, grant} -> send_json(conn, 200, %{"grant" => grant})
+        {:error, reason} -> comma_error(conn, reason)
+      end
+    end)
+  end
+
   post "/v1/comma/me/recordings/transcribe" do
     with_profile_management(conn, fn _user, _session ->
       CommaWeb.RecordingTranscription.call(conn)
@@ -801,7 +946,12 @@ defmodule CommaWeb.Router do
     with_profile_management(conn, fn user, _session ->
       params = conn.body_params || %{}
 
-      case Comma.Synchronicity.enroll_device(user["id"], params["nk"], params["label"]) do
+      case Comma.Synchronicity.enroll_device(
+             user["id"],
+             params["nk"],
+             params["label"],
+             workspace_id: params["workspace_id"]
+           ) do
         {:ok, device} -> send_json(conn, 200, device)
         {:error, reason} -> synchronicity_error(conn, reason)
       end
@@ -3148,7 +3298,7 @@ defmodule CommaWeb.Router do
   #
   # Keys that let an external service post to this workspace's Router. The
   # workspace's default group owns them; the signed-in user is the creator the
-  # key acts as under information-flow checking.
+  # key acts as.
   get "/v1/comma/workspaces/:workspace_id/router-api-keys" do
     with_router_api_keys(conn, workspace_id, fn workspace, _user ->
       Salix.Control.GroupApiKeys.list(
@@ -4791,6 +4941,7 @@ defmodule CommaWeb.Router do
 
       with :ok <- full_workspace_session(session),
            {:ok, workspace} <- Comma.Workspaces.authorize(user, session, workspace_id),
+           :ok <- forbid_team_workspace_billing(workspace),
            {:ok, checkout} <- observed_checkout(workspace, user, attrs) do
         send_json(conn, 201, public_billing_session(checkout))
       else
@@ -4803,6 +4954,7 @@ defmodule CommaWeb.Router do
     with_user(conn, fn user, session ->
       with :ok <- full_workspace_session(session),
            {:ok, workspace} <- Comma.Workspaces.authorize(user, session, workspace_id),
+           :ok <- forbid_team_workspace_billing(workspace),
            {:ok, portal} <-
              create_subscription_change(workspace, user, conn.body_params || %{}, :change) do
         send_json(conn, 201, portal)
@@ -4816,6 +4968,7 @@ defmodule CommaWeb.Router do
     with_user(conn, fn user, session ->
       with :ok <- full_workspace_session(session),
            {:ok, workspace} <- Comma.Workspaces.authorize(user, session, workspace_id),
+           :ok <- forbid_team_workspace_billing(workspace),
            {:ok, preview} <-
              create_subscription_change(workspace, user, conn.body_params || %{}, :preview) do
         send_json(conn, 200, preview)
@@ -4829,6 +4982,7 @@ defmodule CommaWeb.Router do
     with_user(conn, fn user, session ->
       with :ok <- full_workspace_session(session),
            {:ok, workspace} <- Comma.Workspaces.authorize(user, session, workspace_id),
+           :ok <- forbid_team_workspace_billing(workspace),
            {:ok, attrs} <- subscription_provider_attrs(workspace, user, conn.body_params || %{}),
            {:ok, result} <- BillingStripe.cancel_subscription_renewal(attrs) do
         send_json(conn, 200, result)
@@ -4844,6 +4998,7 @@ defmodule CommaWeb.Router do
 
       with :ok <- full_workspace_session(session),
            {:ok, workspace} <- Comma.Workspaces.authorize(user, session, workspace_id),
+           :ok <- forbid_team_workspace_billing(workspace),
            {:ok, command} <-
              BillingCommerce.RedeemCodeCommands.legacy_apply(%{
                "code" => attrs["code"],
@@ -4876,6 +5031,7 @@ defmodule CommaWeb.Router do
 
       with :ok <- full_workspace_session(session),
            {:ok, workspace} <- Comma.Workspaces.authorize(user, session, workspace_id),
+           :ok <- forbid_team_workspace_billing(workspace),
            :ok <- apple_provider(attrs),
            {:ok, plan} <- plan(attrs),
            :ok <- purchasable(plan),
@@ -4902,6 +5058,7 @@ defmodule CommaWeb.Router do
 
       with :ok <- full_workspace_session(session),
            {:ok, workspace} <- Comma.Workspaces.authorize(user, session, workspace_id),
+           :ok <- forbid_team_workspace_billing(workspace),
            :ok <- apple_provider(attrs),
            {:ok, _result} = recorded <-
              BillingApple.sync_transaction(attrs["transaction_id"], &billing_owner_email/1) do
@@ -4917,6 +5074,7 @@ defmodule CommaWeb.Router do
     with_user(conn, fn user, session ->
       with :ok <- full_workspace_session(session),
            {:ok, workspace} <- Comma.Workspaces.authorize(user, session, workspace_id),
+           :ok <- forbid_team_workspace_billing(workspace),
            {:ok, portal} <- create_portal(workspace, user, conn.body_params || %{}) do
         send_json(conn, 201, public_billing_session(portal))
       else
@@ -5092,12 +5250,19 @@ defmodule CommaWeb.Router do
       do:
         Map.merge(stream_context, %{
           task_requests: Comma.TaskRequests.subscribe_incoming(stream_context.workspace) == :ok,
-          sent_task_requests: Comma.TaskRequests.subscribe_sent(user) == :ok
+          sent_task_requests:
+            Comma.TaskRequests.subscribe_sent(user, stream_context.workspace) == :ok
         }),
       else: stream_context
   end
 
   defp with_task_requests(stream_context, _with, _user), do: stream_context
+
+  defp task_request_stream_domain(%{"kind" => "team", "org_id" => org_id})
+       when is_binary(org_id) and org_id != "",
+       do: {:org, org_id}
+
+  defp task_request_stream_domain(_workspace), do: :personal
 
   # The Tasks the Group's stations host, as they last reported them.
   get "/v1/comma/groups/:group_id/station-tasks" do
@@ -6286,6 +6451,9 @@ defmodule CommaWeb.Router do
   defp workspace_agent_models_error(conn, _reason),
     do: send_error(conn, 503, :workspace_agent_models_unavailable)
 
+  defp redeem_command_error(conn, :team_workspace_billing_managed_by_org),
+    do: send_error(conn, 403, :team_workspace_billing_managed_by_org)
+
   defp redeem_command_error(conn, reason)
        when reason in [
               :admin_command_already_failed,
@@ -6417,6 +6585,9 @@ defmodule CommaWeb.Router do
     do: comma_error(conn, reason)
 
   defp task_panel_result(conn, {:error, reason}), do: send_error(conn, 503, reason)
+
+  defp synchronicity_error(conn, :team_workspace_device_enroll_forbidden),
+    do: send_error(conn, 403, :team_workspace_device_enroll_forbidden)
 
   defp synchronicity_error(conn, :not_configured),
     do: send_error(conn, 503, :synchronicity_unavailable)
@@ -6581,6 +6752,9 @@ defmodule CommaWeb.Router do
        do: comma_error(conn, reason)
 
   defp mcp_servers_error(conn, _reason), do: send_error(conn, 503, :plugins_unavailable)
+
+  defp comma_error(conn, :team_workspace_billing_managed_by_org),
+    do: send_error(conn, 403, :team_workspace_billing_managed_by_org)
 
   defp comma_error(conn, :not_found), do: send_error(conn, 404, :not_found)
   defp comma_error(conn, :forbidden), do: send_error(conn, 403, :forbidden)
@@ -6991,12 +7165,29 @@ defmodule CommaWeb.Router do
               operation in ["patch", "cancel", "events", "accept", "status", "pin", "unpin"],
        do: comma_error(conn, reason)
 
-  defp conversation_error(conn, {:billing_unavailable, decision}),
-    do:
-      send_json(conn, 402, %{
+  defp conversation_error(conn, {:billing_unavailable, decision}) do
+    availability = SalixAgent.BillingAvailability.error(decision)
+
+    body =
+      %{
         error: "billing_unavailable",
         reason: conversation_billing_reason(decision)
-      })
+      }
+      |> then(fn map ->
+        case availability["exhaustion_scope"] do
+          scope when is_binary(scope) and scope != "" -> Map.put(map, :exhaustion_scope, scope)
+          _ -> map
+        end
+      end)
+      |> then(fn map ->
+        case availability["workspace_id"] do
+          ws_id when is_binary(ws_id) and ws_id != "" -> Map.put(map, :workspace_id, ws_id)
+          _ -> map
+        end
+      end)
+
+    send_json(conn, 402, body)
+  end
 
   defp conversation_error(conn, {:task_model_selection_failed, message}),
     do: task_model_selection_error(conn, message)
@@ -7222,7 +7413,7 @@ defmodule CommaWeb.Router do
   defp with_workspace_signal(conn, workspace_id, operation) do
     with_user(conn, fn user, session ->
       with :ok <- full_workspace_session(session),
-           {:ok, workspace} <- Comma.Workspaces.authorize(user, session, workspace_id),
+           {:ok, workspace} <- Comma.Workspaces.authorize_standard(user, session, workspace_id),
            {:ok, workspace} <- Comma.Salix.Client.impl().resolve_workspace_scope(workspace),
            {:ok, result} <- operation.(workspace, user) do
         conn
@@ -7779,6 +7970,9 @@ defmodule CommaWeb.Router do
   defp subscription_plan(%{mode: "subscription"}), do: :ok
   defp subscription_plan(_plan), do: {:error, :subscription_plan_required}
 
+  defp subscription_change_error(conn, :team_workspace_billing_managed_by_org),
+    do: send_error(conn, 403, :team_workspace_billing_managed_by_org)
+
   defp subscription_change_error(conn, reason)
        when reason in [
               :active_subscription_not_found,
@@ -7871,6 +8065,9 @@ defmodule CommaWeb.Router do
   end
 
   defp store_subscription_allowed(_workspace, _plan), do: :ok
+
+  defp store_error(conn, :team_workspace_billing_managed_by_org),
+    do: send_error(conn, 403, :team_workspace_billing_managed_by_org)
 
   defp store_error(conn, reason)
        when reason in [:invalid_store_provider, :invalid_plan_selector, :invalid_transaction_id],
@@ -8144,6 +8341,97 @@ defmodule CommaWeb.Router do
     end
   end
 
+  defp forbid_team_workspace_billing(%{"kind" => "team"}),
+    do: {:error, :team_workspace_billing_managed_by_org}
+
+  defp forbid_team_workspace_billing(_workspace), do: :ok
+
+  defp billing_summary(%{"kind" => "team"} = workspace) do
+    account_id = workspace["billing_account_id"]
+    org_id = workspace["org_id"]
+    now = SystemsClock.utc_now()
+
+    {purchased_seats, seats_unavailable} =
+      if is_binary(org_id) and org_id != "" do
+        case BillingCore.TeamsAccess.check(
+               BillingCore.TeamWorkspacePools.org_billing_account_id(org_id)
+             ) do
+          {:ok, seats} when is_integer(seats) and seats >= 0 -> {seats, false}
+          {:error, :billing_account_not_found} -> {0, false}
+          {:error, :teams_subscription_required} -> {0, false}
+          {:error, :billing_unavailable} -> {nil, true}
+          _ -> {nil, true}
+        end
+      else
+        {0, false}
+      end
+
+    team_pool =
+      case BillingCore.TeamWorkspacePools.get_member_summary(account_id, now) do
+        {:ok, summary} ->
+          pool_total = summary.pool_granted_credits
+          pool_remaining = summary.pool_remaining_credits
+          pool_used = max(pool_total - pool_remaining, 0)
+
+          %{
+            "org_id" => summary.org_id,
+            "org_name" => workspace["org_name"],
+            "pool_billing_account_id" => summary.pool_billing_account_id,
+            "pool_total_credits" => pool_total,
+            "pool_used_credits" => pool_used,
+            "pool_remaining_credits" => pool_remaining,
+            "purchased_seats" => purchased_seats,
+            "seats_unavailable" => seats_unavailable,
+            "member_cap_credits" => summary.cap_credits,
+            "cap_is_custom" => summary.cap_is_custom,
+            "member_used_credits" => summary.used_credits,
+            "member_remaining_credits" => summary.member_remaining_credits,
+            "effective_remaining_credits" => summary.effective_remaining_credits,
+            "status" => summary.status,
+            "period_start" =>
+              if(summary.period_start, do: DateTime.to_iso8601(summary.period_start)),
+            "period_end" => if(summary.period_end, do: DateTime.to_iso8601(summary.period_end))
+          }
+
+        :not_team_member ->
+          %{
+            "org_id" => org_id,
+            "org_name" => workspace["org_name"],
+            "pool_billing_account_id" =>
+              if(is_binary(org_id),
+                do: BillingCore.TeamWorkspacePools.pool_billing_account_id(org_id)
+              ),
+            "pool_total_credits" => 0,
+            "pool_used_credits" => 0,
+            "pool_remaining_credits" => 0,
+            "purchased_seats" => purchased_seats,
+            "seats_unavailable" => seats_unavailable,
+            "member_cap_credits" => 0,
+            "cap_is_custom" => false,
+            "member_used_credits" => 0,
+            "member_remaining_credits" => 0,
+            "effective_remaining_credits" => 0,
+            "status" => "suspended",
+            "period_start" => nil,
+            "period_end" => nil
+          }
+      end
+
+    %{
+      "billing_account_id" => account_id,
+      "workspace_kind" => "team",
+      "org_id" => org_id,
+      "org_name" => workspace["org_name"],
+      "managed_by_org" => true,
+      "current_credits" => team_pool["effective_remaining_credits"],
+      "non_llm_credits" => 0,
+      "non_llm_credits_expires_at" => nil,
+      "active_subscription" => nil,
+      "active_grants" => [],
+      "team_pool" => team_pool
+    }
+  end
+
   defp billing_summary(workspace) do
     account_id = workspace["billing_account_id"]
     now = SystemsClock.utc_now()
@@ -8196,6 +8484,11 @@ defmodule CommaWeb.Router do
 
     %{
       "billing_account_id" => account_id,
+      "workspace_kind" => workspace["kind"] || "standard",
+      "org_id" => nil,
+      "org_name" => nil,
+      "managed_by_org" => false,
+      "team_pool" => nil,
       "current_credits" => credits,
       "non_llm_credits" => non_llm_credits,
       "non_llm_credits_expires_at" =>
@@ -8905,7 +9198,22 @@ defmodule CommaWeb.Router do
             end
 
           {:sent_task_requests_changed, _user_id} ->
-            if stream_context[:sent_task_requests] == true do
+            if stream_context[:sent_task_requests] == true and
+                 task_request_stream_domain(stream_context.workspace) == :personal do
+              task_requests_invalidated(
+                conn,
+                deadline_ms,
+                stream_context,
+                owner_ref,
+                heartbeat_at_ms
+              )
+            else
+              task_list_sse_loop(conn, deadline_ms, stream_context, owner_ref, heartbeat_at_ms)
+            end
+
+          {:sent_task_requests_changed, _user_id, {:org, _org_id} = domain} ->
+            if stream_context[:sent_task_requests] == true and
+                 domain == task_request_stream_domain(stream_context.workspace) do
               task_requests_invalidated(
                 conn,
                 deadline_ms,

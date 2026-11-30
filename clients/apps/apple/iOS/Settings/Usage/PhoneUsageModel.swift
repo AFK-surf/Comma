@@ -22,11 +22,17 @@ final class PhoneUsageModel {
     var subscription: NSDictionary? { summary?.object("active_subscription") }
     var usage: NSDictionary? { value.object?.object("planUsage") }
     var allowance: NSDictionary? { value.object?.object("allowance") }
-    var credits: Int { summary?.int("current_credits") ?? 0 }
+    var credits: Int64 { summary?.int64("current_credits") ?? 0 }
+    var managedByOrg: Bool { summary?.bool("managed_by_org") == true }
+    var orgName: String? { summary?.string("org_name") ?? scope.workspace.orgName }
+    var teamPool: NSDictionary? { summary?.object("team_pool") }
     var unlimited: Bool { value.object?.bool("unlimited") == true }
     var resetsAt: Date? { Self.date(usage?.string("resetsAt")) }
     var grants: [NSDictionary] { summary?.objects("active_grants") ?? [] }
     var planName: String {
+        if managedByOrg {
+            return String(localized: "Managed by \(orgName ?? String(localized: "your organization"))")
+        }
         guard let subscription else { return String(localized: "No active subscription") }
         return subscription.object("plan")?.string("name") ?? value.object?.objects("plans").first {
             $0.string("package_code") == subscription.string("package_code") &&
@@ -43,9 +49,9 @@ final class PhoneUsageModel {
     var managedElsewhere: Bool { subscription != nil && (provider == "stripe" || provider == "google") }
     var subscriptionPlans: [NSDictionary] { storePlans("subscription") }
     var creditPacks: [NSDictionary] { storePlans("payment") }
-    var showPlansSection: Bool { managedElsewhere || provider == "apple" || !subscriptionPlans.isEmpty }
-    var showCreditPacksSection: Bool { !creditPacks.isEmpty }
-    var showStoreSection: Bool { storePrices != nil && (showPlansSection || showCreditPacksSection || notice != nil) }
+    var showPlansSection: Bool { !managedByOrg && (managedElsewhere || provider == "apple" || !subscriptionPlans.isEmpty) }
+    var showCreditPacksSection: Bool { !managedByOrg && !creditPacks.isEmpty }
+    var showStoreSection: Bool { !managedByOrg && storePrices != nil && (showPlansSection || showCreditPacksSection || notice != nil) }
 
     private func storePlans(_ mode: String) -> [NSDictionary] {
         guard let storePrices else { return [] }
@@ -85,7 +91,7 @@ final class PhoneUsageModel {
     func refresh() async { _ = await scope.perform("billing.refresh") }
 
     func buy(_ plan: NSDictionary) async {
-        guard let key = plan.string("plan_key"), purchasing == nil else { return }
+        guard !managedByOrg, let key = plan.string("plan_key"), purchasing == nil else { return }
         purchasing = key
         notice = nil
         defer { purchasing = nil }

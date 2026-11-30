@@ -1,5 +1,4 @@
 import VerifiedKernelProofs.Session.WorkSemanticExecution
-import VerifiedKernelProofs.IFC.Transfer
 import VerifiedKernelProofs.AgentLoop.Dispatch
 import VerifiedKernelProofs.Provider.Dispatch
 import VerifiedKernel.Session.Query.Storage

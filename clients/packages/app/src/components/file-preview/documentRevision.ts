@@ -86,8 +86,16 @@ function markIndex(text: string) {
   let end = text.length;
   while (end > 0 && /\s/u.test(text[end - 1]!)) end -= 1;
   if (end === 0) return -1;
-  const line = text.slice(text.lastIndexOf("\n", end - 1) + 1, end);
-  return words.test(line) && !fence.test(line) ? end : -1;
+  const start = text.lastIndexOf("\n", end - 1) + 1;
+  const line = text.slice(start, end);
+  if (!words.test(line) || fence.test(line)) return -1;
+  // A GFM table row drops characters past its closing pipe, so place the mark inside the last cell.
+  if (/^\s*\|.*\|$/u.test(line) && text[end - 2] !== "\\") {
+    let cellEnd = end - 1;
+    while (cellEnd > start && /[ \t]/u.test(text[cellEnd - 1]!)) cellEnd -= 1;
+    return cellEnd > start ? cellEnd : -1;
+  }
+  return end;
 }
 
 /**

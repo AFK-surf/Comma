@@ -170,8 +170,8 @@ export function buildOrgNav({
         sub("lark-triage:overview", t.triageOverview, larkTriagePaths.overview),
         sub("lark-triage:timeline", t.triageTimeline, larkTriagePaths.timeline),
       ]),
-    capabilities.information_flow &&
-      page("data-policy", "dataPolicy", t.dataPolicy, "/information-flow"),
+    capabilities.data_policy &&
+      page("data-policy", "dataPolicy", t.dataPolicy, "/data-policy"),
     capabilities.operations && page("health", "health", t.health, "/operations"),
     page("runners", "runners", t.runners, "/fin"),
     page("members", "members", t.members, "/members"),

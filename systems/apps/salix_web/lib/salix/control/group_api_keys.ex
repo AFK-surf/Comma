@@ -73,8 +73,7 @@ defmodule Salix.Control.GroupApiKeys do
 
   `actor` names who created it: `"comma_user:<id>"`, `"salix_admin"`,
   `"tenant_api"` or `"agent:<agent_id>"`. A key acts with its creator's
-  authority under information-flow checking (§5.7), so the actor is a stored
-  fact, not a log line.
+  authority, so the actor is a stored fact, not a log line.
   """
   @spec create(String.t(), String.t(), map(), String.t(), String.t()) ::
           {:ok, key_record()} | {:error, term()}
@@ -256,8 +255,8 @@ defmodule Salix.Control.GroupApiKeys do
   def touch_last_used(_key_id), do: :ok
 
   @doc """
-  The information-flow principal a key's messages act as: the key wrapped
-  around its creator, `{:api_key, key_id, creator}` (§5.7), in wire form.
+  The principal a key's messages act as: the key wrapped around its creator,
+  `{:api_key, key_id, creator}`, in wire form.
 
   A key made from the Comma app carries that user's authority. A key made from
   the Salix dashboard, the tenant API, or a Router carries `system`, which
@@ -281,7 +280,7 @@ defmodule Salix.Control.GroupApiKeys do
         _admin_or_tenant -> :system
       end
 
-    case SalixIFC.Codec.encode_principal({:api_key, key_id, creator}) do
+    case SalixAgent.Principal.encode({:api_key, key_id, creator}) do
       {:ok, encoded} -> encoded
       :error -> nil
     end

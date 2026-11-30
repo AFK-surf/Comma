@@ -190,6 +190,7 @@ defmodule CommaWeb.IMessagePhotonRuntime do
 
   defp receive_pass(opts) do
     IMessageLinks.prune_expired_claims()
+    Comma.IMGuest.prune_expired_claims()
     if Keyword.get(opts, :reconcile_assignments, false), do: release_unused_assignments()
 
     with {:ok, cursor} <- cursor() do

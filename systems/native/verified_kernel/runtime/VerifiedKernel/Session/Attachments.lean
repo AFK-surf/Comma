@@ -73,26 +73,14 @@ def toolSource (name : Term) (blocks : List Term) : Term :=
     a "image_read"
   else nil
 
--- The leading IFC source marker (`[src:…]` and a newline) of a runtime
--- message's content, as `Provider.Messages.runtimeContent` reads it, or empty.
-def sourceMarker (raw : ByteArray) : ByteArray := Id.run do
-  if raw.size < 6 || raw.extract 0 5 != "[src:".toUTF8 then return ByteArray.empty
-  for index in [5:raw.size] do
-    if raw[index]! == 93 then
-      if index + 1 < raw.size && raw[index + 1]! == 10 then return raw.extract 0 (index + 2)
-      return ByteArray.empty
-    if raw[index]! == 10 then return ByteArray.empty
-  return ByteArray.empty
-
 /-- The text block that keeps a completion notice's facts when its stored
 result replaces the notice's content: the model must still see which call
-completed, and the IFC marker that lets it cite the result. -/
-def completionNotice (m id name : Term) : KernelM Term := do
+completed. -/
+def completionNotice (id name : Term) : KernelM Term := do
   let notice ← encode (obj [("type", b "tool_call_completed"), ("tool_call_id", id),
     ("tool_name", name), ("status", b "completed"),
     ("note", b "tool call completed after returning early; its result is attached below")])
-  let marker := sourceMarker (bytes (Provider.field m "content"))
-  return obj [("type", b "text"), ("text", .binary (marker ++ bytes notice))]
+  return obj [("type", b "text"), ("text", notice)]
 
 def runtimeSource (m : Term) : KernelM (Option (List Term × Term)) := do
   -- The notification names a stored result. Its content cannot authorize a VFS read.
@@ -111,16 +99,13 @@ def runtimeSource (m : Term) : KernelM (Option (List Term × Term)) := do
   let resolved := if name == b "tool_call.get_result" then canonical (get result "content")
     else (direct (get result "content")).map (fun blocks => (blocks, name))
   let some (blocks, innerName) := resolved | return none
-  let notice ← completionNotice m id name
+  let notice ← completionNotice id name
   return some (notice :: blocks, innerName)
 
 def structuredBlock (block : Term) : Bool :=
   let type := get block "type"
   (type == b "dynamic_ui" && (nonempty (get block "ui_ref") || nonempty (get block "path"))) ||
   (type == b "conversation_ref" && nonempty (get block "conversation_id"))
-
-def commandHint : ByteArray :=
-  "IFC: command input; use this ref as request when acting on it.\n".toUTF8
 
 def conversationPrefix (raw : ByteArray) : ByteArray := Id.run do
   if raw.size < 16 || raw.extract 0 14 != "[conversation ".toUTF8 then return ByteArray.empty
@@ -132,21 +117,11 @@ def conversationPrefix (raw : ByteArray) : ByteArray := Id.run do
     if raw[index]! == 10 then return ByteArray.empty
   return ByteArray.empty
 
--- Leading annotations `Session.Request.annotate` prepends to a user message
--- (`[src:…]\n`, optional IFC command hint, optional `[conversation …] `).
-def userPrefix (raw : ByteArray) : ByteArray × ByteArray := Id.run do
-  let mut pos : Nat := 0
-  let marker := sourceMarker raw
-  if marker.size > 0 then
-    pos := marker.size
-    if pos + commandHint.size ≤ raw.size &&
-        raw.extract pos (pos + commandHint.size) == commandHint then
-      pos := pos + commandHint.size
-  let rest := raw.extract pos raw.size
-  let conv := conversationPrefix rest
-  if conv.size > 0 then
-    pos := pos + conv.size
-  return (raw.extract 0 pos, raw.extract pos raw.size)
+-- The leading annotation `Session.Request.annotate` prepends to a user
+-- message (`[conversation …] `), if any.
+def userPrefix (raw : ByteArray) : ByteArray × ByteArray :=
+  let conv := conversationPrefix raw
+  (conv, raw.extract conv.size raw.size)
 
 def prependPrefix (prefixBytes : ByteArray) (blocks : List Term) : List Term :=
   if prefixBytes.size == 0 then blocks
@@ -256,6 +231,16 @@ def candidate (enabled : Bool) (watermark message : Term) : Bool :=
   enabled && member (Provider.field message "role") ["user", "tool", "runtime"] &&
     (!watermark.isInteger || (id.isInteger && integerValue id > integerValue watermark))
 
+/-- An assistant message at or below the acknowledgement watermark. The request
+that produced it read the attachments after the watermark of its turn; a later
+request reads the acknowledged ones raw. The messages before it can change, so a
+provider that binds replayed thinking to its prefix may reject that thinking.
+`Provider.Request.thinkingReplay` drops it where the provider cannot. -/
+def acknowledged (enabled : Bool) (watermark message : Term) : Bool :=
+  let id := Provider.field message "id"
+  enabled && Provider.field message "role" == b "assistant" && watermark.isInteger &&
+    id.isInteger && integerValue id ≤ integerValue watermark
+
 /-- Reads, in one batch, the result records that `inline` would request for
 `messages`, and pairs each request with its answer. A caller reads them before
 it builds a request from these messages, so a resumed query does not build the
@@ -299,6 +284,8 @@ def inline (messages : List Term) (watermark : Term) (enabled : Bool := true)
       if Provider.field message "role" == b "runtime" then projected := putField projected "role" (b "user")
     if member (Provider.field message "role") ["user", "tool", "runtime"] then
       projected := dropField projected "result_seq"
+    if acknowledged enabled watermark message then
+      projected := putField projected "acknowledged" (a "true")
     projectedMessages := projected :: projectedMessages
   return projectedMessages.reverse
 

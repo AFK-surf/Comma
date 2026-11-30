@@ -1,12 +1,21 @@
 // A workspace's Task Feed (chronological Task milestone & outcome stream). Each `(workspace, attention)` feed is kept
 // on the device per account (`doc` "task-feed:<workspace>:<all|attention>"), and the reader's watermark is kept in
 // `doc` "task-feed-seen:<workspace>", so opening the feed shows cached entries at once with zero flicker. While a UI
-// shows a feed, the core reads its first page again, keeps one group event stream open per shown workspace, and reads
-// the feed again whenever that stream (or `tasks` refresh) says the workspace's Tasks changed.
+// shows a feed, the core re-reads its loaded pages (bounded), keeps one group event stream open per shown workspace,
+// and refreshes the feed whenever that stream (or `tasks` refresh / archive) says the workspace's Tasks changed.
 //
-// Bounds: one read per (workspace, attention) in flight (scheduler key), 5 s timeout per request; one SSE stream per
-// shown workspace reconnected with 1, 2, 4, 8, 15 s backoff; failed reads retried with the same backoff while shown;
-// single-task activity history bounded to 50 pages of 100 messages. No polling.
+// Bounds & cardinality:
+// - Per-user active workspace feed: 1 in-flight refresh per (workspace, attention) via scheduler key; 5 s timeout per GET.
+// - Pages per refresh: min(loadedPages, MAX_REFRESH_PAGES=10) sequential GETs of 25 entries (max 250 entries);
+//   the default viewport with no load-more issues 1 GET per refresh. If a user scrolled past 10 pages, refresh
+//   truncates cached pages to the newest 10 pages (250 entries) with truthful hasMore/nextCursor so deeper pages
+//   can be loaded again on demand.
+// - Per SSE invalidation event on a shown workspace: at most 1 refresh per shown attention (Tasks' streamed refreshes
+//   do not re-trigger TaskFeed while TaskFeed's own SSE stream is connected; unshown attention views are marked stale
+//   and refreshed only when opened). One SSE stream per shown workspace reconnected with 1, 2, 4, 8, 15 s backoff;
+//   failed page-1 reads retry with the same backoff while shown (transient deep-page failures keep the fresh prefix).
+// - Per-account in-memory maps bounded: #etags <= 64 entries, #evicted <= 64 entries.
+// - Single-task activity history bounded to 50 pages of 100 messages. No polling.
 import type { ChatMessage, ChatTaskActivity } from "@comma/chat-contract";
 import { taskStatusBucket } from "@comma/i18n";
 import {
@@ -49,6 +58,7 @@ import type { Tasks } from "./tasks.ts";
 import type { Workspaces } from "./workspaces.ts";
 
 const LIMIT = 25;
+const MAX_REFRESH_PAGES = 10;
 const TIMEOUT_MS = 5_000;
 const RETRY_MS = [1_000, 2_000, 4_000, 8_000, 15_000];
 const ACTIVITY_PAGE_LIMIT = 100;
@@ -82,6 +92,7 @@ type FeedState = {
 
 type StreamState = {
   streaming?: string;
+  connected?: boolean;
 };
 
 const feedDoc = (workspace: string, attention: AttentionKey) =>
@@ -158,45 +169,36 @@ function errorCode(error: CoreError): TaskFeedErrorCode {
   return "unknown";
 }
 
-function dedupeEntries(entries: readonly TaskFeedEntry[]): TaskFeedEntry[] {
-  const seenIds = new Set<string>();
-  const seenConversations = new Set<string>();
-  const result: TaskFeedEntry[] = [];
-  for (const entry of entries) {
-    if (seenIds.has(entry.id) || seenConversations.has(entry.conversationId)) {
-      continue;
-    }
-    seenIds.add(entry.id);
-    seenConversations.add(entry.conversationId);
-    result.push(entry);
-  }
-  return result;
+function feedPagePath(
+  groupId: string,
+  attention: AttentionKey,
+  cursor?: string
+): string {
+  const params = [`limit=${LIMIT}`];
+  if (cursor) params.push(`cursor=${encodeURIComponent(cursor)}`);
+  if (attention === "attention") params.push("attention=1");
+  return `${route`/v1/comma/groups/${groupId}/task-feed`}?${params.join("&")}`;
 }
 
-function refreshed(pages: readonly FeedPage[], first: FeedPage): FeedPage[] {
-  const firstEntries = dedupeEntries(first.entries);
-  const normalizedFirst =
-    firstEntries.length === first.entries.length
-      ? first
-      : { ...first, entries: firstEntries };
-  if (pages.length <= 1) return [normalizedFirst];
-  const seenIds = new Set(firstEntries.map((entry) => entry.id));
-  const seenConversations = new Set(firstEntries.map((entry) => entry.conversationId));
-  return [
-    normalizedFirst,
-    ...pages.slice(1).map((page) => {
-      const entries: TaskFeedEntry[] = [];
-      for (const entry of page.entries) {
-        if (seenIds.has(entry.id) || seenConversations.has(entry.conversationId)) {
-          continue;
-        }
-        seenIds.add(entry.id);
-        seenConversations.add(entry.conversationId);
-        entries.push(entry);
+function dedupePages(pages: readonly FeedPage[]): FeedPage[] {
+  const seenIds = new Set<string>();
+  const seenConversations = new Set<string>();
+  return pages.map((page) => {
+    const entries: TaskFeedEntry[] = [];
+    for (const entry of page.entries) {
+      if (
+        entry.statusBucket === "archived" ||
+        seenIds.has(entry.id) ||
+        seenConversations.has(entry.conversationId)
+      ) {
+        continue;
       }
-      return entries.length === page.entries.length ? page : { ...page, entries };
-    }),
-  ];
+      seenIds.add(entry.id);
+      seenConversations.add(entry.conversationId);
+      entries.push(entry);
+    }
+    return entries.length === page.entries.length ? page : { ...page, entries };
+  });
 }
 
 function appended(pages: readonly FeedPage[], next: FeedPage): FeedPage[] {
@@ -210,7 +212,11 @@ function appended(pages: readonly FeedPage[], next: FeedPage): FeedPage[] {
   }
   const entries: TaskFeedEntry[] = [];
   for (const entry of next.entries) {
-    if (seenIds.has(entry.id) || seenConversations.has(entry.conversationId)) {
+    if (
+      entry.statusBucket === "archived" ||
+      seenIds.has(entry.id) ||
+      seenConversations.has(entry.conversationId)
+    ) {
       continue;
     }
     seenIds.add(entry.id);
@@ -238,6 +244,9 @@ export class TaskFeed {
   readonly #states = new Map<string, FeedState>();
   readonly #streams = new Map<string, StreamState>();
   readonly #etags = new Map<string, { etag: string; value: unknown }>();
+  readonly #stagedArchived = new Set<string>();
+  readonly #evicted = new Map<string, number>();
+  #evictSeq = 0;
   readonly #made = new LastMade<string, TaskFeedSnapshot>(TOPIC_SPECS.taskFeed ?? null);
   #accountKey: string | null = null;
 
@@ -272,6 +281,9 @@ export class TaskFeed {
       this.#states.clear();
       this.#streams.clear();
       this.#etags.clear();
+      this.#stagedArchived.clear();
+      this.#evicted.clear();
+      this.#evictSeq = 0;
       this.#made.clear();
       for (const topic of ctx.kernel.store.liveTopics()) {
         if (topic.topic !== "taskFeed") continue;
@@ -384,11 +396,30 @@ export class TaskFeed {
     this.#settleKept();
   }
 
-  /** Called when `tasks` refreshed a workspace: silently refreshes any shown Task Feed for that workspace. */
-  changed(workspace: string): void {
+  /**
+   * Called when `tasks` refreshed a workspace: prunes any archived Tasks from cached pages immediately,
+   * invalidates freshness for unshown feeds so the next open refreshes, and refreshes shown feeds unless
+   * this was a streamed `tasks` refresh and the feed's own SSE stream is already connected.
+   */
+  changed(
+    workspace: string,
+    archivedConversationIds?: ReadonlySet<string>,
+    fromTasksStream = false
+  ): void {
     const account = this.#ctx.session.current();
     if (!account) return;
+    if (archivedConversationIds && archivedConversationIds.size > 0) {
+      this.#recordEvictions(archivedConversationIds);
+      this.#pruneConversations(account, workspace, archivedConversationIds);
+    }
     const attentions = this.#shownAttentions(account, workspace);
+    for (const attention of ["all", "attention"] as const) {
+      const state = this.#states.get(stateKey(workspace, attention));
+      if (!state) continue;
+      delete state.refreshedAt;
+      if (!attentions.has(attention)) state.live = false;
+    }
+    if (fromTasksStream && this.#streamState(workspace).connected === true) return;
     for (const attention of attentions) {
       this.#ctx.runner.fork(
         this.#refresh(account, workspace, attention, Priority.background).pipe(
@@ -396,6 +427,106 @@ export class TaskFeed {
         )
       );
     }
+  }
+
+  /** Optimistically hides a Task being archived locally before the server answers. */
+  stageArchive(groupId: string, conversationId: string): void {
+    const account = this.#ctx.session.current();
+    if (!account) return;
+    if (this.#stagedArchived.has(conversationId)) return;
+    this.#stagedArchived.add(conversationId);
+    for (const workspaceId of this.#workspaceIdsForGroup(account, groupId)) {
+      this.#invalidate(workspaceId);
+    }
+  }
+
+  /** Clears a staged local archive; restores visibility immediately if the server rejected it. */
+  settleArchive(groupId: string, conversationId: string, committed: boolean): void {
+    const had = this.#stagedArchived.delete(conversationId);
+    if (!committed && had) {
+      const account = this.#ctx.session.current();
+      if (!account) return;
+      for (const workspaceId of this.#workspaceIdsForGroup(account, groupId)) {
+        this.#invalidate(workspaceId);
+      }
+    }
+  }
+
+  /** Called once the server commits archiving or unarchiving a Task in `groupId`. */
+  archiveChanged(
+    groupId: string,
+    conversationId: string,
+    action: "archive" | "unarchive"
+  ): void {
+    const account = this.#ctx.session.current();
+    if (!account) return;
+    if (action === "unarchive") {
+      this.#evicted.delete(conversationId);
+    }
+    const archivedIds = action === "archive" ? new Set([conversationId]) : undefined;
+    for (const workspaceId of this.#workspaceIdsForGroup(account, groupId)) {
+      this.changed(workspaceId, archivedIds, false);
+    }
+  }
+
+  #workspaceIdsForGroup(account: Account, groupId: string): Set<string> {
+    const workspaceIds = new Set<string>();
+    for (const workspace of this.#workspaces.list(account) ?? []) {
+      if (workspace.group_id === groupId) workspaceIds.add(workspace.id);
+    }
+    for (const topic of this.#ctx.kernel.store.liveTopics()) {
+      if (topic.topic !== "taskFeed") continue;
+      const workspace = this.#workspaceOf(account, topic.workspace);
+      if (workspace?.group_id === groupId) workspaceIds.add(workspace.id);
+    }
+    return workspaceIds;
+  }
+
+  #recordEvictions(conversationIds: ReadonlySet<string>): void {
+    if (conversationIds.size === 0) return;
+    this.#evictSeq += 1;
+    for (const id of conversationIds) {
+      this.#evicted.delete(id);
+      if (this.#evicted.size >= 64) {
+        this.#evicted.delete(this.#evicted.keys().next().value!);
+      }
+      this.#evicted.set(id, this.#evictSeq);
+    }
+  }
+
+  #stripEvictedAfter(pages: readonly FeedPage[], sinceSeq: number): FeedPage[] {
+    if (this.#evictSeq === sinceSeq) return pages as FeedPage[];
+    return pages.map((page) => {
+      const entries = page.entries.filter(
+        (entry) => (this.#evicted.get(entry.conversationId) ?? 0) <= sinceSeq
+      );
+      return entries.length === page.entries.length ? page : { ...page, entries };
+    });
+  }
+
+  #pruneConversations(
+    account: Account,
+    workspace: string,
+    conversationIds: ReadonlySet<string>
+  ): void {
+    let pruned = false;
+    for (const attention of ["all", "attention"] as const) {
+      const kept = this.#keptFeed(account, workspace, attention);
+      if (!kept) continue;
+      let changed = false;
+      const pages = kept.pages.map((page) => {
+        const entries = page.entries.filter(
+          (entry) => !conversationIds.has(entry.conversationId)
+        );
+        if (entries.length === page.entries.length) return page;
+        changed = true;
+        return { ...page, entries };
+      });
+      if (changed && this.#putKept(account, workspace, attention, { ...kept, pages })) {
+        pruned = true;
+      }
+    }
+    if (pruned) this.#invalidate(workspace);
   }
 
   #account(): Effect.Effect<Account, CoreError> {
@@ -546,28 +677,73 @@ export class TaskFeed {
         return;
       }
       resolvedWorkspaceId = workspace.id;
-      const query =
-        attention === "attention" ? `limit=${LIMIT}&attention=1` : `limit=${LIMIT}`;
-      const path = `${route`/v1/comma/groups/${workspace.group_id}/task-feed`}?${query}`;
-      const page = yield* this.#get(account, path, taskFeedPageSchema);
-      if (page.entries.some((entry) => entry.group_id !== workspace.group_id))
-        return yield* Effect.fail(
-          new CoreError("bad_response", "a task feed entry of another group")
-        );
-      if (page.has_more && !page.next_cursor)
-        return yield* Effect.fail(
-          new CoreError("bad_response", "a next feed page without its cursor")
-        );
       const kept = this.#keptFeed(account, workspace.id, attention);
-      const first: FeedPage = {
-        entries: page.entries.map(feedEntry),
-        hasMore: page.has_more,
-        ...(page.next_cursor ? { nextCursor: page.next_cursor } : {}),
-      };
+      const startPageCount = kept?.pages.length ?? 0;
+      const startLastCursor =
+        startPageCount > 0 ? kept!.pages[startPageCount - 1]?.nextCursor : undefined;
+      const targetPages = Math.min(Math.max(startPageCount, 1), MAX_REFRESH_PAGES);
+      const startEvictSeq = this.#evictSeq;
+      const pages: FeedPage[] = [];
+      let cursor: string | undefined;
+      let partialFailure = false;
+      for (let i = 0; i < targetPages; i++) {
+        const path = feedPagePath(workspace.group_id, attention, cursor);
+        const pageResult = yield* Effect.result(
+          this.#get(account, path, taskFeedPageSchema)
+        );
+        if (Result.isFailure(pageResult)) {
+          const code = errorCode(pageResult.failure);
+          if (
+            i === 0 ||
+            code === "session_product_lease_unavailable" ||
+            code === "protocol_mismatch"
+          ) {
+            return yield* Effect.fail(pageResult.failure);
+          }
+          // Page 1 already succeeded: keep the fresh prefix instead of discarding it or reconnecting SSE.
+          partialFailure = true;
+          break;
+        }
+        const page = pageResult.success;
+        if (page.entries.some((entry) => entry.group_id !== workspace.group_id))
+          return yield* Effect.fail(
+            new CoreError("bad_response", "a task feed entry of another group")
+          );
+        if (page.has_more && !page.next_cursor)
+          return yield* Effect.fail(
+            new CoreError("bad_response", "a next feed page without its cursor")
+          );
+        pages.push({
+          entries: page.entries.map(feedEntry),
+          hasMore: page.has_more,
+          ...(page.next_cursor ? { nextCursor: page.next_cursor } : {}),
+        });
+        if (!page.has_more || !page.next_cursor || page.next_cursor === cursor) break;
+        cursor = page.next_cursor;
+      }
+      let nextPages = dedupePages(pages);
+      // Preserve pages appended by a concurrent loadMore while this refresh was in flight,
+      // provided our refreshed tail still aligns with the cursor those extra pages started from.
+      if (
+        !partialFailure &&
+        startPageCount > 0 &&
+        startPageCount <= MAX_REFRESH_PAGES &&
+        pages.length === targetPages &&
+        startLastCursor !== undefined &&
+        pages[pages.length - 1]?.nextCursor === startLastCursor
+      ) {
+        const current = this.#keptFeed(account, workspace.id, attention);
+        if (current && current.pages.length > startPageCount) {
+          for (const extra of current.pages.slice(startPageCount)) {
+            nextPages = appended(nextPages, extra);
+          }
+        }
+      }
+      nextPages = this.#stripEvictedAfter(nextPages, startEvictSeq);
       if (
         !this.#putKept(account, workspace.id, attention, {
           groupId: workspace.group_id,
-          pages: refreshed(kept?.pages ?? [], first),
+          pages: nextPages,
         })
       )
         return;
@@ -643,19 +819,9 @@ export class TaskFeed {
       const workspace = this.#workspaceOf(account, wanted);
       if (!workspace) return;
       const kept = this.#keptFeed(account, workspace.id, attention);
-      const query =
-        attention === "attention"
-          ? `limit=${LIMIT}&cursor=${encodeURIComponent(cursor)}&attention=1`
-          : `limit=${LIMIT}&cursor=${encodeURIComponent(cursor)}`;
-      const path = `${route`/v1/comma/groups/${workspace.group_id}/task-feed`}?${query}`;
-      const page = yield* ctx.api.request(
-        account,
-        "GET",
-        path,
-        taskFeedPageSchema,
-        undefined,
-        TIMEOUT_MS
-      );
+      const startEvictSeq = this.#evictSeq;
+      const path = feedPagePath(workspace.group_id, attention, cursor);
+      const page = yield* this.#get(account, path, taskFeedPageSchema);
       if (page.entries.some((entry) => entry.group_id !== workspace.group_id))
         return yield* Effect.fail(
           new CoreError("bad_response", "a task feed entry of another group")
@@ -664,11 +830,12 @@ export class TaskFeed {
         return yield* Effect.fail(
           new CoreError("bad_response", "a next feed page without its cursor")
         );
-      const next: FeedPage = {
+      const rawNext: FeedPage = {
         entries: page.entries.map(feedEntry),
         hasMore: page.has_more,
         ...(page.next_cursor ? { nextCursor: page.next_cursor } : {}),
       };
+      const next = this.#stripEvictedAfter([rawNext], startEvictSeq)[0]!;
       const current = this.#keptFeed(account, workspace.id, attention);
       // If a concurrent refresh moved the feed's tail away from this cursor, drop the stale page.
       if (kept && current?.pages.at(-1)?.nextCursor !== cursor) return;
@@ -706,6 +873,7 @@ export class TaskFeed {
     const once = Effect.scoped(
       Effect.gen({ self: this }, function* () {
         const body = yield* ctx.api.stream(account, path);
+        streamState.connected = true;
         backoff = 0;
         yield* readEvents(body, (value) =>
           Effect.gen({ self: this }, function* () {
@@ -726,7 +894,14 @@ export class TaskFeed {
             )
               return;
             lastVersion = event.data.version;
-            const attentions = [...this.#shownAttentions(account, workspace.id)];
+            const attentions = this.#shownAttentions(account, workspace.id);
+            for (const attention of ["all", "attention"] as const) {
+              if (attentions.has(attention)) continue;
+              const state = this.#states.get(stateKey(workspace.id, attention));
+              if (!state) continue;
+              delete state.refreshedAt;
+              state.live = false;
+            }
             for (const attention of attentions) {
               const read = yield* Effect.result(
                 this.#refresh(account, workspace.id, attention, Priority.shown, true)
@@ -735,7 +910,13 @@ export class TaskFeed {
             }
           })
         );
-      })
+      }).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            streamState.connected = false;
+          })
+        )
+      )
     );
     this.#keepFor(
       workspace.id,
@@ -865,10 +1046,15 @@ export class TaskFeed {
     const last = kept.pages.at(-1);
     const hasMore = last?.hasMore === true;
     const nextCursor = hasMore && last?.nextCursor ? last.nextCursor : undefined;
+    const rawEntries = flattenedEntries(kept.pages);
+    const entries =
+      this.#stagedArchived.size === 0
+        ? rawEntries
+        : rawEntries.filter((entry) => !this.#stagedArchived.has(entry.conversationId));
     return {
       workspaceId,
       groupId,
-      entries: flattenedEntries(kept.pages),
+      entries,
       hasMore,
       ...(nextCursor ? { nextCursor } : {}),
       ...seenField,

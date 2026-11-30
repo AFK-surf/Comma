@@ -81,6 +81,38 @@ defmodule BillingCore.Metering.PendingChargeWorkerTest do
     assert length(Regex.scan(~r/backlog made no progress/, log)) == 1
   end
 
+  test "the no-progress warning says how many rows lack a price or failed, and the commonest of each" do
+    run = fn _opts ->
+      %{
+        selected_count: 4,
+        charged_count: 0,
+        backed_off_count: 3,
+        failed_count: 1,
+        pending_count: 4,
+        expired_count: 0,
+        unpriced: %{"anthropic/claude-x" => 2, "openai/gpt-y" => 1},
+        failed_reasons: %{"billing_account_surface_mismatch" => 1}
+      }
+    end
+
+    worker =
+      start_supervised!(
+        {PendingChargeWorker,
+         name: unique_name(), run: run, stuck_sweep_threshold: 1, interval_ms: :timer.hours(1)}
+      )
+
+    log =
+      capture_log(fn ->
+        SystemsRuntime.Proc.send(worker, :run)
+        settle_refute_receive(:never, 25)
+      end)
+
+    assert log =~
+             ~s(backlog made no progress sweeps=1 selected=4 pending=4 backed_off=3 failed=1) <>
+               ~s( top_unpriced="anthropic/claude-x"/2) <>
+               ~s( top_failed="billing_account_surface_mismatch"/1)
+  end
+
   test "disabled worker emits a bounded startup warning and never sweeps" do
     test_pid = SystemsRuntime.Proc.self()
 

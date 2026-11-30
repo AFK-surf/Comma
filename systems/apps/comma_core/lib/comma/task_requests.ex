@@ -79,6 +79,7 @@ defmodule Comma.TaskRequests do
   """
   def create_invite(user, session, workspace_id, attrs) do
     with {:ok, workspace} <- authorize_owner(user, session, workspace_id),
+         :ok <- forbid_team_invite(workspace),
          {:ok, settings} <- settings(attrs, %{}),
          :ok <- below_grant_limit(workspace["id"]) do
       now = now()
@@ -112,7 +113,8 @@ defmodule Comma.TaskRequests do
              mode: grant.mode,
              daily_limit: grant.daily_limit,
              pending_limit: grant.pending_limit
-           }) do
+           }),
+         :ok <- disallow_org_grant_auto_accept(grant, settings) do
       {:ok, grant} = grant |> Ecto.Changeset.change(Map.to_list(settings)) |> Repo.update()
       {:ok, owner_grant_view(grant, users([grant.grantee_user_id]))}
     else
@@ -121,6 +123,12 @@ defmodule Comma.TaskRequests do
       {:error, _reason} = error -> error
     end
   end
+
+  defp disallow_org_grant_auto_accept(%TaskRequestGrant{org_id: org_id}, %{mode: mode})
+       when is_binary(org_id) and mode != "review",
+       do: {:error, :forbidden}
+
+  defp disallow_org_grant_auto_accept(_grant, _settings), do: :ok
 
   @doc """
   Revokes a grant or an open invite. Its pending requests are declined, so a
@@ -357,7 +365,7 @@ defmodule Comma.TaskRequests do
           # The inviter's clients read again: their invite is now a person,
           # and the person's Workspace may be among their targets.
           incoming_changed(workspace.id)
-          sent_changed(workspace.owner_user_id)
+          sent_changed(workspace.owner_user_id, workspace.org_id)
           if back, do: incoming_changed(own["id"])
 
           grant = Repo.get!(TaskRequestGrant, grant.id)
@@ -380,12 +388,12 @@ defmodule Comma.TaskRequests do
       nil ->
         {:ok, nil}
 
-      # A Workspace the person cannot grant from (a guest's, one not ready)
+      # A Workspace the person cannot grant from (a guest's, a team's, one not ready)
       # leaves the invite one way (`reciprocal: false`).
       id when is_binary(id) ->
-        case authorize_owner(user, session, id) do
-          {:ok, workspace} -> {:ok, workspace}
-          {:error, _reason} -> {:ok, nil}
+        case Workspaces.authorize_standard(user, session, id) do
+          {:ok, %{"kind" => "standard"} = workspace} -> {:ok, workspace}
+          _ -> {:ok, nil}
         end
 
       _ ->
@@ -443,14 +451,86 @@ defmodule Comma.TaskRequests do
     end
   end
 
+  @doc """
+  Idempotently ensures an active org-scoped `mode: "review"` Task Request grant
+  from `target_workspace` (a `kind: "team"` Workspace) to `grantee_user_id`.
+  """
+  def ensure_org_colleague_grant(
+        %Workspace{kind: "team", org_id: org_id, status: "active"} = target_ws,
+        grantee_user_id
+      )
+      when is_binary(org_id) and is_binary(grantee_user_id) do
+    now = now()
+
+    case find_active_org_grant(org_id, target_ws.id, grantee_user_id) do
+      %TaskRequestGrant{} = existing ->
+        {:ok, owner_grant_view(existing, users([grantee_user_id]))}
+
+      nil ->
+        %TaskRequestGrant{
+          id: new_id("trg_"),
+          workspace_id: target_ws.id,
+          org_id: org_id,
+          created_by: grantee_user_id,
+          grantee_user_id: grantee_user_id,
+          status: "active",
+          mode: "review",
+          daily_limit: @default_daily_limit,
+          pending_limit: @default_pending_limit,
+          accepted_at: now
+        }
+        |> Ecto.Changeset.change()
+        |> Ecto.Changeset.unique_constraint([:org_id, :workspace_id, :grantee_user_id],
+          name: :comma_task_request_grants_org_ws_grantee_uidx
+        )
+        |> Ecto.Changeset.unique_constraint([:workspace_id, :grantee_user_id],
+          name: :comma_task_request_grants_active_grantee_index
+        )
+        |> then(fn cs ->
+          try do
+            Repo.insert(cs)
+          rescue
+            Ecto.ConstraintError -> {:error, :constraint_conflict}
+          end
+        end)
+        |> case do
+          {:ok, grant} ->
+            {:ok, owner_grant_view(grant, users([grantee_user_id]))}
+
+          {:error, _conflict_or_cs} ->
+            case find_active_org_grant(org_id, target_ws.id, grantee_user_id) do
+              %TaskRequestGrant{} = existing ->
+                {:ok, owner_grant_view(existing, users([grantee_user_id]))}
+
+              nil ->
+                {:error, :task_requests_unavailable}
+            end
+        end
+    end
+  end
+
+  def ensure_org_colleague_grant(_target_ws, _grantee_user_id), do: {:error, :forbidden}
+
+  defp find_active_org_grant(org_id, workspace_id, grantee_user_id) do
+    Repo.one(
+      from(g in TaskRequestGrant,
+        where:
+          g.org_id == ^org_id and g.workspace_id == ^workspace_id and
+            g.grantee_user_id == ^grantee_user_id and g.status == "active",
+        limit: 1
+      )
+    )
+  end
+
   ## Sender: requests
 
   @doc "The Workspaces the signed-in person may send requests to, with what they have left today."
-  def list_targets(user, session) do
-    with :ok <- full_session(session) do
+  def list_targets(user, session, opts \\ []) do
+    with :ok <- full_session(session),
+         {:ok, domain} <- resolve_domain(user, session, opts) do
       now = now()
 
-      rows =
+      query =
         from(grant in TaskRequestGrant,
           join: workspace in Workspace,
           on: workspace.id == grant.workspace_id,
@@ -461,7 +541,9 @@ defmodule Comma.TaskRequests do
           limit: @grant_limit,
           select: {grant, workspace}
         )
-        |> Repo.all()
+        |> scope_grants_domain(domain)
+
+      rows = Repo.all(query)
 
       owners = users(Enum.map(rows, fn {_grant, workspace} -> workspace.owner_user_id end))
       counts = usage(Enum.map(rows, fn {grant, _workspace} -> grant.id end), now)
@@ -496,15 +578,30 @@ defmodule Comma.TaskRequests do
   end
 
   @doc "The person's own Workspaces, which they send requests to without a grant."
-  def own_targets(user) do
+  def own_targets(user, opts \\ []) do
+    query =
+      case Keyword.get(opts, :org_id) do
+        org_id when is_binary(org_id) and org_id != "" ->
+          from(workspace in Workspace,
+            where:
+              workspace.owner_user_id == ^user["id"] and workspace.kind == "team" and
+                workspace.org_id == ^org_id and workspace.status == "active",
+            order_by: [asc: workspace.inserted_at, asc: workspace.id],
+            limit: @grant_limit
+          )
+
+        _personal ->
+          from(workspace in Workspace,
+            where:
+              workspace.owner_user_id == ^user["id"] and workspace.kind == "standard" and
+                workspace.status == "active",
+            order_by: [asc: workspace.inserted_at, asc: workspace.id],
+            limit: @grant_limit
+          )
+      end
+
     {:ok,
-     from(workspace in Workspace,
-       where:
-         workspace.owner_user_id == ^user["id"] and workspace.kind == "standard" and
-           workspace.status == "active",
-       order_by: [asc: workspace.inserted_at, asc: workspace.id],
-       limit: @grant_limit
-     )
+     query
      |> Repo.all()
      |> Enum.map(&%{"workspace_id" => &1.id, "workspace" => &1.name})}
   end
@@ -519,10 +616,9 @@ defmodule Comma.TaskRequests do
     with {:ok, content} <- required_text(attrs["content"], @content_bytes),
          {:ok, title} <- optional_text(attrs["title"], @title_bytes),
          {:ok, client_request_id} <- client_request_id(attrs["client_request_id"]) do
-      case Repo.get_by(TaskRequest,
-             sender_user_id: user["id"],
-             client_request_id: client_request_id
-           ) do
+      expected_org_id = Keyword.get(opts, :org_id)
+
+      case find_replay_request(user["id"], client_request_id, expected_org_id) do
         %TaskRequest{} = sent ->
           {:ok, sent_view(sent, sent_workspaces([sent]), now(), %{})}
 
@@ -533,33 +629,55 @@ defmodule Comma.TaskRequests do
             client_request_id,
             title || title_of(content),
             content,
-            opts[:source]
+            opts[:source],
+            expected_org_id
           )
       end
     end
   end
 
-  defp create_own_request(user, workspace_id, client_request_id, title, content, source) do
+  defp create_own_request(
+         user,
+         workspace_id,
+         client_request_id,
+         title,
+         content,
+         source,
+         expected_org_id
+       ) do
     now = now()
 
     Repo.transaction(fn ->
-      with %Workspace{status: "active", kind: "standard"} = workspace <-
-             from(w in Workspace,
-               where: w.id == ^to_string(workspace_id) and w.owner_user_id == ^user["id"],
-               lock: "FOR UPDATE"
-             )
-             |> Repo.one(),
+      ws_query =
+        if is_binary(expected_org_id) and expected_org_id != "" do
+          from(w in Workspace,
+            where:
+              w.id == ^to_string(workspace_id) and w.owner_user_id == ^user["id"] and
+                w.kind == "team" and w.org_id == ^expected_org_id and w.status == "active",
+            lock: "FOR UPDATE"
+          )
+        else
+          from(w in Workspace,
+            where:
+              w.id == ^to_string(workspace_id) and w.owner_user_id == ^user["id"] and
+                w.kind == "standard" and w.status == "active",
+            lock: "FOR UPDATE"
+          )
+        end
+
+      with %Workspace{} = workspace <- Repo.one(ws_query),
            :ok <- within_own_limits(workspace.id, user["id"], now) do
         request =
           Repo.insert!(%TaskRequest{
             id: new_id("trq_"),
             workspace_id: workspace.id,
+            org_id: workspace.org_id,
             sender_user_id: user["id"],
             client_request_id: client_request_id,
             title: title,
             content: content,
             status: "pending",
-            source: source,
+            source: snapshot_team_recipient(source, workspace),
             expires_at: DateTime.add(now, @request_ttl_seconds, :second)
           })
 
@@ -599,11 +717,12 @@ defmodule Comma.TaskRequests do
          {:ok, title} <- optional_text(attrs["title"], @title_bytes),
          {:ok, client_request_id} <- client_request_id(attrs["client_request_id"]),
          {:ok, sender_group_id} <-
-           sender_group(user, session, attrs["sender_workspace_id"], opts) do
-      case Repo.get_by(TaskRequest,
-             sender_user_id: user["id"],
-             client_request_id: client_request_id
-           ) do
+           sender_group(user, session, attrs["sender_workspace_id"], opts),
+         {:ok, domain} <-
+           resolve_send_domain(user, session, attrs["sender_workspace_id"], sender_group_id, opts) do
+      expected_org_id = domain_org_id(domain)
+
+      case find_replay_request(user["id"], client_request_id, expected_org_id) do
         %TaskRequest{} = sent ->
           {:ok, sent_view(sent, sent_workspaces([sent]), now(), %{})}
 
@@ -615,7 +734,8 @@ defmodule Comma.TaskRequests do
             title || title_of(content),
             content,
             sender_group_id,
-            opts[:source]
+            opts[:source],
+            expected_org_id
           )
       end
     end
@@ -640,7 +760,16 @@ defmodule Comma.TaskRequests do
 
   defp workspace_group(_user, _session, _workspace_id), do: {:ok, nil}
 
-  defp create_request(user, grant_id, client_request_id, title, content, sender_group_id, source) do
+  defp create_request(
+         user,
+         grant_id,
+         client_request_id,
+         title,
+         content,
+         sender_group_id,
+         source,
+         expected_org_id
+       ) do
     now = now()
 
     Repo.transaction(fn ->
@@ -652,20 +781,23 @@ defmodule Comma.TaskRequests do
                lock: "FOR UPDATE"
              )
              |> Repo.one(),
+           true <- grant.org_id == expected_org_id,
            %Workspace{status: "active"} = workspace <- Repo.get(Workspace, grant.workspace_id),
+           true <- workspace.org_id == expected_org_id,
            :ok <- within_limits(grant, now) do
         request =
           Repo.insert!(%TaskRequest{
             id: new_id("trq_"),
             grant_id: grant.id,
             workspace_id: grant.workspace_id,
+            org_id: grant.org_id,
             sender_user_id: user["id"],
             client_request_id: client_request_id,
             title: title,
             content: content,
             status: "pending",
             sender_group_id: sender_group_id,
-            source: source,
+            source: snapshot_team_recipient(source, workspace),
             expires_at: DateTime.add(now, @request_ttl_seconds, :second)
           })
 
@@ -676,7 +808,7 @@ defmodule Comma.TaskRequests do
       end
     end)
     |> case do
-      {:ok, {%TaskRequestGrant{mode: "auto_accept"}, workspace, request}} ->
+      {:ok, {%TaskRequestGrant{mode: "auto_accept", org_id: nil}, workspace, request}} ->
         request = auto_accept(workspace, request)
         if request.status == "pending", do: incoming_changed(workspace.id)
         {:ok, sent_view(request, %{workspace.id => workspace}, now(), %{})}
@@ -689,6 +821,17 @@ defmodule Comma.TaskRequests do
         error
     end
   end
+
+  defp snapshot_team_recipient(source, %Workspace{kind: "team"} = workspace)
+       when is_map(source) do
+    Map.merge(source, %{
+      "cft_recipient_bft_user_id" => workspace.bft_user_id,
+      "cft_recipient_binding_id" => workspace.binding_id,
+      "cft_recipient_binding_version" => workspace.binding_version
+    })
+  end
+
+  defp snapshot_team_recipient(source, _workspace), do: source
 
   # An auto-accepted request becomes a Task only where the Workspace runs it
   # inside Comma or on its Cloud VM; otherwise, and when the Task cannot be
@@ -707,8 +850,9 @@ defmodule Comma.TaskRequests do
   end
 
   @doc "The person's sent requests, newest first, with each accepted one's Task status."
-  def list_sent(user, session) do
-    with :ok <- full_session(session) do
+  def list_sent(user, session, opts \\ []) do
+    with :ok <- full_session(session),
+         {:ok, domain} <- resolve_domain(user, session, opts) do
       requests =
         from(request in TaskRequest,
           where:
@@ -717,6 +861,7 @@ defmodule Comma.TaskRequests do
           order_by: [desc: request.inserted_at, desc: request.id],
           limit: @page_limit
         )
+        |> scope_requests_domain(domain)
         |> Repo.all()
 
       workspaces = sent_workspaces(requests)
@@ -730,13 +875,16 @@ defmodule Comma.TaskRequests do
   end
 
   @doc "One sent request, with its Task's status and latest reply once accepted."
-  def get_sent(user, session, request_id) do
+  def get_sent(user, session, request_id, opts \\ []) do
     with :ok <- full_session(session),
+         {:ok, domain} <- resolve_domain(user, session, opts),
          %TaskRequest{sender_hidden_at: nil} = request <-
-           Repo.get_by(TaskRequest, id: to_string(request_id), sender_user_id: user["id"]) do
+           Repo.get_by(TaskRequest, id: to_string(request_id), sender_user_id: user["id"]),
+         true <- request.org_id == domain_org_id(domain) do
       workspaces = sent_workspaces([request])
       {:ok, sent_view(request, workspaces, now(), task_state(request))}
     else
+      false -> {:error, :not_found}
       %TaskRequest{} -> {:error, :not_found}
       nil -> {:error, :not_found}
       {:error, _reason} = error -> error
@@ -748,10 +896,12 @@ defmodule Comma.TaskRequests do
   A pending request must be withdrawn instead. The recipient's Task and
   rate-limit accounting are unchanged.
   """
-  def hide_sent(user, session, request_id) do
+  def hide_sent(user, session, request_id, opts \\ []) do
     with :ok <- full_session(session),
+         {:ok, domain} <- resolve_domain(user, session, opts),
          %TaskRequest{} = request <-
-           Repo.get_by(TaskRequest, id: to_string(request_id), sender_user_id: user["id"]) do
+           Repo.get_by(TaskRequest, id: to_string(request_id), sender_user_id: user["id"]),
+         true <- request.org_id == domain_org_id(domain) do
       now = now()
 
       if status(request, now) == "pending" do
@@ -763,10 +913,11 @@ defmodule Comma.TaskRequests do
           )
           |> Repo.update_all(set: [sender_hidden_at: now, updated_at: now])
 
-        if updated == 1, do: sent_changed(user["id"])
+        if updated == 1, do: sent_changed(user["id"], request.org_id)
         :ok
       end
     else
+      false -> {:error, :not_found}
       nil -> {:error, :not_found}
       {:error, _reason} = error -> error
     end
@@ -808,13 +959,16 @@ defmodule Comma.TaskRequests do
   The avatar of the person a sent request went to (its Workspace's owner), at
   revision `avatar_id`, for the request's sender: `{:ok, content_type, body}`.
   """
-  def recipient_avatar(user, session, request_id, avatar_id) do
+  def recipient_avatar(user, session, request_id, avatar_id, opts \\ []) do
     with :ok <- full_session(session),
+         {:ok, domain} <- resolve_domain(user, session, opts),
          %TaskRequest{} = request <-
            Repo.get_by(TaskRequest, id: to_string(request_id), sender_user_id: user["id"]),
+         true <- request.org_id == domain_org_id(domain),
          %Workspace{owner_user_id: owner} <- Repo.get(Workspace, request.workspace_id) do
       Comma.ProfileAvatar.fetch(owner, avatar_id)
     else
+      false -> {:error, :not_found}
       nil -> {:error, :not_found}
       {:error, _reason} = error -> error
     end
@@ -825,27 +979,32 @@ defmodule Comma.TaskRequests do
   revision `avatar_id`, through their active grant `grant_id`:
   `{:ok, content_type, body}`.
   """
-  def target_avatar(user, session, grant_id, avatar_id) do
+  def target_avatar(user, session, grant_id, avatar_id, opts \\ []) do
     with :ok <- full_session(session),
+         {:ok, domain} <- resolve_domain(user, session, opts),
          %TaskRequestGrant{} = grant <-
            Repo.get_by(TaskRequestGrant,
              id: to_string(grant_id),
              grantee_user_id: user["id"],
              status: "active"
            ),
+         true <- grant.org_id == domain_org_id(domain),
          %Workspace{owner_user_id: owner} <- Repo.get(Workspace, grant.workspace_id) do
       Comma.ProfileAvatar.fetch(owner, avatar_id)
     else
+      false -> {:error, :not_found}
       nil -> {:error, :not_found}
       {:error, _reason} = error -> error
     end
   end
 
   @doc "Withdraws a pending request the person sent."
-  def withdraw(user, session, request_id) do
+  def withdraw(user, session, request_id, opts \\ []) do
     with :ok <- full_session(session),
+         {:ok, domain} <- resolve_domain(user, session, opts),
          %TaskRequest{} = request <-
-           Repo.get_by(TaskRequest, id: to_string(request_id), sender_user_id: user["id"]) do
+           Repo.get_by(TaskRequest, id: to_string(request_id), sender_user_id: user["id"]),
+         true <- request.org_id == domain_org_id(domain) do
       now = now()
 
       case close_pending(request, "withdrawn", now) do
@@ -864,6 +1023,7 @@ defmodule Comma.TaskRequests do
           {:error, :task_request_closed}
       end
     else
+      false -> {:error, :not_found}
       nil -> {:error, :not_found}
       {:error, _reason} = error -> error
     end
@@ -891,25 +1051,47 @@ defmodule Comma.TaskRequests do
   defp incoming_topic(workspace_id), do: "task_requests:" <> workspace_id
 
   @doc """
-  Sends the calling process `{:sent_task_requests_changed, user_id}` each
-  time a request the person sent is decided or its Task reports a new status.
+  Sends the calling process `{:sent_task_requests_changed, user_id}` (for the
+  personal domain) or `{:sent_task_requests_changed, user_id, {:org, org_id}}`
+  (for a team workspace's org domain) each time a request the person sent in
+  that domain is decided or its Task reports a new status.
   The caller has already authorized the person (their task list stream).
   """
-  def subscribe_sent(%{"id" => user_id}) when is_binary(user_id),
-    do: Phoenix.PubSub.subscribe(pubsub(), sent_topic(user_id))
+  def subscribe_sent(user, workspace \\ nil)
 
-  def subscribe_sent(_user), do: {:error, :not_found}
+  def subscribe_sent(%{"id" => user_id}, workspace) when is_binary(user_id) do
+    domain = sent_domain_for_workspace(workspace)
+    Phoenix.PubSub.subscribe(pubsub(), sent_topic(user_id, domain))
+  end
 
-  # The sender's clients read their sent requests again.
-  defp sent_changed(user_id),
-    do:
-      Phoenix.PubSub.broadcast(
-        pubsub(),
-        sent_topic(user_id),
-        {:sent_task_requests_changed, user_id}
-      )
+  def subscribe_sent(_user, _workspace), do: {:error, :not_found}
 
-  defp sent_topic(user_id), do: "sent_task_requests:" <> user_id
+  # The sender's clients read their sent requests again (scoped to the request's domain).
+  defp sent_changed(user_id, org_id \\ nil) do
+    domain = sent_domain_for_org(org_id)
+
+    message =
+      case domain do
+        :personal -> {:sent_task_requests_changed, user_id}
+        {:org, _org_id} = org_domain -> {:sent_task_requests_changed, user_id, org_domain}
+      end
+
+    Phoenix.PubSub.broadcast(pubsub(), sent_topic(user_id, domain), message)
+  end
+
+  defp sent_domain_for_workspace(%{"kind" => "team", "org_id" => org_id})
+       when is_binary(org_id) and org_id != "",
+       do: {:org, org_id}
+
+  defp sent_domain_for_workspace(_workspace), do: :personal
+
+  defp sent_domain_for_org(org_id) when is_binary(org_id) and org_id != "", do: {:org, org_id}
+  defp sent_domain_for_org(_org_id), do: :personal
+
+  defp sent_topic(user_id, :personal), do: "sent_task_requests:" <> user_id
+
+  defp sent_topic(user_id, {:org, org_id}),
+    do: "sent_task_requests:" <> user_id <> ":org:" <> org_id
 
   ## Receipts: what an accepted request's Task tells its sender
 
@@ -946,7 +1128,7 @@ defmodule Comma.TaskRequests do
         )
         |> Repo.update_all(set: updates)
 
-      if updated == 1, do: sent_changed(request.sender_user_id)
+      if updated == 1, do: sent_changed(request.sender_user_id, request.org_id)
       :ok
     else
       {:ok, %TaskRequest{}} -> :ok
@@ -992,7 +1174,7 @@ defmodule Comma.TaskRequests do
         from(r in TaskRequest, where: r.id == ^request.id, select: r)
         |> Repo.update_all(set: [task_status: status, task_updated_at: now, updated_at: now])
 
-      sent_changed(request.sender_user_id)
+      sent_changed(request.sender_user_id, request.org_id)
       {:ok, updated, request.task_status}
     end
   end
@@ -1014,7 +1196,7 @@ defmodule Comma.TaskRequests do
       |> Repo.update_all(set: [task_status: status, task_updated_at: task_at, updated_at: now])
       |> case do
         {1, [updated]} ->
-          sent_changed(request.sender_user_id)
+          sent_changed(request.sender_user_id, request.org_id)
           {:ok, updated, nil}
 
         {0, _} ->
@@ -1080,7 +1262,7 @@ defmodule Comma.TaskRequests do
         )
         |> case do
           {1, [updated]} ->
-            sent_changed(request.sender_user_id)
+            sent_changed(request.sender_user_id, request.org_id)
             {:ok, updated, :new}
 
           {0, _} ->
@@ -1284,7 +1466,7 @@ defmodule Comma.TaskRequests do
     end)
     |> tap(fn
       # The acceptance its sender heard of is undone: they read it again.
-      {:ok, {1, _}} -> sent_changed(request.sender_user_id)
+      {:ok, {1, _}} -> sent_changed(request.sender_user_id, request.org_id)
       _ -> :ok
     end)
   end
@@ -1539,13 +1721,15 @@ defmodule Comma.TaskRequests do
       )
       |> Repo.update_all(set: [status: status, decided_at: now, updated_at: now] ++ extra)
 
-    if match?({1, _}, closed) and status != "withdrawn", do: sent_changed(request.sender_user_id)
+    if match?({1, _}, closed) and status != "withdrawn",
+      do: sent_changed(request.sender_user_id, request.org_id)
+
     closed
   end
 
   defp open_invite(token) do
     with true <- valid_token?(token),
-         %TaskRequestGrant{status: "invited"} = grant <-
+         %TaskRequestGrant{status: "invited", org_id: nil} = grant <-
            Repo.get_by(TaskRequestGrant, invite_token: token),
          :gt <- DateTime.compare(grant.invite_expires_at, now()),
          %Workspace{status: "active", kind: "standard"} = workspace <-
@@ -1554,6 +1738,96 @@ defmodule Comma.TaskRequests do
     else
       _ -> {:error, :not_found}
     end
+  end
+
+  defp forbid_team_invite(%{"kind" => "team"}), do: {:error, :forbidden}
+  defp forbid_team_invite(_workspace), do: :ok
+
+  defp resolve_domain(user, session, opts) do
+    cond do
+      is_binary(opts[:org_id]) and opts[:org_id] != "" ->
+        {:ok, {:org, opts[:org_id]}}
+
+      is_binary(opts[:workspace_id]) and opts[:workspace_id] != "" ->
+        with {:ok, workspace} <- Workspaces.authorize(user, session, opts[:workspace_id]) do
+          if workspace["kind"] == "team" and is_binary(workspace["org_id"]) do
+            {:ok, {:org, workspace["org_id"]}}
+          else
+            {:ok, :personal}
+          end
+        end
+
+      true ->
+        {:ok, :personal}
+    end
+  end
+
+  defp resolve_send_domain(user, session, sender_workspace_id, sender_group_id, opts) do
+    cond do
+      is_binary(opts[:org_id]) and opts[:org_id] != "" ->
+        {:ok, {:org, opts[:org_id]}}
+
+      is_binary(sender_workspace_id) and sender_workspace_id != "" ->
+        resolve_domain(user, session, workspace_id: sender_workspace_id)
+
+      is_binary(opts[:workspace_id]) and opts[:workspace_id] != "" ->
+        resolve_domain(user, session, workspace_id: opts[:workspace_id])
+
+      is_binary(sender_group_id) and sender_group_id != "" ->
+        case Workspaces.get_by_group(sender_group_id) do
+          {:ok, %{"kind" => "team", "org_id" => org_id}} when is_binary(org_id) ->
+            {:ok, {:org, org_id}}
+
+          _ ->
+            {:ok, :personal}
+        end
+
+      true ->
+        {:ok, :personal}
+    end
+  end
+
+  defp domain_org_id(:personal), do: nil
+  defp domain_org_id({:org, org_id}), do: org_id
+
+  defp scope_grants_domain(query, :personal) do
+    from([grant, workspace] in query,
+      where: is_nil(grant.org_id) and workspace.kind == "standard"
+    )
+  end
+
+  defp scope_grants_domain(query, {:org, org_id}) do
+    from([grant, workspace] in query,
+      where: grant.org_id == ^org_id and workspace.kind == "team" and workspace.org_id == ^org_id
+    )
+  end
+
+  defp scope_requests_domain(query, :personal),
+    do: from(request in query, where: is_nil(request.org_id))
+
+  defp scope_requests_domain(query, {:org, org_id}),
+    do: from(request in query, where: request.org_id == ^org_id)
+
+  defp find_replay_request(sender_user_id, client_request_id, nil) do
+    Repo.one(
+      from(r in TaskRequest,
+        where:
+          r.sender_user_id == ^sender_user_id and r.client_request_id == ^client_request_id and
+            is_nil(r.org_id),
+        limit: 1
+      )
+    )
+  end
+
+  defp find_replay_request(sender_user_id, client_request_id, org_id) do
+    Repo.one(
+      from(r in TaskRequest,
+        where:
+          r.sender_user_id == ^sender_user_id and r.client_request_id == ^client_request_id and
+            r.org_id == ^org_id,
+        limit: 1
+      )
+    )
   end
 
   defp get_grant(workspace_id, grant_id) when is_binary(grant_id),
@@ -1584,7 +1858,7 @@ defmodule Comma.TaskRequests do
   # panel cookie) manages nothing here.
   defp authorize_owner(user, session, workspace_id) do
     with :ok <- full_session(session),
-         {:ok, %{"kind" => "standard"} = workspace} <-
+         {:ok, %{"kind" => kind} = workspace} when kind in ["standard", "team"] <-
            Workspaces.authorize(user, session, workspace_id) do
       {:ok, workspace}
     else

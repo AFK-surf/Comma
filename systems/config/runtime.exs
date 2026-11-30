@@ -624,10 +624,39 @@ if comma_admin_cookie_origin == comma_web_cookie_origin do
   raise "comma.web.admin_cookie_origin must differ from comma.web.web_cookie_origin"
 end
 
+comma_im_guest_entry_origins =
+  case SalixStore.ConfigJson.get(salix_config, ~w(comma web im_guest_entry_origins)) do
+    nil ->
+      []
+
+    origins when is_list(origins) ->
+      Enum.map(origins, fn
+        origin when is_binary(origin) ->
+          origin = String.trim(origin)
+          uri = URI.parse(origin)
+
+          if uri.scheme in ["http", "https"] and is_binary(uri.host) and uri.host != "" and
+               is_nil(uri.userinfo) and uri.path in [nil, ""] and is_nil(uri.query) and
+               is_nil(uri.fragment) do
+            origin
+          else
+            raise "comma.web.im_guest_entry_origins contains an invalid origin: #{inspect(origin)}"
+          end
+
+        origin ->
+          raise "comma.web.im_guest_entry_origins must contain only strings, got: #{inspect(origin)}"
+      end)
+      |> Enum.uniq()
+
+    value ->
+      raise "comma.web.im_guest_entry_origins must be a list, got: #{inspect(value)}"
+  end
+
 config :comma_web,
   allowed_origins: comma_allowed_origins,
   web_cookie_origin: comma_web_cookie_origin,
   admin_cookie_origin: comma_admin_cookie_origin,
+  im_guest_entry_origins: comma_im_guest_entry_origins,
   app_url_scheme: comma_app_url_scheme
 
 # Station device tools travel over each station's presence socket by default.
@@ -1936,12 +1965,6 @@ if :salix in enabled do
     # `im_api.*` operations). The provider backend lives in the independent IM
     # domain; salix_agent reaches it through this runtime seam.
     config :salix_agent, im_provider_mod: SalixIM.Provider
-
-    # Information-flow facts (docs/verification.md).
-    # Labels, membership and placements are provider facts, so salix_agent
-    # reaches them through this seam instead of depending on the IM domain.
-    # Every Group is `off` until its control record opts in.
-    config :salix_agent, ifc_facts_mod: SalixIM.IFC.Facts
 
     # Manual meeting intent is owned by the Router's meeting.join tool. Keep
     # the legacy provider interceptor unconfigured so Slack and Feishu human

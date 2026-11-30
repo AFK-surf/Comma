@@ -207,6 +207,8 @@ export type ChatBoundWorker = {
 
 export type { ChatTaskRun, ChatWorkerSession };
 
+export type CreditExhaustionScope = "team_member_cap" | "team_pool_exhausted";
+
 export type ChatParticipantIssueDetail = {
   source?: string | undefined;
   profileId?: string | undefined;
@@ -217,6 +219,10 @@ export type ChatParticipantIssueDetail = {
   credits?: true | undefined;
   /** What started the round of a failed model request, when not a person's message. */
   trigger?: "background" | "voice_call" | undefined;
+  /** Scope of an `insufficient_credits` stop on a team workspace. */
+  exhaustionScope?: CreditExhaustionScope | undefined;
+  /** Workspace id where the `insufficient_credits` stop occurred. */
+  workspaceId?: string | undefined;
 };
 
 export type ChatParticipantStatus = {
@@ -5340,7 +5346,9 @@ function sameIssueDetail(
     a.profileName === b.profileName &&
     a.resetAt === b.resetAt &&
     a.credits === b.credits &&
-    a.trigger === b.trigger
+    a.trigger === b.trigger &&
+    a.exhaustionScope === b.exhaustionScope &&
+    a.workspaceId === b.workspaceId
   );
 }
 
@@ -5418,6 +5426,12 @@ export function participantIssueDetail(
   if (!value || typeof value !== "object") return undefined;
   const raw = value as Record<string, unknown>;
   const resetAt = numberValue(raw.reset_at);
+  const exhaustionScope =
+    raw.exhaustion_scope === "team_member_cap" ||
+    raw.exhaustion_scope === "team_pool_exhausted"
+      ? raw.exhaustion_scope
+      : undefined;
+  const workspaceId = stringValue(raw.workspace_id);
   const detail: ChatParticipantIssueDetail = {
     ...(stringValue(raw.source) ? { source: stringValue(raw.source) } : {}),
     ...(stringValue(raw.profile_id) ? { profileId: stringValue(raw.profile_id) } : {}),
@@ -5429,6 +5443,8 @@ export function participantIssueDetail(
     ...(raw.trigger === "background" || raw.trigger === "voice_call"
       ? { trigger: raw.trigger }
       : {}),
+    ...(exhaustionScope ? { exhaustionScope } : {}),
+    ...(workspaceId ? { workspaceId } : {}),
   };
   return Object.keys(detail).length > 0 ? detail : undefined;
 }

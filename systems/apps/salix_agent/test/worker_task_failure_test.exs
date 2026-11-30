@@ -96,26 +96,12 @@ defmodule SalixAgent.WorkerTaskFailureTest do
     def authorize(_agent_id, _scope), do: :ok
   end
 
-  defmodule AuditFacts do
-    def mode(_, _), do: "audit"
-
-    def resolve(request) do
-      send(
-        SystemsRuntime.PersistentTerm.get({SalixAgent.WorkerTaskFailureTest, :owner}),
-        {:ifc_resolved, request}
-      )
-
-      {:ok, %{"destination" => %{"label" => ["public"], "writers" => "any"}, "policy" => %{}}}
-    end
-  end
-
   setup do
     SalixAgent.TestSupport.stop_all_agents()
 
     previous = %{
       s3: SystemsRuntime.get_env(:salix_store, :s3_backend),
       llm: SystemsRuntime.get_env(:salix_agent, :llm),
-      facts: SystemsRuntime.get_env(:salix_agent, :ifc_facts_mod),
       im: SystemsRuntime.get_env(:salix_agent, :im_provider_mod),
       visible_reply: SystemsRuntime.get_env(:salix_agent, :visible_reply_mod)
     }
@@ -124,7 +110,6 @@ defmodule SalixAgent.WorkerTaskFailureTest do
     start_supervised!(SalixStore.S3.Fake)
     start_supervised!(Mock)
     SystemsRuntime.put_env(:salix_agent, :llm, RecordingLLM)
-    SystemsRuntime.put_env(:salix_agent, :ifc_facts_mod, AuditFacts)
     SystemsRuntime.put_env(:salix_agent, :im_provider_mod, RecordingIMProvider)
     SystemsRuntime.put_env(:salix_agent, :visible_reply_mod, TestVisibleReply)
     SystemsRuntime.PersistentTerm.put(@owner_key, SystemsRuntime.Proc.self())
@@ -134,7 +119,6 @@ defmodule SalixAgent.WorkerTaskFailureTest do
       SystemsRuntime.PersistentTerm.erase(@owner_key)
       restore(:salix_store, :s3_backend, previous.s3)
       restore(:salix_agent, :llm, previous.llm)
-      restore(:salix_agent, :ifc_facts_mod, previous.facts)
       restore(:salix_agent, :im_provider_mod, previous.im)
       restore(:salix_agent, :visible_reply_mod, previous.visible_reply)
     end)
@@ -165,8 +149,6 @@ defmodule SalixAgent.WorkerTaskFailureTest do
     assert params["conversation_id"] == @task
     assert [%{"type" => "text", "text" => text}] = params["content"]
     assert text =~ "I stopped without a result"
-    assert_received {:ifc_resolved, request}
-    assert is_list(request["atoms"])
   end
 
   # Prod 2026-11-18 (HyperShell): the report said only "LLM provider returned

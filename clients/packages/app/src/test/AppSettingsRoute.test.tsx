@@ -2717,6 +2717,55 @@ describe("AppSettingsRoute", () => {
     ).not.toBeInTheDocument();
   });
 
+  it.each(["team", "standard"] as const)(
+    "Channels in a %s workspace: Linear is the active workspace's, personal IM only outside Team",
+    async (kind) => {
+      const workspaceId = kind === "team" ? "ws_team" : "ws_personal";
+      const subscribed: Record<string, unknown>[] = [];
+      const core = createScriptedCore({
+        onSubscribe: (topic) => subscribed.push(topic),
+        values: (topic) => {
+          if (topic.topic === "workspace")
+            return {
+              ...resolvedWorkspace(workspaceId),
+              workspace: { ...resolvedWorkspace(workspaceId).workspace, kind },
+            };
+          // The account's one standard workspace, as the core reads it for Telegram.
+          if (topic.topic === "telegram")
+            return {
+              workspace: "ws_personal",
+              state: null,
+              attempt: null,
+              checks: 0,
+              error: false,
+              busy: false,
+            } satisfies TelegramValue;
+          return undefined;
+        },
+      });
+      renderSettings(undefined, undefined, core);
+      await user.click(screen.getByRole("button", { name: "Channels" }));
+      await flush();
+      const topics = (name: string) => subscribed.filter((t) => t.topic === name);
+      expect(screen.getByRole("region", { name: "Linear" })).toBeInTheDocument();
+      expect(topics("linear")).toEqual([{ topic: "linear", workspace: workspaceId }]);
+      if (kind === "team") {
+        expect(screen.queryByRole("region", { name: "Telegram" })).toBeNull();
+        expect(screen.queryByText("WeChat")).toBeNull();
+        expect(screen.queryByText("Signal")).toBeNull();
+        expect(core.sentTo("telegram.refresh")).toEqual([]);
+        for (const name of ["telegram", "wechat", "signal", "imessage", "line"])
+          expect(topics(name)).toEqual([]);
+      } else {
+        expect(screen.getByRole("region", { name: "Telegram" })).toBeInTheDocument();
+        expect(core.sentTo("telegram.refresh")).toHaveLength(1);
+        expect(topics("wechat")).toEqual([
+          { topic: "wechat", workspace: "ws_personal" },
+        ]);
+      }
+    }
+  );
+
   it("reports comma_channels_opened once per Channels category entry", async () => {
     const spy = vi.spyOn(analyticsClient, "captureCommaChannelsOpened");
     try {

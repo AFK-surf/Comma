@@ -2,8 +2,7 @@ defmodule SalixIM.Triage.InvestigationAuthority do
   @moduledoc """
   Organization authority for the assigned Worker in one accepted Triage Task.
 
-  `VerifiedKernel.IFC.System.Gates.commandScope` represents this host obligation.
-  Runtime tests cover current scope and recovery. Lean does not prove this adapter.
+  Runtime tests cover current scope and recovery.
   """
 
   alias SalixIM.{ConversationSourceIdentity, Conversations, GroupDirectory, ProviderConnects}
@@ -37,7 +36,7 @@ defmodule SalixIM.Triage.InvestigationAuthority do
 
     with true <- is_map(get_in(record, ["conversation_source_refs", Investigation.grant_key()])),
          {:ok, _, _} <- validate(record["agent_group_id"], scope),
-         {:ok, principal} <- SalixIFC.Codec.encode_principal({:agent, scope["agent_id"]}) do
+         {:ok, principal} <- SalixAgent.Principal.encode({:agent, scope["agent_id"]}) do
       {:ok, scope, principal}
     else
       _ -> :none
@@ -145,7 +144,7 @@ defmodule SalixIM.Triage.InvestigationAuthority do
     end)
   end
 
-  defp allowed?(call, scope, ctx) do
+  defp allowed?(call, scope, _ctx) do
     name = call[:name] || call["name"]
     args = call[:args] || call["args"] || %{}
 
@@ -156,8 +155,6 @@ defmodule SalixIM.Triage.InvestigationAuthority do
       name == "im_api.internal.send_message" ->
         args["conversation_id"] == scope["conversation_id"]
 
-      # These research calls still pass through IFC as public egress. This Task
-      # grant must not reject them before IFC evaluates their selected sources.
       name in ~w(web.search web.read_pages) ->
         true
 
@@ -176,30 +173,7 @@ defmodule SalixIM.Triage.InvestigationAuthority do
       true ->
         # Existing Worker policy still decides which research tools are available.
         # This grant permits reads and private working files, never arbitrary egress.
-        case SalixAgent.IFC.Destination.describe(name, args, ctx) do
-          {kind, _} when kind in [:read, :none] -> name != "js.run"
-          {_, %{"kind" => "agent_private"}} -> true
-          _ -> false
-        end
-    end
-  end
-
-  def destination(request) do
-    scope = get_in(request, ["destination", "scope"])
-
-    with true <- is_map(scope),
-         true <-
-           request["agent_id"] == scope["agent_id"] and
-             request["session_id"] == scope["session_id"],
-         {:ok, _, original} <- validate(request["group_id"], scope),
-         {:ok, principal} <- SalixIFC.Codec.encode_principal({:agent, scope["agent_id"]}),
-         true <- request["requester"] == principal do
-      target = original.payload["target"]
-
-      {:ok, %{"connect_id" => target["connect_id"], "scope_id" => target["channel_id"]},
-       principal}
-    else
-      _ -> {:error, :triage_investigation_scope_denied}
+        SalixIM.Triage.ResearchTools.permitted?(name, args)
     end
   end
 end

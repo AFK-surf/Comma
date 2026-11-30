@@ -362,9 +362,8 @@ defmodule Salix.Bindings.AgentConversations do
   # person's computer. The Group's Cloud VM need not be running: a Task runs
   # there when the Group has one (`SalixAgent.CloudVM.allowed?/1`), and one made while the VM
   # sleeps, wakes, or was never made is kept for it and given to it once
-  # Salix has it up (`SalixWeb.StationTasks`). Whether the Task's content may
-  # go to the place it resolves to is the placement's IFC check
-  # (`SalixIM.TaskPlacement`). A Loop Task never asks: it runs inside Salix.
+  # Salix has it up (`SalixWeb.StationTasks`). A Loop Task never asks: it runs
+  # inside Salix.
   @impl SalixIM.Ports.TaskCreate
   def runs_on(scope, request), do: resolve_runs_on(scope, request)
 
@@ -765,13 +764,31 @@ defmodule Salix.Bindings.AgentConversations do
     end
   end
 
+  # A create made again under a reservation (`SalixIM.TaskPlacement`) does
+  # not count the sandbox its own Task holds already.
   defp sandbox_room(scope) do
     max = SalixWeb.L4ES.max_sandboxes(scope.tenant_id)
+    live = SalixStore.CodingSandboxes.live_count(scope.tenant_id, scope.group_id)
+    own = if own_live_sandbox?(scope), do: 1, else: 0
 
-    if SalixStore.CodingSandboxes.live_count(scope.tenant_id, scope.group_id) < max,
+    if live - own < max,
       do: :ok,
       else: {:error, {:sandbox_limit, max}}
   end
+
+  defp own_live_sandbox?(%{reserved_conversation_id: conversation} = scope)
+       when is_binary(conversation) do
+    case SalixStore.CodingSandboxes.get_by_conversation(scope.tenant_id, conversation) do
+      {:ok, %{spec: %{"group_id" => group, "state" => state}}}
+      when group == scope.group_id and state in ["starting", "ready"] ->
+        true
+
+      _none ->
+        false
+    end
+  end
+
+  defp own_live_sandbox?(_scope), do: false
 
   # The Workspace pays for the sandbox's time: a start the fee control
   # refuses (no credits) makes no Task, and so does one it could not decide

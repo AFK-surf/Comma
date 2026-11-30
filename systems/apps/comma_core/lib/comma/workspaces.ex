@@ -92,8 +92,14 @@ defmodule Comma.Workspaces do
           where:
             workspace.owner_user_id == ^user_id and membership.user_id == ^user_id and
               membership.role == "owner" and membership.status == "active" and
-              workspace.status == "active",
-          order_by: [desc: workspace.inserted_at, desc: workspace.id],
+              (workspace.status == "active" or
+                 (workspace.kind == "team" and workspace.status == "provisioning")),
+          order_by: [
+            asc: fragment("CASE WHEN ? = 'standard' THEN 0 ELSE 1 END", workspace.kind),
+            asc_nulls_last: workspace.org_name,
+            asc: workspace.inserted_at,
+            asc: workspace.id
+          ],
           limit: ^(@workspace_list_limit + 1)
         )
         |> maybe_scope_workspace(scoped_workspace_id)
@@ -204,11 +210,19 @@ defmodule Comma.Workspaces do
   def public(workspace) when is_map(workspace) do
     workspace
     |> Map.put("group_id", workspace["default_group_id"])
+    |> Map.put("kind", workspace["kind"] || "standard")
+    |> Map.put("org_id", workspace["org_id"])
+    |> Map.put("org_name", workspace["org_name"])
+    |> Map.put("cft_connected", workspace["cft_connected"] == true)
     |> Map.drop([
       "salix_tenant_id",
       "default_group_id",
       "router_agent_id",
-      "default_worker_agent_id"
+      "default_worker_agent_id",
+      "org_salix_tenant_id",
+      "bft_user_id",
+      "binding_id",
+      "binding_version"
     ])
     |> Map.update("members", [], fn members ->
       Enum.filter(
@@ -238,6 +252,13 @@ defmodule Comma.Workspaces do
       nil -> {:error, :not_found}
       false -> {:error, :forbidden}
       {:error, _} = error -> error
+    end
+  end
+
+  @doc "Authorizes a non-team (`kind != \"team\"`) Workspace (personal standard or guest)."
+  def authorize_standard(user, session, workspace_id) do
+    with {:ok, workspace} <- authorize(user, session, workspace_id) do
+      if workspace["kind"] != "team", do: {:ok, workspace}, else: {:error, :forbidden}
     end
   end
 
@@ -590,6 +611,10 @@ defmodule Comma.Workspaces do
   end
 
   defp workspace_map(%Workspace{} = workspace, memberships) do
+    cft_connected =
+      workspace.kind == "team" and is_binary(workspace.org_salix_tenant_id) and
+        workspace.org_salix_tenant_id != ""
+
     %{
       "id" => workspace.id,
       "name" => workspace.name,
@@ -601,6 +626,13 @@ defmodule Comma.Workspaces do
       "router_agent_id" => workspace.salix_router_agent_id,
       "default_worker_agent_id" => workspace.salix_worker_agent_id,
       "kind" => workspace.kind,
+      "org_id" => workspace.org_id,
+      "org_name" => workspace.org_name,
+      "org_salix_tenant_id" => workspace.org_salix_tenant_id,
+      "bft_user_id" => workspace.bft_user_id,
+      "binding_id" => workspace.binding_id,
+      "binding_version" => workspace.binding_version,
+      "cft_connected" => cft_connected,
       "status" => workspace.status,
       "created_at" => unix_time(workspace.inserted_at),
       "updated_at" => unix_time(workspace.updated_at)

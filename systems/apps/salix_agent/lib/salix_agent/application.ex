@@ -21,8 +21,6 @@ defmodule SalixAgent.Application do
     _ = SalixAgent.DeliveryTelemetry.create_table()
     # Skill projections must outlive the tasks that build round configurations.
     _ = SalixAgent.SkillProjection.create_table()
-    # Bounded watermark hint table for background living handoff updates.
-    _ = SalixAgent.LivingHandoff.create_table()
     # Device screenshots that request builds inline, shared by session actors.
     _ = SalixAgent.ImageRefs.ScreenshotCache.create_table()
     # Node-local cooldown cache for Google Colab GPU accounts.
@@ -75,6 +73,10 @@ defmodule SalixAgent.Application do
       background(SalixAgent.PreparedBlobCleanup, :prepared_blob_cleanup),
       # Background Loops: the node's spinfoam child, the build artifact
       # handoff, and the reconciler that follows Agent placement.
+      {SystemsRuntime.Registry, keys: :unique, name: SalixAgent.Loops.OwnerWakeRegistry},
+      {SystemsRuntime.TaskSupervisor,
+       name: SalixAgent.Loops.OwnerWakeTaskSup,
+       max_children: SystemsRuntime.get_env(:salix_agent, :loop_owner_wake_limit, 64)},
       SalixAgent.Loops.Host,
       SalixAgent.Loops.Reconciler,
       # Outbound SSH sessions (ssh.* tools) are supervised by their session

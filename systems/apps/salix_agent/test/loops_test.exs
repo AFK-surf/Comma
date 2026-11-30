@@ -78,24 +78,13 @@ defmodule SalixAgent.LoopsTest do
     def deliver(_row, _content, _dedup, _origin), do: {:ok, :created}
   end
 
-  defmodule AuditFacts do
-    def mode(_, _), do: "audit"
-    def resolve(_), do: {:ok, %{"destination" => %{"label" => ["public"], "writers" => "any"}}}
-  end
-
   test "a Collaborative Task Worker's Loop reaches no tool its Worker may not call", %{
     ctx: ctx,
     sha: sha
   } do
-    previous = SystemsRuntime.get_env(:salix_agent, :ifc_facts_mod)
     private = SystemsRuntime.get_env(:salix_agent, :http_request_allow_private_hosts)
-    SystemsRuntime.put_env(:salix_agent, :ifc_facts_mod, AuditFacts)
     SystemsRuntime.put_env(:salix_agent, :http_request_allow_private_hosts, true)
-
-    on_exit(fn ->
-      restore(:salix_agent, :ifc_facts_mod, previous)
-      restore(:salix_agent, :http_request_allow_private_hosts, private)
-    end)
+    on_exit(fn -> restore(:salix_agent, :http_request_allow_private_hosts, private) end)
 
     owner = self()
 
@@ -122,53 +111,14 @@ defmodule SalixAgent.LoopsTest do
     assert loop.agent_id == worker
 
     # `web.http_request` is a Loop capability, but not one of the Worker's: the
-    # Loop is told it cannot call it, and nothing is sent.
-    assert {:ok, %{"content" => refused}} = Capabilities.call(loop, "web.http_request", args)
-    assert refused =~ "not callable"
+    # Loop's call is refused, and nothing is sent.
+    assert {:error, _refused} = Capabilities.call(loop, "web.http_request", args)
     refute_received :loop_http_sent
 
     # The same call from an ordinary Agent's Loop goes out.
     ordinary = create!(ctx, sha) |> loop_ref()
     assert {:ok, _} = Capabilities.call(ordinary, "web.http_request", args)
     assert_received :loop_http_sent
-  end
-
-  test "a program Loop defaults missing sources but preserves an invalid explicit declaration", %{
-    ctx: ctx,
-    sha: sha
-  } do
-    previous = SystemsRuntime.get_env(:salix_agent, :ifc_facts_mod)
-    private = SystemsRuntime.get_env(:salix_agent, :http_request_allow_private_hosts)
-    SystemsRuntime.put_env(:salix_agent, :ifc_facts_mod, AuditFacts)
-    SystemsRuntime.put_env(:salix_agent, :http_request_allow_private_hosts, true)
-
-    on_exit(fn ->
-      restore(:salix_agent, :ifc_facts_mod, previous)
-      restore(:salix_agent, :http_request_allow_private_hosts, private)
-    end)
-
-    owner = self()
-
-    plug = fn conn ->
-      send(owner, :loop_http_sent)
-      Plug.Conn.send_resp(conn, 200, "ok")
-    end
-
-    server = start_supervised!({Bandit, plug: {LoopHttpPlug, plug}, port: 0, startup_log: false})
-    {:ok, {_address, port}} = ThousandIsland.listener_info(server)
-    loop = create!(ctx, sha) |> loop_ref()
-    args = %{"url" => "http://127.0.0.1:#{port}/"}
-
-    assert {:ok, _} = Capabilities.call(loop, "web.http_request", args)
-    assert_received :loop_http_sent
-
-    for declaration <- [%{"sources" => "context"}, "invalid declaration"] do
-      assert {:ok, guidance} =
-               Capabilities.call(loop, "web.http_request", Map.put(args, "ifc", declaration))
-
-      assert Jason.decode!(guidance["content"])["guidance_reason"] == "invalid_params"
-      refute_received :loop_http_sent
-    end
   end
 
   setup do
@@ -203,7 +153,7 @@ defmodule SalixAgent.LoopsTest do
        agent_id: agent_id,
        session_id: session_id,
        role: "worker",
-       ifc_evidence: %{"requester" => "comma_user|u1", "sources_label" => ["public"]}
+       trusted_origin: person_origin("u1")
      }}
   end
 
@@ -283,7 +233,7 @@ defmodule SalixAgent.LoopsTest do
     woken = %{
       task_a
       | session_id: SalixStore.Ids.new_session_id(),
-        trusted_origin: SalixAgent.IFC.loop_origin(a_id, "comma_user|u1", ["public"])
+        trusted_origin: SalixAgent.Principal.loop_origin(a_id, "comma_user|u1")
     }
 
     assert {:ok, "cnv_a"} = Loops.round_task(woken)
@@ -707,56 +657,15 @@ defmodule SalixAgent.LoopsTest do
     refute Map.has_key?(record, "elf")
     assert record["elf_path"] == "/loops/main.elf"
     assert {:ok, <<0x7F, ?E, ?L, ?F, 1, 2, 3>>} = Loops.artifact(record)
-    assert record["ifc"] == %{"creator" => "comma_user|u1", "label" => ["public"]}
+    assert SalixAgent.Loops.creator(record) == "comma_user|u1"
     assert record["session_id"] == ctx.session_id
   end
 
-  describe "what loop.get and loop.list return under IFC" do
-    test "a Loop's facts carry the label it was created with", %{ctx: ctx, sha: sha} do
-      task = ["task|cnv_daily"]
-      created = create!(put_in(ctx, [:ifc_evidence, "sources_label"], task), sha)
-      labelling = Map.put(ctx, :ifc, %{"items" => []})
-
-      # The same label its wakes and lifecycle notices carry, so a Worker can
-      # report the Loop's status and failure in its Task.
-      assert {:tool_ifc, json, [], %{"label" => ^task}} =
-               SalixAgent.Tools.Loops.get(%{"loop_id" => created["loop_id"]}, labelling)
-
-      assert %{"loop_id" => _} = Jason.decode!(json)
-
-      assert {:tool_ifc, _json, [], %{"label" => ^task}} =
-               SalixAgent.Tools.Loops.list(%{}, labelling)
-    end
-
-    test "a Loop with no recorded label reads as agent-private", %{ctx: ctx, sha: sha} do
-      unlabelled = ctx |> Map.delete(:ifc_evidence) |> Map.put(:ifc_requester, "comma_user|u2")
-      created = create!(unlabelled, sha)
-      labelling = Map.put(ctx, :ifc, %{"items" => []})
-
-      assert {:tool_ifc, _json, [], %{"label" => ["agent_private"]}} =
-               SalixAgent.Tools.Loops.get(%{"loop_id" => created["loop_id"]}, labelling)
-
-      assert {:tool_ifc, _json, [], %{"label" => ["agent_private"]}} =
-               SalixAgent.Tools.Loops.list(%{}, labelling)
-    end
-
-    test "a session that is not labelling gets the plain result", %{ctx: ctx, sha: sha} do
-      created = create!(ctx, sha)
-
-      assert json = SalixAgent.Tools.Loops.get(%{"loop_id" => created["loop_id"]}, ctx)
-      assert %{"loop_id" => _} = Jason.decode!(json)
-    end
-  end
-
-  test "a Loop made without an allow verdict acts for the requester audit kept", %{
-    ctx: ctx,
-    sha: sha
-  } do
-    ctx = ctx |> Map.delete(:ifc_evidence) |> Map.put(:ifc_requester, "comma_user|u2")
-    loop = create!(ctx, sha)
+  test "a Loop acts for the person whose message created it", %{ctx: ctx, sha: sha} do
+    loop = create!(%{ctx | trusted_origin: person_origin("u2")}, sha)
 
     {:ok, record} = Store.get(loop["loop_id"])
-    assert record["ifc"] == %{"creator" => "comma_user|u2"}
+    assert SalixAgent.Loops.creator(record) == "comma_user|u2"
   end
 
   test "a changed or deleted artifact file fails the load, never substitutes", %{
@@ -777,20 +686,10 @@ defmodule SalixAgent.LoopsTest do
     assert {:error, :artifact_missing} = Loops.artifact(record)
   end
 
-  defmodule SandboxesOn do
-    @moduledoc false
-    def enabled?, do: true
-  end
-
-  # The allowlist names the Task creation wherever sandboxes are set up; the
-  # Loop's disclosure offers it, and the provider takes it, only where its
-  # Group's Cloud VM is retired (`SalixAgent.SandboxesGatingTest`).
-  test "where sandboxes are set up, the Loop allowlist names sandbox Task creation; elsewhere not" do
-    refute "im_api.internal.task.create" in Capabilities.allowed_names()
-
-    SystemsRuntime.put_env(:salix_agent, :sandboxes_mod, SandboxesOn)
-    on_exit(fn -> SystemsRuntime.delete_env(:salix_agent, :sandboxes_mod) end)
-
+  # A Loop's Worker creates child Tasks in every Group, sandboxes set up or
+  # not (a Task inside Salix needs none).
+  test "the Loop allowlist names child Task creation, whether or not sandboxes are set up" do
+    refute SalixAgent.Sandboxes.enabled?()
     assert "im_api.internal.task.create" in Capabilities.allowed_names()
 
     assert "im_api.internal.task.create" in Enum.map(
@@ -1033,13 +932,16 @@ defmodule SalixAgent.LoopsTest do
     assert {:ok, %{"status" => "active"}} = Store.get(loop["loop_id"])
   end
 
-  test "the loop origin seals the creator's authority under the kernel's delegated wrapper" do
-    origin = SalixAgent.IFC.loop_origin("lop1_1", "comma_user|u1", ["public"])
+  test "the loop origin seals the creator's authority under the delegated wrapper" do
+    origin = SalixAgent.Principal.loop_origin("lop1_1", "comma_user|u1")
     assert origin["provider"] == "loop"
     assert origin["loop_id"] == "lop1_1"
-    assert origin["ifc"]["principal"] == "schedule|loop:lop1_1|comma_user|u1"
-    assert {:schedule, "loop:lop1_1", {:comma_user, "u1"}} = SalixAgent.IFC.principal(origin)
-    assert SalixAgent.IFC.loop_origin("lop1_1", nil, nil) == nil
+    assert origin["authority"]["principal"] == "schedule|loop:lop1_1|comma_user|u1"
+
+    assert {:schedule, "loop:lop1_1", {:comma_user, "u1"}} =
+             SalixAgent.Principal.from_origin(origin)
+
+    assert SalixAgent.Principal.loop_origin("lop1_1", nil) == nil
   end
 
   test "a capability call from a stale incarnation is refused at dispatch", %{ctx: ctx, sha: sha} do
@@ -1065,6 +967,204 @@ defmodule SalixAgent.LoopsTest do
     assert {:error, _} = Capabilities.call(current, "loop.state.get", %{})
   end
 
+  defmodule PlacementProbe do
+    @behaviour SalixAgent.Placement
+
+    @impl true
+    def ensure_started(agent_id, opts) do
+      test_pid = SystemsRuntime.PersistentTerm.get({__MODULE__, :test})
+      mode = SystemsRuntime.PersistentTerm.get({__MODULE__, :mode}, :ok)
+      SystemsRuntime.Proc.send(test_pid, {:placement_ensure_started, agent_id, opts})
+
+      case mode do
+        :raise ->
+          raise "simulated placement failure"
+
+        {:deliver_once, secret, event} ->
+          SystemsRuntime.PersistentTerm.put({__MODULE__, :mode}, :ok)
+          _ = SalixAgent.Loops.deliver_webhook_event(secret, event)
+          {:ok, test_pid}
+
+        :ok ->
+          {:ok, test_pid}
+      end
+    end
+
+    @impl true
+    def stop_existing(_agent_id, _opts), do: :ok
+
+    @impl true
+    def run_on_owner(agent_id, mfa, timeout) do
+      test_pid = SystemsRuntime.PersistentTerm.get({__MODULE__, :test})
+      SystemsRuntime.Proc.send(test_pid, {:placement_run_on_owner, agent_id, mfa, timeout})
+      :ok
+    end
+  end
+
+  test "deliver_to_owner wakes remote, pending-duplicate, stale-cell, and local owners accurately",
+       %{
+         ctx: ctx,
+         sha: sha
+       } do
+    prev_placement = SystemsRuntime.get_env(:salix_agent, :placement)
+    SystemsRuntime.PersistentTerm.put({PlacementProbe, :test}, SystemsRuntime.Proc.self())
+    SystemsRuntime.PersistentTerm.put({PlacementProbe, :mode}, :ok)
+    SystemsRuntime.put_env(:salix_agent, :placement, PlacementProbe)
+
+    on_exit(fn ->
+      restore(:salix_agent, :placement, prev_placement)
+      SystemsRuntime.PersistentTerm.erase({PlacementProbe, :test})
+      SystemsRuntime.PersistentTerm.erase({PlacementProbe, :mode})
+    end)
+
+    loop = create!(ctx, sha)
+    id = loop["loop_id"]
+    agent_id = ctx.agent_id
+
+    assert SalixAgent.OwnershipCell.fetch(agent_id) == :absent
+
+    {:ok, _} = Loops.configure_webhook(agent_id, id, "enable")
+    {:ok, row} = Store.get(id)
+    secret = row["webhook_secret"]
+
+    # 1. Placement failure on first delivery never fails admission; duplicate retry
+    # while still pending re-triggers the remote wake once placement recovers.
+    SystemsRuntime.PersistentTerm.put({PlacementProbe, :mode}, :raise)
+
+    assert {:ok, %{"accepted" => true, "duplicate" => false, "pending" => true}} =
+             Loops.deliver_webhook_event(secret, %{
+               "event_id" => "wake-1",
+               "topic" => "webhook",
+               "payload" => %{"action" => "opened"}
+             })
+
+    settle()
+    assert_received {:placement_ensure_started, ^agent_id, [create: false]}
+    refute_received {:placement_run_on_owner, _, _, _}
+
+    SystemsRuntime.PersistentTerm.put({PlacementProbe, :mode}, :ok)
+
+    assert {:ok, %{"accepted" => true, "duplicate" => true, "pending" => true}} =
+             Loops.deliver_webhook_event(secret, %{
+               "event_id" => "wake-1",
+               "topic" => "webhook",
+               "payload" => %{"action" => "opened"}
+             })
+
+    settle()
+    assert_received {:placement_ensure_started, ^agent_id, [create: false]}
+    assert_received {:placement_run_on_owner, ^agent_id, {Reconciler, :adopt, [^agent_id]}, 5_000}
+
+    # 2. Once ACKed, duplicate delivery must not trigger another remote wake.
+    {:ok, inc} = Loops.begin_incarnation(id, "node@a", "s1")
+    assert :ok = Loops.ack_event(id, inc["incarnation"], "wake-1")
+
+    assert {:ok, %{"accepted" => true, "duplicate" => true, "pending" => false}} =
+             Loops.deliver_webhook_event(secret, %{
+               "event_id" => "wake-1",
+               "topic" => "webhook",
+               "payload" => %{"action" => "opened"}
+             })
+
+    settle()
+    refute_received {:placement_ensure_started, _, _}
+    refute_received {:placement_run_on_owner, _, _, _}
+
+    # 3. Stale OwnershipCell without a live local Server still uses placement wake.
+    SalixAgent.OwnershipCell.install(agent_id, 1)
+
+    on_exit(fn ->
+      SalixAgent.OwnershipCell.clear(agent_id)
+    end)
+
+    assert {:ok, %{"accepted" => true}} =
+             Loops.deliver_webhook_event(secret, %{
+               "event_id" => "wake-stale-cell",
+               "topic" => "webhook",
+               "payload" => %{"action" => "synchronize"}
+             })
+
+    settle()
+    assert_received {:placement_ensure_started, ^agent_id, [create: false]}
+    assert_received {:placement_run_on_owner, ^agent_id, {Reconciler, :adopt, [^agent_id]}, 5_000}
+
+    # 4. In-flight coalescing via OwnerWakeRegistry sends `:again` so an event
+    # admitted mid-wake automatically triggers a bounded follow-up adopt pass.
+    SystemsRuntime.PersistentTerm.put(
+      {PlacementProbe, :mode},
+      {:deliver_once, secret,
+       %{
+         "event_id" => "wake-coalesced-2",
+         "topic" => "webhook",
+         "payload" => %{"action" => "edited"}
+       }}
+    )
+
+    assert {:ok, %{"accepted" => true}} =
+             Loops.deliver_webhook_event(secret, %{
+               "event_id" => "wake-coalesced-1",
+               "topic" => "webhook",
+               "payload" => %{"action" => "edited"}
+             })
+
+    settle()
+
+    # Initial wake + automatic `:again` rerun both invoke ensure_started + run_on_owner.
+    assert_received {:placement_ensure_started, ^agent_id, [create: false]}
+    assert_received {:placement_run_on_owner, ^agent_id, {Reconciler, :adopt, [^agent_id]}, 5_000}
+    assert_received {:placement_ensure_started, ^agent_id, [create: false]}
+    assert_received {:placement_run_on_owner, ^agent_id, {Reconciler, :adopt, [^agent_id]}, 5_000}
+    refute_received {:placement_ensure_started, _, _}
+
+    # 5. Local owner path: live Server in Registry + OwnershipCell skips Placement.
+    {:ok, _} = SystemsRuntime.Registry.register(SalixAgent.Registry, agent_id, :test_server)
+
+    assert {:ok, %{"accepted" => true}} =
+             Loops.deliver_webhook_event(secret, %{
+               "event_id" => "wake-local",
+               "topic" => "webhook",
+               "payload" => %{"action" => "reopened"}
+             })
+
+    settle()
+    refute_received {:placement_ensure_started, _, _}
+    refute_received {:placement_run_on_owner, _, _, _}
+    :ok = SystemsRuntime.Registry.unregister(SalixAgent.Registry, agent_id)
+  end
+
+  test "non-webhook loop.send preserves main 16 KiB payload ceiling even when full envelope exceeds 16 KiB",
+       %{ctx: ctx, sha: sha} do
+    loop = create!(ctx, sha)
+    id = loop["loop_id"]
+    long_id = String.duplicate("i", 120)
+    long_topic = String.duplicate("t", 120)
+    near_16k_payload = %{"blob" => String.duplicate("a", 16_300)}
+
+    assert byte_size(Jason.encode!(near_16k_payload)) <= 16 * 1024
+
+    assert byte_size(
+             Jason.encode!(%{
+               "event_id" => long_id,
+               "topic" => long_topic,
+               "payload" => near_16k_payload
+             })
+           ) > 16 * 1024
+
+    assert {:ok, %{"accepted" => true}} =
+             Loops.send_event(ctx.agent_id, id, %{
+               "event_id" => long_id,
+               "topic" => long_topic,
+               "payload" => near_16k_payload
+             })
+
+    assert {:error, {:invalid_event, "payload_too_large"}} =
+             Loops.send_event(ctx.agent_id, id, %{
+               "event_id" => "over-16k",
+               "topic" => "t",
+               "payload" => %{"blob" => String.duplicate("a", 16_384)}
+             })
+  end
+
   defp loop_ref(loop) do
     {:ok, record} = Store.get(loop["loop_id"])
 
@@ -1077,7 +1177,11 @@ defmodule SalixAgent.LoopsTest do
       group_id: record["group_id"],
       task_conversation_id: record["task_conversation_id"],
       name: record["name"],
-      ifc: record["ifc"]
+      creator: SalixAgent.Loops.creator(record)
     }
   end
+
+  # A Comma person's own message, as a Comma user chat delivers it.
+  defp person_origin(user),
+    do: %{"provider" => "internal", "source_actor_type" => "user", "participant_id" => user}
 end

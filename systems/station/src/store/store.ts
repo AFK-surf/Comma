@@ -286,14 +286,17 @@ export class Store {
   }
 
   /// The runtime sessions the session has run in, the first first, ending with the one it runs in now; each with the
-  /// runtime it ran (one kept before runtimes were: the session's).
+  /// runtime it ran (one kept before runtimes were: the session's) and the profile it last ran on (null: not known;
+  /// the current one, when not recorded yet, runs on the session's).
   runtimeSessions(key: string): RanIn[] {
     const row = this.getSession(key);
     const own = row?.runtime ?? "";
     const current = row?.runtimeSessionId ?? null;
-    const ran: RanIn[] = this.#all("SELECT id, runtime FROM runtime_sessions WHERE session_key = ? ORDER BY at, rowid", key).map((r) => ({ id: r.id, runtime: r.runtime ?? own }));
+    const ran: RanIn[] = this.#all("SELECT id, runtime, profile FROM runtime_sessions WHERE session_key = ? ORDER BY at, rowid", key).map((r) => ({
+      id: r.id, runtime: r.runtime ?? own, profile: r.profile ?? null,
+    }));
     if (current === null) return ran;
-    return [...ran.filter((r) => r.id !== current), ran.find((r) => r.id === current) ?? { id: current, runtime: own }];
+    return [...ran.filter((r) => r.id !== current), ran.find((r) => r.id === current) ?? { id: current, runtime: own, profile: row?.profile ?? null }];
   }
 
   /// Leaves the runtime session a session runs in, kept with those it ran: its next start goes on afresh in a new one,

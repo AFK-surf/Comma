@@ -230,7 +230,7 @@ export function countInboxRequests(
     } else if (row.kind === "people_joined") {
       from.add(key, { name: row.person.name || unnamed, email: row.person.email });
     } else {
-      const { sent } = row;
+      const { sent, workspace } = row;
       const owner = sent.workspace?.owner;
       to.add(key, {
         name: recipientName(sent) || unnamed,
@@ -241,6 +241,7 @@ export function countInboxRequests(
                 source: "recipient-avatar",
                 request: sent.id,
                 revision: owner.avatar_id,
+                ...(workspace ? { workspace } : {}),
               },
             }
           : {}),

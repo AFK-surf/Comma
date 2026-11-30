@@ -851,11 +851,11 @@ defmodule SalixStore.Loops do
             ) ->
               Repo.rollback(:binding_changed)
 
-            Map.has_key?(pending, event_id) or
-                Repo.exists?(
-                  from(a in AckRow, where: a.loop_id == ^id and a.event_id == ^event_id)
-                ) ->
-              %{"accepted" => true, "duplicate" => true}
+            Map.has_key?(pending, event_id) ->
+              %{"accepted" => true, "duplicate" => true, "pending" => true}
+
+            Repo.exists?(from(a in AckRow, where: a.loop_id == ^id and a.event_id == ^event_id)) ->
+              %{"accepted" => true, "duplicate" => true, "pending" => false}
 
             map_size(pending) >= limit ->
               Repo.rollback(:mailbox_full)
@@ -870,7 +870,7 @@ defmodule SalixStore.Loops do
                 log: false
               )
 
-              %{"accepted" => true, "duplicate" => false}
+              %{"accepted" => true, "duplicate" => false, "pending" => true}
           end
       end
     end)

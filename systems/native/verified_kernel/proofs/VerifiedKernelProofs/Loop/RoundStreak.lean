@@ -171,6 +171,40 @@ theorem historyCompaction_round_kept_step {s e t : Term} {provider : Bool} {j r 
       Except.ok (t, r) = historyCompaction s e provider j ∧ RoundKept s t :=
   step_iff historyCompaction_round_kept
 
+set_option backward.split false in
+theorem historyHandover_round_kept {s e t : Term} {j r : List Term}
+    (h : historyHandover s e j = .ok (t, r)) : RoundKept s t := by
+  unfold historyHandover at h
+  repeat' first
+    | (execution_head_is h "VerifiedKernel.Session.recomputeContext"
+       exact recomputeContext_round_kept h)
+    | (execution_head_is h "Pure.pure"
+       have same := pure_ok h
+       subst t
+       exact round_kept_refl _)
+    | (execution_head_is h "Bind.bind"
+       have bound := bind_ok h
+       clear h
+       obtain ⟨value, _, prior, h⟩ := bound
+       first
+         | (execution_head_is prior "VerifiedKernel.Data.write"
+            refine round_kept_trans (write_field_frame prior (by keys_absent)) ?_)
+         | (execution_head_is prior "VerifiedKernel.Session.pruneResultRefs"
+            refine round_kept_trans (pruneResultRefs_round_kept prior) ?_)
+         | (execution_head_is prior "VerifiedKernel.Session.pruneCompactResults"
+            refine round_kept_trans (pruneCompactResults_round_kept prior) ?_)
+         | (execution_head_is prior "Pure.pure"
+            have same := pure_ok prior
+            subst value)
+         | skip)
+    | dsimp only at h
+    | split at h
+
+theorem historyHandover_round_kept_step {s e t : Term} {j r : List Term} :
+    historyHandover s e j = .ok (t, r) ↔
+      Except.ok (t, r) = historyHandover s e j ∧ RoundKept s t :=
+  step_iff historyHandover_round_kept
+
 round_rule compactResult (state event)
 round_rule storedResult (state event)
 round_rule transcriptToolResult (state event)
@@ -386,7 +420,7 @@ theorem streakCount_integer (v : Term) : ∃ n : Int, 0 ≤ n ∧ streakCount v 
 theorem transcriptAssistant_round {s e t : Term} {j r : List Term} (h : transcriptAssistant s e j = .ok (t, r)) :
     ∃ n : Int, 0 ≤ n ∧ streakCount (rounds s) = .integer n ∧ rounds t = .map [(b "count", .integer (n + 1))] := by
   unfold transcriptAssistant at h
-  iterate 13 obtain ⟨_, _, _, h⟩ := bind_ok h
+  iterate 12 obtain ⟨_, _, _, h⟩ := bind_ok h
   obtain ⟨appended, _, app, h⟩ := bind_ok h
   have kept := appendMessage_round_kept app
   obtain ⟨v, _, read, h⟩ := bind_ok h

@@ -199,7 +199,9 @@ defmodule Comma.Synchronicity do
   def provision_missing(limit) when is_integer(limit) and limit in 1..@max_provision_limit do
     query =
       from(w in Workspace,
-        where: w.status != "deleted" and (is_nil(w.sync_org_id) or is_nil(w.sync_network_id)),
+        where:
+          w.kind == "standard" and w.status != "deleted" and
+            (is_nil(w.sync_org_id) or is_nil(w.sync_network_id)),
         order_by: [asc: w.id],
         limit: ^limit
       )
@@ -210,7 +212,7 @@ defmodule Comma.Synchronicity do
   def provision_missing(_limit), do: {:error, :invalid_limit}
 
   @doc """
-  Refresh a bounded page of all non-deleted Workspaces, including mapped rows.
+  Refresh a bounded page of all non-deleted standard Workspaces, including mapped rows.
   Repeat with the returned last_workspace_id as after_id. Retry failed ids
   before advancing. An empty page ends the scan.
   """
@@ -221,7 +223,7 @@ defmodule Comma.Synchronicity do
              (is_nil(after_id) or (is_binary(after_id) and byte_size(after_id) > 0)) do
     query =
       from(w in Workspace,
-        where: w.status != "deleted",
+        where: w.kind == "standard" and w.status != "deleted",
         order_by: [asc: w.id],
         limit: ^limit
       )
@@ -277,11 +279,11 @@ defmodule Comma.Synchronicity do
           | {:error, :not_configured}
           | {:error, :workspace_not_found}
           | {:error, :owner_not_found}
-  def enroll_device(user_id, nk, label) when is_binary(user_id) do
+  def enroll_device(user_id, nk, label, opts \\ []) when is_binary(user_id) do
     if configured?() do
       with {:ok, nk} <- present(nk, :nk),
            {:ok, label} <- present(label, :label),
-           {:ok, workspace} <- workspace_for_owner(user_id),
+           {:ok, workspace} <- enroll_workspace(user_id, Keyword.get(opts, :workspace_id)),
            :ok <- provisioned(workspace),
            {:ok, owner} <- owner_or_error(user_id) do
         measured(:synchronicity_enroll, fn ->
@@ -290,6 +292,24 @@ defmodule Comma.Synchronicity do
       end
     else
       {:error, :not_configured}
+    end
+  end
+
+  defp enroll_workspace(user_id, nil), do: workspace_for_owner(user_id)
+  defp enroll_workspace(user_id, ""), do: workspace_for_owner(user_id)
+
+  defp enroll_workspace(user_id, workspace_id) when is_binary(workspace_id) do
+    case Repo.get(Workspace, workspace_id) do
+      %Workspace{owner_user_id: ^user_id, status: status, kind: "team"}
+      when status != "deleted" ->
+        {:error, :team_workspace_device_enroll_forbidden}
+
+      %Workspace{owner_user_id: ^user_id, status: status, kind: "standard"} = workspace
+      when status != "deleted" ->
+        {:ok, workspace}
+
+      _ ->
+        {:error, :workspace_not_found}
     end
   end
 
@@ -389,7 +409,9 @@ defmodule Comma.Synchronicity do
   defp workspace_for_owner(user_id) do
     query =
       from(workspace in Workspace,
-        where: workspace.owner_user_id == ^user_id and workspace.status != "deleted",
+        where:
+          workspace.owner_user_id == ^user_id and workspace.kind == "standard" and
+            workspace.status != "deleted",
         order_by: [asc: workspace.inserted_at, asc: workspace.id],
         limit: 1
       )

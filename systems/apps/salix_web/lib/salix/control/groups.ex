@@ -17,33 +17,23 @@ defmodule Salix.Control.Groups do
     control_command_vfs_enabled
     condensed_workspace_enabled
     task_model_selection
-    ifc
     memory_writers
     search_group_ids
+    ifc
   )
 
   @search_group_ids_max 64
-
-  # Information-flow integrity is per Group and off until someone sets it
-  # (docs/verification.md). The group record owns the
-  # mode, so this is where it is written and where it is validated.
-  @ifc_modes ~w(off audit enforce hard easy)
-
-  # The runtime composes rule A's refusal, rule B's footer and the
-  # confirmation card itself, so it cannot follow the model's instruction to
-  # answer in the asker's language. The Group says which one those sentences
-  # are written in (§6.4); Chinese when it says nothing, which is what every
-  # existing workspace already reads.
-  @ifc_languages SalixAgent.IFC.languages()
-  # Supervisors read everything in the Group, sealed conversations included
-  # (docs/verification.md). They are provider users, named by principal key.
-  @ifc_settings ~w(mode language supervisors)
-  @ifc_max_supervisors 50
 
   # Who may make the Router change /memory (`SalixAgent.Tools.Memory`):
   # anyone until `restricted` is true, then only the provider users named in
   # `writers`. The list is kept while the switch is off.
   @memory_writers_max 50
+
+  # Who may have the Group's agents search other Groups
+  # (`SalixAgent.Tools.GroupSearch`): the provider users in
+  # `ifc.supervisors`. The record keeps the key's historical name; nothing
+  # else under `ifc` is read or kept.
+  @supervisors_max 50
 
   def list(tenant_id) do
     if Ids.valid_tenant_id?(tenant_id) do
@@ -64,17 +54,6 @@ defmodule Salix.Control.Groups do
     else
       []
     end
-  end
-
-  @doc """
-  The ids of the Tenant's Groups with information-flow control on. A caller
-  Group with it off cannot search these (`SalixIM.GroupConversationSearch`).
-  """
-  def ifc_on_group_ids(tenant_id) do
-    tenant_id
-    |> list()
-    |> Enum.filter(&SalixIM.IFC.Ingress.enabled?/1)
-    |> Enum.map(& &1["group_id"])
   end
 
   def get(id) do
@@ -159,8 +138,8 @@ defmodule Salix.Control.Groups do
          :ok <- validate_control_command_vfs_enabled(attrs),
          :ok <- validate_boolean(attrs, "condensed_workspace_enabled"),
          :ok <- SalixIM.TaskModelSelection.validate(attrs["task_model_selection"]),
-         :ok <- validate_ifc(attrs),
          :ok <- validate_memory_writers(attrs),
+         :ok <- validate_supervisors(attrs),
          :ok <- validate_group_agent_refs(attrs, group["tenant_id"], group["group_id"]),
          {:ok, attrs} <-
            normalize_search_group_ids(attrs, group["tenant_id"], group["group_id"]) do
@@ -224,7 +203,6 @@ defmodule Salix.Control.Groups do
       Store.update_record(Keys.ctl_group(id), fn group ->
         group
         |> Map.merge(attrs)
-        |> merge_ifc(group, attrs)
         |> without_legacy_fields()
       end)
     end
@@ -242,16 +220,6 @@ defmodule Salix.Control.Groups do
 
     result
   end
-
-  # `ifc` is a settings map rather than a value, so a write of one setting
-  # keeps the others. Replacing it wholesale would mean that whoever changed
-  # the mode also reset the language, from a form that never showed it.
-  defp merge_ifc(updated, group, %{"ifc" => %{} = settings}) do
-    current = if is_map(group["ifc"]), do: group["ifc"], else: %{}
-    Map.put(updated, "ifc", Map.merge(current, settings))
-  end
-
-  defp merge_ifc(updated, _group, _attrs), do: updated
 
   def delete(id) do
     with {:ok, group} <- get(id),
@@ -456,7 +424,13 @@ defmodule Salix.Control.Groups do
     |> Map.put_new("condensed_workspace_enabled", false)
     |> Map.delete("cloud_vm_enabled")
     |> Map.delete("owner_emails")
+    |> keep_supervisors()
   end
+
+  defp keep_supervisors(%{"ifc" => %{"supervisors" => keys}} = group) when is_list(keys),
+    do: Map.put(group, "ifc", %{"supervisors" => keys})
+
+  defp keep_supervisors(group), do: Map.delete(group, "ifc")
 
   # A Group created where sandboxes are set up never has a Cloud VM: a sandbox
   # of each Task's own takes its place (`SalixAgent.Sandboxes.cloud_vm_retired?/1`).
@@ -465,61 +439,6 @@ defmodule Salix.Control.Groups do
     if SalixAgent.Sandboxes.enabled?(),
       do: Map.put(rec, SalixAgent.Sandboxes.field(), true),
       else: rec
-  end
-
-  # The only thing a caller may set is the mode, and only to a mode that
-  # exists. An unknown key here would read as `off` at the seam and silently do
-  # nothing, which is worse than a rejected write.
-  # A partial write is allowed and merges into whatever is already stored, so
-  # a caller that only knows about the mode can never silently drop the
-  # language, and vice versa. Every setting it does name is validated.
-  defp validate_ifc(attrs) do
-    case Map.fetch(attrs, "ifc") do
-      :error ->
-        :ok
-
-      {:ok, %{} = settings} when map_size(settings) > 0 ->
-        cond do
-          Map.keys(settings) -- @ifc_settings != [] ->
-            {:error,
-             {:bad_request, "ifc accepts only #{Enum.join(Enum.sort(@ifc_settings), ", ")}"}}
-
-          not valid_setting?(settings, "mode", @ifc_modes) ->
-            {:error, {:bad_request, "ifc.mode must be one of: #{Enum.join(@ifc_modes, ", ")}"}}
-
-          not valid_setting?(settings, "language", @ifc_languages) ->
-            {:error,
-             {:bad_request,
-              "ifc.language must be one of: #{Enum.join(Enum.sort(@ifc_languages), ", ")}"}}
-
-          not valid_supervisors?(settings) ->
-            {:error,
-             {:bad_request,
-              "ifc.supervisors must be at most #{@ifc_max_supervisors} provider user keys"}}
-
-          true ->
-            :ok
-        end
-
-      {:ok, _invalid} ->
-        {:error, {:bad_request, "ifc must be a non-empty object of information-flow settings"}}
-    end
-  end
-
-  defp valid_supervisors?(settings) do
-    case Map.fetch(settings, "supervisors") do
-      :error ->
-        true
-
-      {:ok, keys} when is_list(keys) and length(keys) <= @ifc_max_supervisors ->
-        Enum.all?(
-          keys,
-          &match?({:ok, {:provider_user, _, _}}, SalixIFC.Codec.decode_principal(&1))
-        )
-
-      {:ok, _invalid} ->
-        false
-    end
   end
 
   defp validate_memory_writers(attrs) do
@@ -541,15 +460,26 @@ defmodule Salix.Control.Groups do
     end
   end
 
-  defp provider_user_key?(key),
-    do: match?({:ok, {:provider_user, _, _}}, SalixIFC.Codec.decode_principal(key))
+  defp validate_supervisors(attrs) do
+    case Map.fetch(attrs, "ifc") do
+      :error ->
+        :ok
 
-  defp valid_setting?(settings, key, allowed) do
-    case Map.fetch(settings, key) do
-      :error -> true
-      {:ok, value} -> value in allowed
+      {:ok, %{"supervisors" => keys} = settings}
+      when is_list(keys) and map_size(settings) == 1 and length(keys) <= @supervisors_max ->
+        if Enum.all?(keys, &provider_user_key?/1),
+          do: :ok,
+          else: {:error, {:bad_request, "ifc.supervisors must be provider user keys"}}
+
+      {:ok, _invalid} ->
+        {:error,
+         {:bad_request,
+          "ifc must be {supervisors: at most #{@supervisors_max} provider user keys}"}}
     end
   end
+
+  defp provider_user_key?(key),
+    do: match?({:ok, {:provider_user, _, _}}, SalixAgent.Principal.decode(key))
 
   defp validate_memory_ask_worker_enabled(attrs) do
     case Map.fetch(attrs, "memory_ask_worker_enabled") do

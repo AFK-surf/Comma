@@ -23,20 +23,6 @@ defmodule SalixIM.Provider do
 
   @internal_connect_id "internal"
 
-  def task_execution_request(name, args, context) do
-    case SalixIM.TaskExecution.ifc_request(name, args, context) do
-      :none -> SalixIM.TaskContinuation.ifc_request(name, args, context)
-      authority -> authority
-    end
-  end
-
-  def ifc_projection_targets(context) do
-    case SalixIM.TaskExecution.ifc_projection_targets(context) do
-      :none -> SalixIM.TaskContinuation.ifc_projection_targets(context)
-      targets -> targets
-    end
-  end
-
   # Role-based access remains separate from the exact Task execution scope.
   # Workers see every provider that has an operation they may call; WeChat,
   # iMessage and voice offer only sends.

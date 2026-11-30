@@ -173,7 +173,6 @@ defmodule SalixAgent.MixProject do
   defp deps do
     [
       {:systems_observability, in_umbrella: true},
-      {:salix_ifc, in_umbrella: true},
       {:salix_store, in_umbrella: true},
       {:salix_media, in_umbrella: true},
       {:systems_clock, in_umbrella: true},

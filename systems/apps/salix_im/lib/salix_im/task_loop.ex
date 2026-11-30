@@ -467,6 +467,20 @@ defmodule SalixIM.TaskLoop do
       "that says why. The source Task conversation_id is #{conversation_id}."
   end
 
+  @doc """
+  Loop Task guidance for a Worker running in a sandbox station (`SalixWeb.StationTasks`),
+  delivered with the initial or restarted Loop command. Uses a per-Task ELF path
+  (`/loops/<conversation_id>.elf`) so concurrent sandbox Tasks of the same Worker
+  do not overwrite `/loops/main.elf`.
+  """
+  def station_worker_guidance(%{"cadence" => _} = loop, conversation_id) do
+    worker_guidance(loop, conversation_id) <>
+      " In this sandbox, invoke loop.sdk, loop.build, loop.create, loop.webhook and other " <>
+      "loop.* tools through the Salix tool bridge (`salix_call` or `comma call`). " <>
+      "Pass path \"/loops/#{conversation_id}.elf\" to loop.build and loop.create so " <>
+      "concurrent Tasks do not overwrite each other's artifact."
+  end
+
   defp worker_cadence(%{"every_minutes" => minutes}), do: "every #{minutes} minutes"
 
   defp worker_cadence(%{"cron" => cron, "timezone" => timezone}),

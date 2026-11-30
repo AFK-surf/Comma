@@ -202,6 +202,52 @@ defmodule SalixAgent.CatalogDispatchTest do
     refute inspect(meta) =~ "sk-proj-0123456789abcdef"
   end
 
+  test "a failed catalog dispatch logs which key Profile failed, and one whose key does not open",
+       %{tenant: tenant} do
+    {:ok, broken} = key(tenant, "openai", "sk-proj-0123456789abcdef")
+    {:ok, failing} = key(tenant, "openrouter", "sk-or-v1-0123456789abcdef")
+
+    # Sealed for another Tenant, so this Tenant's read cannot open it.
+    {:ok, record} = Store.get(tenant, broken["id"])
+
+    {:ok, foreign} =
+      Store.seal(SalixStore.Ids.new_tenant_id(), broken["id"], %{"api_key" => "sk-proj-x"})
+
+    {:ok, _} = Store.update(tenant, Map.put(record, "credentials", foreign), record["version"])
+
+    previous_level = Logger.level()
+    Logger.configure(level: :info)
+    on_exit(fn -> Logger.configure(level: previous_level) end)
+
+    log =
+      ExUnit.CaptureLog.capture_log(
+        [level: :info, format: {CommaLog.Formatter, :format}, metadata: :all],
+        fn ->
+          assert {:error, %{"status" => 503}} =
+                   AccountPool.dispatch(route(tenant, "gpt-5.5", true), fn opts ->
+                     assert opts["api_key"] == "sk-or-v1-0123456789abcdef"
+                     {:error, %{"status" => 503, "body" => "upstream unavailable"}}
+                   end)
+        end
+      )
+
+    rows = log |> String.split("\n", trim: true) |> Enum.map(&Jason.decode!/1)
+
+    assert [skipped] = Enum.filter(rows, &(&1["msg"] == "catalog_attempt_unavailable"))
+    assert skipped["account_id"] == broken["id"]
+    assert skipped["outcome"] == "error"
+
+    assert [attempt] = Enum.filter(rows, &(&1["msg"] == "catalog_key_attempt_finish"))
+    assert attempt["account_id"] == failing["id"]
+    assert attempt["http_status"] == 503
+    assert attempt["error_code"] == "provider_error"
+
+    assert [finish] = Enum.filter(rows, &(&1["msg"] == "catalog_dispatch_finish"))
+    assert finish["http_status"] == 503
+    refute Map.has_key?(finish, "account_id")
+    refute log =~ "sk-or-v1-0123456789abcdef"
+  end
+
   test "a Custom endpoint may have no key, and then gets no credential", %{tenant: tenant} do
     endpoint = %{
       "base_url" => "https://ollama.example.test",

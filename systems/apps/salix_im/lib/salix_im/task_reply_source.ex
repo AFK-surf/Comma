@@ -1,6 +1,6 @@
 defmodule SalixIM.TaskReplySource do
   @moduledoc """
-  Runtime-owned routing facts carried with a Task, independent of IFC grants.
+  Runtime-owned routing facts carried with a Task.
   These coordinates help the Router deliver a report; they confer no authority.
   """
 

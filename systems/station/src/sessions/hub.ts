@@ -41,7 +41,7 @@ import { INTERNAL_CONNECT, type InternalChat, nextTsAt } from "./internal.ts";
 import { TASK_CONNECT, TASK_SURFACE } from "../tasks/names.ts";
 import type { Coding } from "../tasks/coding.ts";
 import { browserInstructions, codingInstructions, salixToolsInstructions } from "../agents/instructions.ts";
-import { ChainTail, LiveHub, type TranscriptUsage } from "./live.ts";
+import { ChainTail, LiveHub, type TranscriptUsage, type UsageCounts } from "./live.ts";
 import type { Jobs } from "./neighbours.ts";
 import { agentHomePaths } from "./agent-home.ts";
 import { startsAfresh } from "./afresh.ts";
@@ -195,11 +195,13 @@ export class Hub {
   }
 
   /// Session `key`'s execution history: its transcript as timeline entries, oldest first, and the tokens its model
-  /// calls used. Each read takes only what was written since the last; none before its first turn.
+  /// calls used, in all, by model and by account (profile id). Each read takes only what was written since the last;
+  /// none before its first turn.
   history(key: string): {
     entries: TimelineEntry[];
     usage: TranscriptUsage;
-    byModel?: Record<string, { modelCalls: number; inputTokens: number; cachedTokens: number; outputTokens: number }>;
+    byModel?: Record<string, UsageCounts>;
+    byAccount?: Record<string, UsageCounts>;
     partial?: boolean;
   } {
     const found = this.transcripts(key);
@@ -209,6 +211,7 @@ export class Hub {
         entries: [],
         usage: { modelCalls: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, model: null },
         byModel: {},
+        byAccount: {},
         ...(hasRun ? { partial: true } : {}),
       };
     }
@@ -218,7 +221,7 @@ export class Hub {
       this.histories.set(key, chain);
     } else chain.extend(found.paths);
     chain.read();
-    return { entries: chain.entries, usage: chain.usage, byModel: chain.byModel, ...(chain.partial ? { partial: true } : {}) };
+    return { entries: chain.entries, usage: chain.usage, byModel: chain.byModel, byAccount: chain.byAccount, ...(chain.partial ? { partial: true } : {}) };
   }
 
   /// Now, by its clock.

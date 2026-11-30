@@ -694,6 +694,31 @@ defmodule SalixAgent.SubscriptionStore do
     end
   end
 
+  @doc """
+  What each account of `tenant` is (`id`, `credential`, `source`), whatever its
+  state: one signed out, turned off or no longer lent still names what an
+  earlier model call ran on. First #{@station_accounts}, by id.
+  """
+  def account_labels(tenant) do
+    query(
+      """
+      SELECT value->>'id', value->>'credential', value->>'source' FROM subscription_accounts
+      WHERE tenant_id=$1 ORDER BY id LIMIT #{@station_accounts}
+      """,
+      [tenant]
+    )
+    |> case do
+      {:ok, %{rows: rows}} ->
+        {:ok,
+         for [id, credential, source] <- rows, is_binary(id) do
+           %{"id" => id, "credential" => credential, "source" => source}
+         end}
+
+      _ ->
+        {:error, :account_pool_unavailable}
+    end
+  end
+
   # Discovery needs one enabled account, even when its inference quota is exhausted.
   def discovery_account(tenant, provider) do
     sql = """

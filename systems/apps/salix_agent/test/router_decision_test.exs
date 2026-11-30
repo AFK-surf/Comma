@@ -45,7 +45,7 @@ defmodule SalixAgent.RouterDecisionTest do
       messages
       |> Enum.with_index(1)
       |> Enum.map(fn
-        {{:user, text, label}, id} ->
+        {{:user, text}, id} ->
           %{
             "type" => "delivery",
             "from_queue" => true,
@@ -53,16 +53,15 @@ defmodule SalixAgent.RouterDecisionTest do
             "role" => "user",
             "content" => text,
             "source_message_id" => "source-#{id}",
-            "trusted_origin" => %{"provider" => "internal", "ifc" => %{"label" => label}},
+            "trusted_origin" => %{"provider" => "internal"},
             "created_at" => id
           }
 
-        {{:assistant, text, label}, id} ->
+        {{:assistant, text}, id} ->
           %{
             "type" => "assistant",
             "message_id" => id,
             "content" => text,
-            "ifc" => %{"label" => label},
             "created_at" => id
           }
       end)
@@ -85,24 +84,21 @@ defmodule SalixAgent.RouterDecisionTest do
       )
 
   test "sends the newest user and assistant texts of any source, oldest first", ctx do
-    group = "group|#{ctx.group_id}"
-
     seed!(
       ctx,
       [
-        {:user, "Hola, ¿me ayudas con la agenda?", ["conversation|conv-router"]},
-        {:assistant, "Claro, aquí está tu agenda.", ["conversation|conv-router"]},
-        {:user, "Resumen del canal de Slack", ["scope|slack-connect|C-private"]},
-        {:assistant, "Nota del runtime", ["agent_private"]},
-        {:user, "Gracias, en español por favor", [group, "tag|legal"]}
-      ],
-      %{"ifc" => %{"public_egress" => "deny", "sealed_atoms" => [group]}}
+        {:user, "Hola, ¿me ayudas con la agenda?"},
+        {:assistant, "Claro, aquí está tu agenda."},
+        {:user, "Resumen del canal de Slack"},
+        {:assistant, "Nota del runtime"},
+        {:user, "Gracias, en español por favor"}
+      ]
     )
 
     assert {:ok, %{"answers" => %{"language" => %{"choice" => "meetings"}}}} = decide(ctx)
 
     settle_receive({:decision_request, "/v1/systemone", _auth, request})
-    # Labels and the Group IFC policy do not filter the evidence (owner decision).
+
     assert request["state"] == %{
              "purpose" => "Voice preferences",
              "messages" => [

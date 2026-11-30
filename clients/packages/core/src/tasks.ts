@@ -260,7 +260,13 @@ export class Tasks {
   /** Told when the focused workspace changed (`tasks.focus`). */
   onFocusChanged: (() => void) | undefined;
   /** Told when a workspace's task list refreshed from the server. */
-  onListChanged: ((workspace: string) => void) | undefined;
+  onListChanged:
+    | ((
+        workspace: string,
+        archivedConversationIds?: ReadonlySet<string>,
+        streamed?: boolean
+      ) => void)
+    | undefined;
   /** The Tasks a workspace's stations host, as the list shows them (`hosted`), and what keeps them current while shown. */
   hosted:
     | {
@@ -524,16 +530,16 @@ export class Tasks {
     return (this.#workspaces.list(account) ?? []).map(taskWorkspace);
   }
 
-  /** A topic's or call's workspace: its own, else the one in focus, else the first known; "" while none is known. */
+  /** A topic's or call's workspace: its own (strict), else the one in focus, else active/first known; "" while none is known. */
   #workspaceOf(account: Account, wanted: unknown): string {
-    const known = this.#known(account);
-    const id = typeof wanted === "string" && wanted ? wanted : this.#focus;
-    return (
-      (id && known.find((w) => w.id === id)?.id) ||
-      (typeof wanted === "string" && wanted) ||
-      known[0]?.id ||
-      ""
-    );
+    if (typeof wanted === "string" && wanted) {
+      return (
+        this.#workspaces.resolveForAccount(account, wanted, { strict: true })?.id ??
+        wanted
+      );
+    }
+    const resolved = this.#workspaces.resolveForAccount(account, this.#focus ?? "");
+    return resolved?.id ?? "";
   }
 
   /**
@@ -577,8 +583,12 @@ export class Tasks {
       // The workspaces are read again only for one they do not name yet.
       if (!this.#known(account).some((w) => w.id === wanted))
         yield* this.#workspaces.refresh(priority);
-      const known = this.#known(account);
-      const workspace = known.find((w) => w.id === wanted) ?? known[0];
+      const resolved = this.#workspaces.resolveForAccount(
+        account,
+        wanted,
+        wanted ? { strict: true } : undefined
+      );
+      const workspace = resolved ? taskWorkspace(resolved) : undefined;
       if (!workspace) {
         this.#state(wanted).live = true;
         this.#invalidate();
@@ -626,7 +636,15 @@ export class Tasks {
       delete state.error;
       state.retry = 0;
       this.#invalidate();
-      this.onListChanged?.(workspace.id);
+      const archivedIds = new Set<string>();
+      for (const conversation of data) {
+        if (conversation.status === "archived") archivedIds.add(conversation.id);
+      }
+      this.onListChanged?.(
+        workspace.id,
+        archivedIds.size > 0 ? archivedIds : undefined,
+        streamed
+      );
       this.#stream(account, workspace);
     }).pipe(
       Effect.tapError((error) =>

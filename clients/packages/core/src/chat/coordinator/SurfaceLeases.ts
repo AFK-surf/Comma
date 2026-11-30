@@ -23,19 +23,22 @@ export class SurfaceLeases {
   readonly #publisher: ChatPublisher;
   readonly #releaseDelayMs: number;
   readonly #env: ChatEnv;
+  readonly #activeWorkspaceId: (() => string | null | undefined) | undefined;
   #surfaceProjectionUseSequence = 0;
 
   constructor(
     entries: ChatEntries,
     {
+      activeWorkspaceId,
       env,
       releaseDelayMs = DEFAULT_RELEASE_DELAY_MS,
-    }: Pick<ChatCoordinatorOptions, "env" | "releaseDelayMs">
+    }: Pick<ChatCoordinatorOptions, "activeWorkspaceId" | "env" | "releaseDelayMs">
   ) {
     this.#entries = entries;
     this.#publisher = entries.publisher;
     this.#releaseDelayMs = releaseDelayMs;
     this.#env = env;
+    this.#activeWorkspaceId = activeWorkspaceId;
   }
 
   retain(input: ChatRetainInput): ChatCommandReceipt {
@@ -90,21 +93,46 @@ export class SurfaceLeases {
     }
     this.#entries.touch(entry);
     if (entry.subscribers.size === 0 && !entry.releaseTimer) {
-      entry.releaseTimer = after(this.#env, this.#releaseDelayMs, () => {
-        const current = this.#entries.get(key);
-        if (!current || current.subscribers.size > 0) {
-          return;
-        }
-        if (!current.boundary.isCurrent()) {
-          this.#entries.quarantine(key, current);
-          return;
-        }
-        this.#entries.dispose(key, current);
+      const activeWs = this.#activeWorkspaceId?.();
+      if (activeWs !== undefined && entry.workspaceId !== activeWs) {
+        this.#entries.dispose(key, entry);
         this.#publisher.publish();
-      });
+      } else {
+        entry.releaseTimer = after(this.#env, this.#releaseDelayMs, () => {
+          const current = this.#entries.get(key);
+          if (!current || current.subscribers.size > 0) {
+            return;
+          }
+          if (!current.boundary.isCurrent()) {
+            this.#entries.quarantine(key, current);
+            return;
+          }
+          this.#entries.dispose(key, current);
+          this.#publisher.publish();
+        });
+      }
     }
     entry.boundary.assertCurrent();
     return this.#publisher.receipt();
+  }
+
+  /** Immediately disposes idle (zero-subscriber) entries belonging to `workspaceId` instead of waiting 30s. */
+  disposeWorkspaceIdle(workspaceId: string): void {
+    const toDispose: Array<{ key: string; entry: ReturnType<ChatEntries["get"]> }> = [];
+    for (const entry of this.#entries.values()) {
+      if (entry.workspaceId !== workspaceId || entry.subscribers.size > 0) continue;
+      toDispose.push({ key: entry.key, entry });
+    }
+    if (toDispose.length === 0) return;
+    for (const { key, entry } of toDispose) {
+      if (!entry) continue;
+      if (entry.releaseTimer) {
+        cancel(this.#env, entry.releaseTimer);
+        entry.releaseTimer = undefined;
+      }
+      this.#entries.dispose(key, entry);
+    }
+    this.#publisher.publish();
   }
 
   clearPresentation(input: ChatLeasedTarget): ChatCommandReceipt {

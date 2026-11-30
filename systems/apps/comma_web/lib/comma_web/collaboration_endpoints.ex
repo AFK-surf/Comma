@@ -72,7 +72,16 @@ defmodule CommaWeb.CollaborationEndpoints do
   def resend(conn, workspace_id, task_id, member_id),
     do: run(conn, 200, &Collaborations.resend_invite(&1, &2, workspace_id, task_id, member_id))
 
-  def list(conn), do: run(conn, 200, &Collaborations.list/2, &%{"data" => &1})
+  def list(conn) do
+    opts =
+      case conn.params["workspace_id"] do
+        ws_id when is_binary(ws_id) and ws_id != "" -> [workspace_id: ws_id]
+        _ -> []
+      end
+
+    run(conn, 200, &Collaborations.list(&1, &2, opts), &%{"data" => &1})
+  end
+
   def accept(conn, id), do: run(conn, 200, &Collaborations.accept(&1, &2, id))
   def decline(conn, id), do: run(conn, 200, &told(Collaborations.decline(&1, &2, id)))
   def leave(conn, id), do: run(conn, 200, &told(Collaborations.leave(&1, &2, id)))

@@ -94,9 +94,9 @@ defmodule SalixAgent.Colab.Leases do
   def requester_principal(ctx) when is_map(ctx) do
     origin = Map.get(ctx, :trusted_origin) || Map.get(ctx, "trusted_origin")
 
-    case SalixAgent.IFC.principal(origin) do
+    case SalixAgent.Principal.from_origin(origin) do
       nil -> nil
-      principal -> SalixIFC.Codec.encode_principal!(principal)
+      principal -> SalixAgent.Principal.encode!(principal)
     end
   rescue
     _ -> nil

@@ -2,7 +2,6 @@ defmodule SalixWeb.StationTaskMemoryTest do
   use SystemsClock.Case, async: false
 
   alias SalixAgent.{AgentActor, AgentWorkspace}
-  alias SalixIFC.{Codec, Label}
   alias SalixWeb.StationTaskMemory
 
   defp setup_router_group(prefix) do
@@ -23,13 +22,8 @@ defmodule SalixWeb.StationTaskMemoryTest do
     {tenant["tenant_id"], group["group_id"], router["agent_id"]}
   end
 
-  defp write_memory(agent_id, path, body, ifc_label \\ nil) do
+  defp write_memory(agent_id, path, body) do
     {:ok, event} = AgentWorkspace.prepare_write(agent_id, path, body)
-
-    event =
-      if is_list(ifc_label),
-        do: Map.put(event, "ifc_label", ifc_label),
-        else: event
 
     {:ok, _} =
       AgentActor.commit_workspace_operation(
@@ -81,20 +75,6 @@ defmodule SalixWeb.StationTaskMemoryTest do
     assert user_pos < env_pos
     assert env_pos < new_ep_pos
     assert new_ep_pos < old_ep_pos
-  end
-
-  test "excludes files with restricted IFC labels even when IFC mode is off" do
-    {tenant_id, group_id, agent_id} = setup_router_group("ifc")
-    group_label = Codec.encode_label(Label.new([{:group, group_id}]))
-    private_label = Codec.encode_label(Label.new([:agent_private]))
-
-    write_memory(agent_id, "/memory/semantic/user.md", "Group-visible user fact", group_label)
-    write_memory(agent_id, "/memory/semantic/people.md", "Agent-private secret", private_label)
-
-    snapshot = StationTaskMemory.snapshot(tenant_id, group_id)
-
-    assert snapshot =~ "Group-visible user fact"
-    refute snapshot =~ "Agent-private secret"
   end
 
   test "caps snapshot at 16 KB on a valid UTF-8 boundary" do

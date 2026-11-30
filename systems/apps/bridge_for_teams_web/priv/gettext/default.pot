@@ -2532,11 +2532,6 @@ msgstr ""
 msgid "Agents that run on it cannot start new work."
 msgstr ""
 
-#: lib/bridge_for_teams_web/controllers/dashboard_members.ex:64
-#, elixir-autogen, elixir-format
-msgid "All purchased Teams seats are in use. Add seats before inviting another member."
-msgstr ""
-
 #: lib/bridge_for_teams_web/dashboard/controllers/auth_html.ex:224
 #, elixir-autogen, elixir-format
 msgid "Back to checkout"
@@ -2566,6 +2561,11 @@ msgstr ""
 #: lib/bridge_for_teams_web/controllers/dashboard_swarm_connections.ex:1244
 #, elixir-autogen, elixir-format
 msgid "Choose a person from the list."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_data_policy.ex
+#, elixir-autogen, elixir-format
+msgid "A list holds at most 50 people."
 msgstr ""
 
 #: lib/bridge_for_teams_web/controllers/dashboard_swarm_connections.ex:1801
@@ -3292,4 +3292,54 @@ msgstr ""
 #: lib/bridge_for_teams_web/controllers/dashboard_onboarding_wizard.ex
 #, elixir-autogen, elixir-format
 msgid "You do not have access to that organization."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_members.ex
+#, elixir-autogen, elixir-format
+msgid "Only organization admins can bind Comma workspaces."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_members.ex
+#, elixir-autogen, elixir-format
+msgid "Only organization admins can unbind Comma workspaces."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_members.ex
+#, elixir-autogen, elixir-format
+msgid "Only organization admins can update credit caps."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_members.ex
+#, elixir-autogen, elixir-format
+msgid "That Comma account is already bound to another member in this organization."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_members.ex
+#, elixir-autogen, elixir-format
+msgid "Couldn't bind Comma workspace."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_members.ex
+#, elixir-autogen, elixir-format
+msgid "Binding not found."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_members.ex
+#, elixir-autogen, elixir-format
+msgid "Couldn't unbind Comma workspace."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_members.ex
+#, elixir-autogen, elixir-format
+msgid "Member does not have an active Team Comma Workspace."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_members.ex
+#, elixir-autogen, elixir-format
+msgid "Credit cap must be a non-negative number."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_members.ex
+#, elixir-autogen, elixir-format
+msgid "Couldn't update credit cap."
 msgstr ""

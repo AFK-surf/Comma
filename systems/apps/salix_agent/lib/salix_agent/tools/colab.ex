@@ -5,10 +5,6 @@ defmodule SalixAgent.Tools.Colab do
 
   - Uses `SalixAgent.Colab.Pool` for serialized lease admission and warm reuse.
   - Uses `SalixAgent.Colab.LocalExec` for strict single-owner execution.
-  - Labels `status`, `exec`, `upload`, and `download` results with `{group}`
-    audience via `SalixAgent.SSH.Audience.label/3`.
-  - Pre-verifies `StationToolCalls` requester clearance for `{group}` before
-    opening a remote download stream destined for `/drive/...`.
   - No `credential_env` injection in v1.
   """
 
@@ -20,9 +16,6 @@ defmodule SalixAgent.Tools.Colab do
   end
 
   alias SalixAgent.Colab.{LocalExec, Pool}
-  alias SalixAgent.{DriveMount, IFC}
-  alias SalixAgent.SSH.Audience
-  alias SalixIFC.{Codec, Label}
 
   @short_wait SalixAgent.Tools.AsyncPolicy.normal_tool_auto_wait_seconds()
   @default_exec_seconds 120
@@ -130,7 +123,7 @@ defmodule SalixAgent.Tools.Colab do
     ctx = with_group_id(ctx)
 
     case Pool.status(ctx) do
-      {:ok, result} -> Audience.label(ok(result), ctx, nil)
+      {:ok, result} -> ok(result)
       {:error, reason} -> failure(reason)
     end
   end
@@ -185,13 +178,13 @@ defmodule SalixAgent.Tools.Colab do
           |> Map.put("accelerator", lease.accelerator)
           |> maybe_stop_after(ctx, lease.vm_id, stop_after?)
 
-        Audience.label(ok(payload), ctx, nil)
+        ok(payload)
       else
-        {:error, reason} -> Audience.label(failure(reason), ctx, nil)
+        {:error, reason} -> failure(reason)
       end
     rescue
       e in InputError ->
-        Audience.label(failure({:invalid_argument, e.message}), ctx, nil)
+        failure({:invalid_argument, e.message})
 
       e ->
         Logger.warning("colab_tool_exception",
@@ -199,7 +192,7 @@ defmodule SalixAgent.Tools.Colab do
           exception: inspect(e.__struct__)
         )
 
-        Audience.label(failure(:operation_failed), ctx, nil)
+        failure(:operation_failed)
     end
   end
 
@@ -233,13 +226,13 @@ defmodule SalixAgent.Tools.Colab do
              timeout_ms: seconds * 1_000
            },
            {:ok, result} <- LocalExec.execute(lease, op_spec) do
-        Audience.label(ok(Map.put(result, "vm_id", lease.vm_id)), ctx, nil)
+        ok(Map.put(result, "vm_id", lease.vm_id))
       else
-        {:error, reason} -> Audience.label(failure(reason), ctx, nil)
+        {:error, reason} -> failure(reason)
       end
     rescue
       e in InputError ->
-        Audience.label(failure({:invalid_argument, e.message}), ctx, nil)
+        failure({:invalid_argument, e.message})
 
       e ->
         Logger.warning("colab_tool_exception",
@@ -247,7 +240,7 @@ defmodule SalixAgent.Tools.Colab do
           exception: inspect(e.__struct__)
         )
 
-        Audience.label(failure(:operation_failed), ctx, nil)
+        failure(:operation_failed)
     end
   end
 
@@ -261,15 +254,14 @@ defmodule SalixAgent.Tools.Colab do
       overwrite? = Map.get(args, "overwrite") == true
       seconds = bounded(args, "timeout_seconds", @default_transfer_seconds, @max_transfer_seconds)
 
-      with :ok <- precheck_station_drive_clearance(ctx, destination),
-           {:ok, lease} <- Pool.acquire(ctx, %{tool_name: "colab.download", vm_id: vm_id}),
+      with {:ok, lease} <- Pool.acquire(ctx, %{tool_name: "colab.download", vm_id: vm_id}),
            op_spec = %{
              op: :download,
              vm_id: lease.vm_id,
              tenant_id: lease.tenant_id,
              group_id: lease.group_id,
              owner_scope: lease.owner_scope,
-             ctx: Audience.download_ctx(ctx, nil),
+             ctx: ctx,
              source: source,
              destination: destination,
              overwrite: overwrite?,
@@ -277,13 +269,13 @@ defmodule SalixAgent.Tools.Colab do
            },
            {:ok, value, events} <- LocalExec.execute(lease, op_spec) do
         payload = Map.put(value, "vm_id", lease.vm_id)
-        Audience.label({Jason.encode!(payload), events}, ctx, nil)
+        {Jason.encode!(payload), events}
       else
-        {:error, reason} -> Audience.label(failure(reason), ctx, nil)
+        {:error, reason} -> failure(reason)
       end
     rescue
       e in InputError ->
-        Audience.label(failure({:invalid_argument, e.message}), ctx, nil)
+        failure({:invalid_argument, e.message})
 
       e ->
         Logger.warning("colab_tool_exception",
@@ -291,7 +283,7 @@ defmodule SalixAgent.Tools.Colab do
           exception: inspect(e.__struct__)
         )
 
-        Audience.label(failure(:operation_failed), ctx, nil)
+        failure(:operation_failed)
     end
   end
 
@@ -303,74 +295,6 @@ defmodule SalixAgent.Tools.Colab do
       {:ok, result} -> ok(result)
       {:error, reason} -> failure(reason)
     end
-  end
-
-  # ---- StationToolCalls /drive/... pre-check ----
-
-  # For `/drive/...` downloads from `StationToolCalls`, pre-verify that the
-  # Task's requester is cleared for `{group}` BEFORE opening the remote stream
-  # so a refused return check never leaves an unintended Drive write behind.
-  defp precheck_station_drive_clearance(ctx, destination) do
-    station_id = Map.get(ctx, :station_device_id) || Map.get(ctx, "station_device_id")
-    mode = IFC.mode(Map.get(ctx, :ifc_mode))
-
-    if is_binary(station_id) and station_id != "" and DriveMount.matches?(destination) and
-         mode in [:enforce, :easy] do
-      verify_group_reader(ctx, mode)
-    else
-      :ok
-    end
-  end
-
-  defp verify_group_reader(ctx, mode) do
-    group_id = to_string(Map.get(ctx, :group_id) || "")
-    tenant_id = to_string(Map.get(ctx, :tenant_id) || "")
-    origin = Map.get(ctx, :trusted_origin) || Map.get(ctx, "trusted_origin")
-
-    case IFC.principal(origin) do
-      nil ->
-        {:error, :label_not_this_task}
-
-      person ->
-        label = Label.new([{:group, group_id}])
-        encoded = Codec.encode_label(label)
-
-        if mode == :easy and
-             not SalixIFC.easy_protected?(
-               [%SalixIFC.Item{ref: "result", label: label, integrity: :data}],
-               :context
-             ) do
-          :ok
-        else
-          request = %{
-            "tenant_id" => tenant_id,
-            "group_id" => group_id,
-            "agent_id" => to_string(Map.get(ctx, :agent_id) || ""),
-            "requester" => Codec.encode_principal!(person),
-            "destination" => %{"kind" => "agent_private"},
-            "atoms" => encoded,
-            "trusted_origin" => origin,
-            "now" => SystemsClock.system_time(:millisecond)
-          }
-
-          case IFC.resolve(request) do
-            {:ok, reply} ->
-              facts = Codec.decode_facts(reply)
-
-              allowed? =
-                if mode == :easy,
-                  do: SalixIFC.easy_reader?(person, label, facts) == true,
-                  else: SalixIFC.reader?(person, label, facts) == true
-
-              if allowed?, do: :ok, else: {:error, :label_not_this_task}
-
-            {:error, _} ->
-              {:error, :label_not_this_task}
-          end
-        end
-    end
-  rescue
-    _ -> {:error, :label_not_this_task}
   end
 
   # ---- helpers ----

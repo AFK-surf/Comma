@@ -31,7 +31,17 @@ export function GuestModeView({ model }: { model: GuestModeModel }) {
     concurrencyError,
     dailyError,
     difficultyError,
+    imDailyError,
+    imHourlyError,
+    imSupported,
+    imTrialError,
+    imessageBudgetError,
     lifetimeError,
+    telegramBudgetError,
+    telegramPremiumTrialError,
+    telegramTrialError,
+    telegramVerifiedBudgetError,
+    telegramVerifiedTrialError,
     tenantId,
     tenantMissing,
   } = guestModeForm(state, busy);
@@ -136,7 +146,7 @@ export function GuestModeView({ model }: { model: GuestModeModel }) {
             >
               <AdminRow
                 description={
-                  tenantMissing ? (
+                  tenantMissing && enabled ? (
                     <span role="alert">{messages.admin_guest_tenant_required()}</span>
                   ) : (
                     messages.admin_guest_enabled_hint()
@@ -228,6 +238,284 @@ export function GuestModeView({ model }: { model: GuestModeModel }) {
                   {messages.admin_open_free_models()}
                 </Button>
               </AdminRow>
+            </AdminSection>
+
+            <AdminSection
+              label={messages.admin_im_guest_section()}
+              title={messages.admin_im_guest_section()}
+            >
+              {!imSupported ? (
+                <AdminRow
+                  description={messages.admin_im_guest_upgrade_required()}
+                  title={messages.admin_im_guest_enabled()}
+                >
+                  <span className="admin-row-value">—</span>
+                </AdminRow>
+              ) : (
+                <>
+                  <AdminRow
+                    description={
+                      tenantMissing && state.imEnabled ? (
+                        <span role="alert">
+                          {messages.admin_guest_tenant_required()}
+                        </span>
+                      ) : (
+                        messages.admin_im_guest_enabled_hint()
+                      )
+                    }
+                    title={messages.admin_im_guest_enabled()}
+                  >
+                    <Toggle
+                      aria-label={messages.admin_im_guest_enabled_aria()}
+                      checked={state.imEnabled}
+                      disabled={busy}
+                      onChange={(event) =>
+                        run(model.setBoolean("imEnabled", event.target.checked))
+                      }
+                      size="sm"
+                    />
+                  </AdminRow>
+                  <AdminRow
+                    description={messages.admin_im_guest_imessage_hint()}
+                    title={messages.admin_im_guest_imessage()}
+                  >
+                    <Toggle
+                      aria-label={messages.admin_im_guest_imessage()}
+                      checked={state.imessageGuestEnabled}
+                      disabled={busy}
+                      onChange={(event) =>
+                        run(
+                          model.setBoolean("imessageGuestEnabled", event.target.checked)
+                        )
+                      }
+                      size="sm"
+                    />
+                  </AdminRow>
+                  <AdminRow
+                    description={messages.admin_im_guest_telegram_hint()}
+                    title={messages.admin_im_guest_telegram()}
+                  >
+                    <Toggle
+                      aria-label={messages.admin_im_guest_telegram()}
+                      checked={state.telegramGuestEnabled}
+                      disabled={busy}
+                      onChange={(event) =>
+                        run(
+                          model.setBoolean("telegramGuestEnabled", event.target.checked)
+                        )
+                      }
+                      size="sm"
+                    />
+                  </AdminRow>
+                  <AdminRow
+                    description={messages.admin_im_guest_pause_existing_hint()}
+                    title={messages.admin_im_guest_pause_existing()}
+                  >
+                    <Toggle
+                      aria-label={messages.admin_im_guest_pause_existing()}
+                      checked={state.imPauseExistingWhenDisabled}
+                      disabled={busy}
+                      onChange={(event) =>
+                        run(
+                          model.setBoolean(
+                            "imPauseExistingWhenDisabled",
+                            event.target.checked
+                          )
+                        )
+                      }
+                      size="sm"
+                    />
+                  </AdminRow>
+                  <AdminRow
+                    description={messages.admin_im_guest_tg_require_entry_hint()}
+                    title={messages.admin_im_guest_tg_require_entry()}
+                  >
+                    <Toggle
+                      aria-label={messages.admin_im_guest_tg_require_entry()}
+                      checked={state.telegramRequireEntryToken}
+                      disabled={busy}
+                      onChange={(event) =>
+                        run(
+                          model.setBoolean(
+                            "telegramRequireEntryToken",
+                            event.target.checked
+                          )
+                        )
+                      }
+                      size="sm"
+                    />
+                  </AdminRow>
+                  <AdminRow
+                    description={messages.admin_im_guest_daily_limit_hint()}
+                    title={messages.admin_im_guest_daily_limit()}
+                  >
+                    <InputField
+                      aria-label={messages.admin_im_guest_daily_limit()}
+                      className="admin-row-input"
+                      inputMode="numeric"
+                      onChange={(event) =>
+                        run(model.setField("imDailyLimit", event.target.value))
+                      }
+                      type="number"
+                      value={state.imDailyLimit}
+                      {...(imDailyError ? { errorMessage: imDailyError } : {})}
+                    />
+                  </AdminRow>
+                  <AdminRow
+                    description={messages.admin_im_guest_hourly_limit_hint()}
+                    title={messages.admin_im_guest_hourly_limit()}
+                  >
+                    <InputField
+                      aria-label={messages.admin_im_guest_hourly_limit()}
+                      className="admin-row-input"
+                      inputMode="numeric"
+                      onChange={(event) =>
+                        run(model.setField("imHourlyLimit", event.target.value))
+                      }
+                      type="number"
+                      value={state.imHourlyLimit}
+                      {...(imHourlyError ? { errorMessage: imHourlyError } : {})}
+                    />
+                  </AdminRow>
+                  <AdminRow
+                    description={messages.admin_im_guest_imessage_trial_hint()}
+                    title={messages.admin_im_guest_imessage_trial()}
+                  >
+                    <InputField
+                      aria-label={messages.admin_im_guest_imessage_trial()}
+                      className="admin-row-input"
+                      inputMode="decimal"
+                      onChange={(event) =>
+                        run(model.setField("imTrialUsd", event.target.value))
+                      }
+                      type="text"
+                      value={state.imTrialUsd}
+                      {...(imTrialError ? { errorMessage: imTrialError } : {})}
+                    />
+                  </AdminRow>
+                  <AdminRow
+                    description={messages.admin_im_guest_tg_trial_hint()}
+                    title={messages.admin_im_guest_tg_trial()}
+                  >
+                    <InputField
+                      aria-label={messages.admin_im_guest_tg_trial()}
+                      className="admin-row-input"
+                      inputMode="decimal"
+                      onChange={(event) =>
+                        run(model.setField("telegramTrialUsd", event.target.value))
+                      }
+                      type="text"
+                      value={state.telegramTrialUsd}
+                      {...(telegramTrialError
+                        ? { errorMessage: telegramTrialError }
+                        : {})}
+                    />
+                  </AdminRow>
+                  <AdminRow
+                    description={messages.admin_im_guest_tg_verified_trial_hint()}
+                    title={messages.admin_im_guest_tg_verified_trial()}
+                  >
+                    <InputField
+                      aria-label={messages.admin_im_guest_tg_verified_trial()}
+                      className="admin-row-input"
+                      inputMode="decimal"
+                      onChange={(event) =>
+                        run(
+                          model.setField("telegramVerifiedTrialUsd", event.target.value)
+                        )
+                      }
+                      type="text"
+                      value={state.telegramVerifiedTrialUsd}
+                      {...(telegramVerifiedTrialError
+                        ? { errorMessage: telegramVerifiedTrialError }
+                        : {})}
+                    />
+                  </AdminRow>
+                  <AdminRow
+                    description={messages.admin_im_guest_tg_premium_trial_hint()}
+                    title={messages.admin_im_guest_tg_premium_trial()}
+                  >
+                    <InputField
+                      aria-label={messages.admin_im_guest_tg_premium_trial()}
+                      className="admin-row-input"
+                      inputMode="decimal"
+                      onChange={(event) =>
+                        run(
+                          model.setField("telegramPremiumTrialUsd", event.target.value)
+                        )
+                      }
+                      type="text"
+                      value={state.telegramPremiumTrialUsd}
+                      {...(telegramPremiumTrialError
+                        ? { errorMessage: telegramPremiumTrialError }
+                        : {})}
+                    />
+                  </AdminRow>
+                  <AdminRow
+                    description={messages.admin_im_guest_imessage_budget_hint()}
+                    title={messages.admin_im_guest_imessage_budget()}
+                  >
+                    <InputField
+                      aria-label={messages.admin_im_guest_imessage_budget()}
+                      className="admin-row-input"
+                      inputMode="decimal"
+                      onChange={(event) =>
+                        run(
+                          model.setField("imessageDailyBudgetUsd", event.target.value)
+                        )
+                      }
+                      type="text"
+                      value={state.imessageDailyBudgetUsd}
+                      {...(imessageBudgetError
+                        ? { errorMessage: imessageBudgetError }
+                        : {})}
+                    />
+                  </AdminRow>
+                  <AdminRow
+                    description={messages.admin_im_guest_tg_budget_hint()}
+                    title={messages.admin_im_guest_tg_budget()}
+                  >
+                    <InputField
+                      aria-label={messages.admin_im_guest_tg_budget()}
+                      className="admin-row-input"
+                      inputMode="decimal"
+                      onChange={(event) =>
+                        run(
+                          model.setField("telegramDailyBudgetUsd", event.target.value)
+                        )
+                      }
+                      type="text"
+                      value={state.telegramDailyBudgetUsd}
+                      {...(telegramBudgetError
+                        ? { errorMessage: telegramBudgetError }
+                        : {})}
+                    />
+                  </AdminRow>
+                  <AdminRow
+                    description={messages.admin_im_guest_tg_verified_budget_hint()}
+                    title={messages.admin_im_guest_tg_verified_budget()}
+                  >
+                    <InputField
+                      aria-label={messages.admin_im_guest_tg_verified_budget()}
+                      className="admin-row-input"
+                      inputMode="decimal"
+                      onChange={(event) =>
+                        run(
+                          model.setField(
+                            "telegramVerifiedDailyBudgetUsd",
+                            event.target.value
+                          )
+                        )
+                      }
+                      type="text"
+                      value={state.telegramVerifiedDailyBudgetUsd}
+                      {...(telegramVerifiedBudgetError
+                        ? { errorMessage: telegramVerifiedBudgetError }
+                        : {})}
+                    />
+                  </AdminRow>
+                </>
+              )}
             </AdminSection>
           </div>
         ) : null}

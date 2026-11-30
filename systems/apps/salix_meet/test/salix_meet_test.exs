@@ -216,17 +216,16 @@ defmodule SalixMeetTest do
              SalixMeet.get_group_meeting_bounded("group-exact", "mtg-missing", deadline_ms: 500)
   end
 
-  test "labelled exact reads preserve public JSON and use the same group ownership gate" do
+  test "exact reads hide provider fields and use the group ownership gate" do
     tenant_id = SalixStore.Ids.new_tenant_id()
     group_id = SalixStore.Ids.new_group_id(tenant_id)
-    connect_id = "meeting-ifc-exact"
+    connect_id = "meeting-exact"
 
     {:ok, _} =
       SalixStore.CasRecord.create(Keys.ctl_group(group_id), %{
         "tenant_id" => tenant_id,
         "group_id" => group_id,
-        "router_conversation_id" => SalixStore.Ids.new_conversation_id(),
-        "ifc" => %{"mode" => "enforce"}
+        "router_conversation_id" => SalixStore.Ids.new_conversation_id()
       })
 
     {:ok, _} =
@@ -237,9 +236,7 @@ defmodule SalixMeetTest do
         "provider" => "slack"
       })
 
-    SalixStore.IFC.observe_scope(tenant_id, group_id, connect_id, "C_MEETING", %{kind: "public"})
-
-    create_meeting!("mtg-ifc-exact", group_id, %{
+    create_meeting!("mtg-exact", group_id, %{
       "tenant_id" => tenant_id,
       "connect_id" => connect_id,
       "provider" => "slack",
@@ -249,19 +246,12 @@ defmodule SalixMeetTest do
       "delivery" => %{"status" => "published", "published_at" => 123}
     })
 
-    assert {:ok, plain} = SalixMeet.get_group_meeting_bounded(group_id, "mtg-ifc-exact")
+    assert {:ok, plain} = SalixMeet.get_group_meeting_bounded(group_id, "mtg-exact")
 
-    assert {:ok, ^plain, %{"label" => ["space|meeting-ifc-exact"]}} =
-             SalixMeet.get_group_meeting_bounded(group_id, "mtg-ifc-exact", with_ifc: true)
-
-    refute Map.has_key?(plain, "ifc")
     refute Map.has_key?(plain, "connect_id")
 
     assert {:error, :not_found} =
-             SalixMeet.get_group_meeting_bounded("other-group", "mtg-ifc-exact", with_ifc: true)
-
-    assert {:error, :invalid} =
-             SalixMeet.get_group_meeting_bounded(group_id, "mtg-ifc-exact", with_ifc: "yes")
+             SalixMeet.get_group_meeting_bounded("other-group", "mtg-exact")
   end
 
   # A backend that raises rather than returning a typed error: what a genuinely
@@ -396,6 +386,40 @@ defmodule SalixMeetTest do
              SalixMeet.MeetingGroupProjectionAuditor.audit_now(auditor)
 
     assert {:ok, "group-orphan"} = MeetingGroupProjections.fetch_group("mtg-periodic-orphan")
+  end
+
+  test "the periodic projection auditor ignores meetings created behind its cursor" do
+    group_id = "group-periodic-projection-cursor"
+
+    assert {:ok, _doc, _etag} =
+             Store.create_once("mtg-cursor-b", state: %{"group_id" => group_id})
+
+    assert {:ok, _doc, _etag} =
+             Store.create_once("mtg-cursor-d", state: %{"group_id" => group_id})
+
+    auditor =
+      start_supervised!(
+        {SalixMeet.MeetingGroupProjectionAuditor, name: nil, interval_ms: 60_000, page_size: 1}
+      )
+
+    assert :ok = SalixMeet.MeetingGroupProjectionAuditor.audit_now(auditor)
+
+    # Created between two pages, in the key range the first page already audited.
+    assert {:ok, _doc, _etag} =
+             Store.create_once("mtg-cursor-a", state: %{"group_id" => group_id})
+
+    assert :ok = SalixMeet.MeetingGroupProjectionAuditor.audit_now(auditor)
+
+    # The next pass still reports a row without authoritative state, and keeps
+    # reporting it on the same page.
+    assert :ok = MeetingGroupProjections.ensure("group-orphan", "mtg-cursor-c")
+    assert :ok = SalixMeet.MeetingGroupProjectionAuditor.audit_now(auditor)
+    assert :ok = SalixMeet.MeetingGroupProjectionAuditor.audit_now(auditor)
+
+    for _attempt <- 1..2 do
+      assert {:error, {:projection_count_mismatch, 1, 2}} =
+               SalixMeet.MeetingGroupProjectionAuditor.audit_now(auditor)
+    end
   end
 
   defp create_meeting!(id, group_id, state) do

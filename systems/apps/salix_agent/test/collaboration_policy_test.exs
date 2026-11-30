@@ -96,8 +96,8 @@ defmodule SalixAgent.CollaborationPolicyTest do
     member_round = %{collaboration_policy: :restricted, host?: false}
     host_round = %{collaboration_policy: :restricted, host?: true}
 
-    # ToolDisclosure keeps im_api.internal.task.create for collaboration_worker even when cloud_vm_retired is false,
-    # whereas an ordinary worker still omits it when cloud_vm_retired is false.
+    # ToolDisclosure keeps im_api.internal.task.create for collaboration_worker and for an ordinary
+    # worker even when cloud_vm_retired is false.
     im_entries = [
       %{
         "name" => "im_api.internal.task.create",
@@ -131,7 +131,7 @@ defmodule SalixAgent.CollaborationPolicyTest do
       |> Map.fetch!("tools")
       |> Enum.map(& &1["name"])
 
-    refute "im_api.internal.task.create" in ordinary_names
+    assert "im_api.internal.task.create" in ordinary_names
 
     # Collaboration worker prompt directs sandbox sub-task delegation and never references a Router.
     collab_prompt =

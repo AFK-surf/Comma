@@ -1475,12 +1475,8 @@ defmodule SalixIM.ConversationDelivery do
       "agent_group_id" => rec["agent_group_id"],
       "principal_ref" => sealed_principal_ref(rec),
       "task_schedule" => scheduled_task_invocation(rec),
-      # The audience this Conversation message entered with, sealed beside the
-      # identity it entered with, exactly as a provider inbound gets one
-      # (docs/verification.md). A Task conversation is
-      # its own audience, so a Worker reporting into its own Task is a
-      # same-atom flow that needs no membership at all.
-      "ifc" => conversation_ifc(rec)
+      # Who commanded this message, sealed beside the identity it entered with.
+      "authority" => conversation_authority(rec)
     }
     |> Enum.reject(fn {_key, value} -> value in [nil, ""] end)
     |> Map.new()
@@ -1493,10 +1489,7 @@ defmodule SalixIM.ConversationDelivery do
       {:ok, scope, principal} ->
         origin
         |> Map.put("triage_investigation", scope)
-        |> Map.update!(
-          "ifc",
-          &Map.merge(&1, %{"integrity" => "command", "principal" => principal})
-        )
+        |> Map.put("authority", SalixAgent.Principal.command(principal))
 
       :none ->
         origin
@@ -1513,10 +1506,7 @@ defmodule SalixIM.ConversationDelivery do
           {:ok, scope, principal} ->
             origin
             |> Map.put("meeting_preparation", scope)
-            |> Map.update!(
-              "ifc",
-              &Map.merge(&1, %{"integrity" => "command", "principal" => principal})
-            )
+            |> Map.put("authority", SalixAgent.Principal.command(principal))
 
           :none ->
             origin
@@ -1524,19 +1514,29 @@ defmodule SalixIM.ConversationDelivery do
     end
   end
 
-  # Unlike provider ingress, this needs nothing but the record in hand: a
-  # Conversation's audience is its own id and kind, so there is no projection
-  # to consult and no Group setting to read. Sealing it unconditionally costs
-  # nothing and means a Group that turns the check on later finds its internal
-  # history already labelled correctly rather than agent-private.
-  defp conversation_ifc(rec) do
-    rec
-    |> Map.put("principal_ref", sealed_principal_ref(rec))
-    |> SalixIM.IFC.Ingress.conversation_block()
-  rescue
-    _ -> nil
-  catch
-    _kind, _reason -> nil
+  # A message with a sealed member principal is a person's command; any other
+  # is data. Only the record in hand decides.
+  defp conversation_authority(rec) do
+    case rec |> sealed_principal_ref() |> ref_principal() do
+      nil -> %{"integrity" => "data"}
+      principal -> SalixAgent.Principal.command(principal)
+    end
+  end
+
+  defp ref_principal(%{"connect_id" => connect, "subject_id" => subject})
+       when is_binary(connect) and connect != "" and is_binary(subject) and subject != "",
+       do: encoded_principal({:provider_user, connect, subject})
+
+  defp ref_principal(%{"subject_id" => subject}) when is_binary(subject) and subject != "",
+    do: encoded_principal({:comma_user, subject})
+
+  defp ref_principal(_ref), do: nil
+
+  defp encoded_principal(principal) do
+    case SalixAgent.Principal.encode(principal) do
+      {:ok, encoded} -> encoded
+      :error -> nil
+    end
   end
 
   # Server-sealed member principal for source-bound requests, including

@@ -119,7 +119,12 @@ import {
   findAppShortcutConflictForGlobalShortcut,
   sameGlobalShortcut,
 } from "./shortcuts/globalShortcutConflict";
-import { useWorkspacePreference } from "./activeWorkspace";
+import {
+  useActiveWorkspaceId,
+  useIsTeamWorkspace,
+  usePeopleEnabled,
+  useWorkspacePreference,
+} from "./activeWorkspace";
 import { useUsageBillingCategory } from "./billing/useUsageBillingCategory";
 import {
   openNativePlatformExternalUrl,
@@ -252,6 +257,8 @@ export function AppSettingsRoute({
   }, [linkedCategoryId]);
   const m = useCommaMessages();
   const clientSettings = useCommaClientSettings();
+  const isTeamWorkspace = useIsTeamWorkspace();
+  const effectivePeopleEnabled = usePeopleEnabled();
   const clientSettingsPending = useCommaClientSettingsPending();
   // Keyed by every view, so a new rail page cannot ship without its option.
   const defaultHomeViewLabels: Record<CommaClientSettings["defaultHomeView"], string> =
@@ -387,9 +394,13 @@ export function AppSettingsRoute({
   const recommendationsError = recommendationShown?.failure === "unavailable";
   const [recommendationsSaveError, setRecommendationsSaveError] = useState(false);
   // Telegram, and the account's one workspace that WeChat and Signal show too: the core reads them while Channels shows.
+  // A team workspace has no personal IM channels (the server refuses them there): only Linear, bound to that workspace.
   const call = useCall();
+  const channelsShown = activeCategoryId === "channels";
+  const personalChannelsEnabled = channelsShown && !isTeamWorkspace;
+  const activeWorkspaceId = useActiveWorkspaceId();
   const { value: telegram } = useTopic(
-    activeCategoryId === "channels" ? { topic: "telegram" } : null
+    personalChannelsEnabled ? { topic: "telegram" } : null
   );
   const enteredChannels = useRef(false);
   useEffect(() => {
@@ -401,42 +412,38 @@ export function AppSettingsRoute({
       enteredChannels.current = true;
       captureCommaChannelsOpened();
     }
-    void call("telegram.refresh", {}).catch(() => undefined);
-  }, [activeCategoryId, call]);
+    if (!isTeamWorkspace) void call("telegram.refresh", {}).catch(() => undefined);
+  }, [activeCategoryId, call, isTeamWorkspace]);
   const telegramWorkspaceId = telegram?.workspace ?? undefined;
   const telegramIntegration = telegram?.state ?? undefined;
   const telegramAttempt = telegram?.attempt ?? undefined;
   const telegramPending = telegram?.busy ?? false;
-  const wechatItem = useWeChatIntegration(
-    telegramWorkspaceId,
-    activeCategoryId === "channels"
-  );
+  const wechatItem = useWeChatIntegration(telegramWorkspaceId, personalChannelsEnabled);
   const signalChannel = useSignalIntegration(
     telegramWorkspaceId,
-    activeCategoryId === "channels"
+    personalChannelsEnabled
   );
+  // Linear is the workspace's: the active one, Team or Personal.
   const linearChannel = useLinearIntegration(
-    telegramWorkspaceId,
-    activeCategoryId === "channels"
+    activeWorkspaceId ?? telegramWorkspaceId,
+    channelsShown
   );
   // Shown only where the server has Photon iMessage set up.
   const imessageItem = useIMessageIntegration(
     telegramWorkspaceId,
-    activeCategoryId === "channels"
+    personalChannelsEnabled
   );
   // Shown only where the server has Comma's LINE account set up.
-  const lineItem = useLineIntegration(
-    telegramWorkspaceId,
-    activeCategoryId === "channels"
-  );
+  const lineItem = useLineIntegration(telegramWorkspaceId, personalChannelsEnabled);
   const tailscaleCategory = useTailscaleCategory(activeCategoryId === "tailscale");
-  const channelsOverlay =
-    signalChannel.overlay || linearChannel.overlay ? (
-      <>
-        {signalChannel.overlay}
-        {linearChannel.overlay}
-      </>
-    ) : null;
+  const channelsOverlay = isTeamWorkspace ? (
+    (linearChannel.overlay ?? null)
+  ) : signalChannel.overlay || linearChannel.overlay ? (
+    <>
+      {signalChannel.overlay}
+      {linearChannel.overlay}
+    </>
+  ) : null;
   const [telegramReconnectOpen, setTelegramReconnectOpen] = useState(false);
   // What failed in this window rather than in the core: a blocked login window, a bot link that would not open.
   const [telegramFailedHere, setTelegramFailedHere] = useState(false);
@@ -1227,17 +1234,14 @@ export function AppSettingsRoute({
                     control: {
                       type: "dropdown",
                       value:
-                        !clientSettings.settings.peopleEnabled &&
+                        !effectivePeopleEnabled &&
                         clientSettings.settings.defaultHomeView === "people"
                           ? "home"
                           : clientSettings.settings.defaultHomeView,
                       placeholder: m.settings_default_home_view(),
                       disabled: clientSettingsPending,
                       items: commaDefaultHomeViewSchema.options
-                        .filter(
-                          (id) =>
-                            clientSettings.settings.peopleEnabled || id !== "people"
-                        )
+                        .filter((id) => effectivePeopleEnabled || id !== "people")
                         .map((id) => ({
                           id,
                           label: defaultHomeViewLabels[id],
@@ -2351,7 +2355,7 @@ export function AppSettingsRoute({
                   },
                   // Proactive messages judge the member's own items, so they
                   // need "Only matters involving me". Only the workspace owner has them.
-                  ...(proactive.setting.kind === "owner-only"
+                  ...(isTeamWorkspace || proactive.setting.kind === "owner-only"
                     ? []
                     : [
                         {
@@ -2515,60 +2519,67 @@ export function AppSettingsRoute({
           },
           {
             id: "channels",
-            icon: "channels",
+            icon: "channels" as const,
             label: m.settings_channels(),
-            keywords: [
-              "telegram",
-              "tg",
-              "wechat",
-              "微信",
-              "ClawBot",
-              "signal",
-              "imessage",
-              "line",
-              "linear",
-              "消息",
-            ],
+            keywords: isTeamWorkspace
+              ? ["linear", "消息"]
+              : [
+                  "telegram",
+                  "tg",
+                  "wechat",
+                  "微信",
+                  "ClawBot",
+                  "signal",
+                  "imessage",
+                  "line",
+                  "linear",
+                  "消息",
+                ],
             ...(channelsOverlay ? { overlay: channelsOverlay } : {}),
             sections: [
-              {
-                id: "telegram.account",
-                title: "",
-                items: [
-                  {
-                    id: "telegram.connection",
-                    title: m.settings_telegram(),
-                    keywords: [
-                      m.settings_telegram_connect(),
-                      m.settings_telegram_reconnect(),
-                      m.settings_telegram_disconnect(),
-                      m.settings_telegram_cancel_connect(),
-                    ],
-                    icon: <TelegramProviderLogo />,
-                    integration: telegramConnectionDetails(),
-                    ...(telegramDescription
-                      ? { description: telegramDescription }
-                      : {}),
-                    descriptionLoading:
-                      !telegramError &&
-                      ((!telegramIntegration && !telegramAttempt) ||
-                        telegramPending ||
-                        Boolean(telegramAttempt)),
-                    control: telegramConnectionControl(),
-                  },
-                ],
-              },
-              { id: "wechat.account", title: "", items: [wechatItem] },
-              { id: "signal.account", title: "", items: [signalChannel.item] },
-              ...(imessageItem
-                ? [{ id: "imessage.account", title: "", items: [imessageItem] }]
-                : []),
-              ...(lineItem
-                ? [{ id: "line.account", title: "", items: [lineItem] }]
-                : []),
+              // A team workspace keeps Linear alone: personal IM stays in Personal.
+              ...(isTeamWorkspace
+                ? []
+                : ([
+                    {
+                      id: "telegram.account",
+                      title: "",
+                      items: [
+                        {
+                          id: "telegram.connection",
+                          title: m.settings_telegram(),
+                          keywords: [
+                            m.settings_telegram_connect(),
+                            m.settings_telegram_reconnect(),
+                            m.settings_telegram_disconnect(),
+                            m.settings_telegram_cancel_connect(),
+                          ],
+                          icon: <TelegramProviderLogo />,
+                          integration: telegramConnectionDetails(),
+                          ...(telegramDescription
+                            ? { description: telegramDescription }
+                            : {}),
+                          descriptionLoading:
+                            !telegramError &&
+                            ((!telegramIntegration && !telegramAttempt) ||
+                              telegramPending ||
+                              Boolean(telegramAttempt)),
+                          control: telegramConnectionControl(),
+                        },
+                      ],
+                    },
+                    { id: "wechat.account", title: "", items: [wechatItem] },
+                    { id: "signal.account", title: "", items: [signalChannel.item] },
+                    ...(imessageItem
+                      ? [{ id: "imessage.account", title: "", items: [imessageItem] }]
+                      : []),
+                    ...(lineItem
+                      ? [{ id: "line.account", title: "", items: [lineItem] }]
+                      : []),
+                  ] satisfies SettingsCategoryDefinition["sections"])),
               { id: "linear.account", title: "", items: [linearChannel.item] },
             ],
-          },
+          } satisfies SettingsCategoryDefinition,
           browserCategory,
           taskLabelsCategory,
           ...(clientSettings.settings.condensedWorkspaceSettingsVisible

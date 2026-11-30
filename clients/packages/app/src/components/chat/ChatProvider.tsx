@@ -10,6 +10,7 @@ import {
   useLayoutEffect,
   useMemo,
   useRef,
+  useState,
   useSyncExternalStore,
   type ReactNode,
 } from "react";
@@ -20,6 +21,7 @@ import { CoreConversationChannel } from "./channel/CoreConversationChannel";
 import { DraftSelectionsProvider } from "./composer/draftSelections";
 import { useFollowLocationSharing } from "../location/locationSharing";
 import { DraftSnippetsProvider } from "./composer/draftSnippets";
+import { useActiveWorkspace } from "../activeWorkspace";
 import {
   idleConversationChannelState,
   type ChatMessage,
@@ -181,6 +183,33 @@ export function ChatSessionProvider({
   const locale = useCommaLocale();
   const core = useCore();
   const call = useCall();
+  const activeWorkspace = useActiveWorkspace();
+  const activeWorkspaceId = activeWorkspace?.workspace?.id;
+  const activeWorkspaceSettled =
+    activeWorkspace !== undefined && activeWorkspace.status !== "loading";
+  // Keep the initial boot session intact across `undefined -> firstWorkspaceId`
+  // and transient `loading` emissions (such as web core tab takeover or core restart),
+  // while synchronously isolating the session before paint on any settled switch (`A -> B` or `A -> null`).
+  const [workspaceBoundary, setWorkspaceBoundary] = useState<{
+    firstId: string | undefined;
+    key: string;
+  }>(() => ({ firstId: activeWorkspaceId, key: "" }));
+  if (workspaceBoundary.firstId === undefined && activeWorkspaceId !== undefined) {
+    setWorkspaceBoundary({ firstId: activeWorkspaceId, key: "" });
+  } else if (workspaceBoundary.firstId !== undefined && activeWorkspaceSettled) {
+    const nextKey =
+      activeWorkspaceId === workspaceBoundary.firstId
+        ? ""
+        : (activeWorkspaceId ?? "__none__");
+    if (nextKey !== workspaceBoundary.key) {
+      setWorkspaceBoundary({ firstId: workspaceBoundary.firstId, key: nextKey });
+    }
+  }
+  const workspaceKey = workspaceBoundary.key;
+  useEffect(() => {
+    if (!activeWorkspaceId) return;
+    void call("tasks.focus", { workspace: activeWorkspaceId }).catch(() => undefined);
+  }, [activeWorkspaceId, call]);
   // The core words chat's messages (errors, defaults) in this window's language.
   useEffect(() => {
     void call("chat.locale", { locale }).catch(() => undefined);
@@ -215,8 +244,9 @@ export function ChatSessionProvider({
         owner,
         productLease: stableProductLease,
         sessionSignal,
+        workspaceKey,
       }),
-    [core, locale, owner, sessionSignal, stableProductLease]
+    [core, locale, owner, sessionSignal, stableProductLease, workspaceKey]
   );
 
   // A changed exact product lease is a changed credential capability. Publish
@@ -306,12 +336,14 @@ function createChatSession({
   owner,
   productLease,
   sessionSignal,
+  workspaceKey,
 }: {
   core: CoreClient;
   locale: CommaLocale;
   owner: ChatSessionOwner;
   productLease: SessionProductLease;
   sessionSignal: AbortSignal | undefined;
+  workspaceKey: string;
 }): ChatSession {
   const identity = ++nextSessionIdentity;
   const entries = new Map<string, RegistryEntry>();
@@ -332,6 +364,7 @@ function createChatSession({
     productLease.audience,
     productLease.authorityInstanceId,
     productLease.sessionId,
+    workspaceKey,
   ]);
   // Eager hygiene: a session with a different identity drops the previous
   // identity's carries immediately, not lazily on first use — foreign
@@ -630,7 +663,7 @@ function createChatSession({
       });
     },
     rememberHomeConversationTarget(workspaceId, groupId, conversationId, conversation) {
-      assertCurrent();
+      if (!isCurrent()) return;
       const currentTarget = homeConversationTarget;
       const sameTarget =
         currentTarget?.conversationId === conversationId &&
@@ -657,7 +690,7 @@ function createChatSession({
       homeConversationTargetListeners.forEach((listener) => listener());
     },
     retireHomeConversationTarget(groupId, conversationId) {
-      assertCurrent();
+      if (!isCurrent()) return;
       // A delayed resolution for A must not retire a newer remembered B.
       if (
         homeConversationTarget?.conversationId !== conversationId ||

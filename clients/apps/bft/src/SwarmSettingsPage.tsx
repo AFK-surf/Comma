@@ -743,7 +743,6 @@ function CrossSearch({
           inheritedDepartmentId={sameDept ? cross.department_id : null}
           inheritedTargets={sameDept ? cross.inherited_targets : []}
           onChange={setTargets}
-          searcherIfcOff={cross.ifc_on === false}
           value={targets}
         />
       </div>

@@ -29,7 +29,7 @@ defmodule SalixAgent.DependencyJob do
     :timeout_ms
   ]
 
-  @type kind :: :llm | :compaction | :tool | :loop_control | :handoff
+  @type kind :: :llm | :tool | :loop_control
   @type t :: %__MODULE__{
           kind: kind(),
           tenant_id: String.t(),
@@ -45,7 +45,7 @@ defmodule SalixAgent.DependencyJob do
   @spec start(kind(), String.t(), (-> term()), keyword()) ::
           {:ok, t()} | {:error, :dependency_saturated | term()}
   def start(kind, tenant_id, fun, opts \\ [])
-      when kind in [:llm, :compaction, :tool, :loop_control, :handoff] and
+      when kind in [:llm, :tool, :loop_control] and
              is_binary(tenant_id) and
              is_function(fun, 0) do
     owner = SystemsRuntime.Proc.self()
@@ -126,7 +126,7 @@ defmodule SalixAgent.DependencyJob do
     end
   end
 
-  defp default_timeout_ms(kind) when kind in [:llm, :compaction],
+  defp default_timeout_ms(:llm),
     do: SalixAgent.LLM.request_timeout_ms()
 
   defp default_timeout_ms(_kind), do: @default_timeout_ms
@@ -258,19 +258,14 @@ defmodule SalixAgent.DependencyAdmission do
 
   @default_global_limit 64
   @default_per_tenant_limit 8
-  @default_handoff_global_limit 8
-  @default_handoff_per_tenant_limit 2
-  @kinds [:llm, :compaction, :tool, :loop_control, :handoff]
+  @kinds [:llm, :tool, :loop_control]
   # Kinds that do not take a foreground global or per-Tenant slot (see `DependencyJob`).
-  # `:handoff` uses its own independent global and per-Tenant limits so background
-  # living handoffs can never starve foreground `:llm`, `:compaction`, or `:tool` slots.
-  @unmetered_kinds [:loop_control, :handoff]
+  @unmetered_kinds [:loop_control]
 
   defstruct jobs: %{},
             task_refs: %{},
             owner_refs: %{},
             tenant_counts: %{},
-            handoff_tenant_counts: %{},
             kind_counts: %{},
             tenant_limits: %{},
             capacity_watches: %{},
@@ -472,13 +467,6 @@ defmodule SalixAgent.DependencyAdmission do
     end
   end
 
-  defp admitted?(state, tenant_id, :handoff) do
-    Map.get(state.kind_counts, :handoff, 0) <
-      limit(:living_handoff_max_children, @default_handoff_global_limit) and
-      Map.get(state.handoff_tenant_counts, tenant_id, 0) <
-        limit(:living_handoff_max_children_per_tenant, @default_handoff_per_tenant_limit)
-  end
-
   defp admitted?(_state, _tenant_id, kind) when kind in @unmetered_kinds, do: true
 
   defp admitted?(state, tenant_id, _kind) do
@@ -512,18 +500,12 @@ defmodule SalixAgent.DependencyAdmission do
   end
 
   defp put_job(state, token, job) do
-    handoff_tenant_counts =
-      if job.kind == :handoff,
-        do: Map.update(state.handoff_tenant_counts, job.tenant_id, 1, &(&1 + 1)),
-        else: state.handoff_tenant_counts
-
     %{
       state
       | jobs: Map.put(state.jobs, token, job),
         task_refs: Map.put(state.task_refs, job.task_ref, token),
         owner_refs: Map.put(state.owner_refs, job.owner_ref, token),
         tenant_counts: count_tenant(state.tenant_counts, job),
-        handoff_tenant_counts: handoff_tenant_counts,
         kind_counts: Map.update(state.kind_counts, job.kind, 1, &(&1 + 1))
     }
   end
@@ -545,11 +527,6 @@ defmodule SalixAgent.DependencyAdmission do
             do: state.tenant_counts,
             else: decrement_count(state.tenant_counts, job.tenant_id)
 
-        handoff_tenant_counts =
-          if job.kind == :handoff,
-            do: decrement_count(state.handoff_tenant_counts, job.tenant_id),
-            else: state.handoff_tenant_counts
-
         kind_counts = decrement_count(state.kind_counts, job.kind)
 
         state = %{
@@ -558,7 +535,6 @@ defmodule SalixAgent.DependencyAdmission do
             task_refs: Map.delete(state.task_refs, job.task_ref),
             owner_refs: Map.delete(state.owner_refs, job.owner_ref),
             tenant_counts: tenant_counts,
-            handoff_tenant_counts: handoff_tenant_counts,
             kind_counts: kind_counts
         }
 

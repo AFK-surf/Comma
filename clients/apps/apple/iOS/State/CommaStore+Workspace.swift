@@ -63,8 +63,19 @@ extension CommaStore {
             case "ready":
                 guard let id = answer.string("workspaceId"), let group = answer.string("groupId"),
                       let chat = answer.string("conversationId") else { return }
-                let name = workspaces.first { $0.id == id }?.name ?? ""
-                install(Workspace(id: id, groupID: group, name: name), chat: chat)
+                let matched = workspaces.first { $0.id == id }
+                install(
+                    Workspace(
+                        id: id,
+                        groupID: group,
+                        name: matched?.name ?? "",
+                        kind: matched?.kind,
+                        orgID: matched?.orgID,
+                        orgName: matched?.orgName,
+                        cftConnected: matched?.cftConnected
+                    ),
+                    chat: chat
+                )
                 productFailed = false
                 return
             case "provisioning":

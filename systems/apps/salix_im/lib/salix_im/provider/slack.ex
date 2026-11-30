@@ -310,9 +310,7 @@ defmodule SalixIM.Provider.Slack do
 
   Not reachable from any model: it is not in the provider operation table, it
   takes rendered blocks rather than model text, and the destination is a user
-  id the runtime resolved. `SalixIM.IFC.SlackConfirmation` is its only caller
-  — a declassification is a question the runtime asks a person, so it has to
-  arrive somewhere only that person can see and act on.
+  id the runtime resolved.
   """
   @spec post_direct_surface(term(), map(), String.t(), String.t(), [map()]) ::
           {:ok, map()} | {:error, term()}
@@ -692,7 +690,7 @@ defmodule SalixIM.Provider.Slack do
          {:ok, file} <-
            slack_request(token, "files.info", %{"file" => str(params["file_id"])}),
          {:ok, result} <- stage_fetched_file(agent_id, token, file) do
-      {:ok, put_ifc(result, SalixIM.IFC.ReadLabels.for_scopes(connect, file_scopes(file)))}
+      {:ok, result}
     end
   end
 
@@ -770,8 +768,7 @@ defmodule SalixIM.Provider.Slack do
          # provider-rendered body; content_format is the authoritative label.
          "markdown" => content
        }
-       |> put_present("title", file["title"])
-       |> put_ifc(SalixIM.IFC.ReadLabels.for_scopes(connect, file_scopes(file)))}
+       |> put_present("title", file["title"])}
     end
   end
 
@@ -1560,23 +1557,6 @@ defmodule SalixIM.Provider.Slack do
   # Streams a Slack file (resolved via files.info) into the agent VFS on demand
   # and returns the provider-neutral attachment block: native input for an
   # image, a workspace-path announcement for anything else.
-  # Where a file lives, as Slack itself reports it: `files.info` lists every
-  # channel, private channel and DM the file was shared into. A file is one
-  # thing in several places, so its audience is the join of all of them — see
-  # `SalixIM.IFC.ReadLabels.for_scopes/2` for why that direction is the safe one.
-  defp file_scopes(file) when is_map(file) do
-    ~w(channels groups ims)
-    |> Enum.flat_map(&List.wrap(file[&1]))
-    |> Enum.filter(&is_binary/1)
-  end
-
-  defp file_scopes(_file), do: []
-
-  # The block rides out under a reserved key that `SalixAgent.Tools.IMRouter`
-  # pops before the result is encoded, so it never reaches the model as content.
-  defp put_ifc(result, nil), do: result
-  defp put_ifc(result, ifc), do: Map.put(result, "__ifc__", ifc)
-
   defp stage_fetched_file(agent_id, token, file) do
     url = SalixIM.SlackFiles.download_url(file)
 

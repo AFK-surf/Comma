@@ -96,10 +96,7 @@ defmodule SalixMeet.MeetingPreparation do
        %{
          "shared_report_saved" => is_binary(get_in(plan, ["preparation", "report"])),
          "personal_reports_pending" => pending?,
-         "personal_research_complete" => complete?,
-         "source_label" => [
-           "task|" <> get_in(plan, ["preparation", "research_task", "conversation_id"])
-         ]
+         "personal_research_complete" => complete?
        }}
     end
   end

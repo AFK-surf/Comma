@@ -295,14 +295,25 @@ class AuthRepository internal constructor(
         name(chat.workspaceId!!)
     }
 
-    /** Learns the name of the workspace shown, once. */
+    private data class WorkspaceMeta(
+        val name: String = "",
+        val kind: String? = null,
+        val orgId: String? = null,
+        val orgName: String? = null,
+        val cftConnected: Boolean? = null,
+    )
+
+    private val workspaceMeta = mutableMapOf<String, WorkspaceMeta>()
+
+    /** Learns the name and metadata of the workspace shown, once. */
     private fun name(workspaceId: String) {
         val running = core ?: return
-        if (workspaceId in workspaceNames || naming?.isActive == true) return
+        if (workspaceId in workspaceMeta || naming?.isActive == true) return
         naming = scope.launch {
-            val name = workspaceName(running, workspaceId)
+            val meta = workspaceMetadata(running, workspaceId)
             synchronized(lock) {
-                workspaceNames[workspaceId] = name
+                workspaceMeta[workspaceId] = meta
+                workspaceNames[workspaceId] = meta.name
                 render()
             }
         }
@@ -311,6 +322,7 @@ class AuthRepository internal constructor(
     private fun signedOutLocked() {
         naming?.cancel()
         workspaceNames.clear()
+        workspaceMeta.clear()
         form = Form(resendAtMillis = form.resendAtMillis)
         runCatching { voiceKeyStore?.clear() }
     }
@@ -324,9 +336,20 @@ class AuthRepository internal constructor(
             current.phase == "signed_in" -> {
                 val chat = mainChat
                 when {
-                    chat != null && chat.shown -> AuthState.Connected(current.user ?: saved!!, WorkspaceSelection(
-                        Workspace(chat.workspaceId!!, chat.groupId!!, workspaceNames[chat.workspaceId].orEmpty()),
-                        chat.conversationId!!), current.kept)
+                    chat != null && chat.shown -> {
+                        val meta = workspaceMeta[chat.workspaceId]
+                        AuthState.Connected(current.user ?: saved!!, WorkspaceSelection(
+                            Workspace(
+                                id = chat.workspaceId!!,
+                                groupId = chat.groupId!!,
+                                name = meta?.name ?: workspaceNames[chat.workspaceId].orEmpty(),
+                                kind = meta?.kind,
+                                orgId = meta?.orgId,
+                                orgName = meta?.orgName,
+                                cftConnected = meta?.cftConnected,
+                            ),
+                            chat.conversationId!!), current.kept)
+                    }
                     chat?.status == "provisioning" -> AuthState.Connecting(ConnectionStep.PROVISIONING, chat.retryAtMillis)
                     chat?.status == "hidden" -> AuthState.Retry(AuthProblem.NO_WORKSPACE)
                     chat?.status == "error" -> AuthState.Retry(AuthProblem.NETWORK)
@@ -356,14 +379,24 @@ class AuthRepository internal constructor(
 
     // --- The workspace's name ---------------------------------------------------------------------------------
 
-    private suspend fun workspaceName(running: CoreApi, workspaceId: String): String = withTimeoutOrNull(WORKSPACE_NAME_MILLIS) {
+    private suspend fun workspaceMetadata(running: CoreApi, workspaceId: String): WorkspaceMeta = withTimeoutOrNull(WORKSPACE_NAME_MILLIS) {
         running.subscribe(JSONObject().put("topic", "workspace").put("prefer", workspaceId)) { value ->
             val json = value as? JSONObject
-            json?.optJSONObject("workspace")?.takeIf { it.optString("id") == workspaceId }?.optString("name")
-                ?: "".takeIf { json?.optString("status") == "error" }
+            val ws = json?.optJSONObject("workspace")?.takeIf { it.optString("id") == workspaceId }
+            when {
+                ws != null -> WorkspaceMeta(
+                    name = ws.optString("name"),
+                    kind = ws.optString("kind").takeIf { it.isNotEmpty() },
+                    orgId = ws.optString("orgId").takeIf { it.isNotEmpty() },
+                    orgName = ws.optString("orgName").takeIf { it.isNotEmpty() },
+                    cftConnected = if (ws.has("cftConnected") && !ws.isNull("cftConnected")) ws.optBoolean("cftConnected") else null,
+                )
+                json?.optString("status") == "error" -> WorkspaceMeta()
+                else -> null
+            }
         }.first { it is TopicValue.Failed || (it as TopicValue.Value).value != null }
             .let { (it as? TopicValue.Value)?.value }
-    }.orEmpty()
+    } ?: WorkspaceMeta()
 
     // --- What the person does --------------------------------------------------------------------------------
 

@@ -177,6 +177,7 @@ export function creditWarning(
   summary: BillingSummary,
   plans: readonly BillingPlan[]
 ): CreditWarning | null {
+  if (summary.managed_by_org) return null;
   const allowance = creditAllowance(summary, plans);
   // The summary lists only unexpired grants. With none left there is no allowance to compare against, but billed work
   // is already refused, so that reads as exhausted rather than unknown.
@@ -600,9 +601,12 @@ export class Billing {
       const account = yield* this.#ctx.session.account();
       if (!this.#workspaces.list(account))
         yield* this.#workspaces.refresh(Priority.asked);
-      const first = this.#workspaces.list(account)?.[0];
-      if (!first) return yield* Effect.fail(new CoreError("not_found", "no workspace"));
-      return first.id;
+      const list = this.#workspaces.list(account) ?? [];
+      // Personal store transactions must only report through a personal standard workspace, never a team workspace.
+      const standard = list.find((w) => w.kind === "standard" || w.kind === undefined);
+      if (!standard)
+        return yield* Effect.fail(new CoreError("not_found", "no standard workspace"));
+      return standard.id;
     });
   }
 
@@ -676,11 +680,14 @@ export class Billing {
     this.#invalidate("creditWarning");
   }
 
-  /** The workspace a `billing` topic shows: the one it prefers when the account has it, else the first. */
+  /** The workspace a `billing` topic shows: `prefer` (strict) when present, else active workspace, else first. */
   #workspaceOf(topic: Topic, account: Account) {
-    const list = this.#workspaces.list(account);
-    if (!list) return undefined;
-    return list.find((w) => w.id === topic.prefer) ?? list[0] ?? null;
+    const prefer = String(topic.prefer ?? "");
+    return this.#workspaces.resolveForAccount(
+      account,
+      prefer,
+      prefer ? { strict: true } : undefined
+    );
   }
 
   /**
@@ -872,17 +879,18 @@ export class Billing {
       : undefined;
     if (!workspace || !plans || !summary)
       return failed ? { status: "unavailable" } : { status: "loading" };
+    const managedByOrg = summary.managed_by_org === true;
     return {
       status: "ready",
       workspace: { id: workspace.id, name: workspace.name },
-      plans,
+      plans: managedByOrg ? [] : plans,
       summary,
       allowance: creditAllowance(summary, plans),
       planUsage: planUsage(summary),
       unlimited: summary.active_grants.some(
         (grant) => grant.source_type === "selfhost"
       ),
-      store: this.#storeValue(plans),
+      store: managedByOrg ? null : this.#storeValue(plans),
     };
   }
 
@@ -890,6 +898,7 @@ export class Billing {
     const account = this.#ctx.session.current();
     if (!account || this.#warningFailed.has(workspace)) return null;
     const summary = account.doc<BillingSummary>(summaryDoc(workspace))?.value;
+    if (summary?.managed_by_org === true) return null;
     const plans = account.doc<BillingPlan[]>(PLANS_DOC)?.value;
     if (!summary || !plans) return null;
     const warning = creditWarning(summary, plans);

@@ -819,9 +819,14 @@ test("R1-8/14: primary local branch preserved (no -B reset), corrupt transcript 
     partial?: boolean;
     inputTokens?: number;
     models?: Record<string, { modelCalls: number; inputTokens: number; outputTokens: number }>;
+    accounts?: Record<string, { modelCalls: number; inputTokens: number; outputTokens: number }>;
+    by_slot: Record<string, { usage: { accounts?: Record<string, { modelCalls: number }> } | null }>;
   };
   assert.equal(tu.partial, true, "missing transcript for a session that has run must mark partial: true");
   assert.equal(tu.inputTokens, 330);
+  // Both of the lead's calls ran on its account: the Task's total and the slot's own usage say so.
+  assert.deepEqual(tu.accounts, { [leadProfile.id]: { modelCalls: 2, inputTokens: 330, cachedTokens: 30, outputTokens: 120 } });
+  assert.equal(tu.by_slot.lead!.usage?.accounts?.[leadProfile.id]?.modelCalls, 2);
   assert.equal(tu.models?.["claude-sonnet-4"]?.inputTokens, 110);
   assert.equal(tu.models?.["claude-sonnet-4"]?.modelCalls, 1);
   assert.equal(tu.models?.["claude-opus-4"]?.inputTokens, 220);

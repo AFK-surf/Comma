@@ -812,7 +812,7 @@ defmodule SalixAgent.InternalSessionAsyncTerminalTest do
 
     runtime_message =
       materialized
-      |> SalixAgent.Compaction.context()
+      |> SalixAgent.Handover.context()
       |> Enum.find(fn message ->
         (message[:runtime_message_id] || message["runtime_message_id"]) ==
           "tool-call-result:call-terminal"

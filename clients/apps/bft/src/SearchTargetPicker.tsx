@@ -33,22 +33,6 @@ export const sameTargetInputs = (
   return a.length === b.length && a.every((key, index) => key === b[index]);
 };
 
-/**
- * The line under one Swarm of the picker: inherited, and whether the
- * searching side cannot reach it because it has IFC on and that side not.
- */
-const memberHint = (
-  swarm: BftCatalogSwarm,
-  inherited: boolean,
-  searcherIfcOff: boolean
-): string | undefined => {
-  const parts = [
-    inherited ? messages.swarmSettings.inheritedBadge : null,
-    searcherIfcOff && swarm.ifc_on ? t.ifcTargetHint : null,
-  ].filter((part): part is string => part !== null);
-  return parts.length > 0 ? parts.join(" · ") : undefined;
-};
-
 export function SearchTargetPicker({
   departments,
   catalogSwarms,
@@ -58,7 +42,6 @@ export function SearchTargetPicker({
   excludeDepartmentId,
   inheritedDepartmentId,
   inheritedTargets = [],
-  searcherIfcOff = false,
   disabled = false,
 }: {
   departments: { id: string; name: string }[];
@@ -69,8 +52,6 @@ export function SearchTargetPicker({
   excludeDepartmentId?: string;
   inheritedDepartmentId?: string | null;
   inheritedTargets?: BftSearchTarget[];
-  /** A searching Swarm has IFC off, so it cannot search the Swarms that have it on. */
-  searcherIfcOff?: boolean;
   disabled?: boolean;
 }) {
   const [query, setQuery] = useState("");
@@ -314,7 +295,6 @@ export function SearchTargetPicker({
           onToggleMember={(swarmId, checked) =>
             toggleProject(swarmId, dept.id, allMembers, checked)
           }
-          searcherIfcOff={searcherIfcOff}
         />
       ))}
       {unassignedSwarms.length > 0 ? (
@@ -328,7 +308,6 @@ export function SearchTargetPicker({
           onToggleMember={(swarmId, checked) =>
             toggleProject(swarmId, null, [], checked)
           }
-          searcherIfcOff={searcherIfcOff}
           swarms={unassignedSwarms}
         />
       ) : null}
@@ -349,7 +328,6 @@ function DepartmentTargetGroup({
   forcedOpen,
   onToggleDepartment,
   onToggleMember,
-  searcherIfcOff,
 }: {
   dept: { id: string; name: string };
   allMembers: BftCatalogSwarm[];
@@ -363,7 +341,6 @@ function DepartmentTargetGroup({
   forcedOpen: boolean | undefined;
   onToggleDepartment: (checked: boolean) => void;
   onToggleMember: (swarmId: string, checked: boolean) => void;
-  searcherIfcOff: boolean;
 }) {
   const hasPartialExplicit =
     !deptSelected && allMembers.some((member) => explicitProjIds.has(member.id));
@@ -453,12 +430,13 @@ function DepartmentTargetGroup({
                 coveredByAllDepartments ||
                 deptSelected ||
                 explicitProjIds.has(member.id);
-              const hint = memberHint(member, memberInherited, searcherIfcOff);
               return (
                 <Checkbox
                   checked={checked}
                   disabled={disabled || memberInherited || coveredByAllDepartments}
-                  {...(hint ? { hint } : {})}
+                  {...(memberInherited
+                    ? { hint: messages.swarmSettings.inheritedBadge }
+                    : {})}
                   key={member.id}
                   label={member.name}
                   onChange={(event) => onToggleMember(member.id, event.target.checked)}
@@ -482,7 +460,6 @@ function UnassignedTargetGroup({
   forcedOpen,
   onToggleAll,
   onToggleMember,
-  searcherIfcOff,
 }: {
   swarms: BftCatalogSwarm[];
   allSwarms: BftCatalogSwarm[];
@@ -492,7 +469,6 @@ function UnassignedTargetGroup({
   forcedOpen: boolean | undefined;
   onToggleAll: (checked: boolean) => void;
   onToggleMember: (swarmId: string, checked: boolean) => void;
-  searcherIfcOff: boolean;
 }) {
   const hasExplicit = allSwarms.some((swarm) => explicitProjIds.has(swarm.id));
   const [toggled, setOpen] = useState(hasExplicit);
@@ -544,12 +520,13 @@ function UnassignedTargetGroup({
             {swarms.map((swarm) => {
               const memberInherited = inheritedProjIds.has(swarm.id);
               const checked = memberInherited || explicitProjIds.has(swarm.id);
-              const hint = memberHint(swarm, memberInherited, searcherIfcOff);
               return (
                 <Checkbox
                   checked={checked}
                   disabled={disabled || memberInherited}
-                  {...(hint ? { hint } : {})}
+                  {...(memberInherited
+                    ? { hint: messages.swarmSettings.inheritedBadge }
+                    : {})}
                   key={swarm.id}
                   label={swarm.name}
                   onChange={(event) => onToggleMember(swarm.id, event.target.checked)}

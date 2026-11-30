@@ -606,50 +606,6 @@ defmodule BridgeForTeamsWeb.DashboardAPIDepartmentsTest do
              Enum.sort([cxo_swarm.salix_group_id, legal_swarm.salix_group_id])
   end
 
-  test "the search pickers say which Swarms have IFC on", %{conn: conn, org: org} do
-    plain = create!(org, "Plain Desk")
-    guarded = create!(org, "Guarded Desk")
-    drain_all()
-
-    {:ok, _} =
-      Salix.Control.Groups.update(
-        guarded.salix_group_id,
-        %{"ifc" => %{"mode" => "enforce"}},
-        org.salix_tenant_id
-      )
-
-    plain_cross =
-      conn
-      |> get(~p"/dashboard/api/v1/orgs/#{org.slug}/projects/#{plain.id}/settings")
-      |> json_response(200)
-      |> data()
-      |> Map.fetch!("cross_search")
-
-    assert plain_cross["ifc_on"] == false
-
-    assert [%{"name" => "Guarded Desk", "ifc_on" => true}] = plain_cross["catalog_swarms"]
-
-    guarded_cross =
-      conn
-      |> get(~p"/dashboard/api/v1/orgs/#{org.slug}/projects/#{guarded.id}/settings")
-      |> json_response(200)
-      |> data()
-      |> Map.fetch!("cross_search")
-
-    assert guarded_cross["ifc_on"] == true
-
-    list =
-      conn
-      |> get(~p"/dashboard/api/v1/orgs/#{org.slug}/projects")
-      |> json_response(200)
-      |> data()
-
-    assert Map.new(list["catalog_swarms"], &{&1["name"], &1["ifc_on"]}) == %{
-             "Plain Desk" => false,
-             "Guarded Desk" => true
-           }
-  end
-
   test "all_departments enforces the 64-target limit for assigned Swarms while still allowing unassigned Swarms",
        %{conn: conn, org: org} do
     {:ok, dept_a} =

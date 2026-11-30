@@ -42,9 +42,28 @@ defmodule SalixIM.FeishuStoreSecretSourceTest do
     end
 
     def call(%{request_path: "/open-apis/bot/v3/info"} = conn, _opts) do
-      conn
-      |> put_resp_content_type("application/json")
-      |> send_resp(200, Jason.encode!(%{"code" => 0, "bot" => %{"open_id" => "ou_test_bot"}}))
+      case SystemsRuntime.get_env(:salix_im, :feishu_test_bot_app_name) do
+        :fail ->
+          conn
+          |> put_resp_content_type("application/json")
+          |> send_resp(500, Jason.encode!(%{"code" => 500, "msg" => "transient"}))
+
+        name when is_binary(name) and name != "" ->
+          conn
+          |> put_resp_content_type("application/json")
+          |> send_resp(
+            200,
+            Jason.encode!(%{
+              "code" => 0,
+              "bot" => %{"open_id" => "ou_test_bot", "app_name" => name}
+            })
+          )
+
+        _ ->
+          conn
+          |> put_resp_content_type("application/json")
+          |> send_resp(200, Jason.encode!(%{"code" => 0, "bot" => %{"open_id" => "ou_test_bot"}}))
+      end
     end
   end
 
@@ -62,10 +81,13 @@ defmodule SalixIM.FeishuStoreSecretSourceTest do
     port = start_bandit_retry!(fn p -> {Bandit, plug: MockFeishuAPI, port: p} end)
     SystemsRuntime.put_env(:salix_im, :feishu_api_base_url, "http://127.0.0.1:#{port}/open-apis")
 
+    prev_bot_name = SystemsRuntime.get_env(:salix_im, :feishu_test_bot_app_name)
+
     on_exit(fn ->
       restore(:salix_store, :s3_backend, prev_s3)
       restore(:salix_im, :provider_app_store_mod, prev_store)
       restore(:salix_im, :feishu_api_base_url, prev_feishu)
+      restore(:salix_im, :feishu_test_bot_app_name, prev_bot_name)
     end)
 
     tenant = SalixAgent.TestSupport.new_tenant_id()
@@ -134,6 +156,88 @@ defmodule SalixIM.FeishuStoreSecretSourceTest do
              })
 
     assert message =~ "not configured"
+  end
+
+  test "resolves Feishu app_name precedence and preserves bot identity on transient bot info failures",
+       %{tenant: tenant, group_id: group_id} do
+    FakeTenantAppStore.put(tenant, %{
+      "app_id" => "cli_named",
+      "app_secret" => "tenant-secret",
+      "verification_token" => "tenant-vtok"
+    })
+
+    # 1. Omitting app_name on create resolves live bot.app_name from /bot/v3/info.
+    SystemsRuntime.put_env(:salix_im, :feishu_test_bot_app_name, "Live Bot Name")
+
+    assert {:ok, created} =
+             SalixIM.ProviderConnects.create_feishu_im_connect(tenant, group_id, %{
+               "app_id" => "cli_named"
+             })
+
+    assert created["app_name"] == "Live Bot Name"
+    assert created["bot_open_id"] == "ou_test_bot"
+
+    # 2. Explicit attrs["app_name"] takes precedence over /bot/v3/info bot.app_name.
+    assert {:ok, explicit} =
+             SalixIM.ProviderConnects.update_feishu_im_connect(
+               tenant,
+               group_id,
+               created["connect_id"],
+               %{"app_id" => "cli_named", "app_name" => "Explicit Admin Name"}
+             )
+
+    assert explicit["app_name"] == "Explicit Admin Name"
+    assert explicit["bot_open_id"] == "ou_test_bot"
+
+    # 3. Omitting app_name on update refreshes from live bot.app_name.
+    assert {:ok, refreshed} =
+             SalixIM.ProviderConnects.update_feishu_im_connect(
+               tenant,
+               group_id,
+               explicit["connect_id"],
+               %{"app_id" => "cli_named"}
+             )
+
+    assert refreshed["app_name"] == "Live Bot Name"
+    assert refreshed["bot_open_id"] == "ou_test_bot"
+
+    # 4. Transient /bot/v3/info failure preserves existing non-Bridge app_name and bot_open_id.
+    SystemsRuntime.put_env(:salix_im, :feishu_test_bot_app_name, :fail)
+
+    assert {:ok, preserved} =
+             SalixIM.ProviderConnects.update_feishu_im_connect(
+               tenant,
+               group_id,
+               explicit["connect_id"],
+               %{"app_id" => "cli_named"}
+             )
+
+    assert preserved["app_name"] == "Live Bot Name"
+    assert preserved["bot_open_id"] == "ou_test_bot"
+
+    # 5. Updating a legacy "Bridge" connect when /bot/v3/info omits app_name falls back to "Comma".
+    assert {:ok, legacy} =
+             SalixIM.ProviderConnects.update_feishu_im_connect(
+               tenant,
+               group_id,
+               explicit["connect_id"],
+               %{"app_id" => "cli_named", "app_name" => "Bridge"}
+             )
+
+    assert legacy["app_name"] == "Bridge"
+
+    SystemsRuntime.delete_env(:salix_im, :feishu_test_bot_app_name)
+
+    assert {:ok, cleaned} =
+             SalixIM.ProviderConnects.update_feishu_im_connect(
+               tenant,
+               group_id,
+               explicit["connect_id"],
+               %{"app_id" => "cli_named"}
+             )
+
+    assert cleaned["app_name"] == "Comma"
+    assert cleaned["bot_open_id"] == "ou_test_bot"
   end
 
   defp restore(app, key, nil), do: SystemsRuntime.delete_env(app, key)

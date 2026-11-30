@@ -1,9 +1,10 @@
 defmodule SalixAgent.SandboxesGatingTest do
   @moduledoc """
   What changes for the agents where sandboxes are set up (`SalixAgent.Sandboxes`):
-  the Cloud VM's tool is retired and not offered, a Worker is offered the
-  creation of one sandbox Task, and the Router's prompt sends machine work
-  to a sandbox Task instead of the Cloud VM. Elsewhere nothing changes.
+  the Cloud VM's tool is retired and not offered, a Worker's prompt sends its
+  machine work to a sandbox Task, and the Router's prompt sends machine work
+  to a sandbox Task instead of the Cloud VM. A Worker is offered the creation
+  of a child Task everywhere.
   """
   use SystemsClock.Case, async: false
 
@@ -15,6 +16,9 @@ defmodule SalixAgent.SandboxesGatingTest do
   end
 
   @task_create "im_api.internal.task.create"
+
+  # The Worker prompt's paragraph that sends machine work to a sandbox Task.
+  @worker_sandbox_machine_work "When machine work needs its own sandbox"
 
   # A Worker's dynamic entry for the Task creation, as the IM router discloses it.
   @task_create_entry %{
@@ -92,14 +96,13 @@ defmodule SalixAgent.SandboxesGatingTest do
     assert SalixAgent.Sandboxes.cloud_vm_retired?(%{"cloud_vm_retired" => true})
   end
 
-  test "a Worker is offered the creation of a sandbox Task only where the Cloud VM is retired" do
-    refute @task_create in names("worker", [@task_create_entry])
-    refute @task_create in names(nil, [@task_create_entry])
+  test "a Worker is offered the creation of a child Task whether or not the Cloud VM is retired" do
+    assert @task_create in names("worker", [@task_create_entry])
+    assert @task_create in names(nil, [@task_create_entry])
     assert @task_create in names("router", [@task_create_entry])
 
-    # Sandboxes set up alone: the Worker still reaches the Cloud VM with env.exec.
     sandboxes_on!()
-    refute @task_create in names("worker", [@task_create_entry])
+    assert @task_create in names("worker", [@task_create_entry])
 
     cloud_vm_retired!()
     assert @task_create in names("worker", [@task_create_entry])
@@ -110,19 +113,19 @@ defmodule SalixAgent.SandboxesGatingTest do
     cloud_vm = session_prompt("router")
     refute cloud_vm =~ "{{"
     assert cloud_vm =~ ~s({"kind":"cloud_vm"})
-    refute session_prompt("worker") =~ "A Task created by a Worker creates no Task."
+    refute session_prompt("worker") =~ @worker_sandbox_machine_work
 
     # Sandboxes set up, the Cloud VM not retired: both prompts keep the Cloud VM.
     sandboxes_on!()
     assert session_prompt("router") =~ ~s({"kind":"cloud_vm"})
-    refute session_prompt("worker") =~ "A Task created by a Worker creates no Task."
+    refute session_prompt("worker") =~ @worker_sandbox_machine_work
 
     cloud_vm_retired!()
     sandbox = session_prompt("router")
     refute sandbox =~ "{{"
     refute sandbox =~ "Cloud VM images include"
     assert sandbox =~ "retired here"
-    assert session_prompt("worker") =~ "A Task created by a Worker creates no Task."
+    assert session_prompt("worker") =~ @worker_sandbox_machine_work
   end
 
   test "a Group created where sandboxes are set up gets the sandbox tools and prompt; an older Group keeps the Cloud VM" do
@@ -150,7 +153,7 @@ defmodule SalixAgent.SandboxesGatingTest do
     refute "cloud_vm.start" in group_names.("router", created)
     assert @task_create in group_names.("worker", created)
     assert "cloud_vm.start" in group_names.("router", older)
-    refute @task_create in group_names.("worker", older)
+    assert @task_create in group_names.("worker", older)
 
     # A round reads the Group once and its disclosure carries the answer
     # (`SalixAgent.RoundConfig`).
@@ -167,9 +170,9 @@ defmodule SalixAgent.SandboxesGatingTest do
 
     assert prompt.("router", true) =~ "retired here"
     refute prompt.("router", true) =~ "Cloud VM images include"
-    assert prompt.("worker", true) =~ "A Task created by a Worker creates no Task."
+    assert prompt.("worker", true) =~ @worker_sandbox_machine_work
     assert prompt.("router", false) =~ ~s({"kind":"cloud_vm"})
-    refute prompt.("worker", false) =~ "A Task created by a Worker creates no Task."
+    refute prompt.("worker", false) =~ @worker_sandbox_machine_work
   end
 
   # What the prompts offer a sandbox Task, as the Router and a Worker read it.

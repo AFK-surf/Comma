@@ -113,7 +113,7 @@ defmodule SalixAgent.Tools.LiveActivity do
 
     case apply(module, operation, [args, ctx]) do
       {:ok, result} ->
-        SalixAgent.IFC.ConnectorLabels.group_audience(Jason.encode!(result), ctx)
+        Jason.encode!(result)
 
       {:error, reason} ->
         raise "Live activity #{operation} failed: #{inspect(reason)}" <> hint(reason)

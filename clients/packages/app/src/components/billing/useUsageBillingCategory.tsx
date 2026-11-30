@@ -647,6 +647,197 @@ export function useUsageBillingCategory(enabled: boolean): SettingsCategoryDefin
 
   const hasHostedSubscriptions = plans.some((plan) => plan.mode === "subscription");
 
+  if (summary?.managed_by_org) {
+    const teamPool = summary.team_pool;
+    const orgName =
+      teamPool?.org_name ??
+      summary.org_name ??
+      workspace?.name ??
+      m.billing_team_org_fallback();
+    const formatUsd = (credits: number) =>
+      new Intl.NumberFormat(locale, {
+        style: "currency",
+        currency: "USD",
+        minimumFractionDigits: credits % 1_000_000 === 0 ? 0 : 2,
+        maximumFractionDigits: 2,
+      }).format(credits / 1_000_000);
+    const resetDate = teamPool?.period_end ? new Date(teamPool.period_end) : undefined;
+    const resetLabel =
+      resetDate && Number.isFinite(resetDate.getTime())
+        ? m.billing_team_resets_at({
+            date: formatDate(resetDate, locale, { dateStyle: "medium" }),
+          })
+        : undefined;
+    const hasMemberCap =
+      typeof teamPool?.member_cap_credits === "number" &&
+      teamPool.member_cap_credits > 0;
+    const memberCap = teamPool?.member_cap_credits ?? 0;
+    const memberUsed = teamPool?.member_used_credits ?? 0;
+    const memberRemaining =
+      teamPool?.member_remaining_credits ?? summary.current_credits;
+    const memberPercent = hasMemberCap
+      ? Math.min(100, Math.round((memberUsed / memberCap) * 100))
+      : 0;
+    const hasPoolTotal =
+      typeof teamPool?.pool_total_credits === "number" &&
+      teamPool.pool_total_credits > 0;
+    const poolTotal = teamPool?.pool_total_credits ?? 0;
+    const poolUsed = teamPool?.pool_used_credits ?? 0;
+    const poolRemaining = teamPool?.pool_remaining_credits ?? 0;
+    const poolPercent = hasPoolTotal
+      ? Math.min(100, Math.round((poolUsed / poolTotal) * 100))
+      : 0;
+
+    return {
+      id: "usage-billing",
+      icon: "usage-billing",
+      label: m.settings_usage_billing(),
+      sections: [
+        {
+          id: "billing.team.managed",
+          title: m.settings_your_plan(),
+          items: [
+            {
+              id: "billing.team.org",
+              title: m.billing_team_managed_title({ orgName }),
+              description: m.billing_team_managed_detail(),
+              keywords: ["team", "organization", "managed", "组织", "公司"],
+              control: {
+                type: "custom",
+                content: (
+                  <Badge color="gray" size="sm">
+                    {m.workspace_team_badge()}
+                  </Badge>
+                ),
+              },
+            },
+            ...errorRow(
+              "billing.plan.error",
+              errorFor((key) => key === "load")
+            ),
+          ],
+        },
+        {
+          id: "billing.team.member",
+          title: m.billing_team_your_usage(),
+          items: [
+            hasMemberCap
+              ? {
+                  id: "billing.team.member.progress",
+                  title: `${formatUsd(memberUsed)} / ${formatUsd(memberCap)}`,
+                  description: m.billing_team_remaining({
+                    amount: formatUsd(memberRemaining),
+                  }),
+                  keywords: ["usage", "allowance", "cap", "limit", "用量", "限额"],
+                  layout: "stack" as const,
+                  control: {
+                    type: "custom" as const,
+                    content: (
+                      <div className="flex w-full flex-col gap-2">
+                        <div className="flex items-baseline justify-between gap-2">
+                          <span className="text-sm font-medium text-primary">
+                            {`${formatUsd(memberUsed)} / ${formatUsd(memberCap)}`}
+                          </span>
+                          <TeamUsageFacts
+                            facts={[
+                              m.billing_team_remaining({
+                                amount: formatUsd(memberRemaining),
+                              }),
+                              resetLabel,
+                            ]}
+                          />
+                        </div>
+                        <div
+                          aria-hidden="true"
+                          className="h-1.5 w-full overflow-hidden rounded-full bg-secondary"
+                        >
+                          <div
+                            className={
+                              memberRemaining <= 0
+                                ? "h-full rounded-full bg-error-solid"
+                                : "h-full rounded-full bg-brand-solid"
+                            }
+                            style={{ width: `${memberPercent}%` }}
+                          />
+                        </div>
+                      </div>
+                    ),
+                  },
+                }
+              : {
+                  id: "billing.team.member.progress",
+                  title: m.billing_team_remaining({
+                    amount: formatUsd(memberRemaining),
+                  }),
+                  description: resetLabel ?? m.billing_team_allowance_unavailable(),
+                  keywords: ["usage", "allowance", "cap", "limit", "用量", "限额"],
+                },
+          ],
+        },
+        ...(teamPool && hasPoolTotal
+          ? [
+              {
+                id: "billing.team.pool",
+                title: m.billing_team_shared_pool(),
+                items: [
+                  {
+                    id: "billing.team.pool.progress",
+                    title: `${formatUsd(poolUsed)} / ${formatUsd(poolTotal)}`,
+                    description: m.billing_team_pool_remaining({
+                      amount: formatUsd(poolRemaining),
+                    }),
+                    keywords: ["pool", "seats", "shared", "共享池", "席位"],
+                    layout: "stack" as const,
+                    control: {
+                      type: "custom" as const,
+                      content: (
+                        <div className="flex w-full flex-col gap-2">
+                          <div className="flex items-baseline justify-between gap-2">
+                            <span className="text-sm font-medium text-primary">
+                              {`${formatUsd(poolUsed)} / ${formatUsd(poolTotal)}`}
+                            </span>
+                            <TeamUsageFacts
+                              facts={[
+                                typeof teamPool.purchased_seats === "number"
+                                  ? m.billing_team_purchased_seats({
+                                      count: String(teamPool.purchased_seats),
+                                    })
+                                  : undefined,
+                                m.billing_team_pool_remaining({
+                                  amount: formatUsd(poolRemaining),
+                                }),
+                                resetLabel,
+                              ]}
+                            />
+                          </div>
+                          <div
+                            aria-hidden="true"
+                            className="h-1.5 w-full overflow-hidden rounded-full bg-secondary"
+                          >
+                            <div
+                              className={
+                                poolRemaining <= 0
+                                  ? "h-full rounded-full bg-error-solid"
+                                  : "h-full rounded-full bg-brand-solid"
+                              }
+                              style={{ width: `${poolPercent}%` }}
+                            />
+                          </div>
+                          <p className="m-0 text-xs text-tertiary">
+                            {m.billing_team_pool_note()}
+                          </p>
+                        </div>
+                      ),
+                    },
+                  },
+                ],
+              },
+            ]
+          : []),
+      ],
+    };
+  }
+
   return {
     id: "usage-billing",
     icon: "usage-billing",
@@ -858,4 +1049,20 @@ function billingErrorMessage(reason: unknown, zh: boolean) {
   return zh
     ? "操作失败，请检查后重试。"
     : "That didn’t work. Check the details and try again.";
+}
+
+/** A team allowance's facts beside its amount: each its own segment, spaced apart rather than joined by a dot. */
+function TeamUsageFacts({ facts }: { facts: readonly (string | undefined)[] }) {
+  return (
+    <span
+      className="flex flex-wrap justify-end gap-x-md gap-y-xxs text-xs text-tertiary"
+      data-slot="team-usage-facts"
+    >
+      {facts
+        .filter((fact): fact is string => Boolean(fact))
+        .map((fact) => (
+          <span key={fact}>{fact}</span>
+        ))}
+    </span>
+  );
 }

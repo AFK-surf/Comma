@@ -1,3 +1,4 @@
+import { useTopic } from "@comma/core-client";
 import type { QuestionCardAnswer } from "../channel/ChatChannel";
 import {
   QuestionCardActionsContext,
@@ -38,7 +39,6 @@ import type {
 } from "../composer/conversationDraft";
 import { useTaskSummary } from "../../tasks/useTaskArchive";
 import { TaskShareButton } from "../../tasks/TaskShareButton";
-import { useOptionalCommaClientSettings } from "../../commaClientSettings";
 import { TaskMembers, useMembership, useTogetherRole } from "../../people/TaskMembers";
 import { CommaAuthContext } from "../../auth-context";
 import { taskLoopStanding, taskLoopStop } from "../../tasks/taskLoopLabels";
@@ -107,9 +107,12 @@ import { ChatBanner } from "./ChatBanner";
 import { isStaleChatSessionError } from "../ChatProvider";
 import { CreditWarningToast } from "../../billing/CreditWarningToast";
 import {
+  inferExhaustionScopeFromSummary,
   OUT_OF_CREDITS_TOAST_ID,
   showOutOfCreditsToast,
+  type CreditsStopContext,
 } from "../../billing/outOfCredits";
+import { usePeopleEnabled, useWorkspaces } from "../../activeWorkspace";
 import {
   FUNDING_STOP_TOAST_ID,
   fundingStopKind,
@@ -372,6 +375,65 @@ export const ConversationView = memo(function ConversationView({
   const [chatPane, setChatPane] = useState<HTMLDivElement | null>(null);
   const messages = useCommaMessages();
   const locale = useCommaLocale();
+  const workspacesValue = useWorkspaces(surfaceActive);
+  const conversationWorkspace = useMemo(
+    () =>
+      workspaceId
+        ? workspacesValue?.workspaces.find((w) => w.id === workspaceId)
+        : undefined,
+    [workspaceId, workspacesValue?.workspaces]
+  );
+  const activeCreditsStopWorkspaceId = useMemo(() => {
+    const statuses =
+      state.participantStatuses ??
+      (state.participantStatus ? [state.participantStatus] : []);
+    for (const status of statuses) {
+      if (
+        status.state === "error" &&
+        fundingStopKind(status.issue, status.issueDetail) === "credits" &&
+        !status.issueDetail?.exhaustionScope &&
+        status.issueDetail?.workspaceId
+      ) {
+        return status.issueDetail.workspaceId;
+      }
+    }
+    return undefined;
+  }, [state.participantStatus, state.participantStatuses]);
+  const eventBilling = useTopic(
+    surfaceActive && activeCreditsStopWorkspaceId
+      ? { topic: "billing", prefer: activeCreditsStopWorkspaceId }
+      : null
+  ).value;
+  const resolveCreditsContext = useCallback(
+    (detail?: {
+      exhaustionScope?: CreditsStopContext["exhaustionScope"] | undefined;
+      workspaceId?: string | undefined;
+    }): CreditsStopContext | undefined => {
+      const explicitWsId = detail?.workspaceId;
+      const targetWs = explicitWsId
+        ? workspacesValue?.workspaces.find((w) => w.id === explicitWsId)
+        : conversationWorkspace;
+      const isTeam =
+        targetWs?.kind === "team" ||
+        (eventBilling?.status === "ready" &&
+          explicitWsId !== undefined &&
+          eventBilling.workspace.id === explicitWsId &&
+          eventBilling.summary.managed_by_org === true);
+      // Only infer exhaustion scope from billing summary when the event explicitly names its workspace;
+      // legacy events lacking both exhaustionScope and workspaceId fall back to generic team copy in team views.
+      const summaryScope =
+        !detail?.exhaustionScope &&
+        eventBilling?.status === "ready" &&
+        explicitWsId !== undefined &&
+        eventBilling.workspace.id === explicitWsId
+          ? inferExhaustionScopeFromSummary(eventBilling.summary)
+          : undefined;
+      const exhaustionScope = detail?.exhaustionScope ?? summaryScope;
+      if (!isTeam && !exhaustionScope) return undefined;
+      return { isTeamWorkspace: isTeam, exhaustionScope };
+    },
+    [conversationWorkspace, eventBilling, workspacesValue?.workspaces]
+  );
   const announcedCreditFailures = useRef(new Set<string>());
   useEffect(() => {
     if (!surfaceActive) return;
@@ -386,10 +448,10 @@ export const ConversationView = memo(function ConversationView({
         .map((pending) => pending.clientRequestId)
     );
     if ([...failures].some((id) => !announcedCreditFailures.current.has(id))) {
-      showOutOfCreditsToast(locale);
+      showOutOfCreditsToast(locale, undefined, resolveCreditsContext());
     }
     announcedCreditFailures.current = failures;
-  }, [locale, messages, state.pending, surfaceActive]);
+  }, [locale, messages, resolveCreditsContext, state.pending, surfaceActive]);
   // A participant that stops mid-request for lack of funds raises the matching
   // toast once per stop in this view: Comma credits, the provider account
   // behind the member's own key, or an external runtime's own subscription.
@@ -411,19 +473,25 @@ export const ConversationView = memo(function ConversationView({
           : undefined;
       if (kind) {
         const detail = status.issueDetail;
+        const resolved = resolveCreditsContext(detail);
         const key = [
           status.participantId,
           status.issue,
           detail?.source,
           detail?.profileId,
           detail?.resetAt,
+          resolved?.exhaustionScope ?? detail?.exhaustionScope,
+          resolved?.isTeamWorkspace ? "team" : "std",
+          detail?.workspaceId,
         ].join(":");
         stops.set(key, status);
         kinds.set(key, kind);
       }
     }
     for (const [key, status] of stops) {
-      if (!announcedFundingStops.current.has(key)) showFundingStopToast(status, locale);
+      if (!announcedFundingStops.current.has(key)) {
+        showFundingStopToast(status, locale, resolveCreditsContext(status.issueDetail));
+      }
     }
     const before = new Set(announcedFundingStops.current.values());
     const now = new Set(kinds.values());
@@ -438,7 +506,13 @@ export const ConversationView = memo(function ConversationView({
       set.has("provider") || set.has("subscription");
     if (quota(before) && !quota(now)) toast.dismiss(FUNDING_STOP_TOAST_ID);
     announcedFundingStops.current = kinds;
-  }, [locale, state.participantStatus, state.participantStatuses, surfaceActive]);
+  }, [
+    locale,
+    resolveCreditsContext,
+    state.participantStatus,
+    state.participantStatuses,
+    surfaceActive,
+  ]);
   const [browserOpen, setBrowserOpen] = useState(false);
   const browserPanelId = useId();
   const syncWarningToastId = `chat-sync-warning-${useId()}`;
@@ -555,7 +629,7 @@ export const ConversationView = memo(function ConversationView({
   // A Home or chat is no Task: it reads no Task's people.
   const peopleTaskId = isTask ? taskConversationId : undefined;
   // A Task together another person hosts: the member sees its conversation and its people, nothing else of theirs.
-  const peopleEnabled = useOptionalCommaClientSettings()?.peopleEnabled ?? false;
+  const peopleEnabled = usePeopleEnabled();
   const taskGroupId = groupId ?? state.conversation?.group_id;
   // A Task started with people says so in its summary: only such a Task reads its people.
   const togetherTask = (taskSummary?.together?.length ?? 0) > 0;

@@ -122,30 +122,6 @@ defmodule SalixAgent.ToolDisclosure do
     end
   end
 
-  @doc "Render selected platform tools from canonical registry content only."
-  def projected_prompt_section(disclosure, role, runtime_kind) do
-    selected = disclosure |> disclosure_tools() |> Map.new(&{&1["name"], &1})
-
-    # IM operations have a static producer separate from the tool registry.
-    # Only pre-disclosed operations need materialization here.
-    builtin_im =
-      @common_tools
-      |> Enum.filter(&String.starts_with?(&1, "im_api."))
-      |> Enum.map(&SalixAgent.Tools.ImRouter.builtin_help_entry/1)
-
-    entries =
-      (all_candidates() ++ builtin_im)
-      |> Enum.reject(&is_nil/1)
-      |> Enum.filter(&role_candidate?(&1, role))
-      |> Enum.filter(&runtime_candidate?(&1, runtime_kind))
-      |> Enum.filter(fn entry ->
-        match?(%{"callable" => true}, Map.get(selected, entry["name"]))
-      end)
-      |> Enum.map(&candidate_to_disclosure(&1, role, runtime_kind, false))
-
-    prompt_section(%{"tools" => entries}, runtime_kind)
-  end
-
   @doc """
   Renders disclosure entries as Tool Disclosure lines. A `manual` entry, or
   every entry with `full: true`, shows its manual and schema; the rest show
@@ -302,6 +278,7 @@ defmodule SalixAgent.ToolDisclosure do
       |> Enum.filter(&SalixAgent.InspectorPolicy.allowed_disclosure?(ctx, &1))
       |> Enum.map(&SalixAgent.InspectorPolicy.describe(&1, ctx))
       |> reject_unconfigured_capabilities(ctx)
+      |> reject_non_team_cft_tools(ctx)
       |> Enum.map(&SalixAgent.Tools.GroupSearch.describe(&1, ctx))
       |> reject_for_sandboxes(role, ctx)
       |> Enum.with_index()
@@ -327,6 +304,20 @@ defmodule SalixAgent.ToolDisclosure do
     if triage_investigation?,
       do: Map.put(disclosure, "triage_investigation", true),
       else: disclosure
+  end
+
+  defp reject_non_team_cft_tools(candidates, ctx) do
+    kind = ctx[:workspace_kind] || ctx["workspace_kind"]
+    org_id = ctx[:org_id] || ctx["org_id"]
+    team_workspace? = kind == "team" and is_binary(org_id) and org_id != ""
+
+    if team_workspace? do
+      candidates
+    else
+      Enum.reject(candidates, fn candidate ->
+        is_binary(candidate["name"]) and String.starts_with?(candidate["name"], "cft.")
+      end)
+    end
   end
 
   @doc """
@@ -783,16 +774,17 @@ defmodule SalixAgent.ToolDisclosure do
   end
 
   # Where the Group's Cloud VM is retired (`SalixAgent.Sandboxes.cloud_vm_retired?/1`)
-  # its tools are not offered, and a Worker creates sandbox Tasks of its own
-  # in its place (`SalixIM.Provider.Internal`); elsewhere only a Router
-  # creates Tasks. A round's context carries the answer from its one read of
-  # the Group record (`SalixAgent.RoundConfig`).
+  # its tools are not offered. A Router creates Tasks, and a Worker creates
+  # child Tasks from within its own Task in any Group (`SalixIM.Provider.Internal`).
+  # A round's context carries the answer from its one read of the Group
+  # record (`SalixAgent.RoundConfig`).
   defp reject_for_sandboxes(candidates, role, ctx) do
     cond do
       cloud_vm_retired?(ctx) ->
         Enum.reject(candidates, &String.starts_with?(&1["name"], "cloud_vm."))
 
-      normalize_role(role) == "router" or SalixAgent.CollaborationPolicy.restricted?(ctx) ->
+      normalize_role(role) in ["router", "worker"] or
+          SalixAgent.CollaborationPolicy.restricted?(ctx) ->
         candidates
 
       true ->

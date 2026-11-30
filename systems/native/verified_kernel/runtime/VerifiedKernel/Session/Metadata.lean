@@ -96,7 +96,13 @@ def metadataUpdate (state event : Term) : KernelM Term := do
   -- A present `model` replaces the choice; nil clears it to the Agent default.
   let model ← if event.has (b "model") then pure (sessionModel (event.get (b "model")))
     else pure (state.get (a "model"))
-  write state [("name", name), ("hidden", hidden), ("last_activity_at", metadataSeconds activity), ("model", model)]
+  -- A present `handover_cold_cache` sets the Session's own cold-cache choice;
+  -- anything but a boolean clears it to the Group default.
+  let cold := if event.has (b "handover_cold_cache") then
+      (let choice := event.get (b "handover_cold_cache"); if choice.isBoolean then choice else nil)
+    else state.get (a "handover_cold_cache")
+  write state [("name", name), ("hidden", hidden), ("last_activity_at", metadataSeconds activity), ("model", model),
+    ("handover_cold_cache", cold)]
 
 def compactionFailure (state event : Term) : KernelM Term := do
   let failure := select event ["category", "retryable", "reason", "attempts", "live_context_watermark",

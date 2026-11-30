@@ -719,7 +719,7 @@ defmodule SalixWeb.OAuthFlow do
               "alias" => alias_name,
               "scopes" => [],
               "comma_member" => comma_member,
-              "owner" => SalixIFC.Codec.encode_principal!({:comma_user, comma_member["user_id"]}),
+              "owner" => SalixAgent.Principal.encode!({:comma_user, comma_member["user_id"]}),
               "app_source" => source
             }
 

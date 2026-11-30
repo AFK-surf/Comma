@@ -46,6 +46,7 @@ defmodule BridgeForTeams.Salix.Reconciler do
   alias BridgeForTeams.Schema.{Agent, Organization, Project, ReconcileOutbox}
 
   @default_limit 50
+  @defer_warn_attempts 5
   # Errors that mean "salix briefly unreachable" — keep the row pending.
   @transient [:unavailable, :timeout]
 
@@ -75,62 +76,61 @@ defmodule BridgeForTeams.Salix.Reconciler do
   status was advanced (done or failed). Transiently-deferred rows are not
   counted.
 
-  Each batch is read inside a transaction with `FOR UPDATE SKIP LOCKED` so
-  concurrent drainers (multiple web pods) never grab the same row. Options:
+  Each candidate row is read outside a transaction, applied via its idempotent
+  downstream RPC outside any DB lock, and then settled (`done`, `failed`, or
+  deferred `pending`) inside a short `FOR UPDATE SKIP LOCKED` CAS transaction
+  conditioned on `(id, status, attempts)`. Options:
 
     * `:limit` — max rows per drain (default #{@default_limit}).
   """
   @spec drain_once(keyword()) :: {:ok, non_neg_integer()} | {:error, term()}
   def drain_once(opts \\ []) do
     limit = Keyword.get(opts, :limit, @default_limit)
-    drain(fn -> lock_pending(limit) end)
+    drain_ids(fn -> select_pending_ids(limit) end)
   end
 
   @doc """
   Apply the pending outbox rows of one aggregate now, for a read that needs
-  their effect (a new project's Salix group). Unlike `drain_once/1`, rows that
-  another drainer holds are waited for, not skipped: when that drainer commits,
-  its applied rows are no longer pending and the rest are applied here. Returns
-  the count of rows this call advanced.
+  their effect (a new project's Salix group). Waits for any in-flight drainer
+  holding those rows via a short `FOR UPDATE` barrier transaction (with no RPC
+  inside), then applies each remaining pending row via the same off-transaction
+  idempotent RPC + short `FOR UPDATE SKIP LOCKED` CAS settlement path as
+  `drain_once/1`. Returns the count of rows this call advanced.
   """
   @spec settle_aggregate(String.t(), String.t()) ::
           {:ok, non_neg_integer()} | {:error, term()}
   def settle_aggregate(aggregate, aggregate_id) do
-    drain(fn ->
-      from(r in ReconcileOutbox,
-        where:
-          r.status == "pending" and r.aggregate == ^aggregate and
-            r.aggregate_id == ^aggregate_id,
-        order_by: [asc: r.created_at],
-        lock: "FOR UPDATE"
-      )
-      |> Repo.all()
+    drain_ids(fn ->
+      {:ok, ids} =
+        Repo.transaction(fn ->
+          from(r in ReconcileOutbox,
+            where:
+              r.status == "pending" and r.aggregate == ^aggregate and
+                r.aggregate_id == ^aggregate_id,
+            order_by: [asc: r.created_at],
+            lock: "FOR UPDATE",
+            select: r.id
+          )
+          |> Repo.all()
+        end)
+
+      ids
     end)
   end
 
-  defp drain(lock_rows) do
+  defp drain_ids(select_ids) do
     started = SystemsClock.monotonic_time()
 
     try do
-      result =
-        Repo.transaction(fn ->
-          rows = lock_rows.()
-          count = Enum.reduce(rows, 0, fn row, acc -> acc + process_row(row) end)
-          count
+      candidate_ids = select_ids.()
+
+      count =
+        Enum.reduce(candidate_ids, 0, fn row_id, acc ->
+          acc + process_row_by_id(row_id)
         end)
 
-      public_result =
-        case result do
-          {:ok, count} ->
-            {:ok, count}
-
-          other ->
-            other
-        end
-
-      outcome = if match?({:ok, _}, public_result), do: "ok", else: "error"
-      Telemetry.emit_operation(:reconcile, outcome, SystemsClock.monotonic_time() - started)
-      public_result
+      Telemetry.emit_operation(:reconcile, "ok", SystemsClock.monotonic_time() - started)
+      {:ok, count}
     rescue
       e ->
         Telemetry.emit_operation(:reconcile, "error", SystemsClock.monotonic_time() - started)
@@ -167,21 +167,87 @@ defmodule BridgeForTeams.Salix.Reconciler do
 
   # ---- Draining -----------------------------------------------------------
 
-  defp lock_pending(limit) do
+  # Single unified fair round-robin queue across fresh and retrying rows for all
+  # `limit >= 1` (including `limit: 1`): fresh rows use their `created_at` epoch
+  # ms and deferred rows move to the back via `payload["last_tried_at_ms"]`.
+  # For per-member FIFO `"update_member_credit_cap"` rows, only the head-of-line
+  # pending row per `aggregate_id` is selectable so queued rows behind a failing
+  # head never occupy a `limit: 1` slot or run out of order.
+  defp select_pending_ids(limit) when is_integer(limit) and limit > 0 do
     from(r in ReconcileOutbox,
       where: r.status == "pending",
-      order_by: [asc: r.created_at],
+      where:
+        r.op != "update_member_credit_cap" or
+          fragment(
+            "NOT EXISTS (SELECT 1 FROM reconcile_outbox prev WHERE prev.status = 'pending' AND prev.aggregate = ? AND prev.aggregate_id = ? AND prev.op = 'update_member_credit_cap' AND COALESCE((prev.payload->>'billing_committed')::boolean, false) = false AND (COALESCE((prev.payload->>'seq')::bigint, 0) < COALESCE((?->>'seq')::bigint, 0) OR (COALESCE((prev.payload->>'seq')::bigint, 0) = COALESCE((?->>'seq')::bigint, 0) AND (prev.created_at < ? OR (prev.created_at = ? AND prev.id < ?)))))",
+            r.aggregate,
+            r.aggregate_id,
+            r.payload,
+            r.payload,
+            r.created_at,
+            r.created_at,
+            r.id
+          ),
+      order_by: [
+        asc:
+          fragment(
+            "COALESCE((?->>'last_tried_at_ms')::bigint, FLOOR(EXTRACT(EPOCH FROM ?) * 1000)::bigint)",
+            r.payload,
+            r.created_at
+          ),
+        asc: r.created_at,
+        asc: r.id
+      ],
       limit: ^limit,
-      lock: "FOR UPDATE SKIP LOCKED"
+      select: r.id
     )
     |> Repo.all()
   end
 
-  # Returns 1 if the row's status advanced (done/failed), 0 if left pending.
-  defp process_row(%ReconcileOutbox{} = row) do
+  defp select_pending_ids(_), do: []
+
+  # Never hold a DB row lock / transaction across remote Salix/Comma RPCs:
+  #   1. Read pending row outside transaction.
+  #   2. For per-member FIFO `"update_member_credit_cap"` rows, delegate to
+  #      `BridgeForTeams.TeamWorkspaceBindings.reconcile_credit_cap_head/1`,
+  #      which runs strictly head-of-line under a per-member transaction-scoped
+  #      advisory lock (`pg_advisory_xact_lock`) for local Postgres Billing +
+  #      BFT audit atomicity.
+  #   3. For all remote RPC ops, execute outside transaction, then CAS-update
+  #      row state inside a short `FOR UPDATE SKIP LOCKED` transaction.
+  defp process_row_by_id(row_id) do
+    case Repo.get_by(ReconcileOutbox, id: row_id, status: "pending") do
+      %ReconcileOutbox{id: id, op: "update_member_credit_cap", aggregate_id: binding_id} ->
+        BridgeForTeams.TeamWorkspaceBindings.reconcile_credit_cap_head(binding_id, id)
+
+      %ReconcileOutbox{} = row ->
+        outcome = apply_op(row.op, normalize(row.payload))
+
+        case Repo.transaction(fn ->
+               case from(r in ReconcileOutbox,
+                      where:
+                        r.id == ^row.id and r.status == "pending" and
+                          r.attempts == ^row.attempts,
+                      lock: "FOR UPDATE SKIP LOCKED"
+                    )
+                    |> Repo.one() do
+                 %ReconcileOutbox{} = locked -> settle_row_outcome(locked, outcome)
+                 nil -> 0
+               end
+             end) do
+          {:ok, advanced} when is_integer(advanced) -> advanced
+          _ -> 0
+        end
+
+      nil ->
+        0
+    end
+  end
+
+  defp settle_row_outcome(%ReconcileOutbox{} = row, outcome) do
     base = %{aggregate: row.aggregate, aggregate_id: row.aggregate_id, op: row.op}
 
-    case apply_op(row.op, normalize(row.payload)) do
+    case outcome do
       {:ok, _} ->
         CommaLog.log("reconcile_applied", base)
         mark(row, "done", nil)
@@ -314,6 +380,10 @@ defmodule BridgeForTeams.Salix.Reconciler do
     )
   end
 
+  defp apply_op("team_workspace_sync", payload) do
+    BridgeForTeams.Workers.TeamWorkspaceSync.perform(payload)
+  end
+
   defp apply_op(_unknown, _payload), do: :unknown_op
 
   defp create_agent(attrs),
@@ -386,10 +456,30 @@ defmodule BridgeForTeams.Salix.Reconciler do
   end
 
   defp defer(row, reason) do
+    next_attempts = row.attempts + 1
+
+    if next_attempts >= @defer_warn_attempts do
+      Logger.warning("bridge_for_teams.salix_reconcile.repeated_defer",
+        op: row.op,
+        attempts: next_attempts
+      )
+    end
+
+    payload = normalize(row.payload)
+
+    prev_ms =
+      case Map.get(payload, "last_tried_at_ms") do
+        v when is_integer(v) -> v
+        _ -> 0
+      end
+
+    tried_at_ms = max(SystemsClock.system_time(:millisecond), prev_ms + 1)
+
     row
     |> ReconcileOutbox.changeset(%{
       status: "pending",
-      attempts: row.attempts + 1,
+      attempts: next_attempts,
+      payload: Map.put(payload, "last_tried_at_ms", tried_at_ms),
       last_error: clamp_error("transient: #{inspect(reason)}")
     })
     |> Repo.update()
@@ -463,6 +553,31 @@ defmodule BridgeForTeams.Salix.Reconciler do
         resource_type: "salix_agent",
         resource_id: agent.salix_agent_id || agent.id,
         resource_label: agent.salix["name"] || agent.role || agent.salix_agent_id
+      }
+    else
+      _ -> nil
+    end
+  end
+
+  defp reconcile_scope(%ReconcileOutbox{
+         aggregate: aggregate,
+         aggregate_id: binding_id,
+         payload: payload
+       })
+       when aggregate in ["team_workspace_binding", "team_workspace_credit_cap"] and
+              is_binary(binding_id) do
+    org_id = fetch(normalize(payload), "org_id")
+
+    with true <- is_binary(org_id),
+         {:ok, org_uuid} <- cast_uuid(org_id),
+         %Organization{} = org <- Repo.get(Organization, org_uuid) do
+      %{
+        org_id: org.id,
+        project_id: nil,
+        domain: "org",
+        resource_type: "team_workspace_binding",
+        resource_id: binding_id,
+        resource_label: org.name
       }
     else
       _ -> nil

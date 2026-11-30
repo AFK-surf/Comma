@@ -280,6 +280,28 @@ test("a host outside the workspace (Salix): its profiles are placed whole, lent 
   assert.throws(() => b.sharing.hostProfiles("salix", [{ id: "not-a-share" }]), /bad share id/);
 });
 
+test("a Codex login Salix lent and the provider refused is named when lent again, so Salix renews it", async () => {
+  const cloud = new FakeCloud();
+  const all = new Map<string, Station>();
+  const b = station(cloud, B, () => all);
+  all.set(B, b);
+  const id = "sh-cccccccccc0123456789";
+  b.sharing.hostProfiles("salix", [{ id, version: 1, name: "ChatGPT Pro", profile: { name: "ChatGPT Pro", runtime: "codex", credential: "subscription", source: "codex" } }]);
+  const copy = b.config.raw().profiles[0];
+  const home = join(b.data, copy.home);
+  const asked: any[] = [];
+  let revision = "rev-1";
+  b.sharing.attachHost("salix", async (request) => {
+    asked.push(request);
+    if (request.rejected === revision) revision = "rev-2";
+    return { runtime: "codex", tokens: { id_token: "id", access_token: `token-${revision}`, account_id: "acct" }, expiresAt: 42, revision };
+  });
+  await b.sharing.lendCodex({ ...copy, home });
+  await b.sharing.lendCodex({ ...copy, home }, true);
+  assert.deepEqual(asked, [{ method: "share.lend", id }, { method: "share.lend", id, rejected: "rev-1" }]);
+  assert.equal(JSON.parse(readFileSync(join(home, "auth.json"), "utf8")).tokens.access_token, "token-rev-2");
+});
+
 test("each desktop connection's Salix lends its own Workspace's accounts, kept as borrowed from that connection", async () => {
   const cloud = new FakeCloud();
   const all = new Map<string, Station>();

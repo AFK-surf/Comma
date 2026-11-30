@@ -27,6 +27,7 @@ import {
   copyTextToClipboard,
   openUrlInExternalBrowser,
 } from "../chat/thread/inline/linkActions";
+import { useIsTeamScope } from "../activeWorkspace";
 import { TaskConversationPreview } from "../search/TaskConversationPreview";
 import type { TaskConversationPreviewTarget } from "../search/taskConversationPreviewLoader";
 
@@ -108,12 +109,13 @@ function TaskShareDialog({
   const call = useCall();
   // Each opening reads the link again: it is its own visit.
   const [visit] = useState(() => String(++shareVisits));
-  const { value: state } = useTopic({
-    topic: "taskShare",
-    group: groupId,
-    conversation: conversationId,
-    visit,
-  });
+  // A team workspace's Task stays in its organization: it has no public link to read or make.
+  const team = useIsTeamScope({ workspaceId, groupId });
+  const { value: state } = useTopic(
+    team === false
+      ? { topic: "taskShare", group: groupId, conversation: conversationId, visit }
+      : null
+  );
   const [pending, setPending] = useState(false);
   // The link a successful copy put on the clipboard. A reset issues another
   // URL, so the button offers to copy again without a timer.
@@ -206,7 +208,14 @@ function TaskShareDialog({
           />
         </div>
 
-        {!state || state.status === "loading" ? (
+        {team ? (
+          <p
+            className="flex min-h-4xl items-center text-sm text-tertiary"
+            data-testid="task-share-team-unavailable"
+          >
+            {messages.team_workspace_public_link_unavailable()}
+          </p>
+        ) : !state || state.status === "loading" ? (
           <output
             aria-busy="true"
             aria-label={messages.common_loading()}

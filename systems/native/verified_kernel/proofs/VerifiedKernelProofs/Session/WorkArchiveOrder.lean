@@ -1,5 +1,4 @@
 import VerifiedKernelProofs.Session.WorkArchiveProjection
-import VerifiedKernelProofs.IFC.Transfer
 import VerifiedKernelProofs.AgentLoop.Dispatch
 import VerifiedKernelProofs.Provider.Dispatch
 

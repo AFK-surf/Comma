@@ -1,6 +1,6 @@
 defmodule SalixMeet.PreparationSources do
   @moduledoc """
-  Shared originals for meeting preparation, independent of the Group IFC mode:
+  Shared originals for meeting preparation:
   public Slack channels of the meeting's workspace, or on Feishu/Lark the
   notice chat and the organization's public groups the bot is in.
 
@@ -32,7 +32,6 @@ defmodule SalixMeet.PreparationSources do
          :ok <- public_channel(connect, channel_id) do
       {:ok,
        result
-       |> Map.delete("__ifc__")
        |> Map.put("channel", channel_id)
        |> Map.put("operation", operation)
        |> Map.put("source_label", [scope_label(connect["connect_id"], channel_id)])
@@ -445,7 +444,6 @@ defmodule SalixMeet.PreparationSources do
          :ok <- shared_chat(provider, connect, plan, chat_id) do
       {:ok,
        page
-       |> Map.delete("__ifc__")
        |> Map.put("channel", chat_id)
        |> Map.put("operation", operation)
        |> Map.put("source_label", [scope_label(connect["connect_id"], chat_id)])

@@ -15,14 +15,9 @@ defmodule SalixAgent.Tools.SSH do
   on it by `ssh_session_id`. `ssh.exec` and the SFTP tools use extra channels
   on the same connection. Failures return a JSON diagnostic with a `code` the
   Agent can act on.
-
-  All `ssh.*` tools are public egress for information flow
-  (`SalixAgent.IFC.Destination`). What a host returns carries the Group's
-  audience, and a host an operator restricted to a tag is used only for
-  people cleared for it (`SalixAgent.SSH.Audience`).
   """
 
-  alias SalixAgent.SSH.{Audience, Channels, Connection, Identity, KnownHosts, Session, Sessions}
+  alias SalixAgent.SSH.{Channels, Connection, Identity, KnownHosts, Session, Sessions}
 
   @short_wait SalixAgent.Tools.AsyncPolicy.normal_tool_auto_wait_seconds()
   # Output waits go up to 60 s; the round waits for them rather than turning
@@ -272,20 +267,9 @@ defmodule SalixAgent.Tools.SSH do
       rows: rows
     }
 
-    ctx = Map.put(ctx, :group_id, spec.group_id)
-
     case Sessions.open(spec) do
       {:ok, value} ->
-        # The host key is known only once the connection is up; nothing the
-        # host sent goes back before the requester is admitted to it.
-        case Audience.admit(ctx, get_in(value, ["host_key", "fingerprint"])) do
-          {:ok, tag} ->
-            Audience.label(ok(value), ctx, tag)
-
-          {:error, diagnostic} ->
-            Sessions.request(owner(ctx), spec.id, {:close, "host_restricted"}, 5_000)
-            failure(diagnostic)
-        end
+        ok(value)
 
       other ->
         reply(other)
@@ -302,10 +286,9 @@ defmodule SalixAgent.Tools.SSH do
 
     if input == "" and keys == [], do: raise("ssh.write requires input or keys")
 
-    admitted(args, ctx, fn ctx, tag ->
+    admitted(args, ctx, fn ctx ->
       args
       |> session_request(ctx, {:write, input, keys, output_opts(args, wait)}, wait * 1_000)
-      |> Audience.label(ctx, tag)
     end)
   end
 
@@ -318,14 +301,14 @@ defmodule SalixAgent.Tools.SSH do
       |> put_int(args, "from_offset", :from_offset)
       |> put_int(args, "tail_bytes", :tail_bytes)
 
-    admitted(args, ctx, fn ctx, tag ->
-      args |> session_request(ctx, {:read, opts}, wait * 1_000) |> Audience.label(ctx, tag)
+    admitted(args, ctx, fn ctx ->
+      session_request(args, ctx, {:read, opts}, wait * 1_000)
     end)
   end
 
   def screen(args, ctx) do
-    admitted(args, ctx, fn ctx, tag ->
-      args |> session_request(ctx, :screen, 0) |> Audience.label(ctx, tag)
+    admitted(args, ctx, fn ctx ->
+      session_request(args, ctx, :screen, 0)
     end)
   end
 
@@ -347,7 +330,7 @@ defmodule SalixAgent.Tools.SSH do
     if byte_size(command) > @max_command_bytes, do: raise("ssh.exec command is too long")
     if String.contains?(command, <<0>>), do: raise("ssh.exec command contains a NUL byte")
 
-    admitted(args, ctx, fn ctx, tag ->
+    admitted(args, ctx, fn ctx ->
       args
       |> id!()
       |> connection_call(
@@ -356,7 +339,6 @@ defmodule SalixAgent.Tools.SSH do
         seconds * 1_000
       )
       |> channel_reply("exec_failed")
-      |> Audience.label(ctx, tag)
     end)
   end
 
@@ -364,7 +346,7 @@ defmodule SalixAgent.Tools.SSH do
     source = string!(args, "source")
     destination = string!(args, "destination")
 
-    admitted(args, ctx, fn ctx, tag ->
+    admitted(args, ctx, fn ctx ->
       args
       |> id!()
       |> connection_call(
@@ -374,7 +356,6 @@ defmodule SalixAgent.Tools.SSH do
         @transfer_timeout_ms
       )
       |> channel_reply("upload_failed")
-      |> Audience.label(ctx, tag)
     end)
   end
 
@@ -382,7 +363,7 @@ defmodule SalixAgent.Tools.SSH do
     source = string!(args, "source")
     destination = string!(args, "destination")
 
-    admitted(args, ctx, fn ctx, tag ->
+    admitted(args, ctx, fn ctx ->
       result =
         args
         |> id!()
@@ -390,7 +371,7 @@ defmodule SalixAgent.Tools.SSH do
           ctx,
           {Channels, :download,
            [
-             ctx |> transfer_ctx() |> Audience.download_ctx(tag),
+             transfer_ctx(ctx),
              source,
              destination,
              Map.get(args, "overwrite") == true
@@ -399,7 +380,7 @@ defmodule SalixAgent.Tools.SSH do
         )
 
       case result do
-        {:ok, value, events} -> Audience.label({Jason.encode!(value), events}, ctx, tag)
+        {:ok, value, events} -> {Jason.encode!(value), events}
         other -> channel_reply(other, "download_failed")
       end
     end)
@@ -408,12 +389,11 @@ defmodule SalixAgent.Tools.SSH do
   def list_files(args, ctx) do
     path = Map.get(args, "path") || "."
 
-    admitted(args, ctx, fn ctx, tag ->
+    admitted(args, ctx, fn ctx ->
       args
       |> id!()
       |> connection_call(ctx, {Channels, :list_files, [path, int(args, "limit", 1_000)]}, 30_000)
       |> channel_reply("list_failed")
-      |> Audience.label(ctx, tag)
     end)
   end
 
@@ -491,16 +471,12 @@ defmodule SalixAgent.Tools.SSH do
     end
   end
 
-  # A session outlives the round that opened it and may serve another
-  # person's request later, so every call that reaches the host is admitted
-  # again by the session's host key.
+  # Every call that reaches the host first finds its session.
   defp admitted(args, ctx, fun) do
     ctx = Map.put(ctx, :group_id, group_id!(ctx))
 
-    with {:ok, summary} <- Sessions.request(owner(ctx), id!(args), :info, 5_000),
-         {:ok, tag} <- Audience.admit(ctx, summary["host_fingerprint"]) do
-      fun.(ctx, tag)
-    else
+    case Sessions.request(owner(ctx), id!(args), :info, 5_000) do
+      {:ok, _summary} -> fun.(ctx)
       other -> reply(other)
     end
   end
@@ -597,8 +573,7 @@ defmodule SalixAgent.Tools.SSH do
   defp owner(ctx), do: %{agent_id: ctx.agent_id, session_id: agent_session!(ctx)}
 
   # Transfers read and write the Agent file system with the caller's full
-  # context, like `env.copy`: Drive access and information-flow labels
-  # come from it.
+  # context, like `env.copy`: Drive access comes from it.
   defp transfer_ctx(ctx), do: ctx
 
   defp agent_session!(ctx) do

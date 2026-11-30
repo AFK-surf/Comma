@@ -191,12 +191,12 @@ config :salix_web,
 
 config :salix_im,
   protected_source_ref_contracts: [
-    SalixIM.TaskContinuation,
     SalixIM.TaskReplySource,
     SalixIM.MeetingActivationSourceRefs,
     SalixIM.Triage.DelegationAuthorization,
-    SalixIM.IFCSourceRefs,
+    SalixIM.TaskRequesterRefs,
     SalixIM.TaskExecution,
+    SalixIM.ChildTaskReport,
     SalixMeet.PreparationAuthority
   ]
 
@@ -260,7 +260,8 @@ config :comma_core, :profile_avatar, adapter: Comma.ProfileAvatar.Storage.GCS, b
 
 config :bridge_for_teams_core,
   rate_limit_redis_url: "redis://127.0.0.1:6379/0",
-  m2square: %{}
+  m2square: %{},
+  comma_team_workspace_adapter: BridgeForTeams.Comma.TeamWorkspaceAdapter
 
 config :billing_stripe, bridge_event_handler: BridgeForTeams.PaidSignup
 config :salix_im, teams_access_mod: BillingCore.TeamsAccess

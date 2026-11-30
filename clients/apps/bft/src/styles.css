@@ -1342,26 +1342,187 @@ p.bft-health-reasons {
 
 /* Members */
 
+/* Team workspace shared credit pool hairline strip */
+.bft-pool-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 0;
+  margin-bottom: 14px;
+  border-top: 1px solid var(--bft-line);
+  border-bottom: 1px solid var(--bft-line);
+  background: transparent;
+}
+
+.bft-pool-strip-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px 20px;
+}
+
+.bft-pool-strip-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px 12px;
+  font-size: 13px;
+  color: var(--bft-text-2);
+}
+
+.bft-pool-strip-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--bft-text);
+}
+
+.bft-pool-strip-total {
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
+  color: var(--bft-text);
+}
+
+.bft-pool-strip-sep {
+  color: var(--bft-line-strong, var(--bft-line));
+}
+
+.bft-pool-strip-notes {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 16px;
+  font-size: 12px;
+  color: var(--bft-text-3);
+}
+
+.bft-pool-bar {
+  width: 100%;
+  height: 4px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--bft-line);
+}
+
+.bft-pool-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--bft-brand, #2563eb);
+}
+
+.bft-pool-bar-fill-full {
+  background: var(--bft-error, #dc2626);
+}
+
+.bft-table.bft-members th:first-child,
+.bft-table.bft-members td:first-child {
+  width: 24%;
+}
+
+.bft-table.bft-members-with-team th:first-child,
+.bft-table.bft-members-with-team td:first-child {
+  width: 24%;
+}
+
 .bft-table .bft-col-contact {
-  width: 34%;
+  width: 26%;
 }
 
 .bft-table .bft-col-member-role {
-  width: 150px;
+  width: 136px;
+}
+
+.bft-table.bft-members-with-team .bft-col-team-ws {
+  width: 22%;
+}
+
+.bft-table.bft-members-with-team .bft-col-credits {
+  width: 164px;
 }
 
 .bft-table .bft-col-joined {
-  width: 128px;
+  width: 116px;
+  white-space: nowrap;
   color: var(--bft-text-3);
 }
 
 .bft-table .bft-col-actions {
-  width: 104px;
-  padding-right: 10px;
-  padding-left: 6px;
+  width: 78px;
+  padding-right: 16px;
+  padding-left: 8px;
   overflow: visible;
   text-align: right;
   text-overflow: clip;
+}
+
+.bft-member-identity {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.bft-member-subcontact {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--bft-text-3);
+}
+
+.bft-member-ws-cell,
+.bft-member-usage-cell,
+.bft-member-cap-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.bft-member-ws-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--bft-text);
+}
+
+.bft-member-ws-status[data-status="unbound"],
+.bft-member-ws-status[data-status="suspended"] {
+  color: var(--bft-text-3);
+}
+
+.bft-member-ws-email {
+  font-size: 12px;
+  color: var(--bft-text-3);
+}
+
+.bft-member-usage-numbers {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--bft-text-2);
+}
+
+.bft-member-cap-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.bft-member-cap-amount {
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  color: var(--bft-text);
+}
+
+.bft-member-inline-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
 }
 
 .bft-members td {

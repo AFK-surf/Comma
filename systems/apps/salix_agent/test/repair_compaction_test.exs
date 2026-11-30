@@ -117,7 +117,7 @@ defmodule SalixAgent.RepairCompactionTest do
   alias SalixAgent.{
     AgentWorkspace,
     AsyncToolResults,
-    Compaction,
+    Handover,
     InternalSession,
     InternalSessionFleet,
     InternalSessionStore,
@@ -1051,8 +1051,8 @@ defmodule SalixAgent.RepairCompactionTest do
     session
   end
 
-  describe "compaction" do
-    test "summarizes over budget without deleting, and bounds the context", %{agent: a} do
+  describe "handover" do
+    test "starts a new generation without deleting, and bounds the context", %{agent: a} do
       # Seed several user/assistant messages.
       {:ok, _session} =
         SalixAgent.TestSupport.SessionFixture.commit(
@@ -1076,30 +1076,29 @@ defmodule SalixAgent.RepairCompactionTest do
             ]
         )
 
-      # Force compaction with a tiny threshold.
-      {:ok, _o, %{"status" => "compacted"}} =
-        Compaction.compact(
+      {:ok, _o, %{"status" => "handed_over"}} =
+        Handover.handover(
           %{agent_id: a, session_id: "ses1_0000000000000000601"},
-          "ses1_0000000000000000601",
-          threshold: 1
+          "ses1_0000000000000000601"
         )
 
       session = read_session!(a, "ses1_0000000000000000601")
 
-      # Compaction keeps the full durable transcript readable.
+      # A handover keeps the full durable transcript readable.
       assert {:ok, %{messages: messages}} =
                InternalSessionStore.transcript(a, handle(session), {:tail, 6})
 
       assert Enum.map(messages, &(&1[:id] || &1["id"])) == [1, 2, 3, 4, 5, 6]
       assert SalixAgent.InternalSession.get(session, :compacted_through) == 6
-      assert SalixAgent.InternalSession.get(session, :summary) =~ "summary of"
+      assert SalixAgent.InternalSession.get(session, :summary) == nil
       assert SalixAgent.InternalSession.get(session, :summary_sequence) == 1
 
-      # Context after compaction = summary only (all messages are <= watermark).
-      ctx = Compaction.context(handle(session))
-      assert [%{role: "summary"}] = ctx
+      # The context of the new generation is the preamble only (every message
+      # is at or below the watermark).
+      ctx = Handover.context(handle(session))
+      assert [%{role: "summary", content: "<context-handover" <> _}] = ctx
 
-      # Durable storage reproduces the compaction state.
+      # Durable storage reproduces the handover state.
       assert SalixAgent.InternalSession.get(
                read_session!(a, "ses1_0000000000000000601"),
                :compacted_through
@@ -1107,8 +1106,8 @@ defmodule SalixAgent.RepairCompactionTest do
 
       assert SalixAgent.InternalSession.get(
                read_session!(a, "ses1_0000000000000000601"),
-               :summary
-             ) =~ "summary of"
+               :handover
+             )["generation"] == 1
     end
   end
 

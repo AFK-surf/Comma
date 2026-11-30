@@ -752,7 +752,7 @@ defmodule BillingCoreTest do
     assert ledger_lookup =~ "FROM credit_ledger"
 
     assert {account_lock, ["ba_repo"]} =
-             find_query(queries, "FROM billing_accounts", "FOR UPDATE")
+             find_query(queries, "FROM billing_accounts", "FOR NO KEY UPDATE")
 
     assert account_lock =~ "FROM billing_accounts"
 
@@ -1163,9 +1163,13 @@ defmodule BillingCoreTest do
     assert expire_query =~ "LIMIT $2"
     assert expire_query =~ "FOR UPDATE SKIP LOCKED"
 
-    assert {pending_query, [@now, 25]} = find_query(queries, "FROM pending_meter_charges")
-    assert pending_query =~ "LIMIT $2"
-    assert pending_query =~ "FOR UPDATE SKIP LOCKED"
+    assert {claim_query, [@now, 25, lease_until]} =
+             find_query(queries, "FROM pending_meter_charges", "RETURNING")
+
+    assert claim_query =~ "LIMIT $2"
+    assert claim_query =~ "FOR UPDATE SKIP LOCKED"
+    assert claim_query =~ "SET next_attempt_at = $3"
+    assert DateTime.diff(lease_until, @now, :second) == 300
   end
 
   test "repo pricing backfill keeps still-unpriced pending rows" do

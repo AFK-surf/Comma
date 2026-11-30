@@ -17,8 +17,6 @@ history.
 
 This is a selected set of bounded checks, not a composed proof of Comma.
 
-IFC authorization and consent use the [Lean system model](../docs/verification.md), not TLA+.
-
 ## Deliberately not modeled
 
 TLA+ covers only the core server. Client code has no TLA+ models. Implementation

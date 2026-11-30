@@ -111,7 +111,9 @@ defmodule BillingCore.LLMMetering do
       actor_type: actor_type(fact),
       tenant_account_pool: tenant_funded?(fact),
       billing_exemption: fact[:billing_exemption],
-      settlement: settlement(fact)
+      settlement: settlement(fact),
+      authorized_at: authorized_at(fact),
+      binding_version: binding_version(fact)
     }
     |> Map.update!(:usage, fn usage ->
       %{
@@ -182,7 +184,9 @@ defmodule BillingCore.LLMMetering do
           group_id: group_id(fact),
           entrypoint: entrypoint(fact),
           actor_type: actor_type(fact),
-          settlement: settlement(fact)
+          settlement: settlement(fact),
+          authorized_at: authorized_at(fact),
+          binding_version: binding_version(fact)
         })
     end
   end
@@ -439,6 +443,8 @@ defmodule BillingCore.LLMMetering do
   defp product_owner_id(fact), do: get_nested(fact, :product_owner_id)
   defp entrypoint(fact), do: get_nested(fact, :entrypoint) || "llm_call"
   defp actor_type(fact), do: get_nested(fact, :actor_type) || "user"
+  defp authorized_at(fact), do: get_nested(fact, :authorized_at)
+  defp binding_version(fact), do: get_nested(fact, :binding_version)
 
   defp tenant_id(fact),
     do:

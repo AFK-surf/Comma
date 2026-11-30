@@ -15,7 +15,6 @@ defmodule SalixIM.Provider.QQ.Groups do
 
   import SalixIM.Provider.Util
 
-  alias SalixIM.IFC.ReadLabels
   alias SalixIM.Provider.QQ.API
   alias SalixIM.ProviderObservations
 
@@ -36,8 +35,7 @@ defmodule SalixIM.Provider.QQ.Groups do
 
       {:ok,
        result
-       |> Map.put("chat_id", chat_id)
-       |> put_ifc(ReadLabels.for_scope(connect, chat_id))}
+       |> Map.put("chat_id", chat_id)}
     end
   end
 
@@ -160,7 +158,4 @@ defmodule SalixIM.Provider.QQ.Groups do
   defp error_text({:error, reason}) when is_binary(reason), do: {:error, reason}
   defp error_text({:error, reason}), do: {:error, API.error_text(reason)}
   defp error_text(result), do: result
-
-  defp put_ifc(result, nil), do: result
-  defp put_ifc(result, ifc), do: Map.put(result, "__ifc__", ifc)
 end

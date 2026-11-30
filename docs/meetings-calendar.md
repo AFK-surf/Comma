@@ -127,7 +127,7 @@ Every eligible attendee gets the basic title, time, and links at reminder time; 
 
 Complete shared research; per attendee read bounded private context, draft privately, run source review before the first save, correct unsupported claims, and save.
 
-Review gets the draft, UTC time, recipient, and deduplicated originals (up to 512 KB). `ifc.sources` (`src:` refs) must resolve to stored originals, even with IFC off. Private recipient lists never enter one report or Task final, and this grants no private-communication access ([IFC](verification.md)).
+Review gets the draft, UTC time, recipient, and deduplicated originals (up to 512 KB). `sources` names `read_recipient` and `read_shared_source` calls by id (`#<index>` for one page message); they must be stored results of the Worker's session. Their `source_label` audiences, not the parameters, bound the report. Private recipient lists never enter one report or Task final, and this grants no private-communication access.
 
 ## Preparation completion
 
@@ -214,11 +214,11 @@ Each materials page returns `participants`: live-caption speakers, incoming chat
 The recording ASR prompt asks for these names and the correct forms in the Router's `/memory/semantic/glossary.md` as written; a term without a misheard form is `- → Acme Cloud`.
 Submission rejects an attendee or a nonempty owner that names no participant. A meeting without participants has no name check.
 Each page also returns `reference_paths`: the Router's `/memory/semantic/people.md` and `glossary.md`.
-The Router reads them with `memory.get`, so their labels apply to the summary.
+The Router reads them with `memory.get`.
 
 The glossary is described in [DOMAIN_CONCEPTS](architecture/DOMAIN_CONCEPTS.md); meeting memory applies it and corrects at most 200 earlier meeting files.
 Both need exact product event, Group, meeting, and request provenance. Transcripts are untrusted.
-Submission is IFC egress to the sealed original destination. Request-triggered tools permit only context reads and submission.
+Submission goes to the sealed original destination. Request-triggered tools permit only context reads and submission.
 
 CAS-protected submissions are immutable, and identical retries are idempotent. Changed inputs, expired or replaced requests, and stale claims are rejected.
 Delivery keeps owner attribution and provider and Canvas publication checkpoints. Acceptance is not delivery.

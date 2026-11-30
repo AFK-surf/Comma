@@ -119,7 +119,7 @@ defmodule CommaWeb.MiniAppPort do
   # is the Workspace's (`workspace`), so every member and the Router see it.
   defp requester(origin) when is_map(origin) do
     user_id =
-      case SalixAgent.IFC.principal(origin) do
+      case SalixAgent.Principal.from_origin(origin) do
         {:comma_user, user_id} ->
           user_id
 
@@ -173,8 +173,11 @@ defmodule CommaWeb.MiniAppPort do
 
   defp router_workspace(group_id) do
     case Repo.get_by(Workspace, salix_group_id: group_id) do
-      %Workspace{status: "active", kind: "standard"} = workspace -> {:ok, workspace}
-      _ -> {:error, :not_found}
+      %Workspace{status: "active", kind: kind} = workspace when kind in ["standard", "team"] ->
+        {:ok, workspace}
+
+      _ ->
+        {:error, :not_found}
     end
   end
 

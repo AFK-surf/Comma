@@ -242,6 +242,41 @@ defmodule SalixAgent.CapabilityRequestStore.PG do
     end
   end
 
+  @doc """
+  One page of a conversation's active pending requests of `type`, newest
+  first, through the pending surface index; `next` as in `pending_of_type/6`.
+  """
+  def pending_in_conversation(group, tenant, conversation, type, now, cursor, limit) do
+    {updated, created, request} = cursor || {nil, 0, ""}
+
+    case query(
+           """
+           SELECT COALESCE(updated_at,0),COALESCE(created_at,0),request_id,#{@columns}
+           FROM salix_capability_requests
+           WHERE group_id=$1 AND tenant_id=$2 AND surface_kind='conversation'
+             AND surface_ref->>'conversation_id'=$3 AND request_type=$4
+             AND status='pending' AND expires_at>to_timestamp($5::bigint)
+             AND ($6::bigint IS NULL OR
+                  (COALESCE(updated_at,0),COALESCE(created_at,0),request_id COLLATE "C")
+                    < ($6,$7,$8::text COLLATE "C"))
+           ORDER BY COALESCE(updated_at,0) DESC,COALESCE(created_at,0) DESC,
+                    request_id COLLATE "C" DESC LIMIT $9
+           """,
+           [group, tenant, conversation, type, now, updated, created, request, limit]
+         ) do
+      {:ok, %{rows: rows}} ->
+        items = Enum.map(rows, fn [_updated, _created, _id | row] -> decode(row).record end)
+
+        next =
+          if length(rows) == limit, do: rows |> List.last() |> Enum.take(3) |> List.to_tuple()
+
+        {:ok, %{items: items, next: next}}
+
+      error ->
+        error
+    end
+  end
+
   def pending_location(requester, now, limit) do
     case query(
            """
@@ -384,8 +419,7 @@ defmodule SalixAgent.CapabilityRequestStore.PG do
   end
 
   # The domain caller must retain responsibility for any external authority
-  # granted after a mutation. In particular, a stored IFC decision alone does
-  # not prove which caller may issue its receipt.
+  # granted after a mutation.
   def settle(%Pending{} = pending) do
     case read(pending.group_id, pending.request_id) do
       {:ok, %{revision: revision, record: record} = row} ->

@@ -286,12 +286,6 @@ model {
         link ../../../systems/apps/salix_env/mix.exs 'mix.exs'
       }
 
-      salix_ifc = code_module 'salix_ifc' {
-        description '所属子系统：传递/支持应用'
-        technology 'Elixir / OTP 应用'
-        link ../../../systems/apps/salix_ifc/mix.exs 'mix.exs'
-      }
-
       salix_im = code_module 'salix_im' {
         description '所属子系统：salix'
         technology 'Elixir / OTP 应用'
@@ -432,7 +426,6 @@ model {
       comma_web .depends_on salix_web '生产 in_umbrella 依赖'
       comma_web .depends_on salix_meet_native '生产 in_umbrella 依赖'
       salix_agent .depends_on systems_observability '生产 in_umbrella 依赖'
-      salix_agent .depends_on salix_ifc '生产 in_umbrella 依赖'
       salix_agent .depends_on salix_store '生产 in_umbrella 依赖'
       salix_agent .depends_on salix_media '生产 in_umbrella 依赖'
       salix_agent .depends_on systems_clock '生产 in_umbrella 依赖'
@@ -452,7 +445,6 @@ model {
       salix_env .depends_on systems_clock '生产 in_umbrella 依赖'
       salix_im .depends_on systems_clock '生产 in_umbrella 依赖'
       salix_im .depends_on systems_runtime '生产 in_umbrella 依赖'
-      salix_im .depends_on salix_ifc '生产 in_umbrella 依赖'
       salix_im .depends_on salix_store '生产 in_umbrella 依赖'
       salix_llm .depends_on systems_clock '生产 in_umbrella 依赖'
       salix_llm .depends_on systems_observability '生产 in_umbrella 依赖'

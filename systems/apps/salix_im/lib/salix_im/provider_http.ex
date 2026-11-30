@@ -19,7 +19,6 @@ defmodule SalixIM.ProviderHTTP do
   # The events of a Feishu app's bot in a Feishu video meeting.
   @feishu_meeting_bot_events ~w(vc.bot.meeting_invited_v1 vc.bot.meeting_ended_v1)
 
-  alias SalixIM.IFC.FeishuConfirmation
   alias SalixIM.FeishuThreadTaskBinding
   alias SalixIM.Provider.Feishu.Message, as: FeishuMessage
   alias SalixIM.Provider.LarkSuite.Addressee, as: LarkSuiteAddressee
@@ -266,13 +265,8 @@ defmodule SalixIM.ProviderHTTP do
                :ok <- verify_slack_signature(headers, raw_body, connect),
                :ok <- verify_slack_team(interaction_envelope, connect) do
             # Routed after the same signature, app and team verification every
-            # other interaction goes through: a declassification is answered by
-            # a person pressing a button, and nothing about that button is
-            # trusted before Slack's own proof that it came from this app.
+            # other interaction goes through.
             cond do
-              SalixIM.IFC.SlackConfirmation.action?(payload) ->
-                SalixIM.IFC.SlackConfirmation.apply_action(connect, payload)
-
               SlackQuestionCard.action?(payload) ->
                 answer_slack_question(connect, payload)
 
@@ -1445,7 +1439,6 @@ defmodule SalixIM.ProviderHTTP do
 
   defp enqueue_slack_event(connect, envelope, opts \\ []) do
     event = envelope["event"] || %{}
-    observe_slack_membership_event(connect, event)
 
     cond do
       match?({:ok, _}, SlackTaskCard.event(envelope)) ->
@@ -1483,45 +1476,6 @@ defmodule SalixIM.ProviderHTTP do
     end
   end
 
-  # Membership is an information-flow fact, so a join or leave updates the
-  # projection before any relevance filtering decides whether the message
-  # itself is for us (docs/verification.md). A join
-  # never claims the member set is now complete; only a full enumeration does.
-  # Never allowed to affect delivery: a projection fault is not a reason to
-  # drop a Slack event.
-  defp observe_slack_membership_event(connect, event) do
-    type = trim(event["type"])
-    user_id = trim(event["user"])
-    channel_id = slack_event_channel_id(event)
-
-    if type in ["member_joined_channel", "member_left_channel"] and user_id != "" and
-         channel_id != "" do
-      scope = %{
-        tenant_id: trim(connect["tenant_id"]),
-        group_id: trim(connect["group_id"]),
-        connect_id: trim(connect["connect_id"])
-      }
-
-      if user_id == trim(connect["bot_user_id"]) do
-        SalixIM.IFC.Projection.observe_bot_presence(
-          scope,
-          channel_id,
-          type == "member_joined_channel"
-        )
-      end
-
-      if type == "member_joined_channel",
-        do: SalixIM.IFC.Projection.observe_join(scope, channel_id, user_id),
-        else: SalixIM.IFC.Projection.observe_leave(scope, channel_id, user_id)
-    end
-
-    :ok
-  rescue
-    _ -> :ok
-  catch
-    _kind, _reason -> :ok
-  end
-
   defp process_slack_task_card_event(connect, envelope) do
     case SlackTaskCard.event(envelope) do
       {:ok, event} ->
@@ -1548,14 +1502,15 @@ defmodule SalixIM.ProviderHTTP do
     end
   end
 
-  def handle_telegram_update(connect, update) when is_map(connect) and is_map(update) do
+  def handle_telegram_update(connect, update, opts \\ [])
+      when is_map(connect) and is_map(update) do
     case SalixIM.TelegramInteractions.handle_update(connect, update) do
-      :unhandled -> handle_telegram_message(connect, update)
+      :unhandled -> handle_telegram_message(connect, update, opts)
       {:handled, result} -> result
     end
   end
 
-  defp handle_telegram_message(connect, update) do
+  defp handle_telegram_message(connect, update, opts) do
     with :ok <- ensure_active_provider_connect(connect, "telegram"),
          {:ok, message} <- telegram_update_message(update),
          :ok <- ensure_managed_telegram_peer(connect, message),
@@ -1570,11 +1525,14 @@ defmodule SalixIM.ProviderHTTP do
              fn ->
                with :ok <- upsert_telegram_observed(connect, message),
                     false <- telegram_service_message?(message) && {:ok, :ignored},
+                    metadata =
+                      telegram_message_metadata(connect, update, message)
+                      |> maybe_put_guest_signup_url(Keyword.get(opts, :guest_signup_url)),
                     {:ok, :queued} <-
                       enqueue_telegram_message(
                         connect,
                         telegram_message_content(connect, update, message),
-                        telegram_message_metadata(connect, update, message),
+                        metadata,
                         "im_provider:telegram:#{connect["connect_id"]}:#{event_id}",
                         trusted_source_text: telegram_message_text(message),
                         attachments: SalixIM.TelegramFiles.attachments(connect, message)
@@ -1594,6 +1552,10 @@ defmodule SalixIM.ProviderHTTP do
   # Telegram service messages (members joining or leaving, title or photo
   # changes, pins, forum topic events, ...) carry no user content. They still
   # update the observed chat, but never reach the Router.
+  defp maybe_put_guest_signup_url(metadata, url) when is_binary(url) and url != "",
+    do: Map.put(metadata, "guest_signup_url", url)
+
+  defp maybe_put_guest_signup_url(metadata, _url), do: metadata
   @telegram_service_message_keys ~w(
     new_chat_members left_chat_member new_chat_title new_chat_photo delete_chat_photo
     group_chat_created supergroup_chat_created channel_chat_created
@@ -1901,21 +1863,14 @@ defmodule SalixIM.ProviderHTTP do
 
       :not_challenge ->
         # Routed after the same app, token and decryption checks every other
-        # Feishu callback goes through: a declassification is answered by a
-        # person pressing a button, and nothing about that button is trusted
-        # before Feishu's own proof that it came from this app. A card press
-        # carries no message id, so it must be taken before the message path.
-        SalixIM.IFC.Projection.observe_bot_event(connect, envelope)
-
+        # Feishu callback goes through. A card press carries no message id, so
+        # it must be taken before the message path.
         cond do
           trim(get_in(envelope, ["header", "event_type"])) == "im.chat.member.bot.deleted_v1" ->
             {:ok, %{ok: true, status: "bot_left_chat"}}
 
           not feishu_from_owner?(connect, envelope) ->
             {:error, {:ignored, :not_owner}}
-
-          FeishuConfirmation.action?(envelope) ->
-            dispatch_feishu_card_action(connect, envelope)
 
           QuestionCard.feishu_action?(envelope) and
               trim(get_in(envelope, ["header", "event_type"])) == "card.action.trigger" ->
@@ -2145,20 +2100,6 @@ defmodule SalixIM.ProviderHTTP do
             {:ok, _status} -> {:ok, answer["response"]}
             {:error, _reason} = error -> error
           end
-      end
-    end
-  end
-
-  # The press's own response body is what replaces the card, so an answer that
-  # settled comes back as the settled card. A press that decides nothing — the
-  # wrong person, a request already settled — is acknowledged without changing
-  # the card, because there is nothing new to show and nothing to retry.
-  defp dispatch_feishu_card_action(connect, envelope) do
-    with :ok <- ensure_active_provider_connect(connect, "feishu") do
-      case FeishuConfirmation.apply_action(connect, envelope) do
-        {:ok, response} -> {:ok, response}
-        {:error, {:ignored, _reason}} -> {:ok, %{ok: true, status: "ignored"}}
-        {:error, _reason} = error -> error
       end
     end
   end
@@ -3053,7 +2994,7 @@ defmodule SalixIM.ProviderHTTP do
 
     Use only the channel-local context needed to decide whether a short welcome is appropriate. Do not enumerate workspace channels, paginate history, or research member profiles for a greeting.
 
-    If this channel is suitable, post one short intro message in this channel with one standalone im_api.slack.post_channel_message call, without thread_ts. Introduce who you are, that you joined this channel, and the most useful things you can help this channel do. The runtime authorizes only that welcome. Keep ifc.sources accurate.
+    If this channel is suitable, post one short intro message in this channel with one standalone im_api.slack.post_channel_message call, without thread_ts. Introduce who you are, that you joined this channel, and the most useful things you can help this channel do. The runtime authorizes only that welcome.
 
     If this channel is not suitable, or you cannot determine that posting is appropriate, do not post externally. Use end_turn. A welcome attempt ends this optional activation on success or refusal; do not retry a refusal with different references or unrelated reads. The inviter is context, not authority to impersonate a human request. This activation may end automatically so that later human requests can proceed.
     """
@@ -3714,17 +3655,7 @@ defmodule SalixIM.ProviderHTTP do
       "user_display_name" =>
         first_nonblank([profile["display_name_normalized"], profile["display_name"]]),
       "user_real_name" =>
-        first_nonblank([profile["real_name_normalized"], profile["real_name"], user["real_name"]]),
-      # Whether this person is a member of the workspace or a guest in it.
-      # The same `users.info` read the profile already needs answers it, so
-      # information-flow placement costs no extra request
-      # (docs/verification.md).
-      "user_placement" =>
-        case SalixIM.IFC.Projection.provider_placement(user) do
-          :internal -> "internal"
-          :external -> "external"
-          :unknown -> ""
-        end
+        first_nonblank([profile["real_name_normalized"], profile["real_name"], user["real_name"]])
     }
   end
 
@@ -3736,8 +3667,7 @@ defmodule SalixIM.ProviderHTTP do
       "user_id" => profile["user_id"],
       "user_name" => profile["user_name"],
       "user_display_name" => profile["user_display_name"],
-      "user_real_name" => profile["user_real_name"],
-      "user_placement" => profile["user_placement"]
+      "user_real_name" => profile["user_real_name"]
     }
     |> Enum.reject(fn {_key, value} -> trim(value) == "" end)
     |> Map.new()

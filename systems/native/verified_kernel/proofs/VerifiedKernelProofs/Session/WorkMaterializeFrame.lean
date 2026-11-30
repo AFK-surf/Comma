@@ -1,7 +1,6 @@
 import VerifiedKernelProofs.Session.WorkResidentSafety
 import VerifiedKernelProofs.Session.WorkSemanticRepresentation
 import VerifiedKernelProofs.AgentLoop.Round
-import VerifiedKernelProofs.IFC.Identity
 
 namespace VerifiedKernel.Session.WorkConservation
 open Data

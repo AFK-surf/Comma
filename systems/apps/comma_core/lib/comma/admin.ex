@@ -255,7 +255,9 @@ defmodule Comma.Admin do
       workspaces =
         Repo.all(
           from(workspace in Workspace,
-            where: workspace.owner_user_id == ^user_id and workspace.status != "deleted",
+            where:
+              workspace.owner_user_id == ^user_id and workspace.kind == "standard" and
+                workspace.status != "deleted",
             order_by: [asc: workspace.inserted_at, asc: workspace.id],
             limit: 2
           )
@@ -346,7 +348,9 @@ defmodule Comma.Admin do
       workspaces =
         Repo.all(
           from(workspace in Workspace,
-            where: workspace.owner_user_id == ^user_id and workspace.status != "deleted",
+            where:
+              workspace.owner_user_id == ^user_id and workspace.kind == "standard" and
+                workspace.status != "deleted",
             order_by: [asc: workspace.inserted_at, asc: workspace.id],
             limit: 2
           )
@@ -897,7 +901,9 @@ defmodule Comma.Admin do
         workspaces =
           Repo.all(
             from(workspace in Workspace,
-              where: workspace.owner_user_id == ^user_id and workspace.status != "deleted",
+              where:
+                workspace.owner_user_id == ^user_id and workspace.kind == "standard" and
+                  workspace.status != "deleted",
               order_by: [asc: workspace.inserted_at, asc: workspace.id],
               limit: 2
             )

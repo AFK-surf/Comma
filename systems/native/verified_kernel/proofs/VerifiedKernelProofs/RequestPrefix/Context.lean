@@ -5,7 +5,7 @@ import VerifiedKernelProofs.RequestPrefix.Sanitize
 /-!
 The Session context only grows when the transcript only grows.
 
-`Session.Request.context` reads the compaction prefix and the live window, shows user-reportable
+`Session.Request.context` reads the context prefix (a handover preamble, or a legacy summary) and the live window, shows user-reportable
 failures by their public summary, and fits each message. Between two states whose window fields
 agree and whose transcript only grows, the context of the first state is a prefix of the context
 of the second.
@@ -19,7 +19,7 @@ set_option maxHeartbeats 4000000
 /-- The state fields that select the window and its prefix agree. -/
 def SameWindow (s s' : Term) : Prop :=
   s'.isMap = s.isMap ∧
-    ∀ k ∈ ["provider_compaction", "summary", "summary_ifc_view_label", "compacted_through"], SameKey s s' k
+    ∀ k ∈ ["provider_compaction", "summary", "compacted_through", "handover"], SameKey s s' k
 
 /-- **Context extension.** The context of `s` is a prefix of the context of `s'`. -/
 theorem context_append {s s' : Term} {xs ys C C' : List Term} {j j' k k' : List Term}
@@ -28,7 +28,7 @@ theorem context_append {s s' : Term} {xs ys C C' : List Term} {j j' k k' : List 
     (h : Session.Request.context s j = .ok (list C, k)) (h' : Session.Request.context s' j' = .ok (list C', k')) :
     C <+: C' := by
   obtain ⟨hm, keys⟩ := window
-  have key : ∀ k ∈ ["provider_compaction", "summary", "summary_ifc_view_label", "compacted_through"],
+  have key : ∀ k ∈ ["provider_compaction", "summary", "compacted_through", "handover"],
       SameKey s s' k := keys
   obtain ⟨pre, live, S, D, ⟨_, _, hpre⟩, ⟨_, _, hlive⟩, ⟨_, _, hS⟩, ⟨_, _, hD⟩, hv⟩ :=
     context_parts h

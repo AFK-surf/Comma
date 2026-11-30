@@ -426,7 +426,8 @@ export class Recommendations {
         if (!shown.workspace) {
           // No workspace named: the account's first.
           yield* this.#workspaces.refresh(Priority.shown).pipe(Effect.ignore);
-          shown.workspace = this.#workspaces.list(account.value)?.[0]?.id ?? "";
+          shown.workspace =
+            this.#workspaces.resolveForAccount(account.value, "")?.id ?? "";
           if (!shown.workspace) {
             shown.failure = "unavailable";
             this.#changed(topic);
@@ -589,8 +590,8 @@ export class Recommendations {
       const account = yield* ctx.session.account().pipe(Effect.option);
       if (Option.isNone(account)) return;
       yield* this.#workspaces.refresh(Priority.shown).pipe(Effect.ignore);
-      const list = this.#workspaces.list(account.value) ?? [];
-      const workspace = list.find((w) => w.id === prefer) ?? list[0];
+      const workspace =
+        this.#workspaces.resolveForAccount(account.value, prefer) ?? null;
       let value: ProactiveValue;
       if (!workspace) value = { kind: "failed" };
       else {

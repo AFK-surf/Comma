@@ -48,9 +48,27 @@ def historyCompaction (state event : Term) (provider : Bool) : KernelM Term := d
   let sequence ← if baseline.truthy then pure baseline else add (← field state "summary_sequence") (i 1)
   let compacted ← write state [("summary_sequence", sequence), ("compacted_through", through),
     ("compacted_seq", ← compactedSequence state through (← Data.event event "compacted_seq")),
-    ("summary", summary), ("summary_ifc_view_label", ← Data.event event "ifc_view_label"), ("provider_compaction", providerRecord), ("compaction_failure", nil)]
+    ("summary", summary), ("provider_compaction", providerRecord), ("compaction_failure", nil),
+    ("handover", nil)]
   let timed ← if provider then write compacted [("last_activity_at", metadataSeconds ((← Data.event event "created_at").default (← field state "last_activity_at")))] else pure compacted
   recomputeContext (← pruneCompactResults (← pruneResultRefs timed))
+
+/-- A `handover` event starts a new context generation of the same Session without any model
+call. It moves the watermark, as a compaction does, and freezes the preamble metadata in
+`handover`. It carries no conversation text: the summary, its view label, and any provider
+compaction are cleared. A stale or repeated event (its generation not above the current one)
+changes nothing. -/
+def historyHandover (state event : Term) : KernelM Term := do
+  let generation ← Data.event event "summary_sequence"
+  if !generation.isInteger then return state
+  if ← atMost generation ((← field state "summary_sequence").default (i 0)) then return state
+  let through := (← Data.event event "compacted_through").default (← field state "compacted_through")
+  let preamble ← Data.event event "handover"
+  let handed ← write state [("summary_sequence", generation), ("compacted_through", through),
+    ("compacted_seq", ← compactedSequence state through (← Data.event event "compacted_seq")),
+    ("summary", nil), ("provider_compaction", nil), ("compaction_failure", nil),
+    ("handover", if preamble.isMap then preamble else empty)]
+  recomputeContext (← pruneCompactResults (← pruneResultRefs handed))
 
 def compactResult (state event : Term) : KernelM Term := do
   let base := present ((select event ["source_message_id", "status", "reason", "created_at"]).put (b "kind") (b "session_compact_result"))
@@ -121,7 +139,7 @@ def storedResult (state event : Term) : KernelM Term := do
   if !(← validStoredResult event) then return state
   if (← resolveResult state (← Data.event event "result_ref")) != a "not_found" then return state
   let base := select event ["result_ref", "tool_call_id", "tool_name", "result_json", "result_sha256", "result_bytes", "result_chars",
-    "status", "is_error", "ifc", "stored_at_ms"]
+    "status", "is_error", "stored_at_ms"]
   let seq ← add ((← field state "last_seq").default (i 0)) (i 1)
   let record := base.put (b "kind") (b "tool_result") |>.put (b "seq") seq
   let results ← append ((← field state "async_results").default (list [])) (list [record])
@@ -132,7 +150,7 @@ def storedResult (state event : Term) : KernelM Term := do
 
 def storedResultFields : List String :=
   ["result_ref", "tool_call_id", "tool_name", "result_json", "result_sha256", "result_bytes", "result_chars",
-    "status", "is_error", "ifc", "stored_at_ms"]
+    "status", "is_error", "stored_at_ms"]
 
 /-- Only live pointers may request immutable archived result bodies. -/
 def storedResultRequests (state : Term) (events : List Term) : KernelM Term := do

@@ -616,6 +616,115 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
     assert kept2["partial"] == true
   end
 
+  test "remember/4 keeps what each account used and says what the account is", ctx do
+    {:ok, _} =
+      SalixStore.CodingSandboxes.create(%{
+        tenant_id: ctx.tenant,
+        group_id: ctx.group,
+        conversation_id: ctx.conv,
+        workspace: "ws_1",
+        repo: nil,
+        agent_id: ctx.agent,
+        start: %{"requester" => "u1"}
+      })
+
+    # A subscription that is signed out and turned off now is still named:
+    # a Task may have run on it before.
+    {:ok, _} =
+      SalixAgent.SubscriptionStore.create(ctx.tenant, %{
+        "id" => "acc_signed_out",
+        "credential" => "subscription",
+        "source" => "claude",
+        "disabled" => true,
+        "status" => "signed_out"
+      })
+
+    kinds = SalixWeb.StationProfiles.account_kinds(ctx.tenant)
+    {platform, _} = Enum.find(kinds, fn {_id, said} -> said["kind"] == "platform" end)
+    {own, _} = Enum.find(kinds, fn {_id, said} -> said["kind"] == "subscription" end)
+    own_said = %{"kind" => "subscription", "source" => "claude"}
+
+    counts = fn calls, input ->
+      %{
+        "modelCalls" => calls,
+        "inputTokens" => input,
+        "cachedTokens" => 0,
+        "outputTokens" => calls
+      }
+    end
+
+    t0 = SystemsClock.utc_now()
+
+    kept = fn ->
+      {:ok, w} = SalixStore.CodingSandboxes.get_by_conversation(ctx.tenant, ctx.conv)
+      w.spec["facts"]["usage"]["value"]
+    end
+
+    # One session: 3 calls on the platform's model, 2 on the workspace's subscription.
+    flat =
+      counts.(5, 500)
+      |> Map.merge(%{
+        "model" => "gpt-6.1-sol",
+        "accounts" => %{platform => counts.(3, 300), own => counts.(2, 200)}
+      })
+
+    :ok = CodingSandboxes.remember(ctx.tenant, ctx.conv, %{"usage" => {:ok, flat}}, t0)
+
+    assert kept.()["accounts"] == %{
+             platform => Map.put(counts.(3, 300), "kind", "platform"),
+             own => Map.merge(counts.(2, 200), own_said)
+           }
+
+    # A later read of the same session never lowers an account's counters.
+    later = put_in(flat, ["accounts", platform], counts.(4, 350))
+
+    :ok =
+      CodingSandboxes.remember(
+        ctx.tenant,
+        ctx.conv,
+        %{"usage" => {:ok, Map.merge(later, counts.(6, 550))}},
+        DateTime.add(t0, 1, :second)
+      )
+
+    assert kept.()["accounts"][platform] == Map.put(counts.(4, 350), "kind", "platform")
+    assert kept.()["accounts"][own] == Map.merge(counts.(2, 200), own_said)
+
+    # The Task becomes multi-session: its accounts are the sum over its sessions.
+    multi = %{
+      "accounts" => %{platform => counts.(5, 400)},
+      "by_slot" => %{
+        "lead" => %{
+          "session" => "s1",
+          "is_primary" => true,
+          "usage" =>
+            Map.put(counts.(6, 550), "accounts", %{
+              platform => counts.(4, 350),
+              own => counts.(2, 200)
+            })
+        },
+        "reviewer" => %{
+          "session" => "s2",
+          "usage" => Map.put(counts.(1, 50), "accounts", %{platform => counts.(1, 50)})
+        }
+      }
+    }
+
+    :ok =
+      CodingSandboxes.remember(
+        ctx.tenant,
+        ctx.conv,
+        %{"usage" => {:ok, multi}},
+        DateTime.add(t0, 2, :second)
+      )
+
+    assert kept.()["modelCalls"] == 7
+
+    assert kept.()["accounts"] == %{
+             platform => Map.put(counts.(5, 400), "kind", "platform"),
+             own => Map.merge(counts.(2, 200), own_said)
+           }
+  end
+
   test "R1 regressions: CodingSandboxes.add_session_start on ready sandbox does not destroy healthy sandbox on refusal",
        ctx do
     {:ok, w} =

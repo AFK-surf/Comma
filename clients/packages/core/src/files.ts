@@ -42,6 +42,7 @@ type FileRequest =
 import { conversationBasePath } from "./collaborations.ts";
 import type { Ctx } from "./ctx.ts";
 import { header } from "./host.ts";
+import { ACTIVE_WORKSPACE_META } from "./workspaces.ts";
 
 export const FILE_READ_TIMEOUT_MS = 600_000;
 
@@ -91,6 +92,7 @@ export const fileSourceSchema = lazySchema(() =>
         source: z.literal("recipient-avatar"),
         request: id,
         revision: id,
+        workspace: id.optional(),
       })
       .strict(),
     z
@@ -98,6 +100,7 @@ export const fileSourceSchema = lazySchema(() =>
         source: z.literal("target-avatar"),
         grant: id,
         revision: id,
+        workspace: id.optional(),
       })
       .strict(),
     z
@@ -202,7 +205,8 @@ function hostedAttachment(
 export function registerFiles(
   ctx: Ctx,
   pendingAvatar: (revision: string) => FileBytes | undefined = () => undefined,
-  hosted: () => HostedFiles | undefined = () => undefined
+  hosted: () => HostedFiles | undefined = () => undefined,
+  activeWorkspaceId: () => string | undefined = () => undefined
 ): void {
   ctx.kernel.calls({
     "files.read": {
@@ -215,7 +219,9 @@ export function registerFiles(
           parsed.data.source === "avatar"
             ? pendingAvatar(parsed.data.revision)
             : undefined;
-        return local ? Effect.succeed(local) : readFile(ctx, hosted(), parsed.data);
+        return local
+          ? Effect.succeed(local)
+          : readFile(ctx, hosted(), parsed.data, activeWorkspaceId);
       },
     },
     "files.readRange": {
@@ -228,7 +234,8 @@ export function registerFiles(
           hosted(),
           parsed.data.source,
           parsed.data.offset,
-          parsed.data.length
+          parsed.data.length,
+          activeWorkspaceId
         );
       },
     },
@@ -236,14 +243,20 @@ export function registerFiles(
       run: (p) => {
         const parsed = fileSourceSchema.safeParse(p);
         if (!parsed.success) throw CoreError.invalid("not a file source");
-        return link(ctx, hosted(), parsed.data);
+        return link(ctx, hosted(), parsed.data, activeWorkspaceId);
       },
     },
     "files.save": {
       run: (p) => {
         const parsed = saveSchema.safeParse(p);
         if (!parsed.success) throw CoreError.invalid("not a file to save");
-        return save(ctx, hosted(), parsed.data.source, parsed.data.name);
+        return save(
+          ctx,
+          hosted(),
+          parsed.data.source,
+          parsed.data.name,
+          activeWorkspaceId
+        );
       },
     },
   });
@@ -273,7 +286,8 @@ function readRange(
   hosted: HostedFiles | undefined,
   source: Source,
   offset: number,
-  length: number
+  length: number,
+  activeWorkspaceId?: () => string | undefined
 ): Effect.Effect<FileRange, CoreError> {
   const onStation = hostedAttachment(hosted, source);
   // Its station answers the span a part at a time: up to its part of it.
@@ -286,7 +300,7 @@ function readRange(
       offset,
       length
     );
-  const request = fileRequest(source, ctx);
+  const request = fileRequest(source, ctx, activeWorkspaceId);
   return Effect.gen(function* () {
     const account = yield* ctx.session.account();
     const response = yield* ctx.api
@@ -348,11 +362,12 @@ function save(
   ctx: Ctx,
   hosted: HostedFiles | undefined,
   source: Source,
-  fileName: string
+  fileName: string,
+  activeWorkspaceId?: () => string | undefined
 ): Effect.Effect<{ downloadRef: string; fileName: string } | null, CoreError> {
   const desktop = ctx.host.desktop;
   const onStation = hostedAttachment(hosted, source);
-  const request = fileRequest(source, ctx);
+  const request = fileRequest(source, ctx, activeWorkspaceId);
   return Effect.gen(function* () {
     if (!desktop)
       return yield* Effect.fail(new CoreError("unsupported", "No Downloads folder."));
@@ -434,7 +449,8 @@ export function mintMediaUrl(ctx: Ctx, account: Account, path: string) {
 function link(
   ctx: Ctx,
   hosted: HostedFiles | undefined,
-  source: Source
+  source: Source,
+  activeWorkspaceId?: () => string | undefined
 ): Effect.Effect<{ url: string }, CoreError> {
   return Effect.gen(function* () {
     if (ctx.host.desktop)
@@ -453,7 +469,11 @@ function link(
         new CoreError("unsupported", "Not a message's attachment or an upload.")
       );
     const account = yield* ctx.session.account();
-    const media = yield* mintMediaUrl(ctx, account, fileRequest(source, ctx).path);
+    const media = yield* mintMediaUrl(
+      ctx,
+      account,
+      fileRequest(source, ctx, activeWorkspaceId).path
+    );
     return { url: media.url };
   });
 }
@@ -461,7 +481,8 @@ function link(
 /** The request that reads `source`: for the core's own read, and for a download to the device (downloads.ts). */
 export function fileRequest(
   source: z.output<typeof fileSourceSchema>,
-  ctx?: Ctx
+  ctx?: Ctx,
+  activeWorkspaceId?: () => string | undefined
 ): FileRequest {
   if (source.source === "sender-avatar")
     return {
@@ -473,11 +494,16 @@ export function fileRequest(
       method: "GET" as const,
       path: route`/v1/comma/link-preview-avatars/${source.ref}`,
     };
-  if (source.source === "target-avatar")
+  if (source.source === "target-avatar") {
+    const ws =
+      source.workspace ??
+      activeWorkspaceId?.() ??
+      ctx?.session.current()?.meta<string>(ACTIVE_WORKSPACE_META);
     return {
       method: "GET" as const,
-      path: route`/v1/comma/task-request-targets/${source.grant}/avatar/${source.revision}`,
+      path: `${route`/v1/comma/task-request-targets/${source.grant}/avatar/${source.revision}`}${ws ? `?workspace_id=${encodeURIComponent(ws)}` : ""}`,
     };
+  }
   if (source.source === "grant-avatar")
     return {
       method: "GET" as const,
@@ -488,11 +514,16 @@ export function fileRequest(
       method: "GET" as const,
       path: route`/v1/comma/collaborations/${source.group}/${source.task}/members/${source.user}/avatar/${source.revision}`,
     };
-  if (source.source === "recipient-avatar")
+  if (source.source === "recipient-avatar") {
+    const ws =
+      source.workspace ??
+      activeWorkspaceId?.() ??
+      ctx?.session.current()?.meta<string>(ACTIVE_WORKSPACE_META);
     return {
       method: "GET" as const,
-      path: route`/v1/comma/sent-task-requests/${source.request}/recipient-avatar/${source.revision}`,
+      path: `${route`/v1/comma/sent-task-requests/${source.request}/recipient-avatar/${source.revision}`}${ws ? `?workspace_id=${encodeURIComponent(ws)}` : ""}`,
     };
+  }
   const groupPath =
     source.source === "avatar" ? "" : route`/v1/comma/groups/${source.group}`;
   return source.source === "avatar"
@@ -538,12 +569,20 @@ export function fileRequest(
 export function readFile(
   ctx: Ctx,
   hosted: HostedFiles | undefined,
-  source: Source
+  source: Source,
+  activeWorkspaceId?: () => string | undefined
 ): Effect.Effect<FileBytes, CoreError> {
   // Its station answers it whole, bounded as a read is.
   const onStation = hostedAttachment(hosted, source);
   if (onStation) return hostedWhole(hosted!, onStation);
-  return readRange(ctx, hosted, source, 0, chatAttachmentDownloadMaxBytes + 1).pipe(
+  return readRange(
+    ctx,
+    hosted,
+    source,
+    0,
+    chatAttachmentDownloadMaxBytes + 1,
+    activeWorkspaceId
+  ).pipe(
     Effect.flatMap((span) =>
       span.size > chatAttachmentDownloadMaxBytes
         ? Effect.fail(new CoreError("too_large", "The file is larger than 10 MB."))

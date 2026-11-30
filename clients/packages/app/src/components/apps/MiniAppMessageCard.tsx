@@ -391,7 +391,11 @@ export function PublishDialog({
       }}
       title={messages.mini_app_publish_title({ name })}
     >
-      <MiniAppVisibilityPicker onChange={setVisibility} value={visibility} />
+      <MiniAppVisibilityPicker
+        onChange={setVisibility}
+        value={visibility}
+        workspaceId={workspaceId}
+      />
     </Dialog>
   );
 }

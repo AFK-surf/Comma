@@ -2,17 +2,13 @@ import { useCall, useTopic } from "@comma/core-client";
 import { useCommaMessages } from "@comma/i18n/react";
 import { Button } from "@comma/ui/components/Button";
 import { useNavigate, useParams, useSearch } from "@tanstack/react-router";
-import { useCallback, useEffect, useMemo } from "react";
+import { useCallback, useMemo } from "react";
 import {
   useChatSidebarActions,
   useRegisterChatSidebarHost,
 } from "../../chat-sidebar/ChatSidebarContext";
 import { isMailPreviewLink, isStillfailChatLink } from "../../links/useLinkPreview";
-import {
-  useActiveWorkspace,
-  useActiveWorkspaceId,
-  useSelectWorkspace,
-} from "../../activeWorkspace";
+import { useActiveWorkspace, useFollowWorkspace } from "../../activeWorkspace";
 import type { ChatConversationRef } from "@comma/core/chat";
 import { useConversation } from "./useConversation";
 import { ConversationView, type ConversationViewActions } from "./ConversationView";
@@ -53,23 +49,8 @@ export function ConversationRoute() {
     void navigate({ to: ".", search: {}, replace: true });
   }, [navigate]);
   const call = useCall();
-  const activeWorkspaceId = useActiveWorkspaceId();
-  const needsWorkspaceSync = Boolean(
-    workspaceId && activeWorkspaceId && activeWorkspaceId !== workspaceId
-  );
-  const preferredWorkspace = useTopic(
-    needsWorkspaceSync ? { prefer: workspaceId, topic: "workspace" } : null
-  ).value;
-  const selectWorkspace = useSelectWorkspace();
-  useEffect(() => {
-    if (
-      needsWorkspaceSync &&
-      preferredWorkspace?.status === "ready" &&
-      preferredWorkspace.workspace?.id === workspaceId
-    ) {
-      selectWorkspace(workspaceId);
-    }
-  }, [needsWorkspaceSync, preferredWorkspace, selectWorkspace, workspaceId]);
+  // A Task opened from a link or a notification of another workspace of the account: the app moves there with it.
+  useFollowWorkspace(workspaceId);
   const conversation = useConversation(workspaceId, groupId, conversationId);
   const skills = useWorkspaceSkills(workspaceId);
   const openTasksFilter = useOpenTasksFilter();

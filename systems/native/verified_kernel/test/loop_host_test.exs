@@ -270,13 +270,13 @@ defmodule SalixVerifiedKernel.LoopHostTest do
     test "decodes one operation and keeps the reply intent" do
       args = %{"tool" => " fs.read ", "params" => %{"path" => "a"}, "reply_mode" => "final"}
 
-      assert {:ok, "fs.read", %{"path" => "a"}, nil, %{"reply_mode" => "final"}} =
+      assert {:ok, "fs.read", %{"path" => "a"}, %{"reply_mode" => "final"}} =
                AgentLoop.call_envelope(args)
     end
 
     test "accepts one repeated params wrapper and rejects a nested envelope" do
       wrapped = %{"params" => %{"tool" => "fs.read", "params" => %{}}}
-      assert {:ok, "fs.read", %{}, nil, %{}} = AgentLoop.call_envelope(wrapped)
+      assert {:ok, "fs.read", %{}, %{}} = AgentLoop.call_envelope(wrapped)
 
       assert {:error, _reason, "call"} =
                AgentLoop.call_envelope(%{"tool" => "call", "params" => %{}})

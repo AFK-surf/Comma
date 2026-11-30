@@ -1187,6 +1187,25 @@ defmodule SalixWeb.StationTasksTest do
   # applications, so a span of minutes costs tens of real seconds.
   @no_retry_ms 5_000
 
+  test "a Workload's station its Workload no longer admits, not connected, is given nothing more until it says hello",
+       context do
+    # A Group Station whose Workload is gone: Compute refuses it
+    # (`:vmm_station_not_authorized`), and it cannot connect to say hello.
+    row = %{context.row | device_id: "dev-station-wl_gone", session: nil}
+    key = {row.group_id, row.conversation_id, row.device_id}
+
+    log =
+      capture_log(fn ->
+        assert :ok = StationTasks.joined(row)
+        settle_refute_receive({:asked, _, _, _}, @no_retry_ms)
+      end)
+
+    refute log =~ "given again in"
+    assert [] = SystemsRuntime.Registry.lookup(SalixWeb.StationTasks.Registry, key)
+    assert {:ok, [expected]} = StationTaskSessions.of_task(row.group_id, row.conversation_id)
+    assert StationTaskSessions.awaited?(expected)
+  end
+
   describe "a station that is the Group's Cloud VM" do
     setup context do
       {:ok, group} =

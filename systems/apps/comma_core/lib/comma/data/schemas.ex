@@ -56,7 +56,14 @@ defmodule Comma.Data.Workspace do
     field(:salix_router_agent_id, :string)
     field(:salix_worker_agent_id, :string)
     # "guest" Workspaces have only a Router agent and share the guest Tenant.
+    # "team" Workspaces are organization-managed member workspaces scoped to an org_id.
     field(:kind, :string, default: "standard")
+    field(:org_id, :string)
+    field(:org_name, :string)
+    field(:org_salix_tenant_id, :string)
+    field(:bft_user_id, :string)
+    field(:binding_id, :string)
+    field(:binding_version, :integer, default: 0)
     field(:billing_owner_id, :string)
     field(:name, :string)
     field(:vm, :map)
@@ -93,6 +100,12 @@ defmodule Comma.Data.Workspace do
       :salix_router_agent_id,
       :salix_worker_agent_id,
       :kind,
+      :org_id,
+      :org_name,
+      :org_salix_tenant_id,
+      :bft_user_id,
+      :binding_id,
+      :binding_version,
       :billing_owner_id,
       :name,
       :vm,
@@ -112,12 +125,16 @@ defmodule Comma.Data.Workspace do
       :billing_owner_id,
       :status
     ])
-    |> validate_inclusion(:kind, ["standard", "guest"])
+    |> validate_inclusion(:kind, ["standard", "guest", "team"])
     |> validate_worker_for_kind()
+    |> validate_team_fields()
     |> foreign_key_constraint(:owner_user_id)
     |> unique_constraint(:id, name: :comma_workspaces_pkey)
     |> unique_constraint(:salix_tenant_id)
     |> unique_constraint(:salix_group_id)
+    |> unique_constraint([:org_id, :owner_user_id],
+      name: :comma_workspaces_team_org_owner_uidx
+    )
     |> validate_inclusion(:status, @persisted_statuses)
     |> check_constraint(:vm_recreate_generation,
       name: :comma_workspaces_vm_recreate_generation_check
@@ -126,8 +143,7 @@ defmodule Comma.Data.Workspace do
     |> check_constraint(:kind, name: :comma_workspaces_kind_valid)
   end
 
-  # A guest has no Worker. A standard Workspace keeps the default Worker it
-  # was created with; Workspaces created later start without one.
+  # A guest has no Worker. A standard or team Workspace may start without one.
   defp validate_worker_for_kind(changeset) do
     case {get_field(changeset, :kind), get_field(changeset, :salix_worker_agent_id)} do
       {"guest", worker} when not is_nil(worker) ->
@@ -136,6 +152,60 @@ defmodule Comma.Data.Workspace do
       _valid ->
         changeset
     end
+  end
+
+  defp validate_team_fields(changeset) do
+    if get_field(changeset, :kind) == "team" and
+         (is_nil(get_field(changeset, :org_id)) or get_field(changeset, :org_id) == "") do
+      add_error(changeset, :org_id, "must be present for team workspaces")
+    else
+      changeset
+    end
+  end
+end
+
+defmodule Comma.Data.TeamBindingWatermark do
+  @moduledoc """
+  Monotonic binding version watermark in Comma's database keyed by `(org_id, bft_user_id)`.
+  Records both provisions and pre-provision revocations so stale replays cannot resurrect
+  a suspended or unbound Team Comma Workspace.
+  """
+  use Ecto.Schema
+  import Ecto.Changeset
+
+  @primary_key false
+  schema "comma_team_binding_watermarks" do
+    field(:org_id, :string, primary_key: true)
+    field(:bft_user_id, :string, primary_key: true)
+    field(:binding_id, :string)
+    field(:last_version, :integer)
+    field(:last_op, :string)
+    field(:target_comma_user_id, :string)
+    field(:target_workspace_id, :string)
+    field(:updated_at, :utc_datetime_usec)
+  end
+
+  def changeset(watermark, attrs) do
+    watermark
+    |> cast(attrs, [
+      :org_id,
+      :bft_user_id,
+      :binding_id,
+      :last_version,
+      :last_op,
+      :target_comma_user_id,
+      :target_workspace_id,
+      :updated_at
+    ])
+    |> validate_required([
+      :org_id,
+      :bft_user_id,
+      :binding_id,
+      :last_version,
+      :last_op,
+      :updated_at
+    ])
+    |> validate_inclusion(:last_op, ["provision", "suspend"])
   end
 end
 

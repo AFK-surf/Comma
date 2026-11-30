@@ -265,35 +265,4 @@ defmodule SalixAgent.SessionKernelQueuedInputTest do
       Driver.step(state, delivery(%{"provider_reply_obligation" => %{[] => %{{} => 1}}}))
     end
   end
-
-  test "runtime IFC comes only from a completed canonical result" do
-    trusted = %{"label" => ["organization:approved"]}
-
-    for type <- ["tool_call_completed", "tool_call_failed"] do
-      ev =
-        runtime(%{
-          "runtime_message_type" => type,
-          "source_tool_call_id" => "call",
-          "ifc" => %{"label" => ["forged"]}
-        })
-
-      for record <- [
-            %{"status" => "completed", "result" => %{"ifc" => trusted}},
-            %{"status" => "completed", "result" => %{"ifc" => %{}}},
-            %{"status" => "running", "result" => %{"ifc" => trusted}},
-            %{"status" => "failed", "result" => %{"ifc" => trusted}},
-            %{"status" => "completed", "result" => %{"ifc" => nil}}
-          ] do
-        assert {:returned, next} = check(%State{async_tool_calls: %{"call" => record}}, ev)
-
-        expected =
-          case record do
-            %{"status" => "completed", "result" => %{"ifc" => %{} = value}} -> value
-            _ -> %{"label" => ["agent_private"]}
-          end
-
-        assert hd(next.messages).ifc == expected
-      end
-    end
-  end
 end

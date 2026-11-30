@@ -167,29 +167,6 @@ private def timeoutTail (count : Term) : List Term → KernelM Term
 def consecutiveTimeouts (state : Term) : KernelM Term := do
   timeoutTail (i 0) (← properList (← field state "messages")).reverse
 
-/-! ### Compaction gate -/
-
-/-- `0.9 * window` at IEEE-754 double precision, as `Compaction` computes it. -/
-def triggerLimit (window : Term) : KernelM Term := do
-  let some value := Number.asFloat window | fail "badarith"
-  let product := (Float.Model.ofScientific 9 (-1)).mul value
-  let bits := product.toBits
-  if bits.toNat / 2 ^ 52 % 2048 == 2047 then fail "badarith" else return .floatBits bits
-
-/-- `Compaction.should_compact?/2` on `{threshold, context_tokens}`. -/
-def shouldCompact (state args : Term) : KernelM Term := do
-  if ← repairRequired state then return Term.bool false
-  let (threshold, window, model) ← match args with
-    | .tuple [threshold, window] => pure (threshold, window, nil)
-    | .tuple [threshold, window, model] => pure (threshold, window, model)
-    | _ => fail "function_clause"
-  let threshold ← if threshold.truthy then pure threshold
-    else observe (.tuple [a "config", a "salix_agent", a "compaction_threshold", nil])
-  if threshold.isInteger then return Term.bool (← greater (← contextBytes state) threshold)
-  if threshold != nil then fail "case_clause" [threshold]
-  let trigger ← observedPromptTokens state model
-  return Term.bool (← greater trigger (← triggerLimit (window.default (i 128000))))
-
 /-! ### Registry -/
 
 private def query (f : Term → KernelM Term) : Op := fun state _ => f state
@@ -252,7 +229,6 @@ def table : OpTable :=
    ("pending_assistant_id", query pendingAssistantId),
    ("decision_required?", predicate decisionRequired),
    ("consecutive_timeouts", query consecutiveTimeouts),
-   ("conversation_sources", query (fun state => field state "conversation_sources")),
-   ("should_compact?", shouldCompact)]
+   ("conversation_sources", query (fun state => field state "conversation_sources"))]
 
 end VerifiedKernel.Session.StateQuery

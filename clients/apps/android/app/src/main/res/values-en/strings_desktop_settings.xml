@@ -380,6 +380,8 @@
     <string name="ds_usage_load_failed">Couldn’t load usage</string>
     <string name="ds_usage_low">Credits are running low.</string>
     <string name="ds_usage_no_subscription">No active subscription</string>
+    <string name="ds_usage_managed_by">Managed by %1$s</string>
+    <string name="ds_usage_org_fallback">your organization</string>
     <string name="ds_usage_none_left">No credits remain. Paid tasks cannot start until credits are available.</string>
     <string name="ds_usage_other">Other credits</string>
     <string name="ds_usage_past_due">Payment overdue</string>

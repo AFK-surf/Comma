@@ -5,15 +5,14 @@ import VerifiedKernelProofs.Provider.RequestPrefix
 /-!
 # Consecutive provider requests share a prefix
 
-Two unprojected provider dispatches of one Session, for states `s` and then `s'`, start with the same durable
+Two provider dispatches of one Session, for states `s` and then `s'`, start with the same durable
 history `D`: the stored prompt and the Session context of `s`, with attachments inlined. The
 first request sends `D ++ X`, the second `D ++ X'`. With the request prefix theorem
 (`ProviderLoop.request_prefix_stable`), both provider bodies start with the projection of `D`.
 
 The states must agree on the window fields and the stored prompt (`SameWindow`), the transcript
 must only grow, and attachment inlining must read the earlier messages the same way (`AckFrame`). The host must answer each request the same way in both dispatches
-(`HostAnswers`, `PrefetchSound`). Audience projection uses a separate host boundary; these
-claims do not assert prefix stability across changing audience views.
+(`HostAnswers`, `PrefetchSound`).
 -/
 
 namespace VerifiedKernel.RequestPrefix
@@ -42,9 +41,9 @@ theorem dispatch_prefix {s s' delta delta' cfg tools mode
     (window : SameWindow s s') (stored : s'.get (a "system_prompt") = s.get (a "system_prompt"))
     (msgs : s.get (a "messages") = list xs) (msgs' : s'.get (a "messages") = list (xs ++ ys))
     (ack : AckFrame host s s')
-    (h : Session.Request.dispatch s (.tuple [delta, .binary name, cfg, tools, mode]) pre nil J =
+    (h : Session.Request.dispatch s (.tuple [delta, .binary name, cfg, tools, mode]) pre J =
       .ok (body, K))
-    (h' : Session.Request.dispatch s' (.tuple [delta', .binary name, cfg, tools, mode]) pre' nil J' =
+    (h' : Session.Request.dispatch s' (.tuple [delta', .binary name, cfg, tools, mode]) pre' J' =
       .ok (body', K')) :
     ∃ D X Y X' tools', tools = list tools' ∧
       (∃ j k, Provider.Request.encodedBody (String.fromUTF8! name) cfg (D ++ X) tools'
@@ -92,19 +91,24 @@ theorem wire_append (protocol : String) (xs ys : List Term) :
     wire protocol (xs ++ ys) = wire protocol xs ++ wire protocol ys := by
   unfold wire; split <;> simp
 
-/-- The messages `encodedBody` gives `Request.body`: settled turns shown with their call, then
-`wire`. -/
-def wireMessages (protocol : String) (xs : List Term) : List Term :=
-  wire protocol (Provider.Messages.settledTurns (protocol == "responses") xs)
+theorem thinkingReplay_append (protocol : String) (cfg : Term) (xs ys : List Term) :
+    Provider.Request.thinkingReplay protocol cfg (xs ++ ys) =
+      Provider.Request.thinkingReplay protocol cfg xs ++ Provider.Request.thinkingReplay protocol cfg ys := by
+  unfold Provider.Request.thinkingReplay; split <;> simp
 
-theorem wireMessages_append (protocol : String) (xs ys : List Term) :
-    wireMessages protocol (xs ++ ys) = wireMessages protocol xs ++ wireMessages protocol ys := by
+/-- The messages `encodedBody` gives `Request.body`: settled turns shown with their call, the
+thinking that `cfg` replays, then `wire`. -/
+def wireMessages (protocol : String) (cfg : Term) (xs : List Term) : List Term :=
+  wire protocol (Provider.Request.thinkingReplay protocol cfg (Provider.Messages.settledTurns (protocol == "responses") xs))
+
+theorem wireMessages_append (protocol : String) (cfg : Term) (xs ys : List Term) :
+    wireMessages protocol cfg (xs ++ ys) = wireMessages protocol cfg xs ++ wireMessages protocol cfg ys := by
   unfold wireMessages Provider.Messages.settledTurns
-  rw [List.flatMap_append, wire_append]
+  rw [List.flatMap_append, thinkingReplay_append, wire_append]
 
 theorem encodedBody_run {protocol mode : String} {cfg body : Term} {msgs tools : List Term} {j k : List Term}
     (h : Provider.Request.encodedBody protocol cfg msgs tools mode j = .ok (body, k)) :
-    ∃ b, (∃ j k, Provider.Request.body protocol cfg (wireMessages protocol msgs) (wire protocol tools) mode j =
+    ∃ b, (∃ j k, Provider.Request.body protocol cfg (wireMessages protocol cfg msgs) (wire protocol tools) mode j =
       .ok (b, k)) ∧ ∃ j k, Provider.encode (Provider.scrub b) j = .ok (body, k) := by
   unfold Provider.Request.encodedBody at h
   obtain ⟨b, j₁, hb, h⟩ := Session.bind_ok_iff.mp h
@@ -123,24 +127,24 @@ theorem consecutive_requests_share_prefix {s s' delta delta' cfg tools mode body
     (window : SameWindow s s') (stored : s'.get (a "system_prompt") = s.get (a "system_prompt"))
     (msgs : s.get (a "messages") = list xs) (grown : Session.TranscriptExtends s s')
     (ack : AckFrame host s s')
-    (h : Session.Request.dispatch s (.tuple [delta, .binary name, cfg, tools, mode]) pre nil J =
+    (h : Session.Request.dispatch s (.tuple [delta, .binary name, cfg, tools, mode]) pre J =
       .ok (body, K))
-    (h' : Session.Request.dispatch s' (.tuple [delta', .binary name, cfg, tools, mode]) pre' nil J' =
+    (h' : Session.Request.dispatch s' (.tuple [delta', .binary name, cfg, tools, mode]) pre' J' =
       .ok (body', K')) :
     let pr := String.fromUTF8! name
     let md := String.fromUTF8! (Provider.bytes mode)
     ∃ D Y tools' b₁ b₂, tools = list tools' ∧
-      (∃ X j k, Provider.Request.body pr cfg (wireMessages pr (D ++ X)) (wire pr tools') md j = .ok (b₁, k)) ∧
+      (∃ X j k, Provider.Request.body pr cfg (wireMessages pr cfg (D ++ X)) (wire pr tools') md j = .ok (b₁, k)) ∧
       (∃ j k, Provider.encode (Provider.scrub b₁) j = .ok (body, k)) ∧
-      (∃ X j k, Provider.Request.body pr cfg (wireMessages pr (D ++ (Y ++ X))) (wire pr tools') md j = .ok (b₂, k)) ∧
+      (∃ X j k, Provider.Request.body pr cfg (wireMessages pr cfg (D ++ (Y ++ X))) (wire pr tools') md j = .ok (b₂, k)) ∧
       (∃ j k, Provider.encode (Provider.scrub b₂) j = .ok (body', k)) ∧
       (∃ C C', (∃ j k, Session.Request.context s j = .ok (list C, k)) ∧
         (∃ j k, Session.Request.context s' j = .ok (list (C ++ C'), k)) ∧
         D = (promptHead (Session.ReplyQuery.presentTerm (s.get (a "system_prompt"))) ++ C).map
           (inlineOne host (watermark s)) ∧
         Y = C'.map (inlineOne host (watermark s'))) ∧
-      ∀ b₀ j k, Provider.Request.body pr cfg (wireMessages pr D) (wire pr tools') md j = .ok (b₀, k) →
-        ProviderLoop.ClosedHistory (wireMessages pr D) →
+      ∀ b₀ j k, Provider.Request.body pr cfg (wireMessages pr cfg D) (wire pr tools') md j = .ok (b₀, k) →
+        ProviderLoop.ClosedHistory (wireMessages pr cfg D) →
         ProviderLoop.headOf pr b₁ = ProviderLoop.headOf pr b₀ ∧ ProviderLoop.headOf pr b₂ = ProviderLoop.headOf pr b₀ ∧
           ProviderLoop.messagesOf pr b₀ <+: ProviderLoop.messagesOf pr b₁ ∧
           ProviderLoop.messagesOf pr b₀ <+: ProviderLoop.messagesOf pr b₂ := by

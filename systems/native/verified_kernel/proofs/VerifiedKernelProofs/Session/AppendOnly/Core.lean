@@ -285,7 +285,7 @@ def transcriptSteps : List Lean.Name :=
    `retireIntent, `activationStarted, `activationFinished, `sessionAck, `waitClear, `pruneResultRefs,
    `queueAppend, `queueAck, `queueConsume, `statusTransition, `activityTransition, `metadataCreated,
    `metadataPrompt, `metadataUpdate, `compactionFailure, `compactionRecovery, `sessionEvent,
-   `progressStep, `pruneCompactResults, `recomputeContext, `historyCompaction, `compactResult,
+   `progressStep, `pruneCompactResults, `recomputeContext, `historyCompaction, `historyHandover, `compactResult,
    `storedResult, `transcriptToolResult, `transcriptAssistant, `transcriptLog, `transcriptSeed,
    `runtimeAppend, `transcriptRuntime, `transcriptDelivery, `afterEvent, `stampWorkReasons,
    `stampAgentId, `stampRuntimeEpoch, `stampRuntimeNode, `stampActivityRevision, `stampStorageRevision, `stampFlushId, `stampWorkIndexToken,

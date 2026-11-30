@@ -10,14 +10,11 @@ defmodule SalixIM.Provider.Lark.MessageSearch do
 
   Two facts of the record ride on the response: `stale` on a hit that has a
   newer observation the drainer has not moved yet, and `incomplete` when part
-  of the searched range is not walked by the history backfill yet. Each hit
-  is labelled by its chat for information-flow control, so citing one hit is
-  exactly as restrictive as that hit's chat.
+  of the searched range is not walked by the history backfill yet.
   """
 
   import SalixIM.Provider.Util
 
-  alias SalixIM.IFC.ReadLabels
   alias SalixIM.LarkMessageRecord
   alias SalixIM.Provider.Slack.SearchQuery
   alias SalixStore.LarkMirrorBackfillLedger
@@ -56,7 +53,7 @@ defmodule SalixIM.Provider.Lark.MessageSearch do
         }
         |> put_incomplete(scope, parsed)
 
-      {:ok, put_ifc(result, ReadLabels.for_messages(connect, result["messages"], "chat_id"))}
+      {:ok, result}
     else
       {:error, reason} when is_binary(reason) -> {:error, reason}
       {:error, reason} -> {:error, error(reason)}
@@ -239,9 +236,6 @@ defmodule SalixIM.Provider.Lark.MessageSearch do
         result
     end
   end
-
-  defp put_ifc(result, nil), do: result
-  defp put_ifc(result, ifc), do: Map.put(result, "__ifc__", ifc)
 
   defp reject_unknown(params) do
     if Enum.all?(Map.keys(params), &(to_string(&1) in @params)),

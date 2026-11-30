@@ -62,11 +62,6 @@ defmodule SalixMeet.MeetingPlanTest do
     end
   end
 
-  defmodule RecipientFacts do
-    def resolve(request), do: Process.get(:recipient_facts).(request)
-    def mode(_tenant_id, _group_id), do: "enforce"
-  end
-
   defmodule CalendarAdapter do
     @behaviour SalixCalendar.SourceAdapter
 
@@ -1258,12 +1253,6 @@ defmodule SalixMeet.MeetingPlanTest do
     %{group_id: group_id, router_agent_id: router_id, item: item, occurrence: occurrence} = ctx
     target = slack_publication_target("personal")
 
-    assert {:ok, _} =
-             SalixStore.CasRecord.update(
-               Keys.ctl_group(group_id),
-               &Map.put(&1, "ifc", %{"mode" => "enforce"})
-             )
-
     assert {:ok, plan} =
              MeetingPlan.ensure(group_id, item, occurrence, publication_target: target)
 
@@ -1352,12 +1341,7 @@ defmodule SalixMeet.MeetingPlanTest do
         ] do
       evidence = %{
         "sources_label" => ["scope|test|@" <> user_id],
-        "declassified" => [],
-        "decision" => %{
-          "outcome" => "allow",
-          "request" => "src:meeting-task",
-          "sources" => [%{"ref" => "src:original-" <> user_id, "clause" => "flow"}]
-        }
+        "decision" => %{"sources" => [%{"ref" => "original-" <> user_id}]}
       }
 
       assert {:ok, %{"status" => "saved"}} =
@@ -1381,9 +1365,7 @@ defmodule SalixMeet.MeetingPlanTest do
                  context["connect_id"],
                  user_id,
                  "Changed retry",
-                 put_in(evidence, ["decision", "sources"], [
-                   %{"ref" => "src:changed-retry", "clause" => "flow"}
-                 ]),
+                 put_in(evidence, ["decision", "sources"], [%{"ref" => "changed-retry"}]),
                  worker_id,
                  session_id
                )
@@ -1416,7 +1398,7 @@ defmodule SalixMeet.MeetingPlanTest do
              }
 
       assert get_in(recipient, ["report", "source_evidence", "decision", "sources"]) == [
-               %{"ref" => "src:original-" <> recipient["user_id"], "clause" => "flow"}
+               %{"ref" => "original-" <> recipient["user_id"]}
              ]
     end
 
@@ -1441,7 +1423,7 @@ defmodule SalixMeet.MeetingPlanTest do
              )
 
     assert {:ok, context} = SalixMeet.PersonalPreparation.context(plan)
-    evidence = %{"sources_label" => ["scope|test|@UPENG"], "declassified" => []}
+    evidence = %{"sources_label" => ["scope|test|@UPENG"]}
 
     assert {:error, :invalid_personal_preparation_report} =
              SalixMeet.PersonalPreparation.submit(
@@ -1557,7 +1539,7 @@ defmodule SalixMeet.MeetingPlanTest do
              )
   end
 
-  test "IFC-off Worker saves reviewed public-source advice and never reads private memory", ctx do
+  test "Worker saves reviewed public-source advice and never reads private memory", ctx do
     previous_runtime = SystemsRuntime.get_env(:salix_agent, :meeting_preparation_mod)
     previous_oauth = SystemsRuntime.get_env(:salix_agent, :oauth_store_mod)
     previous_provider = SystemsRuntime.get_env(:salix_meet, :personal_preparation_mod)
@@ -1584,7 +1566,7 @@ defmodule SalixMeet.MeetingPlanTest do
                publication_target: slack_publication_target("worker-tools")
              )
 
-    {worker, session, task} = start_research_task!(group_id, router_id, plan)
+    {worker, session, _task} = start_research_task!(group_id, router_id, plan)
 
     assert {:ok, event} =
              SalixAgent.AgentWorkspace.prepare_write(
@@ -1605,8 +1587,7 @@ defmodule SalixMeet.MeetingPlanTest do
         group_id: group_id,
         role: "worker",
         runtime_kind: :internal,
-        llm_tool_envelope: true,
-        ifc_mode: :off
+        llm_tool_envelope: true
       }
       |> SalixAgent.TestSupport.with_plugin_projection()
 
@@ -1622,7 +1603,7 @@ defmodule SalixMeet.MeetingPlanTest do
       "dispatch_revision" => plan["preparation"]["dispatch_revision"]
     }
 
-    execute = fn name, params, evidence ->
+    execute = fn name, params ->
       [result] =
         SalixAgent.Tools.execute(
           [
@@ -1631,13 +1612,8 @@ defmodule SalixMeet.MeetingPlanTest do
               name: "call",
               args: %{
                 "tool" => "meeting.preparation." <> name,
-                "params" => Map.merge(args, params),
-                "ifc" => %{
-                  "sources" =>
-                    Enum.map(get_in(evidence || %{}, ["decision", "sources"]) || [], & &1["ref"])
-                }
-              },
-              ifc_evidence: evidence
+                "params" => Map.merge(args, params)
+              }
             }
           ],
           tool_ctx
@@ -1646,66 +1622,31 @@ defmodule SalixMeet.MeetingPlanTest do
       result
     end
 
-    run = fn name, params, evidence ->
-      result = execute.(name, params, evidence)
+    run = fn name, params ->
+      result = execute.(name, params)
       refute result.error, inspect(result)
       result
     end
 
-    for mode <- ["off", "audit", "enforce"] do
-      assert {:ok, _} =
-               SalixStore.CasRecord.update(
-                 Keys.ctl_group(group_id),
-                 &Map.put(&1, "ifc", %{"mode" => mode})
-               )
-
-      [denied] =
-        SalixAgent.Tools.execute(
-          [
-            %{
-              id: "private-read-" <> mode,
-              name: "call",
-              args: %{
-                "tool" => "meeting.preparation.read_team_memory",
-                "params" => Map.put(args, "path", "/memory/meetings/previous.md")
-              }
+    [denied] =
+      SalixAgent.Tools.execute(
+        [
+          %{
+            id: "private-read",
+            name: "call",
+            args: %{
+              "tool" => "meeting.preparation.read_team_memory",
+              "params" => Map.put(args, "path", "/memory/meetings/previous.md")
             }
-          ],
-          tool_ctx
-        )
+          }
+        ],
+        tool_ctx
+      )
 
-      assert denied.error or denied[:status] == "guidance", inspect(denied)
-      refute denied.content =~ "Private meeting notes"
-    end
+    assert denied.error or denied[:status] == "guidance", inspect(denied)
+    refute denied.content =~ "Private meeting notes"
 
-    assert {:ok, _} =
-             SalixStore.CasRecord.update(
-               Keys.ctl_group(group_id),
-               &Map.put(&1, "ifc", %{"mode" => "enforce"})
-             )
-
-    for mode <- [:off, :audit] do
-      [denied] =
-        SalixAgent.Tools.execute(
-          [
-            %{
-              id: "stale-private-read",
-              name: "call",
-              args: %{
-                "tool" => "meeting.preparation.read_team_memory",
-                "params" => Map.put(args, "path", "/memory/meetings/previous.md")
-              }
-            }
-          ],
-          Map.put(tool_ctx, :ifc_mode, mode)
-        )
-
-      assert denied.error or denied[:status] == "guidance", inspect(denied)
-      refute denied.content =~ "Private meeting notes"
-    end
-
-    status = run.("read_status", %{}, nil)
-    assert status.ifc["label"] == ["task|" <> task["conversation_id"]]
+    status = run.("read_status", %{})
 
     assert Jason.decode!(status.content) == %{
              "shared_report_saved" => false,
@@ -1713,121 +1654,14 @@ defmodule SalixMeet.MeetingPlanTest do
              "personal_research_complete" => false
            }
 
-    context = run.("personal_context", %{}, nil) |> Map.fetch!(:content) |> Jason.decode!()
-
-    person = run.("read_recipient", %{"user_id" => "UPENG"}, nil)
-    assert person.ifc["label"] == ["scope|#{context["connect_id"]}|@UPENG"]
-    assert Jason.decode!(person.content)["recipient"]["user_id"] == "UPENG"
-    refute person.content =~ "UJINFEI"
-    refute person.content =~ "source_label"
-
-    # Use the actual read result through the ordinary transcript stamping and
-    # IFC decision seams. Only provider membership facts are fixture data.
-    previous_facts = SystemsRuntime.get_env(:salix_agent, :ifc_facts_mod)
-    SystemsRuntime.put_env(:salix_agent, :ifc_facts_mod, RecipientFacts)
-    on_exit(fn -> restore(:salix_agent, :ifc_facts_mod, previous_facts) end)
-
+    context = run.("personal_context", %{}) |> Map.fetch!(:content) |> Jason.decode!()
     connect_id = context["connect_id"]
-    space = "space|" <> connect_id
-    principal = "agent|" <> worker
 
-    origin = %{
-      "ifc" => %{"integrity" => "command", "principal" => principal, "label" => ["agent_private"]}
-    }
-
-    command = %{
-      id: "recipient-command",
-      role: "user",
-      content: "Prepare reports",
-      source_message_id: "recipient-command",
-      trusted_origin: origin
-    }
-
-    build_wire = fn messages ->
-      SalixAgent.IFC.Context.build(%{messages: messages},
-        source_message_id: "recipient-command",
-        source_message_ids: ["recipient-command"],
-        trusted_origin: origin
-      )
-    end
-
-    command_ctx = Map.put(tool_ctx, :ifc, build_wire.([command]))
-
-    read_call = %{
-      id: person.id,
-      name: "meeting.preparation.read_recipient",
-      args: Map.put(args, "user_id", "UPENG")
-    }
-
-    [stamped_person] =
-      SalixAgent.IFC.Check.stamp_results([person], [read_call], command_ctx)
-
-    transcript_person = stamped_person |> Map.put(:role, "tool")
-    source_ref = SalixAgent.IFC.result_ref(stamped_person.id)
-
-    publication_ctx =
-      tool_ctx
-      |> Map.put(:ifc, build_wire.([command, transcript_person]))
-      |> Map.put(:ifc_mode, :enforce)
-
-    Process.put(:recipient_facts, fn request ->
-      scopes =
-        Map.new(context["recipients"], fn recipient ->
-          {"scope|#{connect_id}|@#{recipient["user_id"]}",
-           %{"kind" => "direct", "within" => space}}
-        end)
-
-      membership =
-        Map.new(context["recipients"], fn recipient ->
-          {"scope|#{connect_id}|@#{recipient["user_id"]}",
-           %{
-             "members" => ["provider_user|#{connect_id}|#{recipient["user_id"]}"],
-             "revision" => 1
-           }}
-        end)
-
-      destination_user = request["destination"]["user_id"]
-
-      {:ok,
-       %{
-         "mode" => "enforce",
-         "scopes" => scopes,
-         "membership" => membership,
-         "placements" => %{},
-         "receipts" => [],
-         "policy" => %{},
-         "destination" => %{
-           "label" => ["scope|#{connect_id}|@#{destination_user}"],
-           "writers" => "any"
-         }
-       }}
-    end)
-
-    publication = %{
-      id: "recipient-source-publication",
-      name: "meeting.preparation.publish_personal_report",
-      args:
-        Map.merge(args, %{
-          "connect_id" => connect_id,
-          "user_id" => "UPENG",
-          "report" => "Preparation for " <> Jason.decode!(person.content)["recipient"]["name"]
-        }),
-      ifc: %{"request" => publication_ctx.ifc["request"], "sources" => [source_ref]}
-    }
-
-    assert [{:execute, admitted}] =
-             SalixAgent.IFC.Check.authorize([{:execute, publication}], publication_ctx)
-
-    assert admitted.ifc_evidence["sources_label"] == stamped_person.ifc["label"]
-
-    other_person = put_in(publication, [:args, "user_id"], "UJINFEI")
-
-    assert [{:blocked, refusal}] =
-             SalixAgent.IFC.Check.authorize([{:execute, other_person}], publication_ctx)
-
-    assert refusal.status == "guidance"
-    restore(:salix_agent, :ifc_facts_mod, previous_facts)
-    Process.delete(:recipient_facts)
+    person = run.("read_recipient", %{"user_id" => "UPENG"})
+    person_content = Jason.decode!(person.content)
+    assert person_content["source_label"] == ["scope|#{connect_id}|@UPENG"]
+    assert person_content["recipient"]["user_id"] == "UPENG"
+    refute person.content =~ "UJINFEI"
 
     # Preserve actual stored originals for the mandatory review, not fabricated refs.
     {:ok, actor_pid} =
@@ -1837,16 +1671,16 @@ defmodule SalixMeet.MeetingPlanTest do
       events =
         Enum.flat_map(
           [
-            {9001, "recipient-original", "meeting.preparation.read_recipient", person.content,
-             person.ifc["label"]},
+            {9001, "recipient-original", "meeting.preparation.read_recipient", person.content},
             {9002, "research-original", "meeting.preparation.read_shared_source",
              Jason.encode!(%{
                "messages" => [
                  %{"user" => "UPENG", "text" => "Review the original calendar example."}
-               ]
-             }), ["scope|#{connect_id}|CPUBLIC"]}
+               ],
+               "source_label" => ["scope|#{connect_id}|CPUBLIC"]
+             })}
           ],
-          fn {message_id, id, name, content, label} ->
+          fn {message_id, id, name, content} ->
             [
               %{
                 "type" => "async_tool_call_started",
@@ -1857,12 +1691,7 @@ defmodule SalixMeet.MeetingPlanTest do
               %{
                 "type" => "async_tool_call_completed",
                 "tool_call_id" => id,
-                "result" => %{
-                  "name" => name,
-                  "content" => content,
-                  "error" => false,
-                  "ifc" => %{"label" => label}
-                }
+                "result" => %{"name" => name, "content" => content, "error" => false}
               },
               %{
                 "type" => "delivery",
@@ -1884,11 +1713,10 @@ defmodule SalixMeet.MeetingPlanTest do
 
     evidence = %{
       "sources_label" => ["scope|#{connect_id}|@UPENG", "scope|#{connect_id}|CPUBLIC"],
-      "declassified" => [],
       "decision" => %{
         "sources" => [
-          %{"ref" => "src:a-9001"},
-          %{"ref" => "src:a-9002"}
+          %{"ref" => "recipient-original"},
+          %{"ref" => "research-original"}
         ]
       }
     }
@@ -1904,9 +1732,9 @@ defmodule SalixMeet.MeetingPlanTest do
             %{
               "connect_id" => context["connect_id"],
               "user_id" => "UJINFEI",
-              "report" => "Unsupported draft"
-            },
-            %{"decision" => %{"sources" => [%{"ref" => "src:a-404"}]}}
+              "report" => "Unsupported draft",
+              "sources" => ["missing-call"]
+            }
           )
 
         assert failed.error
@@ -1917,9 +1745,9 @@ defmodule SalixMeet.MeetingPlanTest do
           %{
             "connect_id" => context["connect_id"],
             "user_id" => "UPENG",
-            "report" => "Review the original calendar example."
-          },
-          evidence
+            "report" => "Review the original calendar example.",
+            "sources" => ["recipient-original", "research-original"]
+          }
         )
       after
         restore(:salix_agent, :llm, previous_llm)
@@ -1927,7 +1755,7 @@ defmodule SalixMeet.MeetingPlanTest do
 
     assert Jason.decode!(result.content)["status"] == "saved"
 
-    assert run.("read_status", %{}, nil).content |> Jason.decode!() == %{
+    assert run.("read_status", %{}).content |> Jason.decode!() == %{
              "shared_report_saved" => false,
              "personal_reports_pending" => true,
              "personal_research_complete" => false
@@ -1940,7 +1768,7 @@ defmodule SalixMeet.MeetingPlanTest do
   end
 
   @tag :org_authority
-  test "IFC-off organization research saves shared preparation and rejects private or stale work",
+  test "organization research saves shared preparation and rejects private or stale work",
        ctx do
     %{group_id: group_id, router_agent_id: router_id} = ctx
     {item, occurrence} = live_calendar_occurrence!(group_id)
@@ -2011,12 +1839,6 @@ defmodule SalixMeet.MeetingPlanTest do
                SystemsClock.system_time(:millisecond)
              )
 
-    assert {:ok, _} =
-             SalixStore.CasRecord.update(
-               Keys.ctl_group(group_id),
-               &Map.put(&1, "ifc", %{"mode" => "off"})
-             )
-
     assert {:ok, plan} =
              MeetingPlan.ensure(group_id, item, occurrence,
                publication_target: target,
@@ -2047,7 +1869,7 @@ defmodule SalixMeet.MeetingPlanTest do
       Map.get(router_input, "trusted_origin") || Map.get(router_input, :trusted_origin)
 
     assert router_origin["meeting_preparation"]["role"] == "router"
-    assert router_origin["ifc"]["integrity"] == "command"
+    assert router_origin["authority"]["integrity"] == "command"
 
     previous_delivery = SystemsRuntime.get_env(:salix_im, :agent_delivery_mod)
     SystemsRuntime.put_env(:salix_im, :agent_delivery_mod, TaskDelivery)
@@ -2082,7 +1904,6 @@ defmodule SalixMeet.MeetingPlanTest do
         group_id: group_id,
         role: "router",
         runtime_kind: :internal,
-        ifc_mode: :off,
         source_message_ids: [source_id],
         trusted_origin: router_origin
       }
@@ -2185,31 +2006,17 @@ defmodule SalixMeet.MeetingPlanTest do
       )
 
     origin = payload[:trusted_origin]
-    assert origin["ifc"]["integrity"] == "command"
-    assert {:ok, {:agent, ^worker}} = SalixIFC.Codec.decode_principal(origin["ifc"]["principal"])
-    assert origin["ifc"]["label"] == ["task|" <> task["conversation_id"]]
+    assert origin["authority"]["integrity"] == "command"
 
-    wire =
-      SalixAgent.IFC.Context.build(
-        %{
-          messages: [
-            payload
-            |> Map.put(:id, "captured-command")
-            |> Map.put(:source_message_id, opts[:source_message_id])
-          ]
-        },
-        source_message_id: opts[:source_message_id],
-        source_message_ids: [opts[:source_message_id]],
-        trusted_origin: origin
-      )
+    assert {:ok, {:agent, ^worker}} =
+             SalixAgent.Principal.decode(origin["authority"]["principal"])
 
-    assert {:ok, %{requester: {:agent, ^worker}}} = SalixAgent.IFC.Context.activation(wire)
+    assert {:agent, ^worker} = SalixAgent.Principal.from_origin(origin)
 
     tool_ctx = %{
       agent_id: worker,
       session_id: session,
       group_id: group_id,
-      ifc_mode: :off,
       source_message_ids: [opts[:source_message_id]],
       trusted_origin: origin
     }
@@ -2286,7 +2093,7 @@ defmodule SalixMeet.MeetingPlanTest do
              )
 
     scopes =
-      SalixAgent.IFC.Context.organization_scopes(
+      SalixAgent.OrganizationScopes.of(
         %{
           messages: [
             payload
@@ -2296,7 +2103,7 @@ defmodule SalixMeet.MeetingPlanTest do
               role: "user",
               id: "later-data",
               source_message_id: "later-data",
-              trusted_origin: %{"ifc" => %{"integrity" => "data"}}
+              trusted_origin: %{"authority" => %{"integrity" => "data"}}
             }
           ]
         },
@@ -2307,7 +2114,7 @@ defmodule SalixMeet.MeetingPlanTest do
 
     mixed_ctx =
       tool_ctx
-      |> Map.put(:trusted_origin, %{"ifc" => %{"integrity" => "data"}})
+      |> Map.put(:trusted_origin, %{"authority" => %{"integrity" => "data"}})
       |> Map.put(:organization_scopes, scopes)
 
     forbidden = %{
@@ -2330,8 +2137,7 @@ defmodule SalixMeet.MeetingPlanTest do
                Map.put(mixed_ctx, :organization_scopes, scopes ++ [stale_scope])
              )
 
-    assert :ok =
-             SalixMeet.PreparationAuthority.authorize_call(read, %{mixed_ctx | ifc_mode: :off})
+    assert :ok = SalixMeet.PreparationAuthority.authorize_call(read, mixed_ctx)
 
     for denied <- [
           %{name: "im_api.slack.send_dm", args: %{"user_id" => "UOTHER", "text" => "unrelated"}},
@@ -2403,26 +2209,12 @@ defmodule SalixMeet.MeetingPlanTest do
         "participant_actor_type" => participant["actor_type"]
       })
 
-    assert {:ok, ^worker, delayed_payload, delayed_opts} =
+    assert {:ok, ^worker, delayed_payload, _delayed_opts} =
              SalixIM.ConversationDelivery.materialize_agent(delayed_record)
 
     delayed_origin = delayed_payload[:trusted_origin]
     assert delayed_origin["meeting_preparation"]["cleanup_only"] == true
-    assert {:agent, ^worker} = SalixAgent.IFC.principal(delayed_origin)
-
-    delayed_wire =
-      SalixAgent.IFC.Context.build(
-        %{
-          messages: [
-            delayed_payload
-            |> Map.put(:id, "delayed-command")
-            |> Map.put(:source_message_id, delayed_opts[:source_message_id])
-          ]
-        },
-        source_message_id: delayed_opts[:source_message_id],
-        source_message_ids: [delayed_opts[:source_message_id]],
-        trusted_origin: delayed_origin
-      )
+    assert {:agent, ^worker} = SalixAgent.Principal.from_origin(delayed_origin)
 
     completion_ctx = Map.put(tool_ctx, :trusted_origin, delayed_origin)
 
@@ -2435,7 +2227,6 @@ defmodule SalixMeet.MeetingPlanTest do
       |> Map.put(:role, "worker")
       |> Map.put(:runtime_kind, :internal)
       |> Map.put(:source_message_id, opts[:source_message_id])
-      |> Map.put(:ifc, delayed_wire)
       |> SalixAgent.TestSupport.with_plugin_projection()
 
     cleanup_ctx =

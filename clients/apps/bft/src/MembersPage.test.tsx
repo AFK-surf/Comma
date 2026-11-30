@@ -1,0 +1,215 @@
+import { cleanup, render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { membersSchema, type BftMembers } from "./api";
+import { MembersPage, type MemberWrites } from "./MembersPage";
+
+afterEach(cleanup);
+
+const t3AdminFixtureRaw = {
+  viewer: {
+    user_id: "usr_owner",
+    role: "owner",
+    can_manage: true,
+    can_grant_owner: true,
+  },
+  members: [
+    {
+      user_id: "usr_owner",
+      name: "Maya Chen",
+      email: "maya@acme.test",
+      mobile: null,
+      role: "owner",
+      joined_at: "2026-01-10T00:00:00Z",
+      sso: true,
+      sso_provider: "google",
+      team_workspace: {
+        binding_id: "bnd_1",
+        binding_version: 2,
+        status: "active",
+        team_workspace_id: "ws_team_1",
+        comma_email: "maya@acme.test",
+        comma_user_id: "cu_1",
+        cap_credits: 120_000_000,
+        cap_is_custom: true,
+        used_credits: 62_500_000,
+        remaining_credits: 57_500_000,
+        effective_remaining_credits: 57_500_000,
+      },
+    },
+    {
+      user_id: "usr_pending",
+      name: "Priya Raman",
+      email: "priya@acme.test",
+      mobile: null,
+      role: "member",
+      joined_at: "2026-06-01T00:00:00Z",
+      sso: false,
+      sso_provider: null,
+      team_workspace: {
+        binding_id: "bnd_2",
+        binding_version: 1,
+        status: "pending_acceptance",
+        team_workspace_id: null,
+        comma_email: "priya@acme.test",
+        comma_user_id: null,
+        cap_credits: null,
+        cap_is_custom: false,
+        used_credits: null,
+        remaining_credits: null,
+        effective_remaining_credits: null,
+      },
+    },
+    {
+      user_id: "usr_unbound",
+      name: "Wen Li",
+      email: "wen@acme.test",
+      mobile: null,
+      role: "member",
+      joined_at: "2026-07-01T00:00:00Z",
+      sso: false,
+      sso_provider: null,
+      team_workspace: null,
+    },
+  ],
+  team_workspace_pool: {
+    exists: true,
+    pool_billing_account_id: "ba_pool_acme",
+    purchased_seats: 6,
+    member_count: 8,
+    over_purchased_seats: true,
+    cft_billed_separately: true,
+    default_member_cap_credits: 80_000_000,
+    credits_per_seat: 80_000_000,
+    window_id: "win_2026_11",
+    period_start: "2026-11-01T00:00:00Z",
+    period_end: "2026-12-01T00:00:00Z",
+    granted_credits: 480_000_000,
+    used_credits: 62_500_000,
+    remaining_credits: 417_500_000,
+  },
+};
+
+const t3NonAdminFixtureRaw = {
+  viewer: {
+    user_id: "usr_pending",
+    role: "member",
+    can_manage: false,
+    can_grant_owner: false,
+  },
+  members: [
+    {
+      user_id: "usr_owner",
+      name: "Maya Chen",
+      email: "maya@acme.test",
+      mobile: null,
+      role: "owner",
+      joined_at: "2026-01-10T00:00:00Z",
+      sso: false,
+      sso_provider: null,
+      team_workspace: null,
+    },
+  ],
+  team_workspace_pool: {
+    exists: true,
+    pool_billing_account_id: "ba_pool_acme",
+    purchased_seats: 6,
+    member_count: 8,
+    over_purchased_seats: true,
+    cft_billed_separately: true,
+    default_member_cap_credits: 80_000_000,
+    credits_per_seat: 80_000_000,
+    window_id: "win_2026_11",
+    period_start: "2026-11-01T00:00:00Z",
+    period_end: "2026-12-01T00:00:00Z",
+  },
+};
+
+function makeWrites(overrides: Partial<MemberWrites> = {}): MemberWrites {
+  const parsed = membersSchema.parse(t3AdminFixtureRaw);
+  return {
+    invite: vi.fn().mockResolvedValue(parsed),
+    changeRole: vi.fn().mockResolvedValue(parsed),
+    remove: vi.fn().mockResolvedValue(parsed),
+    bindComma: vi.fn().mockResolvedValue(parsed),
+    unbindComma: vi.fn().mockResolvedValue(parsed),
+    adjustCreditCap: vi.fn().mockResolvedValue(parsed),
+    ...overrides,
+  };
+}
+
+describe("MembersPage team workspace contract A", () => {
+  it("parses T3 Contract A admin payload including null pending_acceptance fields and renders 6 columns", () => {
+    const data: BftMembers = membersSchema.parse(t3AdminFixtureRaw);
+    render(
+      <MembersPage
+        members={{ state: "ready", data }}
+        onRetry={vi.fn()}
+        org="acme"
+        orgName="Acme Robotics"
+        writes={makeWrites()}
+      />
+    );
+
+    const strip = screen.getByTestId("bft-team-pool-strip");
+    expect(within(strip).getByText(/\$480/)).toBeInTheDocument();
+    expect(within(strip).getByText(/\$62\.50/)).toBeInTheDocument();
+
+    // Active row has Adjust + Rebind + Unbind; pending_acceptance has Rebind + Unbind but NO Adjust; unbound has Bind only.
+    expect(screen.getAllByRole("button", { name: "Adjust" })).toHaveLength(1);
+    expect(screen.getAllByRole("button", { name: "Unbind" })).toHaveLength(2);
+    expect(screen.getAllByRole("button", { name: "Bind" })).toHaveLength(1);
+  });
+
+  it("hides pool dollar figures for non-admin viewers without rendering $0", () => {
+    const data: BftMembers = membersSchema.parse(t3NonAdminFixtureRaw);
+    render(
+      <MembersPage
+        members={{ state: "ready", data }}
+        onRetry={vi.fn()}
+        org="acme"
+        orgName="Acme Robotics"
+        writes={makeWrites()}
+      />
+    );
+
+    const strip = screen.getByTestId("bft-team-pool-strip");
+    expect(
+      within(strip).getByText(/6 purchased seats \(\$80 \/ seat\)/)
+    ).toBeInTheDocument();
+    expect(within(strip).queryByText(/\$0/)).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Adjust" })).not.toBeInTheDocument();
+    // Non-admin viewing another member with `team_workspace: null` shows `—`, never `Not bound`.
+    expect(screen.queryByText("Not bound")).not.toBeInTheDocument();
+  });
+
+  it("rejects empty cap input instead of saving $0 and converts valid USD to micro-credits", async () => {
+    const user = userEvent.setup();
+    const adjustCreditCap = vi
+      .fn()
+      .mockResolvedValue(membersSchema.parse(t3AdminFixtureRaw));
+    const data: BftMembers = membersSchema.parse(t3AdminFixtureRaw);
+    render(
+      <MembersPage
+        members={{ state: "ready", data }}
+        onRetry={vi.fn()}
+        org="acme"
+        orgName="Acme Robotics"
+        writes={makeWrites({ adjustCreditCap })}
+      />
+    );
+
+    await user.click(screen.getByRole("button", { name: "Adjust" }));
+    const dialog = screen.getByRole("dialog", { name: "Adjust personal credit cap" });
+    const input = within(dialog).getByRole("spinbutton");
+    await user.clear(input);
+    await user.click(within(dialog).getByRole("button", { name: "Save cap" }));
+    expect(adjustCreditCap).not.toHaveBeenCalled();
+
+    await user.type(input, "125.5");
+    await user.click(within(dialog).getByRole("button", { name: "Save cap" }));
+    expect(adjustCreditCap).toHaveBeenCalledWith("usr_owner", {
+      cap_credits: 125_500_000,
+    });
+  });
+});

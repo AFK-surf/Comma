@@ -6,11 +6,6 @@ defmodule SalixWeb.StationHostedTasks do
   (`SalixStore.StationTaskIndex`), which says which Device runs the station;
   only that Device's connected run is asked. A write names its Group
   (`requester_name`), for a station several Groups write in.
-
-  What a station says of its own Task carries no information-flow label, so
-  the IFC check reads it as an unlabelled read (agent-private), and a write
-  into it is decided like any write into a Conversation whose audience Salix
-  does not know (`SalixAgent.IFC.Check`).
   """
   @behaviour SalixIM.Ports.StationHostedTasks
 

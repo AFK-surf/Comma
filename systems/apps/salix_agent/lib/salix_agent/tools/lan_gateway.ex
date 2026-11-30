@@ -632,7 +632,7 @@ It needs a gateway whose lan_gateway methods include lan_tcp_dial. Use device.la
     path = "/artifacts/lan/" <> SystemsRuntime.Proc.uuid() <> extension(mime)
 
     case SalixAgent.FileBackend.prepare_write(
-           SalixAgent.StorageAuthorization.replacing_content(ctx),
+           ctx,
            path,
            body
          ) do

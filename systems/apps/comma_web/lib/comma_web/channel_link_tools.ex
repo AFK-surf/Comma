@@ -6,7 +6,7 @@ defmodule CommaWeb.ChannelLinkTools do
   way Settings › Channels does it, without opening Settings.
 
   The requester is the sender of the message the turn answers, from its
-  server-sealed principal (`SalixAgent.IFC.principal/1`): the Comma user who
+  server-sealed principal (`SalixAgent.Principal.from_origin/1`): the Comma user who
   owns the Group's Workspace, or a chat user linked to that account
   (`Comma.ProviderUserLinks`). Nobody else connects a channel.
 
@@ -327,7 +327,7 @@ defmodule CommaWeb.ChannelLinkTools do
     origin = ctx[:trusted_origin] || %{}
 
     with {:ok, workspace} <- Workspaces.get_by_group(ctx[:group_id]),
-         {:ok, user_id} <- requester_id(SalixAgent.IFC.principal(origin)),
+         {:ok, user_id} <- requester_id(SalixAgent.Principal.from_origin(origin)),
          true <- workspace["owner_user_id"] == user_id || {:error, :forbidden},
          {:ok, user} <- Accounts.get_user(user_id) do
       {:ok, user, workspace}

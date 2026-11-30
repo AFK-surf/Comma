@@ -5,12 +5,38 @@ defmodule BillingCore.Metering.PendingChargeSweepTest do
 
   @repo BillingCore.Repo
 
-  # SQL runner that tallies billing_accounts upserts so we can assert the sweep
-  # ensures an account at most once per (sweep, account) instead of per charge.
+  # SQL runner that tallies billing_accounts ensure_account checks/upserts so we
+  # can assert the sweep ensures an account at most once per (sweep, account)
+  # instead of per charge, and skips DO UPDATE on the read-only fast path.
   defmodule CountingSQL do
     def query!(repo, sql, params, opts \\ []) do
+      if String.contains?(sql, "FROM billing_accounts a") do
+        :ets.update_counter(:sweep_account_upserts, :checks, 1, {:checks, 0})
+      end
+
       if String.contains?(sql, "INSERT INTO billing_accounts") do
-        :ets.update_counter(:sweep_account_upserts, :count, 1, {:count, 0})
+        :ets.update_counter(:sweep_account_upserts, :upserts, 1, {:upserts, 0})
+      end
+
+      Ecto.Adapters.SQL.query!(repo, sql, params, opts)
+    end
+  end
+
+  # SQL runner that, the first time this sweep checks an account (after it
+  # has claimed its rows and before it replays them), runs a second sweep as
+  # another replica would, and records how many rows that sweep selected.
+  defmodule ConcurrentSweepSQL do
+    def query!(repo, sql, params, opts \\ []) do
+      if String.contains?(sql, "FROM billing_accounts a") and
+           :ets.insert_new(:concurrent_sweep, {:started, true}) do
+        %{selected_count: selected} =
+          PricingBackfill.run(%{
+            repo: repo,
+            now: :ets.lookup_element(:concurrent_sweep, :now, 2),
+            limit: 100
+          })
+
+        :ets.insert(:concurrent_sweep, {:selected, selected})
       end
 
       Ecto.Adapters.SQL.query!(repo, sql, params, opts)
@@ -184,7 +210,7 @@ defmodule BillingCore.Metering.PendingChargeSweepTest do
              pending_row(other_id, "usage_other")
   end
 
-  test "ensure_account is hoisted: one upsert per account regardless of charge count" do
+  test "ensure_account is hoisted: one read-only check per account and zero upserts on existing accounts" do
     account_id = ensure_account("example-ba-hoist")
     seed_pending(account_id, "usage_hoist_1")
     seed_pending(account_id, "usage_hoist_2")
@@ -199,8 +225,66 @@ defmodule BillingCore.Metering.PendingChargeSweepTest do
 
     assert summary.selected_count == 3
 
-    [{:count, upserts}] = :ets.lookup(:sweep_account_upserts, :count)
-    assert upserts == 1
+    [{:checks, checks}] = :ets.lookup(:sweep_account_upserts, :checks)
+    assert checks == 1
+    assert [] == :ets.lookup(:sweep_account_upserts, :upserts)
+  end
+
+  test "rows one replica's sweep claimed are not replayed by another replica's sweep" do
+    account_id = ensure_account("example-ba-concurrent")
+    seed_pending(account_id, "usage_concurrent_1")
+    seed_pending(account_id, "usage_concurrent_2")
+
+    now = ~U[2026-07-09 12:00:00Z]
+    :ets.new(:concurrent_sweep, [:named_table, :public, :set])
+    :ets.insert(:concurrent_sweep, {:now, now})
+
+    summary =
+      PricingBackfill.run(%{repo: @repo, sql_runner: ConcurrentSweepSQL, now: now, limit: 100})
+
+    assert summary.selected_count == 2
+    assert :ets.lookup_element(:concurrent_sweep, :selected, 2) == 0
+
+    for source_key <- ["usage_concurrent_1", "usage_concurrent_2"] do
+      row = pending_row(account_id, source_key)
+      assert row.attempts == 1
+      assert seconds_between(now, row.next_attempt_at) == 60
+    end
+  end
+
+  test "a row whose replay raises is backed off without stopping the sweep" do
+    account_id = ensure_account("example-ba-poison")
+
+    seed_pending(account_id, "usage_poison",
+      snapshot: %{"meter_components" => [%{"component" => 1, "quantity" => 1}]}
+    )
+
+    seed_pending(account_id, "usage_after_poison")
+
+    now = ~U[2026-07-09 12:00:00Z]
+    summary = PricingBackfill.run(%{repo: @repo, now: now, limit: 100})
+
+    assert summary.selected_count == 2
+    assert summary.backed_off_count == 1
+    assert summary.failed_count == 1
+    assert [{"exception:" <> _exception, 1}] = Map.to_list(summary.failed_reasons)
+    assert %{attempts: 1, status: "pending"} = pending_row(account_id, "usage_poison")
+    assert %{attempts: 1, status: "pending"} = pending_row(account_id, "usage_after_poison")
+  end
+
+  test "a sweep summary names the missing price and the failure of the rows it backs off" do
+    account_id = ensure_account("example-ba-reasons")
+    seed_pending(account_id, "usage_unpriced_1")
+    seed_pending(account_id, "usage_unpriced_2")
+    other_id = ensure_account("example-ba-reasons-other")
+    seed_pending(other_id, "usage_wrong_surface", snapshot: %{"surface" => "bridge"})
+
+    summary =
+      PricingBackfill.run(%{repo: @repo, now: ~U[2026-07-09 12:00:00Z], limit: 100})
+
+    assert summary.selected_count == 3
+    assert summary.unpriced == %{"unpriced_provider/unpriced_sku" => 2}
+    assert summary.failed_reasons == %{"billing_account_surface_mismatch" => 1}
   end
 
   defp ensure_account(account_id) do
@@ -245,6 +329,8 @@ defmodule BillingCore.Metering.PendingChargeSweepTest do
       "product_owner_id" => account_id,
       "metered_at" => DateTime.to_iso8601(metered_at)
     }
+
+    snapshot = Map.merge(snapshot, Keyword.get(opts, :snapshot, %{}))
 
     Ecto.Adapters.SQL.query!(
       @repo,

@@ -58,7 +58,7 @@ defmodule SalixAgent.Tools.LiveActivityTest do
            ]
   end
 
-  test "upsert, end, and list delegate to adapter with IFC group audience and clear error hints" do
+  test "upsert, end, and list delegate to adapter with clear error hints" do
     router_ctx = %{agent_id: "agt_1", group_id: "grp_1", role: "router"}
     worker_ctx = %{agent_id: "agt_2", group_id: "grp_1", role: "worker"}
 

@@ -1,6 +1,7 @@
 // The hub (src/sessions/hub.ts): routing, sessions, turns, nudges, waits, stops, sign-in retries, hold and release,
 // recover and handover, eviction, single-session connects, the station's own chat. Ported from
 // the Rust station's hub/tests.rs, on a real Store, a fake chat platform and fake runtimes.
+import { RuntimeStartError } from "../src/agents/runtime.ts";
 import assert from "node:assert/strict";
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -402,6 +403,26 @@ test("stop while waiting ends the jobs that would bring it back, but not its ser
   const state = (id: string) => r.store.getJob(id)!.state;
   assert.deepEqual([state("build"), state("watch"), state("page")], ["stopped", "stopped", "running"]);
   assert.equal(r.chat.lastText(), "已停止当前任务");
+  await r.close();
+});
+
+test("a session whose runtime cannot start again (its login not lent) keeps its runtime session rather than open a new one", async () => {
+  const r = new Rig();
+  const m = message();
+  await r.accept(m);
+  await settle();
+  const first = r.claude.last();
+  const opened: (string | undefined)[] = [];
+  const open = r.claude.open.bind(r.claude);
+  r.claude.open = async (options, events) => {
+    opened.push(options.resume);
+    if (options.resume !== undefined) throw new RuntimeStartError("the subscription was signed out; sign in to it again in Settings");
+    return open(options, events);
+  };
+  first.end({ kind: "failed", reason: "auth", message: "401" });
+  await settle();
+  assert.deepEqual(opened, [first.sessionId], "not opened afresh");
+  assert.ok(r.chat.texts().some((t) => t.includes("无法启动 agent") && t.includes("sign in to it again")));
   await r.close();
 });
 
@@ -1434,8 +1455,8 @@ test("moved to another runtime, a conversation goes on afresh there, its history
   assert.equal(second.options.resume, undefined);
   assert.ok(matches(second.prompts[0]!, ["This is a new conversation", `session_history with chat ${key}`, `C1/${m.threadTs}`]), second.prompts[0]);
   assert.deepEqual(r.store.runtimeSessions(key), [
-    { id: first.id(), runtime: "claude" },
-    { id: second.id(), runtime: "codex" },
+    { id: first.id(), runtime: "claude", profile: "cc" },
+    { id: second.id(), runtime: "codex", profile: "cx" },
   ]);
   const rollouts = join(r.config.profiles[1]!.home, "sessions", "2026", "09", "02");
   mkdirSync(rollouts, { recursive: true });

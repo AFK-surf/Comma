@@ -466,12 +466,13 @@ defmodule SalixIM.Provider.OperationRegistry do
       "name" => "slack.search",
       "safety" => "read",
       "description" =>
-        "One page of indexed Slack messages matching query, newest first, including thread replies. Required query. count default 30, max 200. Continue by passing next_cursor back as cursor. sort is timestamp only (default desc); sort=score is rejected. Matching is case-insensitive substring on text and blocks. Juxtaposed terms AND; OR combines AND-groups; -term and -\"phrase\" exclude. Supported modifiers: from:<@U…> or from:U…, in:C… or in:<#C…>, after:YYYY-MM-DD, before:YYYY-MM-DD, has:file, quoted phrases. in: must be a channel id — resolve names with slack.list_channels. Unsupported syntax (-from:, has:link, on:, during:, in:channel_name, parentheses) errors rather than being ignored. Each human message's user field is an opaque Slack user ID, not a person's name. Before naming or attributing content to a person, call slack.get_user_info for every relevant ID. Never infer identity from message text, prior memory, or another user's profile. Files are metadata only; fetch bytes with slack.fetch_file. stale=true means this copy may lag a later edit. incomplete.reason=not_synced means older history is not indexed yet, not that there were no matches. This reads the local index, not Slack search.messages. Each message includes its exact permalink when available (for thread replies, pointing to that reply) and compact reactions when present.",
+        "Deterministic keyword search over Comma's mirror of Slack history: in:/from:/after:/before: filters, newest-first cursor pages, no ranking model. Long messages return a window around the first matching term with truncated=true; read full text with slack.get_thread_replies or slack.get_channel_history. One page of indexed Slack messages matching query, including thread replies, sized to stay readable in one tool result. Required query. count default 30, max 50; a page may hold fewer when hits are long, with has_more=true. Continue by passing next_cursor back as cursor. sort is timestamp only (default desc); sort=score is rejected. Matching is case-insensitive substring on text and blocks. Juxtaposed terms AND; OR combines AND-groups; -term and -\"phrase\" exclude. Supported modifiers: from:<@U…> or from:U…, in:C… or in:<#C…>, after:YYYY-MM-DD, before:YYYY-MM-DD, has:file, quoted phrases. in: must be a channel id — resolve names with slack.list_channels. Unsupported syntax (-from:, has:link, on:, during:, in:channel_name, parentheses) errors rather than being ignored. Each human message's user field is an opaque Slack user ID, not a person's name. Before naming or attributing content to a person, call slack.get_user_info for every relevant ID. Never infer identity from message text, prior memory, or another user's profile. Files are metadata only; fetch bytes with slack.fetch_file. stale=true means this copy may lag a later edit. incomplete.reason=not_synced means older history is not indexed yet, not that there were no matches. This reads the local index, not Slack search.messages. Each message includes its exact permalink when available (for thread replies, pointing to that reply) and compact reactions when present.",
       "required_params" => ["query"],
       "parameters" => %{
         "query" =>
           "Required search string. Case-insensitive. Whitespace-separated terms AND; OR combines AND-groups; -term / -\"phrase\" exclude. Quoted phrases are substrings. Modifiers: from:<@U…> / from:U…, in:C… / in:<#C…>, after:YYYY-MM-DD, before:YYYY-MM-DD, has:file. Mentions as <@U…>. Channel names are not accepted in in:.",
-        "count" => "Optional page size, default 30, max 200.",
+        "count" =>
+          "Optional page size, default 30, max 50. A page may hold fewer hits to stay within its size budget; follow next_cursor while has_more is true.",
         "cursor" => "Pass next_cursor from the previous page unchanged. Omit on the first page.",
         "sort" =>
           "Optional. Only timestamp is supported. Default timestamp. sort=score is rejected.",
@@ -487,7 +488,7 @@ defmodule SalixIM.Provider.OperationRegistry do
       "safety" => "read",
       "connect_required" => false,
       "description" =>
-        "Search retained Slack messages and processed media across this group's connected data domains. Every agent in the group uses the same search scope. Omit connect_id and channel for group-wide search; either is an optional narrowing filter. Default hybrid combines semantic ranking and literal case-insensitive substring matches; keyword and semantic are explicit alternatives. Results are grouped by message with the matching text/file/page/time locator. History has no fixed day window. Text is indexed in resumable slices; processed images, video, OCR, speech transcripts and documents participate. Background coverage is partial, and independent file edits may lag. No matches does not prove absence. Continue using next_cursor alone; the finite result window expires after 15 minutes and rechecks current access. Open original messages/files through their separately authorized read operations.",
+        "Best-effort relevance search across channels: hybrid semantic + keyword ranking over retained Slack messages and processed media. Available only where the semantic index runs; no match does not mean the message does not exist, so confirm with slack.search. Searches this group's connected data domains. Every agent in the group uses the same search scope. Omit connect_id and channel for group-wide search; either is an optional narrowing filter. Default hybrid combines semantic ranking and literal case-insensitive substring matches; keyword and semantic are explicit alternatives. Results are grouped by message with the matching text/file/page/time locator. History has no fixed day window. Text is indexed in resumable slices; processed images, video, OCR, speech transcripts and documents participate. Background coverage is partial, and independent file edits may lag. No matches does not prove absence. Continue using next_cursor alone; the finite result window expires after 15 minutes and rechecks current access. Open original messages/files through their separately authorized read operations.",
       "required_params" => [],
       "input_schema" => @message_search_schema,
       "example_params" => %{"query" => "为什么上次部署回滚了？", "mode" => "hybrid", "count" => 20}
@@ -1888,7 +1889,7 @@ defmodule SalixIM.Provider.OperationRegistry do
   @slack_by_name Map.new(@slack_operations, &{&1["name"], &1})
   @feishu_by_name Map.new(@feishu_operations, &{&1["name"], &1})
 
-  def api_names("slack"), do: Enum.map(@slack_operations, & &1["name"])
+  def api_names("slack"), do: Enum.map(slack_operations(), & &1["name"])
   def api_names("feishu"), do: Enum.map(@feishu_operations, & &1["name"])
   def api_names(_provider), do: []
 
@@ -1923,7 +1924,7 @@ defmodule SalixIM.Provider.OperationRegistry do
   @doc "The Feishu reads and content writes that take an optional `account` to run as a signed-in person."
   def feishu_account_api_names, do: @feishu_account_apis
 
-  def manual_api_entries("slack"), do: Enum.map(@slack_operations, &manual_entry/1)
+  def manual_api_entries("slack"), do: Enum.map(slack_operations(), &manual_entry/1)
   def manual_api_entries("feishu"), do: Enum.map(@feishu_operations, &manual_entry/1)
   def manual_api_entries(_provider), do: []
 
@@ -1965,6 +1966,28 @@ defmodule SalixIM.Provider.OperationRegistry do
   end
 
   def metadata(_provider, _api), do: {:error, :unsupported}
+
+  # The group message index runs only where `SalixAnalytics.SlackSemanticIndex`
+  # is active (not production). Where it does not, its operations are left out
+  # of the runtime API list and manual, so no agent is shown an operation that
+  # can only fail. Dispatch metadata keeps them: a direct call still gets
+  # `MessageSearch`'s own unavailable error. The registry is compile-time; this
+  # filter runs per call.
+  @message_index_operations ~w(slack.message_search slack.semantic_search)
+
+  defp slack_operations do
+    if message_index_active?(),
+      do: @slack_operations,
+      else: Enum.reject(@slack_operations, &(&1["name"] in @message_index_operations))
+  end
+
+  # Same test as `SalixIM.Provider.Slack.MessageSearch` before a search.
+  defp message_index_active? do
+    reader = SystemsRuntime.get_env(:salix_im, :slack_message_search_reader)
+
+    is_atom(reader) and not is_nil(reader) and Code.ensure_loaded?(reader) and
+      function_exported?(reader, :active?, 0) and reader.active?()
+  end
 
   defp manual_entry(operation) do
     operation

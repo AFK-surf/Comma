@@ -87,22 +87,7 @@ theorem runtime_append_stores_identity {s e t : Term} {j r : List Term}
       subst value
     replace h := bind_ok h
     obtain ⟨merged, _, hm, h⟩ := h
-    -- Both result branches put metadata on this message. Prove its fields once.
     have base : RuntimeIdentityFields e (present merged) := by runtime_record_fields
-    replace h := bind_ok h
-    obtain ⟨kind, _, _, h⟩ := h
-    split at h
-  all_goals
-    try
-      replace h := bind_ok h
-      obtain ⟨tool, _, htool, h⟩ := h
-      have _ := access_ok htool
-      replace h := bind_ok h
-      obtain ⟨result, _, _, h⟩ := h
-    replace h := bind_ok h
-    obtain ⟨message, _, hp, h⟩ := h
-    have eq := pure_ok hp
-    subst message
     iterate 3
       replace h := bind_ok h
       obtain ⟨_, _, _, h⟩ := h

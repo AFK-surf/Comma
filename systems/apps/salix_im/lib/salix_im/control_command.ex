@@ -34,9 +34,15 @@ defmodule SalixIM.ControlCommand do
 
   ## Commands
 
-    * `status` — the Router session's model and context usage.
-    * `clear` — start a fresh Router session, preserving the previous transcript.
-    * `compact` — trigger a compaction of the Router session context.
+    * `status` — the Router session's model, context generation, context
+      usage and soft cap, and prompt cache state.
+    * `handover` — start a new context generation of the Router session now.
+      The session and its transcript stay; the agent reads back what it needs.
+    * `handover auto on|off|default` — set the session's own cold-cache
+      handover choice, or follow the Group default again.
+    * `clear` — start a new context generation that does not read earlier work
+      back by default. The session and its transcript stay.
+    * `compact` — the former name of `handover`; it runs a handover.
     * `ls <path>` — list a path in the Router agent's VFS (`ls /`).
     * `cat <path>` — show a VFS file, truncated to a chat-safe size.
     * `help` — the supported commands.
@@ -55,17 +61,16 @@ defmodule SalixIM.ControlCommand do
   anything that is not UTF-8 text, and — on Slack — is escaped at the reply
   builder; see `slack_reply/2`.
 
-  Every command is scoped to the group's own Router — `status` and `compact` to
-  its session; `clear` switches its canonical session; `ls` and `cat` to its
-  workspace. Slack
+  Every command is scoped to the group's own Router — `status`, `handover`,
+  `clear`, and `compact` to its session; `ls` and `cat` to its workspace. Slack
   worker-thread messages take a different ingress path
   (`SlackConversationIngress`) that does not cross this funnel, so a command in
   a worker thread is not recognized there.
 
-  `clear` reuses the dashboard's owner-routed canonical session switch, including
-  its expected-session fence. It affects every chat using this Router, stops the
-  retired session runtime, and preserves its transcript. A lost reply must not
-  be interpreted as a failed clear: check `status` before sending another one.
+  `clear` and `handover` keep the Router session: they affect every chat using
+  this Router. A new session (a hard reset) stays a dashboard operation. A lost
+  reply must not be interpreted as a failed handover: check `status` before
+  sending another one.
 
   ## Authority
 
@@ -73,8 +78,9 @@ defmodule SalixIM.ControlCommand do
   the bot in that chat. Every one is scoped to the group's own Router agent and
   its Router session, resolved from the connect's `group_id` — never from
   anything in the message. `status` reports only what that chat's own agent is
-  configured with. `compact` summarizes context without deleting transcript
-  (see `SalixAgent.Compaction`). `ls` and `cat` read the same
+  configured with. `handover` and `clear` start a new context generation
+  without deleting transcript and without a model call (see
+  `SalixAgent.Handover`). `ls` and `cat` read the same
   workspace the chat's own agent already reads out on request; the path is the
   only thing the sender chooses, and it selects a key in THAT agent's manifest,
   so no path can reach another agent's files.
@@ -92,8 +98,8 @@ defmodule SalixIM.ControlCommand do
   ## Execution
 
   Commands run off the provider callback process (`Task.Supervisor`), because
-  compaction can take minutes while Slack and Feishu expect a webhook ACK in
-  seconds. The command's own reply is the user-visible completion signal. When
+  a command waits for its session's owner while Slack and Feishu expect a
+  webhook ACK in seconds. The command's own reply is the user-visible completion signal. When
   the command pool is full the sender is told so from a separate reply pool —
   still never on the callback process, since a provider POST there is unbounded
   and would blow the ACK budget exactly when the node is least able to afford
@@ -112,8 +118,8 @@ defmodule SalixIM.ControlCommand do
   so a node lost mid-run drops it. That is the right trade for an interactive
   control surface: neither command carries an obligation worth
   reviving later — a stale `status` would be wrong by the time it arrived, and a
-  compaction the runtime still needs is re-triggered by the auto threshold
-  (`SalixAgent.Compaction`) without anyone asking. An unanswered command is
+  handover the runtime still needs is triggered automatically
+  (`SalixAgent.Handover`) without anyone asking. An unanswered command is
   visible to the sender, who re-sends.
   """
 
@@ -159,9 +165,11 @@ defmodule SalixIM.ControlCommand do
   # XML-escapes it, so spelling the syntax out renders as garbage in both.
   @help """
   Supported commands, each sent inside a salix-command block:
-  • status — model and context usage
-  • clear — start a fresh Router session (shared by all chats for this Router)
-  • compact — compact the session context
+  • status — model, context generation and usage, cache state
+  • handover — start a new context generation now (same session; the agent reads back what it needs)
+  • handover auto on, off, or default — this session's own cold-cache handover choice
+  • clear — start a new context generation without reading earlier work back (same session)
+  • compact — the former name of handover
   • ls PATH — list a workspace path, e.g. ls / or ls /artifacts
   • cat PATH — show a workspace file
   ls and cat require VFS control commands to be enabled in the Salix dashboard for this group.
@@ -172,6 +180,8 @@ defmodule SalixIM.ControlCommand do
           :status
           | :clear
           | :compact
+          | :handover
+          | {:handover_auto, boolean() | nil}
           | :help
           | {:ls, String.t()}
           | {:cat, String.t()}
@@ -179,6 +189,7 @@ defmodule SalixIM.ControlCommand do
           {:ok, command()}
           | {:error, {:unknown_command, String.t()}}
           | {:error, {:missing_path, String.t()}}
+          | {:error, {:bad_argument, String.t()}}
 
   @doc """
   Find a `<salix-command>` block in the raw text a sender typed.
@@ -220,6 +231,8 @@ defmodule SalixIM.ControlCommand do
       "status" -> {:ok, :status}
       "clear" -> {:ok, :clear}
       "compact" -> {:ok, :compact}
+      "handover" when argument == "" -> {:ok, :handover}
+      "handover" -> handover_argument(argument)
       "help" -> {:ok, :help}
       # A bare `ls` means the root, the way it means the working directory in a
       # shell. A bare `cat` has no such default — there is no file it could
@@ -228,6 +241,15 @@ defmodule SalixIM.ControlCommand do
       "cat" when argument == "" -> {:error, {:missing_path, "cat"}}
       "cat" -> {:ok, {:cat, absolute_path(argument, "/")}}
       _ -> {:error, {:unknown_command, name}}
+    end
+  end
+
+  defp handover_argument(argument) do
+    case argument |> String.downcase() |> String.split(~r/\s+/) do
+      ["auto", "on"] -> {:ok, {:handover_auto, true}}
+      ["auto", "off"] -> {:ok, {:handover_auto, false}}
+      ["auto", "default"] -> {:ok, {:handover_auto, nil}}
+      _ -> {:error, {:bad_argument, "handover"}}
     end
   end
 
@@ -449,21 +471,6 @@ defmodule SalixIM.ControlCommand do
     end
   end
 
-  defp execute_for_group(group_id, {:ok, :clear}, agent_id, session_id) do
-    with {:ok, %{"tenant_id" => tenant_id}} <- GroupDirectory.get_group(group_id),
-         {:ok, %{"router_session_id" => new_session_id}} <-
-           AgentControl.switch_router_session(agent_id, tenant_id, session_id) do
-      "Started a new Router session: #{new_session_id}. " <>
-        "This applies to all chats using this Router; the previous transcript is preserved."
-    else
-      {:error, {:stale_router_session, _current_session_id}} ->
-        "The Router session has already changed. This clear did not start another session."
-
-      {:error, reason} ->
-        "Router clear failed — #{failure(:clear, reason)}."
-    end
-  end
-
   defp execute_for_group(_group_id, parsed, agent_id, session_id),
     do: execute(parsed, agent_id, session_id)
 
@@ -472,6 +479,12 @@ defmodule SalixIM.ControlCommand do
 
   defp execute({:error, {:missing_path, name}}, _agent_id, _session_id),
     do: String.trim("Salix command #{name} needs a path, e.g. #{name} /artifacts\n\n" <> @help)
+
+  defp execute({:error, {:bad_argument, name}}, _agent_id, _session_id),
+    do:
+      String.trim(
+        "Salix command #{name} takes no argument, or auto on, off, or default.\n\n" <> @help
+      )
 
   defp execute({:ok, :help}, _agent_id, _session_id), do: String.trim(@help)
 
@@ -482,24 +495,28 @@ defmodule SalixIM.ControlCommand do
     end
   end
 
-  defp execute({:ok, :compact}, agent_id, session_id) do
-    case AgentControl.compact_session(agent_id, session_id) do
-      {:ok, %{"status" => "compacted"}} ->
-        "Compaction complete.\n" <> context_line(agent_id, session_id)
+  defp execute({:ok, :compact}, agent_id, session_id),
+    do:
+      "compact is now handover: no summary is written; a new context generation starts.\n" <>
+        handover(agent_id, session_id, "afresh")
 
-      {:ok, %{"status" => status} = result} ->
-        "Compaction did not run (#{status}#{compact_reason(result)}).\n" <>
-          context_line(agent_id, session_id)
+  defp execute({:ok, :handover}, agent_id, session_id),
+    do: handover(agent_id, session_id, "afresh")
 
+  defp execute({:ok, :clear}, agent_id, session_id),
+    do: handover(agent_id, session_id, "clear")
+
+  defp execute({:ok, {:handover_auto, choice}}, agent_id, session_id) do
+    case AgentControl.set_handover_cold_cache(agent_id, session_id, choice) do
       {:ok, _result} ->
-        "Compaction finished.\n" <> context_line(agent_id, session_id)
-
-      {:error, :compact_result_wait_timeout} ->
-        "Compaction result is not available yet. The result wait timed out, " <>
-          "but compaction may still complete. Use status to check the session."
+        case choice do
+          true -> "Cold-cache handover is on for this session."
+          false -> "Cold-cache handover is off for this session."
+          nil -> "Cold-cache handover follows the Group default for this session."
+        end
 
       {:error, reason} ->
-        "Compaction failed — #{failure(:compact, reason)}."
+        "Handover setting failed — #{failure(:handover, reason)}."
     end
   end
 
@@ -647,12 +664,33 @@ defmodule SalixIM.ControlCommand do
     describe(reason)
   end
 
-  defp compact_reason(%{"reason" => reason}) when is_binary(reason) and reason != "",
+  defp handover(agent_id, session_id, mode) do
+    case AgentControl.handover_session(agent_id, session_id, mode) do
+      {:ok, %{"status" => "handed_over"}} ->
+        "Started a new context generation (same session).\n" <> context_line(agent_id, session_id)
+
+      {:ok, %{"status" => status} = result} ->
+        "Handover did not run (#{status}#{handover_reason(result)}).\n" <>
+          context_line(agent_id, session_id)
+
+      {:ok, _result} ->
+        "Handover finished.\n" <> context_line(agent_id, session_id)
+
+      {:error, :compact_result_wait_timeout} ->
+        "The handover result is not available yet. The result wait timed out, " <>
+          "but the handover may still complete. Use status to check the session."
+
+      {:error, reason} ->
+        "Handover failed — #{failure(:handover, reason)}."
+    end
+  end
+
+  defp handover_reason(%{"reason" => reason}) when is_binary(reason) and reason != "",
     do: ": " <> reason
 
-  defp compact_reason(_result), do: ""
+  defp handover_reason(_result), do: ""
 
-  # A best-effort trailer: the compaction itself already succeeded, so a status
+  # A best-effort trailer: the handover itself already succeeded, so a status
   # read that fails afterwards must not turn the reply into a failure report.
   # It still logs — this is the one failure that would otherwise vanish.
   defp context_line(agent_id, session_id) do
@@ -671,6 +709,8 @@ defmodule SalixIM.ControlCommand do
     Salix status
     • Model: #{model_label(status)}
     • Context: #{context_usage(status)}
+    • Generation: #{generation_label(status)}
+    • Cache: #{cache_label(status)}
     • Messages: #{messages_label(status)}
     • Session: #{session_label(status)}
     """
@@ -696,11 +736,35 @@ defmodule SalixIM.ControlCommand do
     if provider == "", do: model, else: model <> " (" <> provider <> ")"
   end
 
+  defp generation_label(status) do
+    case status["generation"] do
+      generation when is_integer(generation) -> number(generation)
+      _ -> "unknown"
+    end
+  end
+
+  defp cache_label(status) do
+    case status["cache"] do
+      %{"state" => state} = cache ->
+        case cache["pending_handover"] do
+          reason when is_binary(reason) -> "#{state} (handover before the next round: #{reason})"
+          _ -> state
+        end
+
+      _ ->
+        "unknown"
+    end
+  end
+
   defp context_usage(status) do
     used = status["estimated_context_tokens"]
     window = status["context_tokens"]
+    cap = status["context_cap"]
 
     cond do
+      is_integer(used) and is_integer(window) and window > 0 and is_integer(cap) ->
+        "#{number(used)} / #{number(window)} tokens (#{percent(used, window)}%, soft cap #{number(cap)})"
+
       is_integer(used) and is_integer(window) and window > 0 ->
         "#{number(used)} / #{number(window)} tokens (#{percent(used, window)}%)"
 
@@ -719,7 +783,7 @@ defmodule SalixIM.ControlCommand do
     base = if is_integer(count), do: number(count), else: "unknown"
 
     if is_integer(compacted) and compacted > 0,
-      do: base <> " (compacted through ##{number(compacted)})",
+      do: base <> " (generation starts after ##{number(compacted)})",
       else: base
   end
 

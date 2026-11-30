@@ -342,8 +342,12 @@ export class Voice {
       if (Option.isNone(account)) return;
       if (!this.#workspaces.list(account.value)?.some((w) => w.id === prefer))
         yield* this.#workspaces.refresh(Priority.shown).pipe(Effect.ignore);
-      const list = this.#workspaces.list(account.value) ?? [];
-      const workspace = (list.find((w) => w.id === prefer) ?? list[0])?.id ?? null;
+      const workspace =
+        this.#workspaces.resolveForAccount(
+          account.value,
+          prefer,
+          prefer ? { strict: true } : undefined
+        )?.id ?? null;
       const was = this.#shown.get(prefer) ?? empty();
       if (!workspace) {
         this.#publish(prefer, { ...was, integrationError: true, keysError: true });

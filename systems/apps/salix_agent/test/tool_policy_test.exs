@@ -245,7 +245,10 @@ defmodule SalixAgent.ToolPolicyTest do
     assert prompt =~ "You are a Triage Worker agent"
     assert prompt =~ "## Triage investigation protocol"
     assert prompt =~ "## Public voice for Triage replies"
-    assert prompt =~ "## Information flow"
+
+    refute prompt =~ "## Doing the work"
+    refute prompt =~ "Report a blocker only when every way you have failed"
+    refute prompt =~ "## Credentials"
     refute prompt =~ "create a sandbox Task for it"
     refute prompt =~ "record it with a milestone block"
     refute prompt =~ "## Evidence and investigation"
@@ -270,6 +273,27 @@ defmodule SalixAgent.ToolPolicyTest do
 
     assert prompt =~
              "retry the site directly in the Comma in-app browser on that computer without asking first"
+  end
+
+  test "router prompt maps Monoid (still.fail) requests to station.list stillfail_stations and runs_on station" do
+    for cloud_vm_retired? <- [false, true] do
+      ctx =
+        SalixAgent.TestSupport.with_plugin_projection(%{
+          agent_id: "monoid-policy-agent",
+          cloud_vm_retired: cloud_vm_retired?
+        })
+
+      disclosure =
+        "router"
+        |> ToolDisclosure.materialize(:internal, ctx)
+        |> Map.put("cloud_vm_retired", cloud_vm_retired?)
+
+      prompt = ToolPolicy.session_prompt("router", %{}, nil, :internal, disclosure)
+
+      assert prompt =~ "Monoid (still.fail)"
+      assert prompt =~ "stillfail_stations"
+      assert prompt =~ ~s(runs_on {"kind":"station","device_id":...})
+    end
   end
 
   defp callable_names(role) do

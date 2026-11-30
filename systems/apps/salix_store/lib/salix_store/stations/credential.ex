@@ -9,7 +9,7 @@ defmodule SalixStore.Stations.Credential do
   It never outlives that session: `exp` is capped at the session's expiry.
   """
 
-  alias SalixStore.Stations.SigningKeys
+  alias SalixStore.Stations.{Revocations, SigningKeys}
 
   @issuer "comma"
   @type_header "comma-member+jwt"
@@ -22,15 +22,17 @@ defmodule SalixStore.Stations.Credential do
 
   def issue(claims, session_expires_at, now)
       when is_map(claims) and is_integer(session_expires_at) do
-    with true <- session_expires_at > now || {:error, :forbidden},
+    issued_at = advance_past_revocation(claims, now)
+
+    with true <- session_expires_at > issued_at || {:error, :forbidden},
          {:ok, {seed, kid}} <- SigningKeys.signer() do
-      expires_at = min(now + @ttl_seconds, session_expires_at)
+      expires_at = min(issued_at + @ttl_seconds, session_expires_at)
       header = %{"alg" => "EdDSA", "typ" => @type_header, "kid" => kid}
 
       payload =
         claims
         |> Map.take(~w(sub email name ws role device sid))
-        |> Map.merge(%{"iss" => @issuer, "iat" => now, "exp" => expires_at})
+        |> Map.merge(%{"iss" => @issuer, "iat" => issued_at, "exp" => expires_at})
 
       input = encode(header) <> "." <> encode(payload)
       signature = SystemsRuntime.Proc.sign(:eddsa, :none, input, [seed, :ed25519])
@@ -38,13 +40,23 @@ defmodule SalixStore.Stations.Credential do
       {:ok,
        %{
          "credential" => input <> "." <> Base.url_encode64(signature, padding: false),
-         "issued_at" => now,
+         "issued_at" => issued_at,
          "expires_at" => expires_at
        }}
     end
   end
 
   def issue(_claims, _session_expires_at, _now), do: {:error, :forbidden}
+
+  defp advance_past_revocation(%{"group_id" => group_id, "sub" => sub}, now)
+       when is_binary(group_id) and is_binary(sub) and is_integer(now) do
+    case Revocations.max_revoked_at(group_id, "sub", sub) do
+      max_rev when is_integer(max_rev) and now <= max_rev -> max_rev + 1
+      _ -> now
+    end
+  end
+
+  defp advance_past_revocation(_claims, now), do: now
 
   defp encode(map), do: map |> Jason.encode!() |> Base.url_encode64(padding: false)
 end

@@ -297,6 +297,8 @@ export class Plugins {
   readonly #stationWatchers: Live;
   /** The last catalog read failed with this, while nothing was read before, by workspace. */
   readonly #failures = new Map<string, CoreError>();
+  /** The workspace each shown `plugins` topic that names none last followed (by topic key). */
+  readonly #following = new Map<string, string>();
   /** Requests in flight, by plugin. */
   readonly #requests = new Map<string, Request>();
   #authorization: Authorization | null = null;
@@ -334,7 +336,10 @@ export class Plugins {
     const { kernel } = ctx;
     kernel.source("plugins", {
       start: (topic) => this.#live.run(topic, this.#keepCatalog(topic)),
-      stop: (topic) => this.#live.stop(topic),
+      stop: (topic) => {
+        this.#live.stop(topic);
+        this.#following.delete(topicKey(topic));
+      },
       compute: (topic): Value => ({ ok: this.#catalogValue(topic) }),
     });
     kernel.source("onboardingApps", {
@@ -393,7 +398,10 @@ export class Plugins {
       stop() {},
       compute: (): Value => ({ ok: { notices: this.#notices } }),
     });
-    workspaces.onChange(() => this.#invalidateCatalogs());
+    workspaces.onChange(() => {
+      this.#invalidateCatalogs();
+      this.#followActive();
+    });
     ctx.session.onChange(() => {
       const key = ctx.session.accountKey();
       if (key === this.#accountKey) return;
@@ -405,6 +413,7 @@ export class Plugins {
       this.#stopAuthorization();
       this.#failures.clear();
       this.#sources.clear();
+      this.#following.clear();
       this.#toolGroups.clear();
       this.#toolGroupWrites.clear();
       this.#stations.clear();
@@ -627,15 +636,41 @@ export class Plugins {
 
   // ── the catalog ──
 
-  /** The workspace a `plugins` topic is about: its own, or the one it prefers when that can have plugins, else the first that can; null while the list is unknown, "" when none can. */
+  /**
+   * The workspace a `plugins` topic is about: its own, else the one it prefers, else the active one (as
+   * `Workspaces.resolveForAccount` says) when that can have plugins, else the first that can; null while the list is
+   * unknown, "" when none can.
+   */
   #workspaceOf(topic: Topic, account: Account): string | null {
     if (topic.workspace) return topic.workspace as string;
     const list = this.#workspaces.list(account);
     if (!list) return null;
-    const usable =
-      list.find((w) => w.id === topic.prefer && workspaceUsable(w)) ??
-      list.find(workspaceUsable);
-    return usable?.id ?? "";
+    const resolved = this.#workspaces.resolveForAccount(
+      account,
+      typeof topic.prefer === "string" ? topic.prefer : ""
+    );
+    if (resolved && workspaceUsable(resolved)) return resolved.id;
+    return list.find(workspaceUsable)?.id ?? "";
+  }
+
+  /**
+   * A shown `plugins` topic that names no workspace follows the active one: after a switch to a workspace whose
+   * catalog was never read, that catalog is read. At most one read per shown topic and switch.
+   */
+  #followActive(): void {
+    const account = this.#ctx.session.current();
+    if (!account) return;
+    for (const topic of this.#ctx.kernel.store.liveTopics()) {
+      if (topic.topic !== "plugins" || topic.workspace) continue;
+      const workspace = this.#workspaceOf(topic, account);
+      if (!workspace || this.#catalog(account, workspace)) continue;
+      const key = topicKey(topic);
+      // Its own start reads the workspace it finds first.
+      const followed = this.#following.get(key);
+      if (followed === undefined || followed === workspace) continue;
+      this.#following.set(key, workspace);
+      this.#live.run(topic, this.#keepCatalog({ ...topic, workspace }));
+    }
   }
 
   /** Keeps a `plugins` topic current: the list of workspaces when it needs one, then its catalog; a failed read is tried again every 10 s. */
@@ -652,6 +687,8 @@ export class Plugins {
           );
         }
         const workspace = this.#workspaceOf(topic, account.value);
+        if (workspace && !topic.workspace)
+          this.#following.set(topicKey(topic), workspace);
         if (workspace) {
           ok = yield* this.#refreshCatalog(workspace, Priority.shown).pipe(
             Effect.as(true),

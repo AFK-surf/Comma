@@ -38,7 +38,7 @@
 | `share.changed {id, version \| gone \| host}` | host → 使用方 | 内容变了、不再给这台了、搬到哪台了 |
 | `share.version {id}` | 使用方 → host | 现在是第几版，或 `{moved}` |
 | `share.get {id}` | 使用方 → host | 拿 profile（有 key 时带 key，不带登录）或 skill 的文件 |
-| `share.lend {id}` | 使用方 → host | 借订阅的 access token |
+| `share.lend {id, rejected?}` | 使用方 → host | 借订阅的 access token。`rejected` 是上次借到、被 provider 拒绝的那份的 `revision`（host 回答里带了才有），host 据此刷新一次登录 |
 | `share.status {id}` | 使用方 → host | 订阅的检查结果和额度 |
 | `share.put {id, base, files}` | 使用方 → host | 写 skill。`base` 不是最新版时按冲突处理 |
 | `share.take {id, profile, credentials, allow, version}` | 原 host → 新 host | 换 host：把 profile 和登录交过去 |
@@ -53,6 +53,7 @@
 
 - Claude Code：跟 `machine` profile 一样，用 `CLAUDE_CODE_OAUTH_TOKEN` 把借来的 token 交给进程。进程自己不刷新。
 - Codex：使用方把借来的 token 写进 profile home 的 `auth.json`。Codex 一直用到过期，不自己刷新。快过期时，没有会话在跑的话，使用方重启 app-server 并重新借。host 只在自己没有 Codex 进程用这个登录时才替它续期，因为续期会换掉 refresh token。
+- Codex 用借来的登录被拒（turn 报 `unauthorized (401)`）：这一轮按认证失败处理。没有 turn 在跑后，使用方重启 app-server，带上 `rejected` 重新借，再继续一次。Salix 作 host 时会强制刷新这份登录；刷新也被拒，账号标为需要重新登录。
 - 配额和检查：使用方不直接调 provider，而是问 host（`share.status`）。
 
 ## 换 host

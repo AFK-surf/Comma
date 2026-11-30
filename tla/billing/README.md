@@ -2,8 +2,9 @@
 
 `StripeCredits.tla` models the payment-to-entitlement boundary shared by
 `BillingStripe.Events`, `BillingCommerce.Subscriptions`,
-`BillingCommerce.PaidCycles`, and `BillingCore.Credits`. Stripe, App Store, and
-Google Play payments use the same boundary. The checked contract:
+`BillingCommerce.PaidCycles`, `BillingCommerce.TeamWorkspacePool`, and
+`BillingCore.Credits`. Stripe, App Store, Google Play, and M2Square payments
+use the same boundary. The checked contract:
 
 - Subscription cycles become grantable only after a confirmed payment fact.
 - Duplicate delivery and scheduler replay cannot issue the same cycle/payment allocation twice.
@@ -17,8 +18,14 @@ Google Play payments use the same boundary. The checked contract:
   unissued cycles `replaced`. A replaced cycle never issues. Issued grants keep
   their credits. The new period is a new allocation outside the model's `Cycles`.
 
-Each model cycle value is one cycle/payment allocation. Runtime tests cover
-Invoice-to-Grant attribution and upgrade arithmetic.
+Each model cycle value is one cycle/payment allocation. For Team Comma Workspace
+shared credit pools (`ba_team_pool_<org_id>`), each `team_workspace_pool_allocations`
+row maps to one cycle/payment allocation (`planned` before `window.period_start <= now`,
+`active` once issued with `grant.valid_from = window.period_start`, `suspended` while
+any dispute is open, and terminal `revoked` on full refund, M2Square reversal, or lost
+dispute), preserving `issued \subseteq due` via `CycleScheduler`'s
+`run_due_team_pool_allocations/1`. Runtime tests cover Invoice-to-Grant attribution,
+order-independent seat-delta proration, and upgrade arithmetic.
 
 Loss is the absence of an input transition. No delivery liveness is claimed.
 Stripe owns webhook retry. The application journals every accepted event and

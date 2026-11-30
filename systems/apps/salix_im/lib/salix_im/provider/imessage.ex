@@ -204,7 +204,7 @@ defmodule SalixIM.Provider.IMessage do
     end
   end
 
-  def inbound(connect, %{"message" => message} = event) do
+  def inbound(connect, %{"message" => message} = event, opts \\ []) do
     with {:ok, current} <-
            ProviderConnects.get_active_connect_by_id(
              connect["group_id"],
@@ -228,7 +228,8 @@ defmodule SalixIM.Provider.IMessage do
             "from_username" => message["sender_display_name"],
             "event_id" => event["event_id"]
           }
-          |> put_reply_to(message["reply_to_message_id"]),
+          |> put_reply_to(message["reply_to_message_id"])
+          |> put_guest_signup_url(Keyword.get(opts, :guest_signup_url)),
           current
         )
 
@@ -254,6 +255,11 @@ defmodule SalixIM.Provider.IMessage do
     do: Map.put(metadata, "reply_to_message_id", id)
 
   defp put_reply_to(metadata, _id), do: metadata
+
+  defp put_guest_signup_url(metadata, url) when is_binary(url) and url != "",
+    do: Map.put(metadata, "guest_signup_url", url)
+
+  defp put_guest_signup_url(metadata, _url), do: metadata
 
   @quote_chars 500
 

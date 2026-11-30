@@ -141,6 +141,13 @@ defmodule SalixIM.ConversationActor do
     do: call(pid, {:send_system_message, participant_id, attrs})
 
   @doc false
+  # `SalixIM.TaskWorkerWatch`: the Worker of a Task that reports to its
+  # parent Task (`SalixIM.ChildTaskReport`) published a result and every
+  # Worker is idle, with the Task's latest Message at `tail_seq`.
+  def child_result_ready(pid, tail_seq) when is_integer(tail_seq),
+    do: call(pid, {:child_result_ready, tail_seq})
+
+  @doc false
   def notify_qq_task_activity(pid, session_ref, activity),
     do: call(pid, {:notify_qq_task_activity, session_ref, activity})
 
@@ -525,6 +532,16 @@ defmodule SalixIM.ConversationActor do
           error
       end
 
+    {:reply, reply, state}
+  end
+
+  # A child Task's report (`SalixIM.ChildTaskReport`), from that child Task's
+  # actor, to this Task's active primary Worker: the one Conversation API
+  # request another owner makes. An owner from before it refuses it as from
+  # an unknown caller, without failing, and the child's status publication
+  # retries. A Task that is gone, ended, or has no such Worker takes none.
+  defp handle_command({:conversation_api, {:child_task_report, attrs}}, _from, state) do
+    {reply, state} = append_child_task_report(state, attrs)
     {:reply, reply, state}
   end
 
@@ -1034,12 +1051,23 @@ defmodule SalixIM.ConversationActor do
   defp handle_command({:task_loop_wake, loop, payload, source_id}, _from, state) do
     with {:ok, state} <- ensure_participants_loaded(state),
          {:ok, participant_id} <- task_loop_participant(state, loop) do
+      loop_id = loop["id"] || loop["loop_id"]
+
+      metadata =
+        %{"message_type" => "task_loop_wake"}
+        |> then(fn meta ->
+          if is_binary(loop_id) and loop_id != "",
+            do: Map.put(meta, "loop_id", loop_id),
+            else: meta
+        end)
+
       attrs = %{
         "actor_type" => "system",
         "content" => payload[:content],
         "source_message_id" => source_id,
         "idempotency_key" => "task-loop-wake:" <> source_id,
         "delivery_filter" => %{"participant_ids" => [participant_id]},
+        "metadata" => metadata,
         :agent_input => task_loop_input(state, loop, payload)
       }
 
@@ -1083,84 +1111,123 @@ defmodule SalixIM.ConversationActor do
   # turn decides it. A Message after the one that ended the turn (a follow-up
   # on its way) leaves the Task as it is.
   defp handle_command({:coding_turn_ended, seq}, _from, state) do
-    result =
-      ConversationStore.update_with_previous(state.store_pid, fn
-        %{
-          "kind" => "agent_task",
-          "runs_on" => %{"kind" => "sandbox"},
-          "status" => "active",
-          "message_tail_seq" => ^seq
-        } = record ->
-          if scheduled_task?(record),
-            do: record,
-            else:
-              record
-              |> SalixIM.TaskManualStatus.clear_on_status_change(%{
-                "status" => "ready_for_review"
-              })
-              |> Map.put("status", "ready_for_review")
-              |> Map.put("updated_at", next_updated_at(record))
+    case ConversationStore.load_raw(state.store_pid) do
+      {:ok,
+       %{
+         "kind" => "agent_task",
+         "runs_on" => %{"kind" => "sandbox"},
+         "status" => "active",
+         "message_tail_seq" => ^seq
+       } = current} ->
+        if scheduled_task?(current) do
+          {:reply, {:ok, current["status"]}, state}
+        else
+          case check_coding_turn_loop(state) do
+            {:ok, loop_running?} ->
+              {reply, state} =
+                enter_review(state, fn
+                  %{
+                    "kind" => "agent_task",
+                    "runs_on" => %{"kind" => "sandbox"},
+                    "status" => "active",
+                    "message_tail_seq" => ^seq
+                  } = record ->
+                    if scheduled_task?(record) or loop_running?,
+                      do: record,
+                      else: put_in_review(record)
 
-        record ->
-          record
-      end)
+                  record ->
+                    record
+                end)
 
-    case result do
-      {:ok, previous, updated} ->
-        state =
-          if previous != updated do
-            publish_conversation_status(state, updated)
-            notify_status_subscribers(state, updated["status"])
-            reconcile_task_watches(state)
+              {:reply, reply, state}
 
-            notify_conversation_change(
-              state,
-              {:ok, conversation_record_for_api(updated)},
-              :upsert
-            )
-          else
-            state
+            {:error, _reason} = error ->
+              {:reply, error, state}
           end
+        end
 
-        {:reply, {:ok, updated["status"]}, state}
+      {:ok, current} ->
+        {:reply, {:ok, current["status"]}, state}
 
       {:error, _reason} = error ->
         {:reply, error, state}
     end
   end
 
-  defp handle_command({:record_coding_pending_review, declared_seq}, _from, state) do
-    result =
-      ConversationStore.update_with_previous(state.store_pid, fn
+  # A Task inside Salix that reports to its parent Task has no Router turn to
+  # decide its status (its Router is a silent delegator): it is in review once
+  # its Worker published a result and every Worker is idle, as a coding Task
+  # is once its turn ends. A Message after the one the watch read leaves the
+  # Task as it is; the watch reads again.
+  defp handle_command({:conversation_api, {:child_result_ready, tail_seq}}, _from, state) do
+    {reply, state} =
+      enter_review(state, fn
         %{
           "kind" => "agent_task",
-          "runs_on" => %{"kind" => "sandbox"},
-          "status" => "active"
+          "status" => "active",
+          "message_tail_seq" => ^tail_seq
         } = record ->
-          if scheduled_task?(record) do
-            record
-          else
-            rev = record["membership_revision"] || 0
-            metadata = Map.get(record, "metadata") || %{}
-
-            pending = %{
-              "declared_seq" => declared_seq,
-              "membership_revision" => rev
-            }
-
-            record
-            |> Map.put("metadata", Map.put(metadata, "pending_review", pending))
-            |> Map.put("updated_at", next_updated_at(record))
-          end
+          if SalixIM.ChildTaskReport.reports_to_parent?(record) and
+               SalixIM.TaskWorkerWatch.router_decides_status?(record),
+             do: put_in_review(record),
+             else: record
 
         record ->
           record
       end)
 
-    case result do
-      {:ok, _previous, updated} ->
-        reconcile_task_watches(state)
-        {:reply, {:ok, get_in(updated, ["metadata", "pending_review"])}, state}
+    {:reply, reply, state}
+  end
+
+  defp handle_command({:record_coding_pending_review, declared_seq}, _from, state) do
+    case ConversationStore.load_raw(state.store_pid) do
+      {:ok,
+       %{
+         "kind" => "agent_task",
+         "runs_on" => %{"kind" => "sandbox"},
+         "status" => "active"
+       } = current} ->
+        if scheduled_task?(current) do
+          {:reply, {:ok, get_in(current, ["metadata", "pending_review"])}, state}
+        else
+          with {:ok, loop_running?} <- check_coding_turn_loop(state),
+               {:ok, _previous, updated} <-
+                 ConversationStore.update_with_previous(state.store_pid, fn
+                   %{
+                     "kind" => "agent_task",
+                     "runs_on" => %{"kind" => "sandbox"},
+                     "status" => "active"
+                   } = record ->
+                     if scheduled_task?(record) or loop_running? do
+                       record
+                     else
+                       rev = record["membership_revision"] || 0
+                       metadata = Map.get(record, "metadata") || %{}
+
+                       pending = %{
+                         "declared_seq" => declared_seq,
+                         "membership_revision" => rev
+                       }
+
+                       record
+                       |> Map.put("metadata", Map.put(metadata, "pending_review", pending))
+                       |> Map.put("updated_at", next_updated_at(record))
+                     end
+
+                   record ->
+                     record
+                 end) do
+            reconcile_task_watches(state)
+            {:reply, {:ok, get_in(updated, ["metadata", "pending_review"])}, state}
+          else
+            {:error, _reason} = error ->
+              {:reply, error, state}
+          end
+        end
+
+      {:ok, current} ->
+        {:reply, {:ok, get_in(current, ["metadata", "pending_review"])}, state}
 
       {:error, _reason} = error ->
         {:reply, error, state}
@@ -1172,58 +1239,67 @@ defmodule SalixIM.ConversationActor do
          _from,
          state
        ) do
-    result =
-      ConversationStore.update_with_previous(state.store_pid, fn
-        %{
-          "kind" => "agent_task",
-          "runs_on" => %{"kind" => "sandbox"},
-          "status" => "active",
-          "message_tail_seq" => ^observed_tail_seq,
-          "metadata" => %{
-            "pending_review" => %{
-              "declared_seq" => ^declared_seq,
-              "membership_revision" => ^membership_revision
-            }
-          }
-        } = record ->
-          rev = record["membership_revision"] || 0
+    case ConversationStore.load_raw(state.store_pid) do
+      {:ok,
+       %{
+         "kind" => "agent_task",
+         "runs_on" => %{"kind" => "sandbox"},
+         "status" => "active",
+         "message_tail_seq" => ^observed_tail_seq,
+         "metadata" => %{
+           "pending_review" => %{
+             "declared_seq" => ^declared_seq,
+             "membership_revision" => ^membership_revision
+           }
+         }
+       } = current} ->
+        rev = current["membership_revision"] || 0
 
-          if scheduled_task?(record) or rev != membership_revision do
-            record
-          else
-            metadata = record |> Map.get("metadata", %{}) |> Map.delete("pending_review")
+        if scheduled_task?(current) or rev != membership_revision do
+          {:reply, {:ok, current["status"]}, state}
+        else
+          case check_coding_turn_loop(state) do
+            {:ok, loop_running?} ->
+              {reply, state} =
+                enter_review(state, fn
+                  %{
+                    "kind" => "agent_task",
+                    "runs_on" => %{"kind" => "sandbox"},
+                    "status" => "active",
+                    "message_tail_seq" => ^observed_tail_seq,
+                    "metadata" => %{
+                      "pending_review" => %{
+                        "declared_seq" => ^declared_seq,
+                        "membership_revision" => ^membership_revision
+                      }
+                    }
+                  } = record ->
+                    rev = record["membership_revision"] || 0
 
-            record
-            |> SalixIM.TaskManualStatus.clear_on_status_change(%{
-              "status" => "ready_for_review"
-            })
-            |> Map.put("status", "ready_for_review")
-            |> Map.put("metadata", metadata)
-            |> Map.put("updated_at", next_updated_at(record))
+                    if scheduled_task?(record) or loop_running? or rev != membership_revision do
+                      record
+                    else
+                      metadata =
+                        record |> Map.get("metadata", %{}) |> Map.delete("pending_review")
+
+                      record
+                      |> put_in_review()
+                      |> Map.put("metadata", metadata)
+                    end
+
+                  record ->
+                    record
+                end)
+
+              {:reply, reply, state}
+
+            {:error, _reason} = error ->
+              {:reply, error, state}
           end
+        end
 
-        record ->
-          record
-      end)
-
-    case result do
-      {:ok, previous, updated} ->
-        state =
-          if previous != updated do
-            publish_conversation_status(state, updated)
-            notify_status_subscribers(state, updated["status"])
-            reconcile_task_watches(state)
-
-            notify_conversation_change(
-              state,
-              {:ok, conversation_record_for_api(updated)},
-              :upsert
-            )
-          else
-            state
-          end
-
-        {:reply, {:ok, updated["status"]}, state}
+      {:ok, current} ->
+        {:reply, {:ok, current["status"]}, state}
 
       {:error, _reason} = error ->
         {:reply, error, state}
@@ -3169,6 +3245,8 @@ defmodule SalixIM.ConversationActor do
   end
 
   defp create_task(state, spec) do
+    spec = silence_reporting_delegator(spec)
+
     case {get_group_conversation_record(state.group_id, state.conversation_id),
           spec["initial_message"]} do
       {{:error, :not_found}, initial} when is_map(initial) ->
@@ -3194,6 +3272,11 @@ defmodule SalixIM.ConversationActor do
     worker_agent_id = participant_id_string(spec["worker_agent_id"])
 
     with true <- is_map(conversation_attrs) and worker_agent_id != "",
+         {:ok, worker_child} <-
+           SalixIM.ChildTaskReport.validate_worker_child(
+             spec["worker_child_task"],
+             state.conversation_id
+           ),
          {:ok, state} <- load_task_participants(state),
          {:ok, record} <-
            build_group_conversation(
@@ -3207,6 +3290,7 @@ defmodule SalixIM.ConversationActor do
            record
            |> Map.put("task_worker_agent_id", worker_agent_id)
            |> maybe_put_task_materialization(spec["materialization"])
+           |> maybe_put_worker_child(worker_child)
            |> then(fn rec ->
              worker_count =
                Enum.count(rec["participants"] || [], fn p ->
@@ -3912,13 +3996,18 @@ defmodule SalixIM.ConversationActor do
 
     with true <-
            is_map(conversation_attrs) and worker_agent_id != "",
+         {:ok, worker_child} <-
+           SalixIM.ChildTaskReport.validate_worker_child(
+             spec["worker_child_task"],
+             state.conversation_id
+           ),
          {:ok, state} <- load_task_participants(state),
          {:ok, conversation, state} <-
            ensure_task_record(
              state,
              conversation_attrs,
              worker_agent_id,
-             spec["materialization"]
+             {spec["materialization"], worker_child}
            ),
          {:ok, worker_participant_id} <-
            primary_worker_id_or_slot(state, worker_agent_id) do
@@ -4048,20 +4137,20 @@ defmodule SalixIM.ConversationActor do
     end
   end
 
-  defp ensure_task_record(state, attrs, worker_agent_id, materialization) do
+  defp ensure_task_record(state, attrs, worker_agent_id, facts) do
     case get_group_conversation_record(state.group_id, state.conversation_id) do
       {:ok, conversation} ->
         with :ok <-
                compatible_task_record(
                  conversation,
                  worker_agent_id,
-                 materialization
+                 facts
                ),
              {:ok, updated} <-
                put_task_facts_once(
                  state.store_pid,
                  worker_agent_id,
-                 materialization
+                 facts
                ) do
           {:ok, updated, state}
         end
@@ -4081,7 +4170,7 @@ defmodule SalixIM.ConversationActor do
                    put_task_facts_once(
                      state.store_pid,
                      worker_agent_id,
-                     materialization
+                     facts
                    ) do
               {:ok, updated, state}
             end
@@ -4091,7 +4180,7 @@ defmodule SalixIM.ConversationActor do
               reload_participants(state),
               attrs,
               worker_agent_id,
-              materialization
+              facts
             )
 
           {:error, _reason} = error ->
@@ -4103,24 +4192,32 @@ defmodule SalixIM.ConversationActor do
     end
   end
 
+  # `facts`: the Task's materialization and its Worker child Task record
+  # (`SalixIM.ChildTaskReport`). A Task already given its Worker takes no
+  # Worker child record it was not made with.
   defp compatible_task_record(
          %{"kind" => "agent_task"} = conversation,
          worker_agent_id,
-         materialization
+         {materialization, worker_child}
        ) do
+    worker_child_ok? =
+      if is_nil(conversation["task_worker_agent_id"]),
+        do: conversation["worker_child_task"] in [nil, worker_child],
+        else: conversation["worker_child_task"] == worker_child
+
     if conversation["task_worker_agent_id"] in [nil, worker_agent_id] and
-         conversation["task_materialization"] in [nil, materialization],
+         conversation["task_materialization"] in [nil, materialization] and worker_child_ok?,
        do: :ok,
        else: {:error, {:conflict, "conversation_id is already assigned to another task"}}
   end
 
-  defp compatible_task_record(_conversation, _worker_agent_id, _materialization),
+  defp compatible_task_record(_conversation, _worker_agent_id, _facts),
     do: {:error, {:conflict, "conversation_id is already assigned to another task"}}
 
   defp put_task_facts_once(
          store_pid,
          worker_agent_id,
-         materialization
+         {materialization, worker_child} = facts
        ) do
     ConversationStore.update_with_previous(store_pid, fn conversation ->
       with :ok <- SalixIM.TaskArchive.writable(conversation),
@@ -4128,11 +4225,12 @@ defmodule SalixIM.ConversationActor do
              compatible_task_record(
                conversation,
                worker_agent_id,
-               materialization
+               facts
              ) do
         conversation
         |> Map.put("task_worker_agent_id", worker_agent_id)
         |> maybe_put_task_materialization(materialization)
+        |> maybe_put_worker_child(worker_child)
       end
     end)
     |> case do
@@ -4140,6 +4238,37 @@ defmodule SalixIM.ConversationActor do
       other -> other
     end
   end
+
+  defp maybe_put_worker_child(conversation, nil), do: conversation
+
+  defp maybe_put_worker_child(conversation, worker_child),
+    do: Map.put(conversation, "worker_child_task", worker_child)
+
+  # A Worker's child Task that reports to the Task it was made from has a
+  # silent Router, made so here, with the record that sends its reports
+  # (`SalixIM.ChildTaskReport`): an older owner writes neither, and the child
+  # Task stays an ordinary one whose result its Router delivers.
+  defp silence_reporting_delegator(
+         %{
+           "worker_child_task" => %{"report_to" => "parent_task"},
+           "delegator_agent_id" => delegator,
+           "conversation" => %{"participants" => participants} = conversation
+         } = spec
+       )
+       when is_binary(delegator) and is_list(participants) do
+    participants =
+      Enum.map(participants, fn
+        %{"actor_type" => "agent", "agent_id" => ^delegator, "role_label" => "delegator"} = p ->
+          Map.put(p, "notification_filter", %{"messages" => "none", "statuses" => "none"})
+
+        p ->
+          p
+      end)
+
+    Map.put(spec, "conversation", Map.put(conversation, "participants", participants))
+  end
+
+  defp silence_reporting_delegator(spec), do: spec
 
   defp maybe_put_task_materialization(conversation, nil), do: conversation
 
@@ -4209,6 +4338,89 @@ defmodule SalixIM.ConversationActor do
       "succeeded" -> "ready_for_review"
       "failed" -> "failed"
       "cancelled" -> "cancelled"
+    end
+  end
+
+  @child_report_ended ~w(completed failed cancelled archived)
+
+  defp append_child_task_report(%{deleted?: true} = state, _attrs),
+    do: {{:ok, :not_reported}, state}
+
+  defp append_child_task_report(state, attrs) when is_map(attrs) do
+    case ConversationStore.load_raw(state.store_pid) do
+      # A Task that is itself a Worker's child Task made no child Task: a
+      # report naming it as its origin is not one of its own.
+      # (Its `worker_child_task` is checked when written: any is a child's.)
+      {:ok, %{"worker_child_task" => %{}}} ->
+        {{:ok, :not_reported}, state}
+
+      {:ok, %{"source_refs" => %{"origin_task_conversation_id" => origin}}}
+      when is_binary(origin) and origin != "" ->
+        {{:ok, :not_reported}, state}
+
+      {:ok, %{"kind" => "agent_task", "status" => status, "task_worker_agent_id" => worker}}
+      when status not in @child_report_ended and is_binary(worker) ->
+        case lookup_primary_worker_participant(state, worker) do
+          {{:ok, %{"state" => "inactive"}}, state} ->
+            {{:ok, :not_reported}, state}
+
+          {{:ok, %{"participant_id" => participant_id}}, state} ->
+            {reply, state} = send_owned_system_message(state, participant_id, attrs)
+            reply_and_wake_participants(reply, state)
+
+          {{:error, :not_found}, state} ->
+            {{:ok, :not_reported}, state}
+
+          # Anything else is retried by the child Task's status publication.
+          {{:error, _reason} = error, state} ->
+            {error, state}
+        end
+
+      {:ok, _not_worked_on} ->
+        {{:ok, :not_reported}, state}
+
+      {:error, :not_found} ->
+        {{:ok, :not_reported}, state}
+
+      {:error, _reason} = error ->
+        {error, state}
+    end
+  end
+
+  defp append_child_task_report(state, _attrs),
+    do: {{:error, {:bad_request, "invalid child Task report"}}, state}
+
+  defp put_in_review(record) do
+    record
+    |> SalixIM.TaskManualStatus.clear_on_status_change(%{"status" => "ready_for_review"})
+    |> Map.put("status", "ready_for_review")
+    |> Map.put("updated_at", next_updated_at(record))
+  end
+
+  # A Task the Worker's own turn puts in review (`update` decides from the
+  # record): published as every status change is. `{:ok, status}` now.
+  defp enter_review(state, update) do
+    case ConversationStore.update_with_previous(state.store_pid, update) do
+      {:ok, previous, updated} ->
+        state =
+          if previous != updated do
+            publish_conversation_status(state, updated)
+            notify_status_subscribers(state, updated["status"])
+            reconcile_task_watches(state)
+
+            notify_conversation_change(
+              state,
+              {:ok, conversation_record_for_api(updated)},
+              :upsert
+            )
+          else
+            state
+          end
+
+        {{:ok, updated["status"]}, state}
+
+      {:error, _reason} = error ->
+        {error, state}
     end
   end
 
@@ -4536,7 +4748,14 @@ defmodule SalixIM.ConversationActor do
          :ok <- observe_task_status(current),
          :ok <- SalixIM.Ports.TaskCreate.task_status_changed(current),
          :ok <- SalixIM.TaskLoop.converge(current),
-         :ok <- sandbox_converge(current) do
+         :ok <- sandbox_converge(current),
+         :ok <-
+           SalixIM.ChildTaskReport.notify_parent(current, fn ->
+             ConversationStore.recent_hot_messages(
+               state.store_pid,
+               SalixIM.ChildTaskReport.message_window()
+             )
+           end) do
       append_conversation_status(state, current)
     end
   end
@@ -5950,6 +6169,13 @@ defmodule SalixIM.ConversationActor do
     end
   end
 
+  defp check_coding_turn_loop(state) do
+    case SalixIM.TaskLoop.get(state.group_id, state.conversation_id) do
+      {:ok, view} -> {:ok, SalixIM.TaskLoop.running?(view)}
+      {:error, reason} -> {:error, {:task_loops, reason}}
+    end
+  end
+
   defp task_loop_worker(state, loop) do
     with {:ok, id} <- unique_membership_id(state, {:worker_primary, loop["agent_id"]}),
          %{"payload" => %{"session_id" => session}} when is_binary(session) and session != "" <-
@@ -6532,19 +6758,25 @@ defmodule SalixIM.ConversationActor do
     wake_targets = get_in(message, ["metadata", "wake_targets"])
 
     reopen? =
-      if is_list(wake_targets) and is_map(participant_identity_state) do
-        worker_pids =
-          participant_identity_state.memberships
-          |> Map.values()
-          |> Enum.filter(fn p ->
-            p["actor_type"] == "agent" and p["role_label"] == "worker" and
-              p["state"] != "inactive"
-          end)
-          |> MapSet.new(& &1["participant_id"])
+      cond do
+        message["actor_type"] == "system" and
+            get_in(message, ["metadata", "message_type"]) == "task_loop_wake" ->
+          true
 
-        Enum.any?(wake_targets, &MapSet.member?(worker_pids, &1))
-      else
-        message["agent_id"] != worker
+        is_list(wake_targets) and is_map(participant_identity_state) ->
+          worker_pids =
+            participant_identity_state.memberships
+            |> Map.values()
+            |> Enum.filter(fn p ->
+              p["actor_type"] == "agent" and p["role_label"] == "worker" and
+                p["state"] != "inactive"
+            end)
+            |> MapSet.new(& &1["participant_id"])
+
+          Enum.any?(wake_targets, &MapSet.member?(worker_pids, &1))
+
+        true ->
+          message["agent_id"] != worker
       end
 
     if reopen?, do: Map.put(committed, @coding_reopen_key, true), else: committed
@@ -6968,6 +7200,16 @@ defmodule SalixIM.ConversationActor do
          %{"task_materialization" => _materialization}
        ),
        do: {:error, {:conflict, "task materialization is immutable"}}
+
+  # A Worker's child Task record is written once, by its create
+  # (`SalixIM.ChildTaskReport`).
+  defp do_update_group_conversation(
+         _store_pid,
+         _group_id,
+         _conversation_id,
+         %{"worker_child_task" => _record}
+       ),
+       do: {:error, {:conflict, "worker child task record is immutable"}}
 
   defp do_update_group_conversation(store_pid, group_id, conversation_id, attrs)
        when is_map(attrs) do

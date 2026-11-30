@@ -90,7 +90,7 @@ defmodule SalixAgent.Tools.Schedules do
       %{agent_id: ctx.agent_id, session_id: session_id!(ctx), prompt: prompt}
       |> Map.merge(timing(args))
       |> put_optional(args, "timezone", :timezone)
-      |> put_ifc_authority(ctx)
+      |> put_creator(ctx)
 
     case schedules_mod().create(unique_id(), params) do
       {:ok, sched} -> Jason.encode!(sched)
@@ -155,27 +155,12 @@ defmodule SalixAgent.Tools.Schedules do
     end
   end
 
-  # Who asked for this schedule, and what its prompt was written from
-  # (`docs/verification.md` §8). A fire acts with its
-  # creator's authority, so the creator has to be recorded when the schedule
-  # is made — at fire time there is no one to ask.
-  #
-  # `SalixAgent.IFC.Check` established both while deciding this very call: the
-  # requester it admitted, and the join of everything the prompt drew on.
-  # Without an allow verdict (the Group `off`, or a denial under `audit`) the
-  # person who asked is still the creator, with no label
-  # (`SalixAgent.IFC.unchecked_creator/1`); nobody asking leaves no authority.
-  defp put_ifc_authority(params, ctx) do
-    case Map.get(ctx, :ifc_evidence) do
-      %{} = evidence ->
-        params
-        |> put_present(:ifc_creator, evidence["requester"])
-        |> put_present(:ifc_label, evidence["sources_label"])
-
-      _absent ->
-        put_present(params, :ifc_creator, SalixAgent.IFC.unchecked_creator(ctx))
-    end
-  end
+  # Who asked for this schedule. A fire acts with its creator's authority, so
+  # the creator is recorded when the schedule is made: at fire time there is
+  # no one to ask. Nobody asking leaves no authority. The stored key is
+  # `ifc_creator`.
+  defp put_creator(params, ctx),
+    do: put_present(params, :ifc_creator, SalixAgent.Principal.creator(ctx))
 
   defp put_present(params, _key, nil), do: params
   defp put_present(params, _key, ""), do: params

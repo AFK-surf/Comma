@@ -124,7 +124,7 @@ defmodule SalixAgent.Tools.Proactive do
 
     case apply(module, operation, [args, ctx]) do
       {:ok, result} ->
-        SalixAgent.IFC.ConnectorLabels.group_audience(Jason.encode!(result), ctx)
+        Jason.encode!(result)
 
       {:error, reason} ->
         raise "Proactive #{operation} failed: #{inspect(reason)}" <> hint(reason)
@@ -152,7 +152,7 @@ defmodule SalixAgent.Tools.Proactive do
 
   defp hint(:station_task_use_send_message),
     do:
-      ". This matter is already a station chat (still.fail). Do not create a Draft Task; send the user's answer into its conversation_id with im_api.internal.send_message and mark the matter handled with proactive.act."
+      ". This matter is already a station chat (Monoid / still.fail). Do not create a Draft Task; send the user's answer into its conversation_id with im_api.internal.send_message and mark the matter handled with proactive.act."
 
   defp hint(_reason), do: ""
 

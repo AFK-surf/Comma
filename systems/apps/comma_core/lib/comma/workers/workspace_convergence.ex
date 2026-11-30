@@ -68,6 +68,12 @@ defmodule Comma.Workers.WorkspaceConvergence do
 
   defp current_workspace(operation) do
     case {Repo.get(Workspace, operation.owner_id), desired_generation(operation)} do
+      {%Workspace{kind: "team", status: status}, _generation}
+      when status in ["suspended", "deleted"] ->
+        # Team workspace was suspended/deleted before convergence ran: supersede
+        # without touching Salix so stale jobs can never resurrect resources.
+        supersede_operation(operation)
+
       {%Workspace{} = workspace, generation} when generation == operation.generation ->
         {:ok, workspace}
 
@@ -83,15 +89,22 @@ defmodule Comma.Workers.WorkspaceConvergence do
     end
   end
 
+  defp supersede_operation(operation) do
+    case Operations.claim(operation.operation_id, operation.generation + 1) do
+      {:ok, {:superseded, superseded}} -> {:superseded, superseded}
+      {:ok, {:complete, complete}} -> {:superseded, complete}
+      {:ok, {:execute, op}} -> {:superseded, op}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
   defp converge(operation, workspace, final_attempt?) do
     payload = workspace_payload(workspace, operation)
 
     result =
       try do
         with :ok <- ensure_billing(payload),
-             :ok <- Comma.Billing.SignupCredits.ensure(payload),
-             :ok <- Comma.Billing.FreeMonthlyCredits.ensure(payload),
-             :ok <- ensure_selfhost_entitlement(payload),
+             :ok <- maybe_ensure_free_credits(payload),
              :ok <- Comma.Salix.Client.impl().provision_workspace_scope(payload),
              :ok <- maybe_update_vm(payload, operation) do
           :ok
@@ -120,6 +133,30 @@ defmodule Comma.Workers.WorkspaceConvergence do
         )
 
       case {current, desired_generation(operation)} do
+        {%Workspace{kind: "team", status: status} = current, _generation}
+        when status in ["suspended", "deleted"] ->
+          # Suspension raced with in-flight Salix provisioning: never flip back
+          # to active, supersede the op, and enqueue a durable retryable
+          # TeamWorkspaceSuspension job so Salix resources are guaranteed to converge.
+          case Operations.claim(operation.operation_id, operation.generation + 1) do
+            {:ok, {_kind, superseded}} ->
+              Oban.insert!(
+                Comma.Oban,
+                Comma.Workers.TeamWorkspaceSuspension.new(%{
+                  "workspace_id" => current.id,
+                  "user_id" => current.owner_user_id,
+                  "binding_id" => current.binding_id || "convergence_race:" <> current.id,
+                  "binding_version" => current.binding_version || 0,
+                  "suspended_at" => DateTime.to_unix(current.updated_at || SystemsClock.utc_now())
+                })
+              )
+
+              {:suspended_race, superseded}
+
+            {:error, reason} ->
+              Repo.rollback(reason)
+          end
+
         {%Workspace{} = current, generation} when generation == operation.generation ->
           became_ready? = current.status == "provisioning"
 
@@ -158,6 +195,9 @@ defmodule Comma.Workers.WorkspaceConvergence do
       end
     end)
     |> case do
+      {:ok, {:suspended_race, superseded}} ->
+        {:complete, superseded}
+
       {:ok, {:ok, succeeded, became_ready?}} ->
         if became_ready? do
           Comma.Analytics.capture(
@@ -201,6 +241,16 @@ defmodule Comma.Workers.WorkspaceConvergence do
       product_owner_type: "workspace",
       product_owner_id: workspace["id"]
     })
+  end
+
+  defp maybe_ensure_free_credits(%{"kind" => "team"}), do: :ok
+
+  defp maybe_ensure_free_credits(payload) do
+    with :ok <- Comma.Billing.SignupCredits.ensure(payload),
+         :ok <- Comma.Billing.FreeMonthlyCredits.ensure(payload),
+         :ok <- ensure_selfhost_entitlement(payload) do
+      :ok
+    end
   end
 
   defp ensure_selfhost_entitlement(workspace) do

@@ -25,7 +25,7 @@ defmodule BridgeForTeams.M2square.QuoteToken do
 
   Options:
     * `:min_m2_seats` — minimum payable M2square seats to lock into the snapshot
-      (defaults to `Pricing.min_seats()` = 30; renewals pass `max(30, member_count, licensed_seats)`).
+      (defaults to `Pricing.min_seats()` = 30; active renewals pass `max(30, licensed_seats)`).
   """
   @spec prepare_payment_window(String.t(), pos_integer(), keyword()) ::
           {:ok,

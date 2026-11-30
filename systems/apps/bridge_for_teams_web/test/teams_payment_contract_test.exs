@@ -175,7 +175,8 @@ defmodule BridgeForTeamsWeb.TeamsPaymentContractTest do
     assert {:error, :teams_subscription_required} = TeamsAccess.check("ba_teams_" <> id)
   end
 
-  test "all org roles consume seats and a role edit does not consume another seat", %{conn: conn} do
+  test "directory allows members beyond purchased seats while pool stays anchored to purchased seats",
+       %{conn: conn} do
     {_conn, id} = checkout(conn)
     script_payment()
     assert {:ok, _} = webhook("evt_seats")
@@ -186,11 +187,17 @@ defmodule BridgeForTeamsWeb.TeamsPaymentContractTest do
       assert {:ok, _} = Memberships.put_org_member(id, user.id, "member")
     end
 
+    # 101st member joins without a hard paywall (#5676 unbinding, 2026-11-27 owner decision).
     {:ok, extra} = Accounts.create_user(%{email: "extra@example.com"})
-    assert {:error, :teams_seat_limit} = Memberships.put_org_member(id, extra.id, "admin")
+    assert {:ok, _} = Memberships.put_org_member(id, extra.id, "admin")
     {:ok, owner} = Accounts.get_user_by_email("buyer@example.com")
     assert {:ok, _} = Memberships.put_org_member(id, owner.id, "owner")
-    assert Memberships.count_org_members(org.id) == 100
+    assert Memberships.count_org_members(org.id) == 101
+
+    # Purchased seats and Team Workspace pool remain strictly anchored to 100 seats.
+    assert {:ok, 100} = TeamsAccess.check(org.billing_account_id)
+    assert {:ok, %{pool: pool}} = BillingCore.TeamWorkspacePools.get_org_usage_snapshot(org.id)
+    assert pool.granted_credits == 100 * 80_000_000
   end
 
   test "paid term survives cancellation, expires, and a confirmed renewal restores access", %{

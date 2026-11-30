@@ -143,7 +143,7 @@ describe("BFT router", () => {
       name: "org-runners",
       org: "acme co",
     });
-    expect(matchRoute("/orgs/acme/information-flow")).toEqual({
+    expect(matchRoute("/orgs/acme/data-policy")).toEqual({
       name: "org-data-policy",
       org: "acme",
     });

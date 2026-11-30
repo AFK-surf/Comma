@@ -152,78 +152,51 @@ defmodule SalixCluster.ScheduleToolTest do
     end
 
     test "records who it acts for, and never lets an update change that", %{ctx: ctx} do
-      # A fire acts with its creator's authority, so the creator is recorded
-      # when the schedule is made — at fire time there is no one to ask
-      # (docs/verification.md). Both fields come from
-      # what the dispatcher established while deciding this very call.
+      # A fire acts for its creator, so the creator is recorded when the
+      # schedule is made — at fire time there is no one to ask. It is the
+      # person behind the activation's sealed origin.
       creator = "provider_user|cnx1|U_A"
-      label = ["scope|cnx1|@U_A"]
+
+      call_ctx =
+        Map.put(ctx, :trusted_origin, %{
+          "principal_ref" => %{"connect_id" => "cnx1", "subject_id" => "U_A"}
+        })
 
       out =
-        Tool.create_schedule(
-          %{"interval_minutes" => 5, "prompt" => "the daily digest"},
-          Map.put(ctx, :ifc_evidence, %{"requester" => creator, "sources_label" => label})
-        )
+        Tool.create_schedule(%{"interval_minutes" => 5, "prompt" => "the daily digest"}, call_ctx)
 
       id = Jason.decode!(out)["id"]
       assert {:ok, stored} = Schedules.get(id)
       assert stored["ifc_creator"] == creator
-      assert stored["ifc_label"] == label
+
+      assert %{
+               "authority" => %{
+                 "integrity" => "command",
+                 "principal" => "schedule|sch|" <> ^creator
+               }
+             } =
+               SalixAgent.Principal.schedule_origin("sch", stored["ifc_creator"])
 
       # An update that could rewrite it would be a way to retarget someone
       # else's schedule onto your own permissions.
       assert {:ok, updated} =
                Schedules.update(id, %{
                  "prompt" => "still mine",
-                 "ifc_creator" => "provider_user|cnx1|U_B",
-                 "ifc_label" => ["public"]
+                 "ifc_creator" => "provider_user|cnx1|U_B"
                })
 
       assert updated["prompt"] == "still mine"
       assert updated["ifc_creator"] == creator
-      assert updated["ifc_label"] == label
-    end
-
-    test "a schedule made without an allow verdict acts for the person who asked", %{ctx: ctx} do
-      # Under `audit` a denied schedule.create still runs and keeps the
-      # activation's requester; with the check `off` only the sealed origin
-      # names the person. Either way the fire must act for them once the Group
-      # enforces, or every fire is refused for having no requester. No label is
-      # recorded, so the fire's prompt reads as `agent_private`.
-      audit_denied = Map.put(ctx, :ifc_requester, "provider_user|cnx1|U_A")
-
-      off =
-        Map.put(ctx, :trusted_origin, %{
-          "principal_ref" => %{"connect_id" => "cnx1", "subject_id" => "U_B"}
-        })
-
-      for {call_ctx, creator} <- [
-            {audit_denied, "provider_user|cnx1|U_A"},
-            {off, "provider_user|cnx1|U_B"}
-          ] do
-        out = Tool.create_schedule(%{"interval_minutes" => 5, "prompt" => "plain"}, call_ctx)
-
-        assert {:ok, stored} = Schedules.get(Jason.decode!(out)["id"])
-        assert stored["ifc_creator"] == creator
-        refute Map.has_key?(stored, "ifc_label")
-
-        assert %{"ifc" => %{"principal" => "schedule|sch|" <> ^creator} = block} =
-                 SalixAgent.IFC.schedule_origin("sch", stored["ifc_creator"], stored["ifc_label"])
-
-        refute Map.has_key?(block, "label")
-      end
     end
 
     test "a schedule nobody asked for carries no authority", %{ctx: ctx} do
-      # No verdict, no kept requester and no person behind the activation (a
-      # fire of a schedule that itself has no creator, or a proactive turn):
-      # the schedule delivers unsealed and can be cited as the request for
-      # nothing, which is the fail-closed reading.
+      # No person behind the activation (a fire of a schedule that itself has
+      # no creator, or a proactive turn): the schedule delivers unsealed.
       out = Tool.create_schedule(%{"interval_minutes" => 5, "prompt" => "plain"}, ctx)
 
       assert {:ok, stored} = Schedules.get(Jason.decode!(out)["id"])
       refute Map.has_key?(stored, "ifc_creator")
-      assert SalixAgent.IFC.schedule_origin("sch", stored["ifc_creator"], nil) == nil
+      assert SalixAgent.Principal.schedule_origin("sch", stored["ifc_creator"]) == nil
     end
   end
 

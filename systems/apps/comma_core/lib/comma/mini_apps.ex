@@ -63,10 +63,11 @@ defmodule Comma.MiniApps do
     with false <- Comma.GuestMode.guest?(user),
          %Workspace{
            status: "active",
-           kind: "standard",
+           kind: kind,
            owner_user_id: ^owner,
            salix_router_agent_id: ^router
-         } = workspace <- Repo.get(Workspace, workspace_id),
+         } = workspace
+         when kind in ["standard", "team"] <- Repo.get(Workspace, workspace_id),
          true <- Comma.Workspaces.active_owner?(workspace, owner) do
       {:ok, workspace, "owner"}
     else
@@ -172,6 +173,9 @@ defmodule Comma.MiniApps do
   signed-in member, or who asked the Router (nil when the Router knows none).
   `attrs.visibility` defaults to `private`; the Router's apps are `workspace`.
   """
+  def insert_app(%Workspace{kind: "team"}, _user_id, %{visibility: "link"}),
+    do: {:error, :forbidden}
+
   def insert_app(%Workspace{} = workspace, user_id, attrs) do
     now = SystemsClock.utc_now()
     visibility = Map.get(attrs, :visibility, "private")
@@ -522,6 +526,13 @@ defmodule Comma.MiniApps do
   def visibility_allowed(%App{created_by: nil}, "private"),
     do: {:error, {:bad_request, "an app with no creator cannot be private"}}
 
+  def visibility_allowed(%App{workspace_id: workspace_id}, "link") do
+    case Repo.get(Workspace, workspace_id) do
+      %Workspace{kind: "team"} -> {:error, :forbidden}
+      _ -> :ok
+    end
+  end
+
   def visibility_allowed(_app, _visibility), do: :ok
 
   @doc "Marks an app deleted and removes its sharing now; the cleanup worker removes the rest."
@@ -823,7 +834,8 @@ defmodule Comma.MiniApps do
 
   @doc "Creates the app's link (and makes the app `link` visible), or returns the active one."
   def put_link(user, session, workspace_id, app_id) do
-    with {:ok, _workspace, app} <- owner_app(user, session, workspace_id, app_id),
+    with {:ok, workspace, app} <- owner_app(user, session, workspace_id, app_id),
+         :ok <- disallow_team(workspace),
          :ok <- disallow_collaboration(app) do
       if app.visibility != "link",
         do: app |> Ecto.Changeset.change(visibility: "link") |> Repo.update!()
@@ -837,7 +849,8 @@ defmodule Comma.MiniApps do
 
   @doc "Revokes the link and issues a new token. Installs made through the old one are removed."
   def reset_link(user, session, workspace_id, app_id) do
-    with {:ok, _workspace, app} <- owner_app(user, session, workspace_id, app_id),
+    with {:ok, workspace, app} <- owner_app(user, session, workspace_id, app_id),
+         :ok <- disallow_team(workspace),
          :ok <- disallow_collaboration(app) do
       Repo.transaction(fn ->
         revoke_links(app)
@@ -849,6 +862,10 @@ defmodule Comma.MiniApps do
       end)
     end
   end
+
+  defp disallow_team(%Workspace{kind: "team"}), do: {:error, :forbidden}
+  defp disallow_team(%{"kind" => "team"}), do: {:error, :forbidden}
+  defp disallow_team(_workspace), do: :ok
 
   defp disallow_collaboration(app) do
     if collaboration?(app), do: {:error, :forbidden}, else: :ok
@@ -916,7 +933,8 @@ defmodule Comma.MiniApps do
     with true <- valid_token?(token),
          %Link{app_id: app_id} <-
            Repo.one(from(l in Link, where: l.token == ^token and is_nil(l.revoked_at))),
-         %App{status: "active", visibility: "link"} = app <- get_app(app_id) do
+         %App{status: "active", visibility: "link"} = app <- get_app(app_id),
+         %Workspace{kind: kind} when kind != "team" <- Repo.get(Workspace, app.workspace_id) do
       {:ok, app}
     else
       _ -> {:error, :not_found}

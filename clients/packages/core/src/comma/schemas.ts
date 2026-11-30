@@ -20,9 +20,16 @@ export const workspaceSchema = lazySchema(() =>
       group_id: z.string(),
       id: z.string(),
       name: z.string(),
+      kind: z.enum(["standard", "guest", "team"]).optional().catch(undefined),
+      org_id: z.string().nullable().optional(),
+      org_name: z.string().nullable().optional(),
+      cft_connected: z.boolean().optional(),
       owner_user_id: z.string().optional(),
       billing_account_id: z.string().optional(),
-      status: z.enum(["provisioning", "ready", "failed"]).optional(),
+      status: z
+        .enum(["provisioning", "ready", "failed", "suspended"])
+        .optional()
+        .catch(undefined),
       created_at: z.number().optional(),
       updated_at: z.number().optional(),
     })
@@ -674,30 +681,52 @@ export const billingPlanSchema = lazySchema(() =>
     .strip()
 );
 
+const safeCreditsIntSchema = () =>
+  z
+    .union([
+      z.number(),
+      z
+        .string()
+        .regex(/^\d+$/)
+        .transform((value) => Number(value)),
+    ])
+    .pipe(z.number().int().nonnegative().safe());
+
+const nullableSafeCreditsIntSchema = () =>
+  safeCreditsIntSchema().nullable().optional().catch(null);
+
+export const billingTeamPoolSchema = lazySchema(() =>
+  z
+    .object({
+      status: z.string().nullable().optional(),
+      org_name: z.string().nullable().optional(),
+      purchased_seats: z.number().int().nonnegative().nullable().optional().catch(null),
+      pool_total_credits: nullableSafeCreditsIntSchema(),
+      pool_used_credits: nullableSafeCreditsIntSchema(),
+      pool_remaining_credits: nullableSafeCreditsIntSchema(),
+      member_cap_credits: nullableSafeCreditsIntSchema(),
+      member_used_credits: nullableSafeCreditsIntSchema(),
+      member_remaining_credits: nullableSafeCreditsIntSchema(),
+      effective_remaining_credits: nullableSafeCreditsIntSchema(),
+      cap_is_custom: z.boolean().optional(),
+      period_start: z.string().nullable().optional(),
+      period_end: z.string().nullable().optional(),
+    })
+    .strip()
+);
+
 export const billingSummarySchema = lazySchema(() =>
   z
     .object({
       billing_account_id: z.string(),
-      current_credits: z
-        .union([
-          z.number(),
-          z
-            .string()
-            .regex(/^\d+$/)
-            .transform((value) => Number(value)),
-        ])
-        .pipe(z.number().int().nonnegative()),
-      non_llm_credits: z
-        .union([
-          z.number(),
-          z
-            .string()
-            .regex(/^\d+$/)
-            .transform((value) => Number(value)),
-        ])
-        .pipe(z.number().int().nonnegative())
-        .optional(),
+      current_credits: safeCreditsIntSchema(),
+      non_llm_credits: safeCreditsIntSchema().optional(),
       non_llm_credits_expires_at: z.string().nullable().optional(),
+      workspace_kind: z.enum(["standard", "guest", "team"]).optional().catch(undefined),
+      org_id: z.string().nullable().optional(),
+      org_name: z.string().nullable().optional(),
+      managed_by_org: z.boolean().optional(),
+      team_pool: billingTeamPoolSchema.nullable().optional().catch(null),
       active_subscription: z
         .object({
           package_code: z.string(),
@@ -731,8 +760,8 @@ export const billingSummarySchema = lazySchema(() =>
             id: z.string(),
             package_code: z.string().nullable(),
             package_version: z.string().nullable(),
-            original_credits: z.number().int().nonnegative().optional(),
-            remaining_credits: z.number().int().nonnegative(),
+            original_credits: safeCreditsIntSchema().optional(),
+            remaining_credits: safeCreditsIntSchema(),
             valid_from: z.string(),
             expires_at: z.string().nullable().optional(),
             source_type: z.string(),

@@ -132,6 +132,13 @@ defmodule SalixIM.StationTaskWatch do
       `recheck_ms`; a new delegation, another result or a Task that leaves
       `active` ends the check. One timer per active station Task with such a
       result; whether the Router was told is read from the Messages.
+    * A Worker's child Task that reports to its parent Task
+      (`report_to: "parent_task"`, `SalixIM.ChildTaskReport`) has a silent
+      Router. Each Router notification above is told first to the parent
+      Task's Worker, keyed to the epoch, and then recorded in the child Task
+      as the same notification to its Router, which delivers it to nobody;
+      no `task_status_pending` is checked for: the child Task goes into
+      review when its sandbox's turn ends.
     * A failure inside this actor is logged and the check is made again; it
       never stops the Task's owner.
   """
@@ -197,6 +204,12 @@ defmodule SalixIM.StationTaskWatch do
             worker_participant_ids: [],
             worker_obligations: %{},
             delegator_agent_id: nil,
+            # The Router while the Task's Loop runs: its notes are no delegations.
+            loop_router_agent_id: nil,
+            # A Worker's child Task that reports to its parent Task
+            # (`SalixIM.ChildTaskReport`): its stalls go to the parent Task's
+            # Worker, and its silent Router is never asked for a status.
+            report_to_parent?: false,
             # Where the Task runs (`:cloud_vm` or `:device`): from the Task
             # record's `runs_on`, or, for a Task from before it was kept
             # there, from the last standing read or Worker reply. What a
@@ -371,6 +384,11 @@ defmodule SalixIM.StationTaskWatch do
               worker_pids
             ),
           delegator_agent_id: conversation["created_by_agent_id"],
+          loop_router_agent_id:
+            if(SalixIM.TaskLoop.loop_runs?(conversation),
+              do: conversation["created_by_agent_id"]
+            ),
+          report_to_parent?: SalixIM.ChildTaskReport.reports_to_parent?(conversation),
           place:
             device_place(get_in(conversation, ["runs_on", "device_id"]), state) || state.place
       }
@@ -435,6 +453,8 @@ defmodule SalixIM.StationTaskWatch do
         worker_participant_id: nil,
         worker_participant_ids: [],
         delegator_agent_id: nil,
+        loop_router_agent_id: nil,
+        report_to_parent?: false,
         place: nil,
         pending: nil
     }
@@ -463,7 +483,10 @@ defmodule SalixIM.StationTaskWatch do
   defp apply_message(state, _message), do: observe(state)
 
   defp apply_to_pending(state, message, seq) do
-    state = update_live_obligations(state, message, seq)
+    state =
+      state
+      |> refresh_loop_router(message)
+      |> update_live_obligations(message, seq)
 
     cond do
       worker_reply?(message, state) ->
@@ -813,8 +836,37 @@ defmodule SalixIM.StationTaskWatch do
 
     addressed? and
       not by_worker?(message, state) and not watch_message?(message) and
+      not loop_router_note?(message, state) and
       get_in(message, ["metadata", "context_only"]) != true
   end
+
+  defp loop_router_note?(message, %{loop_router_agent_id: router})
+       when is_binary(router) and router != "" do
+    message["agent_id"] == router and message_type(message) != "task_command" and
+      is_nil(message["task_loop_request"])
+  end
+
+  defp loop_router_note?(_message, _state), do: false
+
+  defp refresh_loop_router(
+         %{delegator_agent_id: router, group_id: group_id, conversation_id: conversation_id} =
+           state,
+         %{"agent_id" => router}
+       )
+       when is_binary(router) and router != "" and is_binary(group_id) and
+              is_binary(conversation_id) do
+    loop_router =
+      if SalixIM.TaskLoop.loop_runs?(%{
+           "agent_group_id" => group_id,
+           "conversation_id" => conversation_id
+         }),
+         do: router,
+         else: nil
+
+    %{state | loop_router_agent_id: loop_router}
+  end
+
+  defp refresh_loop_router(state, _message), do: state
 
   defp state_worker_pids(%{worker_participant_ids: [_ | _] = pids}), do: pids
 
@@ -1268,18 +1320,37 @@ defmodule SalixIM.StationTaskWatch do
   end
 
   # `:ok`, `:error` (the append failed, to be retried) or `:none` (no Router
-  # participant to tell, logged: the stall is reported all the same).
-  defp notify(%{pending: pending} = state, reason, session, vm_status \\ nil) do
+  # participant to tell, logged: the stall is reported all the same). A child
+  # Task that reports to its parent Task tells the parent Task's Worker first
+  # (`SalixIM.ChildTaskReport`, keyed to the epoch); the notice to its silent
+  # Router, delivered to nobody, then records in the Task that it was told.
+  defp notify(state, reason, session, vm_status \\ nil)
+
+  defp notify(%{report_to_parent?: true, pending: pending} = state, reason, session, vm_status) do
+    with {:ok, conversation} <- ConversationActor.get_conversation(state.owner),
+         :ok <- SalixIM.ChildTaskReport.notify_parent_stopped(conversation, reason, pending.epoch) do
+      notify(%{state | report_to_parent?: false}, reason, session, vm_status)
+    else
+      _error -> :error
+    end
+  end
+
+  defp notify(%{pending: pending} = state, reason, session, vm_status) do
     epoch = pending.epoch
 
     with delegator when is_binary(delegator) and delegator != "" <- state.delegator_agent_id,
          {:ok, router} <- ConversationActor.get_agent_participant(state.owner, delegator) do
+      loop_state =
+        state.group_id
+        |> SalixIM.TaskLoop.get(state.conversation_id)
+        |> loop_stop_state()
+
       TaskWorkerWatch.send_watch_message(
         state,
         router["participant_id"],
         "task-worker-watch:notify:#{epoch}",
         TaskWorkerWatch.notify_type(),
-        notify_content(reason, session, vm_status, state.group_id),
+        notify_content(reason, session, vm_status, state.group_id, loop_state),
         %{
           "epoch_seq" => epoch,
           "issue" => if(reason == "cannot_start", do: reason),
@@ -1304,7 +1375,7 @@ defmodule SalixIM.StationTaskWatch do
   # Salix does not start it again, and `cloud_vm.start` is not offered: the
   # work moves to a sandbox Task. A Group VM on its Agent VMM Host is not
   # retired.
-  defp notify_content("vm_not_ready", _session, vm_status, group_id) do
+  defp notify_content("vm_not_ready", _session, vm_status, group_id, _loop_state) do
     if SalixIM.Sandboxes.group_vm_retired?(group_id),
       do:
         "The Worker for this Task runs on the Workspace's Cloud VM, and the Cloud VM is " <>
@@ -1316,7 +1387,8 @@ defmodule SalixIM.StationTaskWatch do
       else: cloud_vm_not_ready(vm_status)
   end
 
-  defp notify_content(reason, session, _vm_status, _group_id), do: notify_content(reason, session)
+  defp notify_content(reason, session, _vm_status, _group_id, loop_state),
+    do: notify_content(reason, session, loop_state)
 
   defp cloud_vm_not_ready(vm_status) do
     status =
@@ -1334,7 +1406,7 @@ defmodule SalixIM.StationTaskWatch do
       "The Task has not completed. Do not wait_for it again until the VM is up."
   end
 
-  defp notify_content("cannot_start", session) do
+  defp notify_content("cannot_start", session, _loop_state) do
     why =
       case session.last_failure do
         text when is_binary(text) and text != "" -> ": " <> String.slice(text, 0, 200)
@@ -1350,7 +1422,7 @@ defmodule SalixIM.StationTaskWatch do
       "instructions once the station runs again."
   end
 
-  defp notify_content("station_left", _session) do
+  defp notify_content("station_left", _session, _loop_state) do
     "The Worker for this Task runs on a station, and that station no longer takes part in " <>
       "the Task (station_left): it has no Session of the Task any more, no result was " <>
       "published, and it is given nothing more here, so new instructions in this Task do " <>
@@ -1360,7 +1432,15 @@ defmodule SalixIM.StationTaskWatch do
       "work that is left. Do not wait_for it again."
   end
 
-  defp notify_content(reason, _session), do: TaskWorkerWatch.notify_content(reason, %{})
+  defp notify_content(reason, _session, loop_state),
+    do: TaskWorkerWatch.notify_content(reason, %{}, loop_state: loop_state)
+
+  defp loop_stop_state({:ok, %{"trigger" => %{}, "status" => "active"}}), do: :active
+  defp loop_stop_state({:ok, %{"trigger" => %{}, "status" => "paused"}}), do: :paused
+  defp loop_stop_state({:ok, %{"trigger" => %{}, "status" => "pending"}}), do: :pending
+  defp loop_stop_state({:ok, %{"trigger" => %{}, "status" => "failed"}}), do: :failed
+  defp loop_stop_state({:ok, _view}), do: nil
+  defp loop_stop_state({:error, _reason}), do: :active
 
   # The stage is not done until its Message is durable. A failed append is
   # retried on a short timer, at most `@max_attempts` times; then checked
@@ -1430,6 +1510,11 @@ defmodule SalixIM.StationTaskWatch do
       nil -> end_review(state)
     end
   end
+
+  # A child Task that reports to its parent Task goes into review when its
+  # sandbox's turn ends (`SalixIM.ConversationActor`, `coding_turn_ended`),
+  # and its Router decides nothing.
+  defp begin_review(%{report_to_parent?: true} = state, _result_seq, _at), do: end_review(state)
 
   defp begin_review(%{review: %{result_seq: result_seq}} = state, result_seq, _at), do: state
 

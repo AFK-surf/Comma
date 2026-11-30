@@ -94,7 +94,7 @@ defmodule CommaWeb.TaskEndedAnalytics do
     do:
       Repo.one(
         from(w in Workspace,
-          where: w.salix_group_id == ^group and w.kind == "standard",
+          where: w.salix_group_id == ^group and w.kind in ["standard", "team"],
           limit: 1
         )
       )

@@ -21,7 +21,6 @@ defmodule BridgeForTeamsWeb.DashboardSwarmSettings do
     Accounts,
     Agents,
     Departments,
-    InformationFlow,
     Memberships,
     Models,
     ProjectIMConnects,
@@ -95,7 +94,6 @@ defmodule BridgeForTeamsWeb.DashboardSwarmSettings do
     dept_by_id = Map.new(departments, &{&1.id, &1})
     catalog = Departments.list_org_project_catalog(org.id)
     proj_by_id = Map.new(catalog, &{&1.id, &1})
-    ifc_on = InformationFlow.ifc_on_project_ids(org, catalog)
     grants = Departments.list_search_grants(org.id)
     grants_by_subj = Enum.group_by(grants, &{&1.subject_kind, &1.subject_id})
 
@@ -133,18 +131,10 @@ defmodule BridgeForTeamsWeb.DashboardSwarmSettings do
       "inherited_targets" => inherited,
       "explicit_targets" => explicit,
       "departments" => Enum.map(departments, &%{"id" => &1.id, "name" => &1.name}),
-      "ifc_on" => MapSet.member?(ifc_on, project.id),
       "catalog_swarms" =>
         catalog
         |> Enum.reject(&(&1.id == project.id))
-        |> Enum.map(
-          &%{
-            "id" => &1.id,
-            "name" => &1.name,
-            "department_id" => &1.department_id,
-            "ifc_on" => MapSet.member?(ifc_on, &1.id)
-          }
-        )
+        |> Enum.map(&%{"id" => &1.id, "name" => &1.name, "department_id" => &1.department_id})
     }
   end
 

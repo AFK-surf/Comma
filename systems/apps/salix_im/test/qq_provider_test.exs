@@ -2445,26 +2445,6 @@ defmodule SalixIM.QQProviderTest do
   end
 
   describe "group operations" do
-    test "each new operation has its place in information flow control" do
-      describe = fn api, args ->
-        SalixAgent.IFC.Destination.describe("im_api." <> api, args, %{})
-      end
-
-      chat_id = "c2c:" <> @user
-
-      assert {:egress, %{"provider" => "qq", "scope_id" => ^chat_id}} =
-               describe.("qq.stream_message", %{"connect_id" => "c", "chat_id" => chat_id})
-
-      for api <- ~w(qq.get_group_info qq.list_members qq.get_member qq.get_menu) do
-        assert {:read, _descriptor} = describe.(api, %{})
-      end
-
-      assert {:none, _descriptor} = describe.("qq.delete_message", %{})
-
-      # Everyone who talks to the bot sees its menu.
-      assert {:egress, %{"kind" => "public"}} = describe.("qq.set_menu", %{})
-    end
-
     test "the members of a group are read; QQ's allowlist refusal says who lifts it", ctx do
       chat_id = "group:" <> @group
 

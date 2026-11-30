@@ -220,27 +220,6 @@ defmodule Salix.Bindings.TaskRunsOnSandboxTest do
              {:error, {:sandbox_limit, 2}}
   end
 
-  defmodule EnforcingFacts do
-    @moduledoc "An IFC facts resolver for a Group that enforces."
-    def mode(_tenant_id, _group_id), do: %{"mode" => "enforce"}
-  end
-
-  test "under IFC enforce, a Task made from private sources still gets a sandbox of its own",
-       %{scope: scope} do
-    SystemsRuntime.put_env(:salix_agent, :ifc_facts_mod, __MODULE__.EnforcingFacts)
-    on_exit(fn -> SystemsRuntime.delete_env(:salix_agent, :ifc_facts_mod) end)
-
-    dm = SalixIFC.Codec.encode_label(SalixIFC.Label.new([{:scope, "lark", "oc_dm"}]))
-
-    assert {:ok, %{runs_on: %{"kind" => "sandbox"}}} =
-             SalixIM.TaskPlacement.resolve(
-               %{tenant_id: scope.tenant_id, group_id: scope.group_id, ifc_sources: dm},
-               scope.agent_id,
-               %{"runs_on" => %{"kind" => "sandbox"}},
-               false
-             )
-  end
-
   test "a Workspace whose billing refuses a VM start gets no sandbox; one with no billing account is not asked",
        %{scope: scope} do
     SystemsRuntime.put_env(:salix_web, :vm_authorization_mod, Billing)

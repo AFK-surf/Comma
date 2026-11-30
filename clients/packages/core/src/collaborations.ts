@@ -1,9 +1,12 @@
 // Collaborative Tasks another person hosts (`Comma.Collaborations` on the server): the account's invites and the Tasks
 // it is a member of. Read while a surface shows them and after each answer; nothing is written to the device.
+// Each workspace's domain has its own list (`?workspace_id=`): a surface shows the active workspace's list only, so
+// a Personal invite never shows in a Team workspace and the other way round.
 //
-// Bounds: one read of at most 100 rows per shown topic and per answer; each answer is one request.
+// Bounds: one read of at most 100 rows per shown topic, per answer and per switch of the active workspace; each
+// answer is one request. One list is kept per workspace the account opened (a handful).
 import { lazySchema } from "@comma/chat-contract";
-import { CoreError, share, type Topic, type Value } from "@comma/core-kernel";
+import { CoreError, Priority, share, type Topic, type Value } from "@comma/core-kernel";
 import { Effect, Option } from "effect";
 import { z } from "zod";
 import { route } from "./api.ts";
@@ -13,6 +16,7 @@ import type {
   CollaborationsValue,
 } from "./contract.ts";
 import { type Ctx, Live } from "./ctx.ts";
+import type { Workspaces } from "./workspaces.ts";
 
 const personSchema = lazySchema(() =>
   z
@@ -123,14 +127,26 @@ export function conversationBasePath(
 export class Collaborations {
   readonly #ctx: Ctx;
   readonly #live: Live;
-  #shown: CollaborationsValue = empty;
+  readonly #workspaces: Workspaces;
+  /** Each workspace's list, by the workspace it was read for. */
+  readonly #shown = new Map<string, CollaborationsValue>();
+  /** The workspace the shown topics were last computed for. */
+  #active: string | null = null;
+  /** A read found no workspace to ask for: the next known one is read. */
+  #awaitingWorkspace = false;
+  /**
+   * The server's default (Personal) list, read only to route a Task opened before the workspaces were known; never
+   * shown.
+   */
+  #unscoped: readonly Collaboration[] = [];
   readonly #members = new Map<string, CollaborationMember[]>();
   #accountKey: string | null = null;
 
-  constructor(ctx: Ctx) {
+  constructor(ctx: Ctx, workspaces: Workspaces) {
     this.#ctx = ctx;
+    this.#workspaces = workspaces;
     this.#live = new Live(ctx.runner);
-    readers.set(ctx, () => this.#load());
+    readers.set(ctx, () => this.#readForRoutes());
     // The host's Group routes of a Task the account joined are the host's: the panels a Task view opens (its files,
     // labels, suggestions, the Group's change feed) are refused here, not asked of a server that refuses them.
     ctx.api.refuse((path) => {
@@ -145,16 +161,35 @@ export class Collaborations {
     kernel.source("collaborations", {
       start: (topic) => this.#live.run(topic, this.#load()),
       stop: (topic) => this.#live.stop(topic),
-      compute: (): Value => ({ ok: this.#shown }),
+      compute: (): Value => {
+        const active = this.#activeWorkspace();
+        return { ok: (active && this.#shown.get(active)) || empty };
+      },
     });
     ctx.session.onChange(() => {
       const key = ctx.session.accountKey();
       if (key === this.#accountKey) return;
       this.#accountKey = key;
-      this.#shown = empty;
+      this.#shown.clear();
+      this.#active = null;
+      this.#awaitingWorkspace = false;
+      this.#unscoped = [];
       memberTasks.delete(ctx);
       memberGroups.delete(ctx);
       this.#invalidate();
+    });
+    // The active workspace switched (or the list arrived): the shown lists show the new workspace's at once (what
+    // was read for it before, else nothing yet) and read it.
+    workspaces.onChange(() => {
+      const active = this.#activeWorkspace();
+      if (active === this.#active) return;
+      const switched = this.#active !== null || this.#awaitingWorkspace;
+      this.#active = active;
+      this.#invalidate();
+      // The first list a shown topic waits on is read by that topic's own start.
+      if (!switched || !active) return;
+      this.#awaitingWorkspace = false;
+      for (const topic of this.#topics()) this.#live.run(topic, this.#load(false));
     });
     // The people of a Task the account hosts, read when its details show: one indexed read per Task opened.
     kernel.source("taskMembers", {
@@ -282,9 +317,27 @@ export class Collaborations {
 
   /** The Task of a membership the account holds, by its id: a member reads it through `/v1/comma/collaborations`. */
   memberTask(conversationId: string): Collaboration | undefined {
-    return this.#shown.items?.find(
-      (item) => item.status === "active" && item.task.id === conversationId
-    );
+    const known = (item: Collaboration) =>
+      item.status === "active" && item.task.id === conversationId;
+    for (const shown of this.#shown.values()) {
+      const found = shown.items?.find(known);
+      if (found) return found;
+    }
+    return this.#unscoped.find(known);
+  }
+
+  /** The workspace the app works in now; null before the list was read. */
+  #activeWorkspace(): string | null {
+    const account = this.#ctx.session.current();
+    return account
+      ? (this.#workspaces.resolveForAccount(account, "")?.id ?? null)
+      : null;
+  }
+
+  #topics(): Topic[] {
+    return this.#ctx.kernel.store
+      .liveTopics()
+      .filter((topic) => topic.topic === "collaborations");
   }
 
   #loadMembers(topic: Topic): Effect.Effect<void> {
@@ -309,16 +362,67 @@ export class Collaborations {
   }
 
   #invalidate(): void {
-    for (const topic of this.#ctx.kernel.store.liveTopics())
-      if (topic.topic === "collaborations") this.#ctx.kernel.store.invalidate(topic);
+    for (const topic of this.#topics()) this.#ctx.kernel.store.invalidate(topic);
   }
 
-  /** One read of the list; a failed read keeps what the surface had and says so. */
-  #load(): Effect.Effect<void> {
+  /**
+   * One read of the active workspace's list; a failed read keeps what that workspace had and says so. Without a
+   * workspace (its list cannot be read) nothing is asked: the server's default domain is Personal's, which a Team
+   * workspace must never show.
+   */
+  #load(askWorkspaces = true): Effect.Effect<void> {
     return Effect.gen({ self: this }, function* () {
       const ctx = this.#ctx;
       const account = yield* ctx.session.account().pipe(Effect.option);
       if (Option.isNone(account)) return;
+      const accountKey = ctx.session.accountKey();
+      if (askWorkspaces && this.#workspaces.list(account.value) === null)
+        yield* this.#workspaces.refresh(Priority.shown).pipe(Effect.ignore);
+      const workspace =
+        this.#workspaces.resolveForAccount(account.value, "")?.id ?? null;
+      if (!workspace) {
+        this.#awaitingWorkspace = true;
+        return;
+      }
+      const read = yield* ctx.api
+        .request(
+          account.value,
+          "GET",
+          route`/v1/comma/collaborations?workspace_id=${workspace}`,
+          z.object({ data: z.array(collaborationSchema) }).strip()
+        )
+        .pipe(Effect.option);
+      // Another account signed in while the list was read: it is not this one's.
+      if (ctx.session.accountKey() !== accountKey) return;
+      const was = this.#shown.get(workspace) ?? empty;
+      // Read again whole: what did not change stays as it was (keep.ts).
+      this.#shown.set(
+        workspace,
+        share(
+          was,
+          Option.isSome(read)
+            ? { items: read.value.data as Collaboration[], error: false }
+            : { items: was.items, error: true }
+        )
+      );
+      if (Option.isSome(read)) this.#noteMemberships();
+      this.#invalidate();
+    });
+  }
+
+  /**
+   * What a Task's route waits on (`membershipsKnown`): the active workspace's list, or, while the workspaces are not
+   * known yet (a Task opened first), the server's default list, kept for routing alone. It does not ask for the
+   * workspaces itself.
+   */
+  #readForRoutes(): Effect.Effect<void> {
+    return Effect.gen({ self: this }, function* () {
+      const ctx = this.#ctx;
+      const account = yield* ctx.session.account().pipe(Effect.option);
+      if (Option.isNone(account)) return;
+      if (this.#workspaces.list(account.value) !== null)
+        return yield* this.#load(false);
+      const accountKey = ctx.session.accountKey();
       const read = yield* ctx.api
         .request(
           account.value,
@@ -327,32 +431,19 @@ export class Collaborations {
           z.object({ data: z.array(collaborationSchema) }).strip()
         )
         .pipe(Effect.option);
-      if (Option.isSome(read))
-        memberGroups.set(
-          ctx,
-          new Set(
-            read.value.data
-              .filter((item) => item.status === "active")
-              .map((item) => item.task.group_id)
-          )
-        );
-      if (Option.isSome(read))
-        memberTasks.set(
-          ctx,
-          new Set(
-            read.value.data
-              .filter((item) => item.status === "active")
-              .map((item) => item.task.id)
-          )
-        );
-      // Read again whole: what did not change stays as it was (keep.ts).
-      this.#shown = share(
-        this.#shown,
-        Option.isSome(read)
-          ? { items: read.value.data as Collaboration[], error: false }
-          : { items: this.#shown.items, error: true }
-      );
-      this.#invalidate();
+      if (Option.isNone(read) || ctx.session.accountKey() !== accountKey) return;
+      this.#unscoped = read.value.data as Collaboration[];
+      this.#noteMemberships();
     });
+  }
+
+  /** The Tasks the account joined, in any workspace's domain: their transcripts go through the member routes. */
+  #noteMemberships(): void {
+    const active = [
+      ...this.#unscoped,
+      ...[...this.#shown.values()].flatMap((shown) => shown.items ?? []),
+    ].filter((item) => item.status === "active");
+    memberGroups.set(this.#ctx, new Set(active.map((item) => item.task.group_id)));
+    memberTasks.set(this.#ctx, new Set(active.map((item) => item.task.id)));
   }
 }

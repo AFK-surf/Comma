@@ -941,10 +941,9 @@ test("Settings assigns department and per-Swarm search grants in one save", asyn
         { id: "d-ops", name: "Customer Operations" },
         { id: "d-eng", name: "Engineering" },
       ],
-      ifc_on: false,
       catalog_swarms: [
-        { id: "p-core", name: "Core Services", department_id: "d-eng", ifc_on: false },
-        { id: "p-infra", name: "Infra", department_id: "d-eng", ifc_on: true },
+        { id: "p-core", name: "Core Services", department_id: "d-eng" },
+        { id: "p-infra", name: "Infra", department_id: "d-eng" },
       ],
     },
   };
@@ -974,10 +973,6 @@ test("Settings assigns department and per-Swarm search grants in one save", asyn
   await section
     .getByRole("button", { name: "Show Agent Swarms in Engineering" })
     .click();
-  // Infra has IFC on and this Swarm does not: it stays selectable, with a note.
-  await expect(
-    section.getByText("IFC is on: only an Agent Swarm with IFC on can search it")
-  ).toHaveCount(1);
   await section.getByRole("checkbox", { name: "Core Services" }).check({ force: true });
   await section.getByRole("button", { name: "Save" }).click();
   await expect(section.getByText("Saved")).toBeVisible();

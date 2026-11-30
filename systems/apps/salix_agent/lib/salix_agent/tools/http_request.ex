@@ -10,9 +10,8 @@ defmodule SalixAgent.Tools.HttpRequest do
   background Loop calls `sf_host_call("web.http_request", ...)`, the tool
   being on the Loop allowlist (`SalixAgent.Loops.Capabilities`). All three
   reach this module through
-  `SalixAgent.SessionToolDispatch`, so authorization, information flow
-  (`web.*` is public egress in `SalixAgent.IFC.Destination`) and archival
-  belong to the dispatcher, not to this module.
+  `SalixAgent.SessionToolDispatch`, so authorization and archival belong to
+  the dispatcher, not to this module.
 
   ## Request
 

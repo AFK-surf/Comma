@@ -55,6 +55,10 @@ defmodule SalixAgent.PromptCacheKeepalive do
     :in_flight_pid,
     :snapshot,
     :scope,
+    # `{at_ms, generation}` of the newest ping the provider confirmed. It
+    # outlives `cancel/1`: the handover policy reads it as the newest cache
+    # touch of that context generation (`SalixAgent.Handover.facts/3`).
+    :touched,
     ping_count: 0,
     max_pings: @default_max_pings,
     interval_ms: @default_interval_ms
@@ -69,6 +73,7 @@ defmodule SalixAgent.PromptCacheKeepalive do
           in_flight_pid: pid() | nil,
           snapshot: map() | nil,
           scope: scope(),
+          touched: {non_neg_integer(), non_neg_integer()} | nil,
           ping_count: non_neg_integer(),
           max_pings: non_neg_integer(),
           interval_ms: pos_integer()
@@ -121,11 +126,21 @@ defmodule SalixAgent.PromptCacheKeepalive do
   invalidate its token so a late response cannot re-arm a stale timer.
   """
   @spec cancel(t()) :: t()
-  def cancel(%__MODULE__{timer: timer, in_flight_pid: pid}) do
+  def cancel(%__MODULE__{timer: timer, in_flight_pid: pid, touched: touched}) do
     if is_reference(timer), do: SystemsClock.cancel_timer(timer)
     if is_pid(pid), do: SystemsRuntime.Proc.exit(pid, :kill)
-    %__MODULE__{}
+    %__MODULE__{touched: touched}
   end
+
+  @doc """
+  The newest confirmed cache touch, `{at_ms, generation}`, or `nil`. Only a
+  ping that the provider answered from its cache counts; a failed or
+  unconfirmed ping never advances it. A handover starts a new generation, so
+  a touch of an earlier generation no longer counts.
+  """
+  @spec touch(t()) :: {non_neg_integer(), non_neg_integer()} | nil
+  def touch(%__MODULE__{touched: touched}), do: touched
+  def touch(_state), do: nil
 
   @doc """
   Arm idle keepalive after a settled real LLM round when the model, protocol,
@@ -162,6 +177,7 @@ defmodule SalixAgent.PromptCacheKeepalive do
         specs: specs,
         ping_timeout_ms: cfg.ping_timeout_ms,
         max_concurrent_pings: cfg.max_concurrent_pings,
+        generation: Map.get(identity, :generation),
         llm_opts: build_ping_llm_opts(llm_opts, pending[:meter_ctx], cfg.ping_timeout_ms)
       }
 
@@ -280,6 +296,7 @@ defmodule SalixAgent.PromptCacheKeepalive do
   def handle_result(%__MODULE__{in_flight_token: expected} = state, token, outcome, idle?)
       when is_reference(expected) and token == expected do
     state = %{state | in_flight_token: nil, in_flight_pid: nil}
+    state = if outcome == :ok, do: touched(state), else: state
 
     if outcome == :ok and idle? and is_map(state.snapshot) and state.ping_count < state.max_pings do
       schedule_next(state)
@@ -289,6 +306,12 @@ defmodule SalixAgent.PromptCacheKeepalive do
   end
 
   def handle_result(%__MODULE__{} = state, _stale_token, _outcome, _idle?), do: state
+
+  defp touched(%__MODULE__{snapshot: %{generation: generation}} = state)
+       when is_integer(generation),
+       do: %{state | touched: {SystemsClock.system_time(:millisecond), generation}}
+
+  defp touched(state), do: state
 
   @doc false
   @spec build_ping_request(term(), [map()]) ::

@@ -32,6 +32,7 @@ defmodule SalixAgent.Tools.PluginInstall do
          "plugin_id is the plugin's id (e.g. notion); an unknown id fails with the plugins there are. reason says in one sentence, in the user's language, what the plugin is for here. " <>
          "An already-installed plugin answers status installed immediately. Otherwise the Comma chat shows the user an install card with the reason: do not post a link or steps. " <>
          "The call waits until they install it and returns status installed (or declined / expired). " <>
+         "While a card for the same plugin is still shown in this chat, another call shows no second card and returns status already_requested. " <>
          "Status installed means the plugin is enabled in this Workspace: if the user only asked to install or connect it, confirm directly without re-checking plugin definitions or connections; otherwise continue their request.",
        schema(), &__MODULE__.request_install/2, @user_interaction_auto_wait_seconds,
        [safety: "write", roles: ["router"], runtimes: [:internal]]}
@@ -106,6 +107,59 @@ defmodule SalixAgent.Tools.PluginInstall do
     {:ok, %{tenant: tenant, group_id: group_id}} =
       SalixAgent.OAuthStore.agent_oauth_context(ctx.agent_id)
 
+    plugin = pending["plugin"]
+
+    case active_request(group_id, tenant, surface, plugin["id"]) do
+      %{} = request -> already_requested(request, plugin, ctx)
+      nil -> create_request(pending, reason, surface, ctx, tenant, group_id)
+    end
+  end
+
+  # One card per plugin and conversation: while one is active, another call
+  # gets no second card. A failed read creates the card as before.
+  defp active_request(group_id, tenant, surface, plugin_id) do
+    case surface["surface_ref"] do
+      %{"conversation_id" => conversation_id} when is_binary(conversation_id) ->
+        case CapabilityRequestStore.pending_plugin_install(
+               group_id,
+               tenant,
+               conversation_id,
+               plugin_id
+             ) do
+          {:ok, %{} = request} -> request
+          _none_or_unreadable -> nil
+        end
+
+      _no_conversation ->
+        nil
+    end
+  end
+
+  # This call ends at once with no async state of its own; the earlier call
+  # keeps waiting on the existing request and returns its outcome.
+  defp already_requested(request, plugin, ctx) do
+    same_session? = request["source_session_id"] == ctx.session_id
+
+    %{
+      "status" => "already_requested",
+      "request_id" => request["request_id"],
+      "plugin" => %{"id" => plugin["id"], "name" => plugin["name"]},
+      "message" =>
+        "The user already sees an install card for #{plugin["name"]} in this chat; no second card was shown. " <>
+          if(same_session?,
+            do:
+              "Your earlier plugin.request_install call (tool_call_id #{request["tool_call_id"]}) returns installed or declined when they act on it. Do not call plugin.request_install again for it.",
+            else:
+              "The runtime plugin catalog shows it as installed once they add it. Do not call plugin.request_install again for it."
+          )
+    }
+    |> Map.merge(
+      if same_session?, do: %{"waiting_tool_call_id" => request["tool_call_id"]}, else: %{}
+    )
+    |> Jason.encode!()
+  end
+
+  defp create_request(pending, reason, surface, ctx, tenant, group_id) do
     session_id = ctx.session_id
     tool_call_id = ctx[:tool_call_id] || random_id()
     plugin = pending["plugin"]

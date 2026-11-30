@@ -39,6 +39,8 @@ defmodule SalixAgent.GuestPolicy do
     im_api.internal.send_message
     im_api.internal.read_conversation
     im_api.internal.search_conversations
+    im_api.imessage.send_message
+    im_api.telegram.send_message
   )
 
   def guest_purpose?(purpose), do: purpose == SalixStore.TenantProfiles.guest_router_purpose()

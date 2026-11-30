@@ -80,6 +80,9 @@ defmodule SalixWeb.ConnectorSocket do
       :connection_generation,
       :tenant_id,
       :group_id,
+      :product,
+      :tenant_name,
+      :group_name,
       :managed_compute,
       :workload_id,
       :workload_generation,
@@ -142,6 +145,9 @@ defmodule SalixWeb.ConnectorSocket do
       connection_generation: connection_generation,
       tenant_id: Keyword.get(opts, :tenant_id),
       group_id: Keyword.get(opts, :group_id),
+      product: Keyword.get(opts, :product),
+      tenant_name: Keyword.get(opts, :tenant_name),
+      group_name: Keyword.get(opts, :group_name),
       managed_compute: Keyword.get(opts, :managed_compute, false),
       workload_id: Keyword.get(opts, :workload_id),
       workload_generation: Keyword.get(opts, :workload_generation),
@@ -268,9 +274,8 @@ defmodule SalixWeb.ConnectorSocket do
       end
     end
 
-    {:push,
-     {:text,
-      Protocol.encode(%{
+    connected =
+      %{
         "type" => "connected",
         "connector_run_id" => state.connector_run_id,
         "device_id" => state.device_id,
@@ -281,8 +286,18 @@ defmodule SalixWeb.ConnectorSocket do
         "binary_streams" => true,
         # A run admitted by a connector credential may present the device's next one.
         "credential_renewal" => is_binary(Keyword.get(opts, :token_hash))
-      })}, %{state | relay_challenge: challenge}}
+      }
+      |> maybe_put_connected("product", state.product)
+      |> maybe_put_connected("tenant_name", state.tenant_name)
+      |> maybe_put_connected("group_name", state.group_name)
+
+    {:push, {:text, Protocol.encode(connected)}, %{state | relay_challenge: challenge}}
   end
+
+  defp maybe_put_connected(map, key, value) when is_binary(value) and value != "",
+    do: Map.put(map, key, value)
+
+  defp maybe_put_connected(map, _key, _value), do: map
 
   defp push_station_profiles(state) do
     connection = station_connection(state)

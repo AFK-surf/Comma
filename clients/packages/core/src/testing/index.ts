@@ -251,7 +251,11 @@ export class FakeCommaApi {
   /** Answers an auth request (the Cookie's): seen with its expected session, its headers as the host sends them. */
   answerAuth(request: AuthRequest): Effect.Effect<ApiResponse, HostError> {
     return this.answer(
-      { ...request, headers: authHeaders(request), lease: NO_LEASE },
+      {
+        ...request,
+        headers: request.anonymous ? request.headers : authHeaders(request),
+        lease: NO_LEASE,
+      },
       request.expectedSessionId
     );
   }

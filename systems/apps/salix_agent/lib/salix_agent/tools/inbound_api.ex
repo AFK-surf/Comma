@@ -10,9 +10,8 @@ defmodule SalixAgent.Tools.InboundApi do
 
   A key made here is created by the Router (`agent:<agent_id>`), and
   `Salix.Control.GroupApiKeys.principal/1` gives every such key the `system`
-  information-flow creator: it holds no membership anywhere. A Router cannot
-  mint itself a principal with its own reach, so a key is never a way around
-  the checks that already bound what the Router may read or send.
+  creator: it acts for no person. A Router cannot mint itself a principal with
+  its own reach.
 
   Scope is the caller's own Group, resolved from the authenticated runtime
   identity. No tool here takes a group or tenant argument.

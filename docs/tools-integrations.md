@@ -4,10 +4,10 @@
 
 ## Admission and disclosure
 
-Admission owns access. Resolve sources/destinations before dispatch. See IFC help.
+Admission owns access. Resolve destinations before dispatch.
 Keep secrets out of catalogs, logs, clients and user redirects.
 [Agent models](billing-models.md) and [Composio](identity-security.md#composio-trigger-authorization).
-Find MCP via `mcp.list`, IM via `im.provider_apis_list`, management, Calendar, inbound API, SSH and labels via `help`. No hidden tools.
+Find MCP via `mcp.list`, IM via `im.provider_apis_list`, management, Calendar, inbound API and SSH via `help`. No hidden tools.
 
 ## Plugin and remote authorization boundaries
 
@@ -59,8 +59,6 @@ Direct internal calls persist execution addresses before dispatch.
 
 Replay preserves expiry. Without one, requests expire 120 seconds after creation.
 Missing execution deadlines require a request lookup, not assumed expiry.
-Approval decisions differ from authorization receipts. Only the original decision winner can issue an IFC receipt.
-After 30 seconds of unknown results, recovery records that uncertainty and never reissues the receipt, including after consumption.
 
 ### Request cards
 
@@ -184,20 +182,20 @@ After delivery, the agent continues unfinished work or calls `end_turn` without 
 
 The Router can send a current-source reply, and a Worker a report to its own Task, in the `end_turn` call that declares `outcome: "done"` or `outcome: "blocked"`.
 All unacknowledged input of a Task report must come from that Task.
-`reply` contains a disclosed IM or Comma `tool` and its `params`, and can include an `ifc` source declaration.
-Before dispatch, the runtime checks source, destination, tool permission, and content label.
+`reply` contains a disclosed IM or Comma `tool` and its `params`.
+Before dispatch, the runtime checks source, destination, and tool permission.
 It settles only after send success while the Session still matches the accepted source.
 Failed or refused sends leave the turn open. Plain assistant text remains runtime-only.
 
 A Comma reply in `end_turn` shows its draft only after the completed model response and committed intent.
-`SessionToolDispatch` authorizes the final source, destination and IFC declaration before it publishes the complete text.
+`SessionToolDispatch` authorizes the final source and destination before it publishes the complete text.
 It rejects nonempty delivery filters regardless of field order. Repair rounds do not publish this draft.
 The draft stays visible until the send result commits. No text shows during generation.
 This guarantee does not cover audience filters in ordinary `call` streaming.
 
 ### Ownership and failure
 
-Provider access controls and IFC checks still authorize delivery. No message content scanner decides completion.
+Provider access controls still authorize delivery. No message content scanner decides completion.
 
 Dispatched terminal bindings keep their settlement and recovery semantics.
 Runtime failure notices, interactive Telegram cards and optional channel welcomes keep their own lifecycles.
@@ -222,7 +220,7 @@ An external success followed by a crash before local recording stays ambiguous; 
 
 A tool failure without a public summary is a private diagnostic. It opens visible-reply repair.
 A model call of `get_runtime_message`, the runtime's own message name, runs no tool. Its guidance opens no repair and uses no attempt. Its round still does not settle.
-The model context keeps the diagnostic as committed, during and after repair. The request projection does not change an earlier message to enforce information flow.
+The model context keeps the diagnostic as committed, during and after repair.
 Containment depends on the model: the request shows the diagnostic under a `[private diagnostic]` header, and a prompt rule forbids quoting it.
 A user-reportable failure shows only its public summary in every request.
 
@@ -237,9 +235,9 @@ Only a human @-mention restores participation before delivery. App replies, hist
 - `im_api.slack.reply_message` requires `channel`, `text`, and `thread_ts`. Use the source root (the message timestamp for a new channel message), never an unrelated thread.
 - `im_api.slack.post_channel_message` starts an explicitly requested topic and rejects `thread_ts`. It cannot replace an unresolved reply destination.
 
-`slack.post_message` stays product-only. Agent sends keep the renderer, provider access controls, and IFC checks.
+`slack.post_message` stays product-only. Agent sends keep the renderer and provider access controls.
 
-Task creation stores the selected trusted Slack/Feishu/Lark source in runtime-owned `source_refs.task_reply_source`, independent of IFC mode.
+Task creation stores the selected trusted Slack/Feishu/Lark source in runtime-owned `source_refs.task_reply_source`.
 As for cards, an answered person followed by a non-person source, or an `own_work` Task, selects none.
 Conversation updates cannot replace or remove it. Every delivered Task message shows the model its coordinates.
 It grants no execution authority. Workers report through Tasks. Scheduled delivery restrictions stay unchanged.

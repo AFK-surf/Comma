@@ -9,7 +9,7 @@ The sender binder supplies `blob_ref`. Callers cannot substitute blob authority.
 Each Message has at most one UI block. HTML and JavaScript stay in its immutable attachment.
 Recipient materialization lets the Router forward those bytes from its authorized workspace.
 
-The Worker sends content explicitly through the Conversation owner and IFC path. Tool output creates no visible Message. External providers receive the summary.
+The Worker sends content explicitly through the Conversation owner. Tool output creates no visible Message. External providers receive the summary.
 New versions append Messages with the existing reply and thread relationships in each destination Conversation.
 Home and Task Messages can reference the same attachment version.
 Devices own form state. Existing server owners keep Reminder and Task state.

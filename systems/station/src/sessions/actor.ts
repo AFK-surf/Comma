@@ -8,7 +8,7 @@
 import { existsSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { Clock, Effect, Exit, FiberSet, Scope, Semaphore } from "effect";
-import type { AgentDriver, AgentSession, LiveEvent, OpenOptions, Profile, RuntimeEvent, TurnOutcome } from "../agents/runtime.ts";
+import { RuntimeStartError, type AgentDriver, type AgentSession, type LiveEvent, type OpenOptions, type Profile, type RuntimeEvent, type TurnOutcome } from "../agents/runtime.ts";
 import { GO_ON_AFTER_AUTH, GO_ON_AFTER_SPENT, NUDGE, RESUME_AFTER_RESTART, RESUME_LOST, continuedHere, formatInbound, formatWidgetModels, sessionInstructions, waitOver } from "../agents/instructions.ts";
 import { latest as latestNote, untold } from "../agents/migrations.ts";
 import { isBrowserClose, isBrowserTool } from "../agents/browser-mcp.ts";
@@ -947,6 +947,7 @@ export class SessionActor {
       try {
         agent = await driver.open({ ...base, resume: row.runtimeSessionId }, this.listener(generation));
       } catch (error) {
+        if (error instanceof RuntimeStartError) throw error;
         log.warn("session", "resume failed; starting a new runtime session", { session: this.key, id: row.runtimeSessionId, error: (error as Error).message });
         agent = await driver.open(base, this.listener(generation));
         this.resumeLost = true;
@@ -1020,14 +1021,15 @@ export class SessionActor {
       const wait = turn.declared?.kind === "waiting" ? turn.declared.seconds : null;
       store.endTurn(turn.id, outcome.kind, detail, turn.declared?.kind ?? null, wait);
     }
-    // Reopen Claude once so it reads the current credentials (and refreshes an expiring machine token). Resume its
-    // transcript with a continuation, never replay the original request: it may already have run tools.
-    if (this.runtime === "claude" && outcome.kind === "failed" && outcome.reason === "auth" && !stopRequested && !this.deps.held(this.key) && turn && !turn.authRetried && !turn.declared) {
+    // Reopen Claude or Codex once so it reads the current credentials (Claude refreshes an expiring machine token; a
+    // Codex login lent by another station is lent anew, renewed there). Resume its transcript with a continuation,
+    // never replay the original request: it may already have run tools.
+    if ((this.runtime === "claude" || this.runtime === "codex") && outcome.kind === "failed" && outcome.reason === "auth" && !stopRequested && !this.deps.held(this.key) && turn && !turn.authRetried && !turn.declared) {
       this.nudges = 0;
       const agent = this.agent;
       this.agent = null;
       await agent?.session.dispose();
-      log.info("session", "Claude authentication failed; reopening and continuing once", { session: this.key });
+      log.info("session", "authentication failed; reopening and continuing once", { session: this.key, runtime: this.runtime });
       return this.startTurn("auth_retry", GO_ON_AFTER_AUTH, turn.by);
     }
     if (outcome.kind === "failed" && outcome.reason === "rate_limit") {

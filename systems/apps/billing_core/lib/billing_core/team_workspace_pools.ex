@@ -1,0 +1,1004 @@
+defmodule BillingCore.TeamWorkspacePools do
+  @moduledoc """
+  Team Comma Workspace shared credit pool, per-member caps, binding watermarks,
+  and usage window summaries.
+
+  Lock order invariant:
+  - `upsert_member_cap/1` locks `billing_accounts[pool_id] FOR NO KEY UPDATE`
+    first, then `team_workspace_binding_watermarks` and
+    `team_workspace_member_caps`.
+  - `update_member_cap/3` and `suspend_member_cap/1` lock only
+    `team_workspace_binding_watermarks` and `team_workspace_member_caps`
+    (never locking `billing_accounts` afterwards).
+  - Account provisioning (`Accounts.ensure_account/1`) runs before acquiring
+    watermark/cap locks and uses the read-only fast path once present.
+  """
+
+  alias BillingCore.Accounts
+
+  @default_credits_per_seat 80_000_000
+  @default_member_cap_credits 80_000_000
+
+  @spec default_credits_per_seat() :: pos_integer()
+  def default_credits_per_seat, do: @default_credits_per_seat
+
+  @spec default_member_cap_credits() :: pos_integer()
+  def default_member_cap_credits, do: @default_member_cap_credits
+
+  @spec pool_billing_account_id(String.t()) :: String.t()
+  def pool_billing_account_id(org_id) when is_binary(org_id), do: "ba_team_pool_" <> org_id
+
+  @spec org_billing_account_id(String.t()) :: String.t()
+  def org_billing_account_id(org_id) when is_binary(org_id), do: "ba_teams_" <> org_id
+
+  @spec member_billing_account_id(String.t()) :: String.t()
+  def member_billing_account_id(workspace_id) when is_binary(workspace_id),
+    do: "ba_team_ws_" <> workspace_id
+
+  @spec team_workspace_account?(term()) :: boolean()
+  def team_workspace_account?(account_id) when is_binary(account_id),
+    do: String.starts_with?(account_id, "ba_team_ws_")
+
+  def team_workspace_account?(_), do: false
+
+  @spec team_pool_account?(term()) :: boolean()
+  def team_pool_account?(account_id) when is_binary(account_id),
+    do: String.starts_with?(account_id, "ba_team_pool_")
+
+  def team_pool_account?(_), do: false
+
+  @spec team_managed_account?(term()) :: boolean()
+  def team_managed_account?(account_id),
+    do: team_workspace_account?(account_id) or team_pool_account?(account_id)
+
+  @spec org_id_from_teams_account(term()) :: {:ok, String.t()} | :error
+  def org_id_from_teams_account("ba_teams_" <> org_id) when org_id != "", do: {:ok, org_id}
+  def org_id_from_teams_account(_), do: :error
+
+  @spec ensure_pool(String.t(), String.t(), keyword()) :: {:ok, map()} | {:error, term()}
+  def ensure_pool(org_id, org_billing_account_id, opts \\ [])
+
+  def ensure_pool(org_id, org_billing_account_id, opts)
+      when is_binary(org_id) and org_id != "" and is_binary(org_billing_account_id) and
+             org_billing_account_id != "" do
+    repo = Keyword.get(opts, :repo) || default_repo()
+    sql = Keyword.get(opts, :sql_runner) || Ecto.Adapters.SQL
+    pool_id = pool_billing_account_id(org_id)
+
+    with :ok <-
+           Accounts.ensure_account(%{
+             repo: repo,
+             sql_runner: sql,
+             billing_account_id: pool_id,
+             surface: "comma_team_pool",
+             required_surface: "comma_team_pool",
+             product_owner_type: "organization_team_pool",
+             product_owner_id: org_id,
+             enforce_product_owner_identity: true
+           }) do
+      sql.query!(
+        repo,
+        """
+        INSERT INTO team_workspace_pools (
+          org_id, pool_billing_account_id, org_billing_account_id,
+          default_member_cap_credits, credits_per_seat, inserted_at, updated_at
+        ) VALUES ($1, $2, $3, $4, $5, now(), now())
+        ON CONFLICT (org_id) DO NOTHING
+        """,
+        [
+          org_id,
+          pool_id,
+          org_billing_account_id,
+          @default_member_cap_credits,
+          @default_credits_per_seat
+        ]
+      )
+
+      [[r_org_id, r_pool_id, r_org_ba_id, default_cap, credits_per_seat, inserted_at, updated_at]] =
+        sql.query!(
+          repo,
+          """
+          SELECT org_id, pool_billing_account_id, org_billing_account_id,
+                 default_member_cap_credits, credits_per_seat, inserted_at, updated_at
+          FROM team_workspace_pools
+          WHERE org_id = $1
+          """,
+          [org_id]
+        ).rows
+
+      {:ok,
+       %{
+         org_id: r_org_id,
+         pool_billing_account_id: r_pool_id,
+         org_billing_account_id: r_org_ba_id,
+         default_member_cap_credits: to_int(default_cap),
+         credits_per_seat: to_int(credits_per_seat),
+         inserted_at: inserted_at,
+         updated_at: updated_at
+       }}
+    end
+  end
+
+  def ensure_pool(_, _, _), do: {:error, :invalid_pool_identity}
+
+  @spec upsert_member_cap(map()) :: {:ok, map()} | {:error, :stale_binding_version | term()}
+  def upsert_member_cap(attrs) when is_map(attrs) do
+    repo = attrs[:repo] || default_repo()
+    sql = attrs[:sql_runner] || Ecto.Adapters.SQL
+
+    with {:ok, member_id} <- req_str(attrs, :member_billing_account_id),
+         {:ok, pool_id} <- req_str(attrs, :pool_billing_account_id),
+         {:ok, org_id} <- req_str(attrs, :org_id),
+         {:ok, bft_user_id} <- req_str(attrs, :bft_user_id),
+         {:ok, comma_user_id} <- req_str(attrs, :comma_user_id),
+         {:ok, workspace_id} <- req_str(attrs, :workspace_id),
+         :ok <- validate_member_account_id(member_id, workspace_id),
+         {:ok, binding_id} <- req_str(attrs, :binding_id),
+         {:ok, binding_version} <- req_pos_int(attrs, :binding_version),
+         {:ok, cap_opt} <- validate_optional_cap(Map.get(attrs, :cap_credits)),
+         :ok <-
+           Accounts.ensure_account(%{
+             repo: repo,
+             sql_runner: sql,
+             billing_account_id: member_id,
+             surface: "comma",
+             required_surface: "comma",
+             product_owner_type: "workspace",
+             product_owner_id: workspace_id,
+             enforce_product_owner_identity: true
+           }),
+         {:ok, pool} <-
+           ensure_pool(org_id, org_billing_account_id(org_id), repo: repo, sql_runner: sql) do
+      if pool.pool_billing_account_id != pool_id do
+        {:error, :pool_billing_account_mismatch}
+      else
+        actor_user_id = Map.get(attrs, :actor_user_id)
+        explicit_at = Map.get(attrs, :at)
+        now = explicit_at || SystemsClock.utc_now()
+
+        run_tx(repo, fn ->
+          # Lock order: billing_accounts[pool_id] FOR NO KEY UPDATE -> watermarks -> member_caps
+          sql.query!(
+            repo,
+            "SELECT id FROM billing_accounts WHERE id = $1 FOR NO KEY UPDATE",
+            [pool_id]
+          )
+
+          case check_and_upsert_watermark(
+                 repo,
+                 sql,
+                 org_id,
+                 bft_user_id,
+                 binding_id,
+                 binding_version,
+                 "provision",
+                 workspace_id,
+                 now
+               ) do
+            :ok ->
+              existing_cap =
+                sql.query!(
+                  repo,
+                  """
+                  SELECT member_billing_account_id, pool_billing_account_id, org_id,
+                         bft_user_id, comma_user_id, workspace_id,
+                         binding_id, binding_version, cap_credits, cap_is_custom,
+                         status, suspended_at, updated_by_user_id, inserted_at, updated_at,
+                         version_history
+                  FROM team_workspace_member_caps
+                  WHERE member_billing_account_id = $1
+                  FOR UPDATE
+                  """,
+                  [member_id]
+                ).rows
+
+              case existing_cap do
+                [[_, ex_pool, ex_org, ex_bft, _, _, _, _, _, _, _, _, _, _, _, _]]
+                when ex_pool != pool_id or ex_org != org_id or ex_bft != bft_user_id ->
+                  {:error, :member_cap_owner_mismatch}
+
+                [[_, _, _, _, _, _, ^binding_id, ex_ver, _, _, "active", _, _, _, _, _] = row]
+                when ex_ver == binding_version ->
+                  # Idempotent same-version replay: return existing row without overwriting
+                  # any admin-adjusted cap_credits.
+                  {:ok, row_to_member_cap(Enum.take(row, 15))}
+
+                existing_rows ->
+                  # Suspend any previously active workspace cap for this (org_id, bft_user_id)
+                  # before activating the new workspace_id (rebind preserves usage windows),
+                  # and seal open version_history intervals on those suspended rows.
+                  prev_active_rows =
+                    sql.query!(
+                      repo,
+                      """
+                      SELECT member_billing_account_id, version_history
+                      FROM team_workspace_member_caps
+                      WHERE org_id = $1
+                        AND bft_user_id = $2
+                        AND member_billing_account_id <> $3
+                        AND status = 'active'
+                      FOR UPDATE
+                      """,
+                      [org_id, bft_user_id, member_id]
+                    ).rows
+
+                  # Capture seal timestamp AFTER acquiring `FOR UPDATE` on previous
+                  # active caps so any concurrent `FeeControl.authorize` (`FOR SHARE`)
+                  # that completed before rebind has `authorized_at <= seal_at`.
+                  seal_at =
+                    case explicit_at do
+                      %DateTime{} = at -> at
+                      _ -> SystemsClock.utc_now()
+                    end
+
+                  Enum.each(prev_active_rows, fn [prev_mid, prev_hist] ->
+                    sealed = seal_version_history(prev_hist, seal_at)
+
+                    sql.query!(
+                      repo,
+                      """
+                      UPDATE team_workspace_member_caps
+                      SET status = 'suspended',
+                          suspended_at = COALESCE(suspended_at, $2),
+                          version_history = $3,
+                          updated_at = $2
+                      WHERE member_billing_account_id = $1
+                      """,
+                      [prev_mid, seal_at, sealed]
+                    )
+                  end)
+
+                  prior_history =
+                    case existing_rows do
+                      [[_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hist]] -> hist
+                      _ -> []
+                    end
+
+                  next_history =
+                    append_provision_version_history(prior_history, binding_version, seal_at)
+
+                  {cap_credits, cap_is_custom} =
+                    case cap_opt do
+                      nil -> {pool.default_member_cap_credits, false}
+                      custom -> {custom, true}
+                    end
+
+                  rows =
+                    sql.query!(
+                      repo,
+                      """
+                      INSERT INTO team_workspace_member_caps (
+                        member_billing_account_id, pool_billing_account_id, org_id,
+                        bft_user_id, comma_user_id, workspace_id,
+                        binding_id, binding_version, cap_credits, cap_is_custom,
+                        status, suspended_at, version_history, updated_by_user_id, inserted_at, updated_at
+                      ) VALUES (
+                        $1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
+                        'active', NULL, $14, $11, $12, $12
+                      )
+                      ON CONFLICT (member_billing_account_id) DO UPDATE
+                      SET comma_user_id = EXCLUDED.comma_user_id,
+                          binding_id = EXCLUDED.binding_id,
+                          binding_version = EXCLUDED.binding_version,
+                          cap_credits = CASE
+                            WHEN $13 THEN EXCLUDED.cap_credits
+                            WHEN team_workspace_member_caps.cap_is_custom THEN team_workspace_member_caps.cap_credits
+                            ELSE EXCLUDED.cap_credits
+                          END,
+                          cap_is_custom = CASE
+                            WHEN $13 THEN TRUE
+                            ELSE team_workspace_member_caps.cap_is_custom
+                          END,
+                          status = 'active',
+                          suspended_at = NULL,
+                          version_history = EXCLUDED.version_history,
+                          updated_by_user_id = COALESCE(EXCLUDED.updated_by_user_id, team_workspace_member_caps.updated_by_user_id),
+                          updated_at = EXCLUDED.updated_at
+                      WHERE team_workspace_member_caps.org_id = EXCLUDED.org_id
+                        AND team_workspace_member_caps.pool_billing_account_id = EXCLUDED.pool_billing_account_id
+                        AND team_workspace_member_caps.bft_user_id = EXCLUDED.bft_user_id
+                      RETURNING member_billing_account_id, pool_billing_account_id, org_id,
+                                bft_user_id, comma_user_id, workspace_id,
+                                binding_id, binding_version, cap_credits, cap_is_custom,
+                                status, suspended_at, updated_by_user_id, inserted_at, updated_at
+                      """,
+                      [
+                        member_id,
+                        pool_id,
+                        org_id,
+                        bft_user_id,
+                        comma_user_id,
+                        workspace_id,
+                        binding_id,
+                        binding_version,
+                        cap_credits,
+                        cap_is_custom,
+                        actor_user_id,
+                        seal_at,
+                        not is_nil(cap_opt),
+                        next_history
+                      ]
+                    ).rows
+
+                  case rows do
+                    [row] -> {:ok, row_to_member_cap(row)}
+                    [] -> {:error, :member_cap_owner_mismatch}
+                  end
+              end
+
+            {:error, reason} ->
+              {:error, reason}
+          end
+        end)
+      end
+    end
+  end
+
+  def upsert_member_cap(_), do: {:error, :invalid_member_cap}
+
+  @spec update_member_cap(String.t(), String.t(), keyword()) ::
+          {:ok, map()} | {:error, :not_found | :invalid_cap | term()}
+  def update_member_cap(org_id, bft_user_id, opts \\ [])
+      when is_binary(org_id) and is_binary(bft_user_id) and is_list(opts) do
+    repo = Keyword.get(opts, :repo) || default_repo()
+    sql = Keyword.get(opts, :sql_runner) || Ecto.Adapters.SQL
+    reset_to_default? = Keyword.get(opts, :reset_to_default, false) == true
+    actor_user_id = Keyword.get(opts, :actor_user_id)
+    now = Keyword.get(opts, :at) || SystemsClock.utc_now()
+
+    with {:ok, mode} <-
+           validate_update_cap_opts(reset_to_default?, Keyword.get(opts, :cap_credits)) do
+      run_tx(repo, fn ->
+        case sql.query!(
+               repo,
+               """
+               SELECT member_billing_account_id
+               FROM team_workspace_member_caps
+               WHERE org_id = $1 AND bft_user_id = $2 AND status = 'active'
+               FOR UPDATE
+               """,
+               [org_id, bft_user_id]
+             ).rows do
+          [[member_id]] ->
+            {cap_credits, cap_is_custom} =
+              case mode do
+                :reset_to_default ->
+                  default_cap =
+                    case sql.query!(
+                           repo,
+                           "SELECT default_member_cap_credits FROM team_workspace_pools WHERE org_id = $1",
+                           [org_id]
+                         ).rows do
+                      [[val]] -> to_int(val)
+                      [] -> @default_member_cap_credits
+                    end
+
+                  {default_cap, false}
+
+                {:custom, cap} ->
+                  {cap, true}
+              end
+
+            row =
+              sql.query!(
+                repo,
+                """
+                UPDATE team_workspace_member_caps
+                SET cap_credits = $2,
+                    cap_is_custom = $3,
+                    updated_by_user_id = $4,
+                    updated_at = $5
+                WHERE member_billing_account_id = $1
+                RETURNING member_billing_account_id, pool_billing_account_id, org_id,
+                          bft_user_id, comma_user_id, workspace_id,
+                          binding_id, binding_version, cap_credits, cap_is_custom,
+                          status, suspended_at, updated_by_user_id, inserted_at, updated_at
+                """,
+                [member_id, cap_credits, cap_is_custom, actor_user_id, now]
+              ).rows
+              |> hd()
+
+            {:ok, row_to_member_cap(row)}
+
+          [] ->
+            {:error, :not_found}
+        end
+      end)
+    end
+  end
+
+  @spec suspend_member_cap(map()) :: :ok | {:error, :stale_binding_version | term()}
+  def suspend_member_cap(attrs) when is_map(attrs) do
+    repo = attrs[:repo] || default_repo()
+    sql = attrs[:sql_runner] || Ecto.Adapters.SQL
+
+    with {:ok, org_id} <- req_str(attrs, :org_id),
+         {:ok, bft_user_id} <- req_str(attrs, :bft_user_id),
+         {:ok, binding_id} <- req_str(attrs, :binding_id),
+         {:ok, binding_version} <- req_pos_int(attrs, :binding_version) do
+      workspace_id = Map.get(attrs, :workspace_id)
+      explicit_at = Map.get(attrs, :at)
+      watermark_at = explicit_at || SystemsClock.utc_now()
+
+      run_tx(repo, fn ->
+        case check_and_upsert_watermark(
+               repo,
+               sql,
+               org_id,
+               bft_user_id,
+               binding_id,
+               binding_version,
+               "suspend",
+               workspace_id,
+               watermark_at
+             ) do
+          :ok ->
+            target_rows =
+              if is_binary(workspace_id) and workspace_id != "" do
+                sql.query!(
+                  repo,
+                  """
+                  SELECT member_billing_account_id, version_history
+                  FROM team_workspace_member_caps
+                  WHERE org_id = $1 AND bft_user_id = $2 AND workspace_id = $3
+                  FOR UPDATE
+                  """,
+                  [org_id, bft_user_id, workspace_id]
+                ).rows
+              else
+                sql.query!(
+                  repo,
+                  """
+                  SELECT member_billing_account_id, version_history
+                  FROM team_workspace_member_caps
+                  WHERE org_id = $1 AND bft_user_id = $2 AND status = 'active'
+                  FOR UPDATE
+                  """,
+                  [org_id, bft_user_id]
+                ).rows
+              end
+
+            # Capture seal timestamp AFTER acquiring `FOR UPDATE` on the member
+            # cap row so any concurrent `FeeControl.authorize` (`FOR SHARE`) that
+            # completed before us has `authorized_at <= seal_at`.
+            seal_at =
+              case explicit_at do
+                %DateTime{} = at -> at
+                _ -> SystemsClock.utc_now()
+              end
+
+            Enum.each(target_rows, fn [mid, hist] ->
+              sealed = seal_version_history(hist, seal_at)
+
+              sql.query!(
+                repo,
+                """
+                UPDATE team_workspace_member_caps
+                SET status = 'suspended',
+                    suspended_at = COALESCE(suspended_at, $2),
+                    version_history = $3,
+                    updated_at = $2
+                WHERE member_billing_account_id = $1
+                """,
+                [mid, seal_at, sealed]
+              )
+            end)
+
+            :ok
+
+          {:error, reason} ->
+            {:error, reason}
+        end
+      end)
+    end
+  end
+
+  def suspend_member_cap(_), do: {:error, :invalid_suspend_request}
+
+  @spec get_member_summary(String.t(), DateTime.t(), keyword()) ::
+          {:ok, map()} | :not_team_member
+  def get_member_summary(member_billing_account_id, at \\ SystemsClock.utc_now(), opts \\ [])
+
+  def get_member_summary(member_billing_account_id, %DateTime{} = at, opts)
+      when is_binary(member_billing_account_id) do
+    repo = Keyword.get(opts, :repo) || default_repo()
+    sql = Keyword.get(opts, :sql_runner) || Ecto.Adapters.SQL
+
+    result =
+      sql.query!(
+        repo,
+        """
+        WITH cap_row AS (
+          SELECT member_billing_account_id, pool_billing_account_id, org_id,
+                 bft_user_id, comma_user_id, workspace_id,
+                 binding_id, binding_version, cap_credits, cap_is_custom,
+                 status, suspended_at, updated_by_user_id
+          FROM team_workspace_member_caps
+          WHERE member_billing_account_id = $1
+        ),
+        active_window AS (
+          SELECT w.id, w.period_start, w.period_end, w.cycle_id, w.window_index
+          FROM team_workspace_pool_windows w
+          JOIN cap_row c ON c.org_id = w.org_id
+          WHERE w.period_start <= $2 AND w.period_end > $2
+          ORDER BY w.period_start DESC
+          LIMIT 1
+        ),
+        pool_balance AS (
+          SELECT COALESCE(SUM(GREATEST(g.remaining_credits, 0)), 0)::bigint AS remaining_credits,
+                 COALESCE(SUM(g.original_credits), 0)::bigint AS granted_credits
+          FROM credit_grants g
+          JOIN cap_row c ON c.pool_billing_account_id = g.billing_account_id
+          WHERE g.status = 'active'
+            AND g.valid_from <= $2
+            AND (g.expires_at IS NULL OR g.expires_at > $2)
+        )
+        SELECT
+          c.member_billing_account_id, c.pool_billing_account_id, c.org_id,
+          c.bft_user_id, c.comma_user_id, c.workspace_id,
+          c.binding_id, c.binding_version, c.cap_credits, c.cap_is_custom,
+          c.status, c.suspended_at, c.updated_by_user_id,
+          w.id, w.period_start, w.period_end,
+          COALESCE(u.used_credits, 0)::bigint,
+          COALESCE(u.pool_debited_credits, 0)::bigint,
+          (SELECT remaining_credits FROM pool_balance),
+          (SELECT granted_credits FROM pool_balance)
+        FROM cap_row c
+        LEFT JOIN active_window w ON TRUE
+        LEFT JOIN team_workspace_member_usage_windows u
+          ON u.org_id = c.org_id
+         AND u.bft_user_id = c.bft_user_id
+         AND u.window_id = w.id
+        """,
+        [member_billing_account_id, at]
+      )
+
+    case result.rows do
+      [
+        [
+          member_id,
+          pool_id,
+          org_id,
+          bft_user_id,
+          comma_user_id,
+          workspace_id,
+          binding_id,
+          binding_version,
+          cap_credits,
+          cap_is_custom,
+          status,
+          suspended_at,
+          updated_by_user_id,
+          window_id,
+          period_start,
+          period_end,
+          used_credits,
+          pool_debited_credits,
+          pool_remaining,
+          pool_granted
+        ]
+      ] ->
+        cap_i = to_int(cap_credits)
+        used_i = to_int(used_credits)
+        pool_debited_i = to_int(pool_debited_credits)
+        pool_rem_i = if is_nil(window_id), do: 0, else: to_int(pool_remaining)
+        pool_granted_i = if is_nil(window_id), do: 0, else: to_int(pool_granted)
+        member_rem_i = max(cap_i - used_i, 0)
+        effective_rem_i = min(pool_rem_i, member_rem_i)
+
+        {:ok,
+         %{
+           member_billing_account_id: member_id,
+           pool_billing_account_id: pool_id,
+           org_id: org_id,
+           bft_user_id: bft_user_id,
+           comma_user_id: comma_user_id,
+           workspace_id: workspace_id,
+           binding_id: binding_id,
+           binding_version: to_int(binding_version),
+           cap_credits: cap_i,
+           cap_is_custom: cap_is_custom == true,
+           status: status,
+           suspended_at: suspended_at,
+           updated_by_user_id: updated_by_user_id,
+           window_id: window_id,
+           period_start: period_start,
+           period_end: period_end,
+           used_credits: used_i,
+           pool_debited_credits: pool_debited_i,
+           member_remaining_credits: member_rem_i,
+           pool_remaining_credits: pool_rem_i,
+           pool_granted_credits: pool_granted_i,
+           effective_remaining_credits: effective_rem_i,
+           managed_by_org: true
+         }}
+
+      [] ->
+        :not_team_member
+    end
+  end
+
+  def get_member_summary(_, _, _), do: :not_team_member
+
+  @spec get_org_usage_snapshot(String.t(), DateTime.t(), keyword()) ::
+          {:ok, %{pool: map(), members_by_bft_user_id: %{optional(String.t()) => map()}}}
+  def get_org_usage_snapshot(org_id, at \\ SystemsClock.utc_now(), opts \\ [])
+
+  def get_org_usage_snapshot(org_id, %DateTime{} = at, opts) when is_binary(org_id) do
+    repo = Keyword.get(opts, :repo) || default_repo()
+    sql = Keyword.get(opts, :sql_runner) || Ecto.Adapters.SQL
+
+    [
+      [
+        pool_json,
+        window_json,
+        remaining_credits,
+        granted_credits,
+        window_used_credits,
+        members_json
+      ]
+    ] =
+      sql.query!(
+        repo,
+        """
+        WITH pool_row AS (
+          SELECT org_id, pool_billing_account_id, org_billing_account_id,
+                 default_member_cap_credits, credits_per_seat
+          FROM team_workspace_pools
+          WHERE org_id = $1
+        ),
+        active_window AS (
+          SELECT id, period_start, period_end, cycle_id, window_index
+          FROM team_workspace_pool_windows
+          WHERE org_id = $1
+            AND period_start <= $2
+            AND period_end > $2
+          ORDER BY period_start DESC
+          LIMIT 1
+        ),
+        pool_balance AS (
+          SELECT COALESCE(SUM(GREATEST(g.remaining_credits, 0)), 0)::bigint AS remaining_credits,
+                 COALESCE(SUM(g.original_credits), 0)::bigint AS granted_credits
+          FROM credit_grants g
+          JOIN pool_row p ON p.pool_billing_account_id = g.billing_account_id
+          WHERE g.status = 'active'
+            AND g.valid_from <= $2
+            AND (g.expires_at IS NULL OR g.expires_at > $2)
+        ),
+        window_usage AS (
+          SELECT COALESCE(SUM(u.used_credits), 0)::bigint AS used_credits
+          FROM team_workspace_member_usage_windows u
+          JOIN active_window w ON w.id = u.window_id
+          WHERE u.org_id = $1
+        ),
+        member_rows AS (
+          SELECT
+            c.member_billing_account_id,
+            c.pool_billing_account_id,
+            c.org_id,
+            c.bft_user_id,
+            c.comma_user_id,
+            c.workspace_id,
+            c.binding_id,
+            c.binding_version,
+            c.cap_credits,
+            c.cap_is_custom,
+            c.status,
+            c.suspended_at,
+            c.updated_by_user_id,
+            COALESCE(u.used_credits, 0)::bigint AS used_credits,
+            COALESCE(u.pool_debited_credits, 0)::bigint AS pool_debited_credits
+          FROM team_workspace_member_caps c
+          LEFT JOIN active_window w ON TRUE
+          LEFT JOIN team_workspace_member_usage_windows u
+            ON u.org_id = c.org_id
+           AND u.bft_user_id = c.bft_user_id
+           AND u.window_id = w.id
+          WHERE c.org_id = $1
+        )
+        SELECT
+          (SELECT row_to_json(p) FROM pool_row p) AS pool_json,
+          (SELECT row_to_json(w) FROM active_window w) AS window_json,
+          COALESCE((SELECT remaining_credits FROM pool_balance), 0)::bigint AS remaining_credits,
+          COALESCE((SELECT granted_credits FROM pool_balance), 0)::bigint AS granted_credits,
+          COALESCE((SELECT used_credits FROM window_usage), 0)::bigint AS window_used_credits,
+          COALESCE(
+            (SELECT jsonb_agg(row_to_json(m) ORDER BY m.status ASC, m.binding_version DESC, m.member_billing_account_id ASC)
+             FROM member_rows m),
+            '[]'::jsonb
+          ) AS members_json
+        """,
+        [org_id, at]
+      ).rows
+
+    pool_map = decode_json(pool_json)
+    window_map = decode_json(window_json)
+    pool_remaining = if is_map(window_map), do: to_int(remaining_credits), else: 0
+    pool_granted = if is_map(window_map), do: to_int(granted_credits), else: 0
+    pool_used = if is_map(window_map), do: to_int(window_used_credits), else: 0
+
+    members_list =
+      members_json
+      |> decode_json()
+      |> List.wrap()
+
+    # For each bft_user_id, prefer active cap row; fall back to latest suspended row.
+    members_by_bft_user_id =
+      Enum.reduce(members_list, %{}, fn m, acc ->
+        bft_user_id = m["bft_user_id"]
+
+        if Map.has_key?(acc, bft_user_id) do
+          acc
+        else
+          cap_i = to_int(m["cap_credits"])
+          used_i = to_int(m["used_credits"])
+          pool_debited_i = to_int(m["pool_debited_credits"])
+          member_rem_i = max(cap_i - used_i, 0)
+
+          entry = %{
+            member_billing_account_id: m["member_billing_account_id"],
+            pool_billing_account_id: m["pool_billing_account_id"],
+            org_id: m["org_id"],
+            bft_user_id: bft_user_id,
+            comma_user_id: m["comma_user_id"],
+            workspace_id: m["workspace_id"],
+            binding_id: m["binding_id"],
+            binding_version: to_int(m["binding_version"]),
+            cap_credits: cap_i,
+            cap_is_custom: m["cap_is_custom"] == true,
+            status: m["status"],
+            suspended_at: parse_dt(m["suspended_at"]),
+            updated_by_user_id: m["updated_by_user_id"],
+            used_credits: used_i,
+            pool_debited_credits: pool_debited_i,
+            member_remaining_credits: member_rem_i,
+            effective_remaining_credits: min(pool_remaining, member_rem_i)
+          }
+
+          Map.put(acc, bft_user_id, entry)
+        end
+      end)
+
+    pool = %{
+      org_id: org_id,
+      exists: is_map(pool_map),
+      pool_billing_account_id:
+        (pool_map && pool_map["pool_billing_account_id"]) || pool_billing_account_id(org_id),
+      org_billing_account_id:
+        (pool_map && pool_map["org_billing_account_id"]) || org_billing_account_id(org_id),
+      default_member_cap_credits:
+        if(pool_map,
+          do: to_int(pool_map["default_member_cap_credits"]),
+          else: @default_member_cap_credits
+        ),
+      credits_per_seat:
+        if(pool_map,
+          do: to_int(pool_map["credits_per_seat"]),
+          else: @default_credits_per_seat
+        ),
+      window_id: window_map && window_map["id"],
+      period_start: window_map && parse_dt(window_map["period_start"]),
+      period_end: window_map && parse_dt(window_map["period_end"]),
+      granted_credits: pool_granted,
+      remaining_credits: pool_remaining,
+      used_credits: pool_used
+    }
+
+    {:ok, %{pool: pool, members_by_bft_user_id: members_by_bft_user_id}}
+  end
+
+  defp check_and_upsert_watermark(
+         repo,
+         sql,
+         org_id,
+         bft_user_id,
+         binding_id,
+         binding_version,
+         op,
+         target_workspace_id,
+         now
+       ) do
+    result =
+      sql.query!(
+        repo,
+        """
+        INSERT INTO team_workspace_binding_watermarks (
+          org_id, bft_user_id, binding_id, last_version, last_op, target_workspace_id, updated_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7)
+        ON CONFLICT (org_id, bft_user_id) DO UPDATE
+        SET binding_id = EXCLUDED.binding_id,
+            last_version = EXCLUDED.last_version,
+            last_op = EXCLUDED.last_op,
+            target_workspace_id = EXCLUDED.target_workspace_id,
+            updated_at = EXCLUDED.updated_at
+        WHERE team_workspace_binding_watermarks.last_version < EXCLUDED.last_version
+           OR (
+             team_workspace_binding_watermarks.last_version = EXCLUDED.last_version
+             AND team_workspace_binding_watermarks.last_op = EXCLUDED.last_op
+             AND team_workspace_binding_watermarks.binding_id = EXCLUDED.binding_id
+             AND team_workspace_binding_watermarks.target_workspace_id IS NOT DISTINCT FROM EXCLUDED.target_workspace_id
+           )
+        RETURNING last_version
+        """,
+        [org_id, bft_user_id, binding_id, binding_version, op, target_workspace_id, now]
+      )
+
+    if result.num_rows == 0 do
+      {:error, :stale_binding_version}
+    else
+      :ok
+    end
+  end
+
+  defp validate_member_account_id(member_id, workspace_id) do
+    if member_id == member_billing_account_id(workspace_id),
+      do: :ok,
+      else: {:error, :member_billing_account_mismatch}
+  end
+
+  defp validate_optional_cap(nil), do: {:ok, nil}
+  defp validate_optional_cap(cap) when is_integer(cap) and cap >= 0, do: {:ok, cap}
+  defp validate_optional_cap(_), do: {:error, :invalid_cap}
+
+  defp validate_update_cap_opts(true, _cap), do: {:ok, :reset_to_default}
+
+  defp validate_update_cap_opts(false, cap) when is_integer(cap) and cap >= 0,
+    do: {:ok, {:custom, cap}}
+
+  defp validate_update_cap_opts(false, _cap), do: {:error, :invalid_cap}
+
+  defp row_to_member_cap([
+         member_id,
+         pool_id,
+         org_id,
+         bft_user_id,
+         comma_user_id,
+         workspace_id,
+         binding_id,
+         binding_version,
+         cap_credits,
+         cap_is_custom,
+         status,
+         suspended_at,
+         updated_by_user_id,
+         inserted_at,
+         updated_at
+       ]) do
+    %{
+      member_billing_account_id: member_id,
+      pool_billing_account_id: pool_id,
+      org_id: org_id,
+      bft_user_id: bft_user_id,
+      comma_user_id: comma_user_id,
+      workspace_id: workspace_id,
+      binding_id: binding_id,
+      binding_version: to_int(binding_version),
+      cap_credits: to_int(cap_credits),
+      cap_is_custom: cap_is_custom == true,
+      status: status,
+      suspended_at: suspended_at,
+      updated_by_user_id: updated_by_user_id,
+      inserted_at: inserted_at,
+      updated_at: updated_at
+    }
+  end
+
+  defp run_tx(repo, fun) do
+    # Always run inside `repo.transaction/1` so any `{:error, reason}` calls
+    # `repo.rollback(reason)`. Note: Ecto nested transactions join the outer
+    # transaction (they do NOT create a PostgreSQL SAVEPOINT), so an error here
+    # atomically marks the enclosing transaction for rollback as well, ensuring
+    # earlier writes such as watermark upserts cannot survive a failed check.
+    case repo.transaction(fn ->
+           case fun.() do
+             {:error, reason} -> repo.rollback(reason)
+             other -> other
+           end
+         end) do
+      {:ok, result} -> result
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp default_repo, do: SystemsRuntime.get_env(:billing_core, :repo, BillingCore.Repo)
+
+  defp req_str(attrs, key) do
+    case Map.get(attrs, key) do
+      val when is_binary(val) and val != "" -> {:ok, val}
+      _ -> {:error, {:missing_or_invalid, key}}
+    end
+  end
+
+  defp req_pos_int(attrs, key) do
+    case Map.get(attrs, key) do
+      val when is_integer(val) and val > 0 -> {:ok, val}
+      _ -> {:error, {:missing_or_invalid, key}}
+    end
+  end
+
+  defp to_int(%Decimal{} = value) do
+    if Decimal.integer?(value) do
+      Decimal.to_integer(value)
+    else
+      raise ArgumentError, "expected whole integer/decimal, got fractional: #{inspect(value)}"
+    end
+  end
+
+  defp to_int(value) when is_integer(value), do: value
+
+  defp to_int(value),
+    do: raise(ArgumentError, "expected integer/decimal, got: #{inspect(value)}")
+
+  defp decode_json(nil), do: nil
+  defp decode_json(val) when is_binary(val), do: Jason.decode!(val)
+  defp decode_json(val), do: val
+
+  defp normalize_version_history(list) when is_list(list), do: list
+
+  defp normalize_version_history(raw) when is_binary(raw) do
+    case Jason.decode(raw) do
+      {:ok, list} when is_list(list) -> list
+      _ -> []
+    end
+  end
+
+  defp normalize_version_history(_), do: []
+
+  defp seal_version_history(raw_history, %DateTime{} = at) do
+    iso_at = DateTime.to_iso8601(at)
+
+    raw_history
+    |> normalize_version_history()
+    |> Enum.map(fn entry ->
+      if is_nil(Map.get(entry, "suspended_at")) do
+        Map.put(entry, "suspended_at", iso_at)
+      else
+        entry
+      end
+    end)
+  end
+
+  defp append_provision_version_history(raw_history, binding_version, %DateTime{} = at) do
+    iso_at = DateTime.to_iso8601(at)
+
+    history =
+      raw_history
+      |> normalize_version_history()
+      |> Enum.map(fn entry ->
+        if Map.get(entry, "version") != binding_version and is_nil(Map.get(entry, "suspended_at")) do
+          Map.put(entry, "suspended_at", iso_at)
+        else
+          entry
+        end
+      end)
+
+    case Enum.find_index(history, &(Map.get(&1, "version") == binding_version)) do
+      nil ->
+        history ++
+          [
+            %{
+              "version" => binding_version,
+              "provisioned_at" => iso_at,
+              "suspended_at" => nil
+            }
+          ]
+
+      idx ->
+        List.update_at(history, idx, fn entry ->
+          entry
+          |> Map.put_new("provisioned_at", iso_at)
+          |> Map.put("suspended_at", nil)
+        end)
+    end
+  end
+
+  defp parse_dt(nil), do: nil
+  defp parse_dt(%DateTime{} = dt), do: dt
+
+  defp parse_dt(iso) when is_binary(iso) do
+    case DateTime.from_iso8601(iso) do
+      {:ok, dt, _} -> dt
+      _ -> nil
+    end
+  end
+end

@@ -20,8 +20,18 @@ defmodule SalixIM.Provider.Slack.MessageRead do
 
   @max_limit 1_000
   @default_limit 100
-  @search_max 200
+  @search_max 50
   @search_default 30
+  # A search page must fit the model's view whole: hits past this many
+  # serialized bytes move to the next page instead of spilling into a
+  # `result_ref`, which parallel tool results share.
+  @search_page_bytes 48 * 1024
+  # Text up to this many characters stays whole; a longer one becomes a
+  # window around the first matching term. Full text stays one
+  # `get_thread_replies` / `get_channel_history` call away.
+  @search_text_chars 400
+  @search_snippet_chars 360
+  @search_snippet_lead 120
   @search_params ~w(query count cursor sort sort_dir)
 
   @spec history(term(), map(), map()) :: {:ok, map()} | {:error, String.t()}
@@ -93,17 +103,9 @@ defmodule SalixIM.Provider.Slack.MessageRead do
 
       projected = annotate(kind, connect, channel, root_ts, projected, envelope, opts[:oldest])
 
-      # Every message here came from the one channel the caller named, so the
-      # result carries that channel's audience and needs no per-hit items
-      # (docs/verification.md).
-      {:ok, put_ifc(projected, SalixIM.IFC.ReadLabels.for_scope(connect, channel))}
+      {:ok, projected}
     end
   end
-
-  # The block rides out under a reserved key that `SalixAgent.Tools.IMRouter`
-  # pops before the result is encoded, so it never reaches the model as content.
-  defp put_ifc(projected, nil), do: projected
-  defp put_ifc(projected, ifc), do: Map.put(projected, "__ifc__", ifc)
 
   defp fetch_page(kind, connect, channel, root_ts, opts) do
     case mirror_page(kind, connect, channel, root_ts, opts) do
@@ -520,40 +522,139 @@ defmodule SalixIM.Provider.Slack.MessageRead do
 
   defp annotate_search(connect, parsed, query, page, after_us, sort_dir) do
     base_url = Permalink.cached_workspace_url(connect) || "https://slack.com"
-    messages = List.wrap(page.messages)
-    stale_set = search_stale_set(connect, parsed.channel_id, messages)
+    patterns = term_patterns(parsed.clauses)
 
-    messages =
-      Enum.map(messages, fn message ->
+    summaries =
+      Enum.map(List.wrap(page.messages), fn message ->
         channel = message["channel"] || parsed.channel_id
-        ts = message["ts"]
 
         summary =
-          ThreadHistory.summary(message,
-            keep_channel: true,
-            channel_id: channel,
-            base_url: base_url
-          )
+          message
+          |> ThreadHistory.summary(keep_channel: true, channel_id: channel, base_url: base_url)
+          |> search_snippet(patterns)
 
-        if MapSet.member?(stale_set, {channel, ts}),
+        {message, summary}
+      end)
+
+    envelope =
+      %{
+        "query" => to_string(query || ""),
+        "messages" => [],
+        "has_more" => page.has_more? == true,
+        "response_metadata" => %{
+          "next_cursor" => encode_search_cursor(page.next_cursor, sort_dir)
+        }
+      }
+      |> put_search_incomplete(connect, parsed, after_us)
+
+    {kept, envelope} = fit_search_page(summaries, envelope, parsed, sort_dir)
+    messages = Enum.map(kept, &elem(&1, 0))
+    stale_set = search_stale_set(connect, parsed.channel_id, messages)
+
+    summaries =
+      Enum.map(kept, fn {message, summary} ->
+        if MapSet.member?(stale_set, {message["channel"] || parsed.channel_id, message["ts"]}),
           do: Map.put(summary, "stale", true),
           else: summary
       end)
 
-    %{
-      "query" => to_string(query || ""),
-      "messages" => messages,
-      "has_more" => page.has_more? == true,
-      "response_metadata" => %{
-        "next_cursor" => encode_search_cursor(page.next_cursor, sort_dir)
-      }
-    }
-    |> put_search_incomplete(connect, parsed, after_us)
-    # A workspace search is the one read whose hits can span audiences, so each
-    # is labelled by the channel it came from and the result's own label is
-    # their join (§15). Citing one hit by ref is then exactly as restrictive as
-    # that hit, not as its most private neighbour.
-    |> put_ifc(SalixIM.IFC.ReadLabels.for_messages(connect, messages))
+    envelope
+    |> Map.put("messages", summaries)
+  end
+
+  # Keeps the longest prefix of hits whose serialized page fits
+  # @search_page_bytes, and always the first hit so a page makes progress.
+  # Each hit is charged for a possible `"stale":true` too, so the stale
+  # annotation added after the cut cannot push the page over. A cut page
+  # continues from its own last hit, never from the reader's cursor, which
+  # points past the hits dropped here.
+  defp fit_search_page(summaries, envelope, parsed, sort_dir) do
+    # Room for the longest cursor a cut page can carry: a microsecond
+    # timestamp past the year 2286 and a 32-character channel id.
+    cursor_room =
+      byte_size(
+        encode_search_cursor({9_999_999_999_999_999, String.duplicate("C", 32)}, sort_dir)
+      )
+
+    base = byte_size(Jason.encode!(envelope)) + cursor_room
+    stale_bytes = byte_size(~s(,"stale":true))
+
+    {kept, _bytes} =
+      Enum.reduce_while(summaries, {[], base}, fn {_message, summary} = hit, {kept, bytes} ->
+        bytes = bytes + byte_size(Jason.encode!(summary)) + stale_bytes + 1
+
+        if kept == [] or bytes <= @search_page_bytes,
+          do: {:cont, {[hit | kept], bytes}},
+          else: {:halt, {kept, bytes}}
+      end)
+
+    kept = Enum.reverse(kept)
+
+    with true <- length(kept) < length(summaries),
+         {message, _summary} = List.last(kept),
+         {:ok, ts_us} <- Row.slack_ts_micros(message["ts"] || ""),
+         channel when is_binary(channel) and channel != "" <-
+           message["channel"] || parsed.channel_id do
+      {kept,
+       envelope
+       |> Map.put("has_more", true)
+       |> Map.put("response_metadata", %{
+         "next_cursor" => encode_search_cursor({ts_us, channel}, sort_dir)
+       })}
+    else
+      # Without a cursor key for the cut point the whole page goes out, so no
+      # hit is skipped.
+      _uncut -> {if(length(kept) < length(summaries), do: summaries, else: kept), envelope}
+    end
+  end
+
+  defp search_snippet(%{"text" => text} = summary, patterns) when is_binary(text) do
+    length = String.length(text)
+
+    if length <= @search_text_chars do
+      summary
+    else
+      start =
+        case first_hit(text, patterns) do
+          nil -> 0
+          hit -> hit |> Kernel.-(@search_snippet_lead) |> max(0)
+        end
+
+      start = start |> min(length - @search_snippet_chars) |> max(0)
+      window = String.slice(text, start, @search_snippet_chars)
+      prefix = if(start > 0, do: "...", else: "")
+      suffix = if(start + @search_snippet_chars < length, do: "...", else: "")
+
+      summary
+      |> Map.put("text", prefix <> window <> suffix)
+      |> Map.put("truncated", true)
+    end
+  end
+
+  defp search_snippet(summary, _patterns), do: summary
+
+  # Query terms in query order, compiled once per search.
+  defp term_patterns(clauses) do
+    clauses
+    |> Enum.concat()
+    |> Enum.flat_map(fn term ->
+      with true <- is_binary(term) and term != "",
+           {:ok, regex} <- Regex.compile(Regex.escape(term), "iu") do
+        [regex]
+      else
+        _invalid -> []
+      end
+    end)
+  end
+
+  # Character offset of the first query term, in query order, found in text.
+  defp first_hit(text, patterns) do
+    Enum.find_value(patterns, fn regex ->
+      case Regex.run(regex, text, return: :index) do
+        [{byte, _len} | _] -> text |> binary_part(0, byte) |> String.length()
+        nil -> nil
+      end
+    end)
   end
 
   defp search_stale_set(connect, channel_id, messages) when is_binary(channel_id) do

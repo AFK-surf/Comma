@@ -1272,6 +1272,192 @@ defmodule BridgeForTeamsWeb.Dashboard.Cft100SeatsContractTest do
     end)
   end
 
+  describe "9. Team Workspace pool seat decoupling (#5676)" do
+    test "101st member joins cleanly, pool stays anchored to purchased_seats, and 49-member M2Square org still gets a renewal quote",
+         %{conn: conn} do
+      # Part A: 100-seat Stripe org allows 101st member; pool stays anchored to 100 purchased seats
+      {id, _} = start_stripe_checkout(conn, "Hundred Plus Co", "owner101@example.com")
+      script_stripe_payment(id, "in_101", "sub_101")
+      assert {:ok, _} = deliver_webhook("evt_101", "invoice.paid", id, "sub_101", "in_101")
+      {:ok, org} = Orgs.get_org(id)
+      {:ok, owner} = Accounts.get_user_by_email("owner101@example.com")
+
+      for n <- 1..99 do
+        {:ok, u} = Accounts.create_user(%{email: "m101_#{n}@example.com"})
+        assert {:ok, _} = Memberships.put_org_member(org.id, u.id, "member")
+      end
+
+      # 101st member joins via SSO JIT (`BridgeForTeams.Auth.provision_from_claims/3`) without seat cap error
+      {:ok, sso_conn} =
+        Orgs.upsert_sso_connection(org.id, %{
+          "issuer" => "https://idp.hundred-plus.test",
+          "client_id" => "cid_101",
+          "client_secret" => "csec_101",
+          "default_role" => "member"
+        })
+
+      assert {:ok, jit_user} =
+               BridgeForTeams.Auth.provision_from_claims(sso_conn, %{
+                 "email" => "jit101@example.com",
+                 "email_verified" => true,
+                 "name" => "JIT Member 101"
+               })
+
+      assert {:ok, "member"} = Memberships.org_role(org.id, jit_user.id)
+      assert Memberships.count_org_members(org.id) == 101
+      assert {:ok, 100} = TeamsAccess.check(org.billing_account_id)
+
+      members_data =
+        build_conn()
+        |> log_in_user(owner)
+        |> get("/dashboard/api/v1/orgs/#{org.slug}/members")
+        |> json_response(200)
+        |> Map.fetch!("data")
+
+      pool = members_data["team_workspace_pool"]
+      assert pool["purchased_seats"] == 100
+      assert pool["member_count"] == 101
+      assert pool["over_purchased_seats"] == true
+      assert pool["cft_billed_separately"] == true
+      assert pool["granted_credits"] == 100 * 80_000_000
+
+      # Part B: 49-member M2Square org (30 licensed seats) still obtains a valid renewal quote
+      old_m2 = SystemsRuntime.get_env(:bridge_for_teams_core, :m2square)
+      m2_key = SalixStore.Keys.ctl_system_m2square_settings()
+      SalixStore.S3.Fake.delete(m2_key, [])
+
+      ec_only =
+        Salix.Control.M2squareSettings.default_all_disabled_countries()
+        |> Map.update!("EC", &Map.put(&1, "enabled", true))
+
+      assert {:ok, {:saved, _, _}} =
+               Salix.Control.M2squareSettings.put(
+                 ec_only,
+                 Salix.Control.M2squareSettings.unconfigured_etag()
+               )
+
+      old_salix = SystemsRuntime.get_env(:bridge_for_teams_core, :salix_client)
+      SystemsRuntime.put_env(:bridge_for_teams_core, :salix_client, BridgeForTeams.Salix.Erpc)
+
+      SystemsRuntime.put_env(:bridge_for_teams_core, :m2square, %{
+        mch_id: "MCH_49",
+        secret_key: "SECRET_49"
+      })
+
+      on_exit(fn ->
+        SalixStore.S3.Fake.delete(m2_key, [])
+
+        if is_nil(old_salix),
+          do: SystemsRuntime.delete_env(:bridge_for_teams_core, :salix_client),
+          else: SystemsRuntime.put_env(:bridge_for_teams_core, :salix_client, old_salix)
+
+        if is_nil(old_m2),
+          do: SystemsRuntime.delete_env(:bridge_for_teams_core, :m2square),
+          else: SystemsRuntime.put_env(:bridge_for_teams_core, :m2square, old_m2)
+      end)
+
+      m2_owner = user_fixture(email: "m2-49-owner@example.com")
+      m2_org = org_fixture(name: "M2 49 Org", slug: "m2-49-org")
+      {:ok, _} = Memberships.put_org_member(m2_org.id, m2_owner.id, "owner")
+
+      now = SystemsClock.utc_now()
+      period_end = DateTime.add(now, 86_400 * 10, :second)
+
+      Ecto.Adapters.SQL.query!(
+        BillingCore.Repo,
+        "UPDATE billing_accounts SET teams_subscription_required = true WHERE id = $1",
+        [m2_org.billing_account_id]
+      )
+
+      period_start = DateTime.add(now, -86_400 * 80, :second)
+
+      Ecto.Adapters.SQL.query!(
+        BillingCore.Repo,
+        """
+        INSERT INTO billing_subscriptions (
+          id, billing_account_id, surface, product_owner_type, product_owner_id,
+          package_code, package_version, source_type, source_id, source_event_id,
+          idempotency_key, source_metadata, status, inserted_at, updated_at
+        ) VALUES (
+          $1, $2, 'bridge', 'organization', $3,
+          $4, $5, 'm2square_term', 'm2_sub_49', 'm2_evt_49',
+          'm2_idem_49', '{}'::jsonb, 'active', $6, $6
+        )
+        """,
+        [
+          "sub_m2_49",
+          m2_org.billing_account_id,
+          m2_org.id,
+          TeamsPricing.package(),
+          TeamsPricing.version(),
+          now
+        ]
+      )
+
+      Ecto.Adapters.SQL.query!(
+        BillingCore.Repo,
+        """
+        INSERT INTO billing_subscription_cycles (
+          id, subscription_id, billing_account_id, package_code, package_version,
+          cycle_key, period_start, period_end, grant_idempotency_key,
+          source_event_id, grant_source_type, source_metadata, status,
+          inserted_at, updated_at
+        ) VALUES (
+          $1, $2, $3, $4, $5,
+          'cycle_0', $6, $7, 'grant_idem_m2_49',
+          'm2_evt_49', 'm2square_order', $8::jsonb, 'issued',
+          $9, $9
+        )
+        """,
+        [
+          "cyc_m2_49",
+          "sub_m2_49",
+          m2_org.billing_account_id,
+          TeamsPricing.package(),
+          TeamsPricing.version(),
+          period_start,
+          period_end,
+          %{
+            "payment_sources" => %{
+              "m2square:ord_m2_49" => %{
+                "provider" => "m2square",
+                "state" => "paid",
+                "credits" => 0,
+                "teams_seats" => 30
+              }
+            }
+          },
+          now
+        ]
+      )
+
+      for n <- 1..48 do
+        {:ok, u} = Accounts.create_user(%{email: "m2_49_#{n}@example.com"})
+        assert {:ok, _} = Memberships.put_org_member(m2_org.id, u.id, "member")
+      end
+
+      assert Memberships.count_org_members(m2_org.id) == 49
+
+      general_data =
+        build_conn()
+        |> log_in_user(m2_owner)
+        |> get("/dashboard/api/v1/orgs/#{m2_org.slug}/settings/general")
+        |> json_response(200)
+        |> Map.fetch!("data")
+
+      billing = general_data["billing"]
+      assert billing["licensed_seats"] == 30
+      assert billing["member_count"] == 49
+      assert billing["can_renew_m2square"] == true
+      assert is_binary(billing["quote_token"])
+
+      assert [%{"code" => "EC", "min_seats" => 30, "max_seats" => max_seats}] =
+               billing["m2square_countries"]
+
+      assert max_seats >= 30 and max_seats < 49
+    end
+  end
+
   defp deliver_webhook(event_id, type, _purchase_id, sub_id, invoice_id) do
     checkout = Agent.get(StripeAPI.State, & &1.checkout)
 

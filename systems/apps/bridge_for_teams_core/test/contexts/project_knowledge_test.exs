@@ -285,7 +285,6 @@ defmodule BridgeForTeams.ProjectKnowledgeTest do
     assert fact.about == [{:person, person_id}]
     refute {:project, ctx.project.id} in fact.about
     assert fact.content =~ "123.000001"
-    assert fact.content =~ "Explicit team rules take precedence"
     assert fact.source_refs == [%{type: "triage_context", ref: "triage-context://personal-codex"}]
   end
 
@@ -336,6 +335,59 @@ defmodule BridgeForTeams.ProjectKnowledgeTest do
                "sources" => [%{"type" => "slack_receipt", "ref" => source.ref}]
              }
            ]
+  end
+
+  test "retained context without a named project entity never reaches the Agent", ctx do
+    use_retained_context([retained_item("station-move", "Station migration", "Moved to pvg")])
+
+    task =
+      "Router Task: check the slack bot on staging, review the pr, then 查上海办公室厕所最新密码"
+
+    assert :none =
+             SalixAgent.ProjectKnowledgeContext.prepare(
+               ctx.agent.salix_agent_id,
+               "session-unknown",
+               %{messages: [%{id: 1, role: "user", content: task}]}
+             )
+  end
+
+  test "a named member gets assertions and retained context under one reading rule", ctx do
+    source = %{type: :slack_receipt, ref: "s3://triage/receipts/lin.json"}
+
+    assert {:ok, _} =
+             ProjectKnowledge.register_alias(ctx.project.id, {:person, ctx.lin.id}, "Lin", source)
+
+    assert {:ok, _} =
+             ProjectKnowledge.append_assertion(
+               ctx.project.id,
+               :decision,
+               "Lin owns the incident follow-up.",
+               [{:person, ctx.lin.id}],
+               source
+             )
+
+    use_retained_context([
+      retained_item("incident-room", "Incident room", "Lin runs the incident room"),
+      retained_item("incident-review", "Incident review", "Lin reviews incidents on Friday")
+    ])
+
+    assert {:messages, [payload]} =
+             SalixAgent.ProjectKnowledgeContext.prepare(
+               ctx.agent.salix_agent_id,
+               "session-resolved",
+               %{messages: [%{id: 1, role: "user", content: "What incident work does Lin own?"}]}
+             )
+
+    content = Jason.decode!(payload["content"])
+    facts = Enum.map(content["facts"], & &1["content"])
+
+    assert "Lin owns the incident follow-up." in facts
+    assert Enum.any?(facts, &(&1 =~ "Lin runs the incident room"))
+    assert Enum.any?(facts, &(&1 =~ "Lin reviews incidents on Friday"))
+
+    rule = "Explicit team rules take precedence over conflicting personal preferences."
+    assert content["contract"] =~ rule
+    assert length(String.split(payload["content"], rule)) == 2
   end
 
   test "an assertion is hidden until every subject is resolved", ctx do
@@ -452,6 +504,53 @@ defmodule BridgeForTeams.ProjectKnowledgeTest do
 
     assert %ProjectKnowledgeAssertion{id: id} = assertion
     assert is_binary(id)
+  end
+
+  defp use_retained_context(items) do
+    previous_client = SystemsRuntime.get_env(:bridge_for_teams_core, :salix_client)
+
+    previous_triage =
+      SystemsRuntime.get_env(:bridge_for_teams_core, :project_knowledge_triage_result)
+
+    previous_provider = SystemsRuntime.get_env(:salix_agent, :project_knowledge_provider_mod)
+
+    SystemsRuntime.put_env(:bridge_for_teams_core, :salix_client, UsageClient)
+
+    SystemsRuntime.put_env(
+      :bridge_for_teams_core,
+      :project_knowledge_triage_result,
+      {:ok, %{items: items, complete: true}}
+    )
+
+    SystemsRuntime.put_env(
+      :salix_agent,
+      :project_knowledge_provider_mod,
+      BridgeForTeams.ProjectKnowledge.AgentProvider
+    )
+
+    on_exit(fn ->
+      restore_env(:salix_client, previous_client)
+      restore_env(:project_knowledge_triage_result, previous_triage)
+
+      if previous_provider,
+        do:
+          SystemsRuntime.put_env(:salix_agent, :project_knowledge_provider_mod, previous_provider),
+        else: SystemsRuntime.delete_env(:salix_agent, :project_knowledge_provider_mod)
+    end)
+  end
+
+  defp retained_item(ref, subject, value) do
+    %{
+      context_ref: ref,
+      source_ref: "triage-context://#{ref}",
+      kind: "project_fact",
+      state: :active,
+      subject: subject,
+      value: value,
+      confidence: "explicit",
+      source_count: 1,
+      updated_at_ms: 1_788_300_001_000
+    }
   end
 
   defp restore_env(key, nil), do: SystemsRuntime.delete_env(:bridge_for_teams_core, key)

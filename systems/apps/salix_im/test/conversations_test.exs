@@ -2834,6 +2834,240 @@ defmodule SalixIM.ConversationsTest do
              Conversations.get_group_conversation(group_id, conversation_id)
   end
 
+  # A Worker's Task inside Salix, and the source refs of a child Task it made
+  # that reports back to it (`SalixIM.Provider.Internal`).
+  defp worker_parent_task(group_id, router_id, worker_id, request_id) do
+    configure_task_worker_watch()
+
+    assert {:ok, %{"conversation_id" => parent}} =
+             create_task_conversation(group_id, router_id, worker_id, %{
+               "content" => "Write the release notes.",
+               "client_request_id" => request_id
+             })
+
+    settle_receive({:captured_agent_delivery, ^worker_id, _command, _opts})
+
+    {parent,
+     %{
+       "worker_child_task" => %{
+         "origin_task_conversation_id" => parent,
+         "report_to" => "parent_task"
+       },
+       "source_refs" => %{
+         "report_to" => "parent_task",
+         "origin_task_conversation_id" => parent,
+         "origin_agent_id" => worker_id
+       }
+     }}
+  end
+
+  test "a child Task that reports to its parent Task goes into review after its Worker's result, and the parent's Worker is told, not the Router",
+       %{group_id: group_id, router_id: router_id, worker_id: worker_id} do
+    {parent, child_attrs} = worker_parent_task(group_id, router_id, worker_id, "child-parent")
+
+    {child, watch, _router_session_id} =
+      watched_task_with_worker_result(
+        group_id,
+        router_id,
+        worker_id,
+        "child-result",
+        child_attrs,
+        false
+      )
+
+    # No Router review: the Task is in review once its Worker is idle after its result.
+    assert {:ok, %{"status" => "ready_for_review"}} =
+             Conversations.get_group_conversation(group_id, child)
+
+    assert :sys.get_state(watch, :infinity).review == nil
+
+    settle_receive({:captured_agent_delivery, ^worker_id, report, _opts})
+    assert report.content =~ "is now ready_for_review"
+    assert report.content =~ "Here is the summary."
+    settle_refute_receive({:captured_agent_delivery, ^router_id, _, _}, 100)
+
+    assert {:ok, %{"participants" => parent_participants}} =
+             Conversations.list_group_conversation_participants(group_id, parent)
+
+    parent_worker = Enum.find(parent_participants, &SalixIM.TaskSessionSlots.primary_worker?/1)
+
+    assert {:ok, messages} =
+             Conversations.list_group_conversation_messages(group_id, parent, limit: 20)
+
+    assert [message] = Enum.filter(messages, &(&1["actor_type"] == "system"))
+
+    assert %{
+             "message_type" => "child_task_report",
+             "child_task_conversation_id" => ^child,
+             "child_task_status" => "ready_for_review"
+           } = message["metadata"]
+
+    assert message["delivery_filter"]["participant_ids"] == [parent_worker["participant_id"]]
+
+    # The status published again (recovery) appends no second report, also
+    # when the child's Messages read differently by then.
+    scope = SalixIM.ConversationPGStore.new(group_id, child)
+    assert {:ok, raw, _revision} = SalixIM.ConversationPGStore.read(scope)
+
+    child_messages = fn ->
+      {:ok, messages} =
+        Conversations.list_group_conversation_messages(group_id, child, limit: 50)
+
+      {:ok, Enum.reverse(messages)}
+    end
+
+    assert :ok = SalixIM.ChildTaskReport.notify_parent(raw, child_messages)
+    assert :ok = SalixIM.ChildTaskReport.notify_parent(raw, fn -> {:ok, []} end)
+
+    assert {:ok, messages} =
+             Conversations.list_group_conversation_messages(group_id, parent, limit: 20)
+
+    assert [_one] = Enum.filter(messages, &(&1["actor_type"] == "system"))
+
+    # The child Task's own Messages reached neither the Router nor its status.
+    assert {:ok, child_messages} =
+             Conversations.list_group_conversation_messages(group_id, child, limit: 20)
+
+    refute Enum.any?(
+             child_messages,
+             &(get_in(&1, ["metadata", "message_type"]) == "task_status_pending")
+           )
+  end
+
+  test "a child Task that did not go into review is checked again, and goes in then",
+       %{group_id: group_id, router_id: router_id, worker_id: worker_id} do
+    {_parent, child_attrs} = worker_parent_task(group_id, router_id, worker_id, "retry-parent")
+    SystemsRuntime.put_env(:salix_im, :task_worker_watch_fail_next_review, true)
+    on_exit(fn -> SystemsRuntime.delete_env(:salix_im, :task_worker_watch_fail_next_review) end)
+
+    {child, session_id, watch} =
+      start_watched_plain_task(group_id, router_id, worker_id, "retry-child", false, child_attrs)
+
+    assert {:ok, _message} =
+             append_task_result_message(group_id, child, worker_id, "retry-result", "Done.")
+
+    stopped_at = SystemsClock.system_time(:millisecond) + 1
+    first = Integer.to_string(stopped_at)
+    TaskSessionActivity.set(worker_id, session_id, "stopped", stopped_at)
+    TaskSessionActivity.notify(worker_id, session_id)
+
+    assert {:scheduled, ^first, :stopped, nil, _timer, first_token} =
+             eventually_value(fn -> watch_stop(watch, {worker_id, session_id}) end)
+
+    SystemsRuntime.Proc.send(
+      watch,
+      {:task_worker_stopped_timeout, {worker_id, session_id}, first, first_token}
+    )
+
+    # The first try failed: the stop waits for another check, the Task is active.
+    assert {:retry, version, :stopped, nil, _timer, token} =
+             eventually_value(fn ->
+               case watch_stop(watch, {worker_id, session_id}) do
+                 {:retry, _, _, _, _, _} = retry -> retry
+                 _ -> nil
+               end
+             end)
+
+    assert {:ok, %{"status" => "active"}} = Conversations.get_group_conversation(group_id, child)
+
+    SystemsRuntime.Proc.send(
+      watch,
+      {:task_worker_stopped_timeout, {worker_id, session_id}, version, token}
+    )
+
+    assert eventually_value(fn ->
+             match?(
+               {:ok, %{"status" => "ready_for_review"}},
+               Conversations.get_group_conversation(group_id, child)
+             )
+           end)
+  end
+
+  test "a parent Task that ended is told nothing of its child Task",
+       %{group_id: group_id, router_id: router_id, worker_id: worker_id} do
+    {parent, child_attrs} = worker_parent_task(group_id, router_id, worker_id, "ended-parent")
+
+    assert {:ok, _} =
+             ConversationServer.update_group_conversation(group_id, parent, %{
+               "status" => "completed"
+             })
+
+    {child, _watch, _router_session_id} =
+      watched_task_with_worker_result(
+        group_id,
+        router_id,
+        worker_id,
+        "ended-parent-child",
+        child_attrs,
+        false
+      )
+
+    assert {:ok, %{"status" => "ready_for_review"}} =
+             Conversations.get_group_conversation(group_id, child)
+
+    assert {:ok, messages} =
+             Conversations.list_group_conversation_messages(group_id, parent, limit: 20)
+
+    refute Enum.any?(
+             messages,
+             &(get_in(&1, ["metadata", "message_type"]) == "child_task_report")
+           )
+  end
+
+  test "a child Task whose Worker stops without a result after the reminder tells its parent's Worker, not the Router",
+       %{group_id: group_id, router_id: router_id, worker_id: worker_id} do
+    {parent, child_attrs} = worker_parent_task(group_id, router_id, worker_id, "stopped-parent")
+
+    {child, session_id, watch} =
+      start_watched_plain_task(
+        group_id,
+        router_id,
+        worker_id,
+        "stopped-child",
+        false,
+        child_attrs
+      )
+
+    stop = fn at ->
+      version = Integer.to_string(at)
+      TaskSessionActivity.set(worker_id, session_id, "stopped", at)
+      TaskSessionActivity.notify(worker_id, session_id)
+
+      assert {:scheduled, ^version, :stopped, nil, _timer, token} =
+               eventually_value(fn -> watch_stop(watch, {worker_id, session_id}) end)
+
+      SystemsRuntime.Proc.send(
+        watch,
+        {:task_worker_stopped_timeout, {worker_id, session_id}, version, token}
+      )
+    end
+
+    stopped_at = SystemsClock.system_time(:millisecond)
+    stop.(stopped_at)
+    settle_receive({:captured_agent_delivery, ^worker_id, nudge, _opts})
+    assert nudge.content =~ "publish exactly one result Message"
+
+    TaskSessionActivity.set(worker_id, session_id, "active", stopped_at + 500)
+    TaskSessionActivity.notify(worker_id, session_id)
+    assert eventually_value(fn -> watch_stop(watch, {worker_id, session_id}) == nil end)
+    stop.(stopped_at + 1_000)
+
+    settle_receive({:captured_agent_delivery, ^worker_id, report, _opts})
+    assert report.content =~ "stopped without a result (stopped_after_reminder)"
+    settle_refute_receive({:captured_agent_delivery, ^router_id, _, _}, 100)
+
+    assert {:ok, messages} =
+             Conversations.list_group_conversation_messages(group_id, parent, limit: 20)
+
+    assert [%{"metadata" => %{"child_task_conversation_id" => ^child}}] =
+             Enum.filter(
+               messages,
+               &(get_in(&1, ["metadata", "message_type"]) == "child_task_report")
+             )
+
+    assert {:ok, %{"status" => "active"}} = Conversations.get_group_conversation(group_id, child)
+  end
+
   test "TaskWorkerWatch leaves a Loop Task's results to its running Loop and reviews them once it stopped",
        %{group_id: group_id, router_id: router_id, worker_id: worker_id} do
     SalixIM.TestSupport.TaskLoops.install(
@@ -4659,9 +4893,16 @@ defmodule SalixIM.ConversationsTest do
 
   # A watched plain Task whose Worker published a result and stopped while
   # its Router was still busy; returns the ids the status tests key on.
-  defp watched_task_with_worker_result(group_id, router_id, worker_id, request_id, attrs \\ %{}) do
+  defp watched_task_with_worker_result(
+         group_id,
+         router_id,
+         worker_id,
+         request_id,
+         attrs \\ %{},
+         configure \\ true
+       ) do
     {conversation_id, session_id, watch} =
-      start_watched_plain_task(group_id, router_id, worker_id, request_id, true, attrs)
+      start_watched_plain_task(group_id, router_id, worker_id, request_id, configure, attrs)
 
     assert {:ok, %{"participants" => participants}} =
              Conversations.list_group_conversation_participants(group_id, conversation_id)

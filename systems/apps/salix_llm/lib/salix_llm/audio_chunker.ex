@@ -42,9 +42,14 @@ defmodule SalixLlm.AudioChunker do
   # (`SalixMeetNative.ASR.Segmenter`): a 40 ms frame is voiced when its mean
   # absolute amplitude reaches 180. A chunk then ends at the quietest whole
   # second of its last fifth (at most a minute), so a cut falls in a pause,
-  # not in a word.
+  # not in a word. Each chunk also reports `adaptive_voiced_seconds` using a
+  # noise-floor-bounded envelope threshold (down to `@min_voice_mean_amplitude`)
+  # so quiet recordings do not trip `:asr_words_exceed_audio` while skip,
+  # dictation and `speech_end_seconds` checks keep the strict 180 threshold.
   @voice_frame_samples 640
   @voice_mean_amplitude 180
+  @min_voice_mean_amplitude 40
+  @adaptive_voice_min_p95 80
   @voice_frames_per_second div(@chunk_sample_rate_hz, @voice_frame_samples)
   @cut_window_seconds 60
   # How far either side of a candidate cut its quiet is counted.
@@ -57,6 +62,7 @@ defmodule SalixLlm.AudioChunker do
           required(:format) => String.t(),
           required(:source_duration_seconds) => pos_integer(),
           optional(:voiced_seconds) => float(),
+          optional(:adaptive_voiced_seconds) => float(),
           optional(:speech_end_seconds) => float()
         }
 
@@ -630,13 +636,17 @@ defmodule SalixLlm.AudioChunker do
            ),
          {:ok, %{size: size}} when size >= 2 <- File.stat(pcm) do
       samples = div(size, 2)
-      voiced = voiced_frames(pcm)
-      paused = voice_sample_plan(segment_seconds, samples, voiced)
+      amplitudes = frame_amplitudes(pcm)
+      voiced = voiced_tuple(amplitudes, @voice_mean_amplitude)
+      paused = voice_sample_plan(segment_seconds, samples, voiced, amplitudes)
 
       plan =
         if length(paused) <= max_chunks,
           do: paused,
-          else: segment_seconds |> chunk_sample_plan(samples) |> Enum.map(&with_voice(&1, voiced))
+          else:
+            segment_seconds
+            |> chunk_sample_plan(samples)
+            |> Enum.map(&with_voice(&1, amplitudes))
 
       {:ok, {:pcm, pcm}, plan}
     else
@@ -645,29 +655,67 @@ defmodule SalixLlm.AudioChunker do
     end
   end
 
-  # One boolean per whole 40 ms frame, in order, as a tuple.
-  defp voiced_frames(pcm) do
+  # Mean absolute amplitude of each whole 40 ms frame, in order, as a tuple.
+  defp frame_amplitudes(pcm) do
     pcm
     |> File.stream!(@voice_frame_samples * 2 * 256)
     |> Enum.reduce({[], ""}, fn block, {acc, rest} ->
-      voiced_block(rest <> block, acc)
+      frame_amplitude_block(rest <> block, acc)
     end)
     |> elem(0)
     |> Enum.reverse()
     |> List.to_tuple()
   end
 
-  defp voiced_block(<<frame::binary-size(@voice_frame_samples * 2), rest::binary>>, acc),
-    do: voiced_block(rest, [voiced_frame?(frame) | acc])
+  defp frame_amplitude_block(<<frame::binary-size(@voice_frame_samples * 2), rest::binary>>, acc),
+    do: frame_amplitude_block(rest, [frame_mean_amplitude(frame) | acc])
 
-  defp voiced_block(rest, acc), do: {acc, rest}
+  defp frame_amplitude_block(rest, acc), do: {acc, rest}
 
-  defp voiced_frame?(frame) do
+  defp frame_mean_amplitude(frame) do
     sum = for <<sample::little-signed-16 <- frame>>, reduce: 0, do: (sum -> sum + abs(sample))
-    div(sum, @voice_frame_samples) >= @voice_mean_amplitude
+    div(sum, @voice_frame_samples)
   end
 
-  defp voice_sample_plan(segment_seconds, total_samples, voiced) do
+  # Adaptive threshold used only for `adaptive_voiced_seconds` (the recording
+  # words-exceed-audio ceiling). Stationary white/pink/brown room noise has
+  # `p95 / p10 <= 1.9`, so requiring `p95 >= max(@adaptive_voice_min_p95, 3 * p10)`
+  # leaves pure noise at `@voice_mean_amplitude` (180), and `2.2 * p10` sits
+  # above 99% of pink and brown noise frames while tracking quiet speech
+  # continuously without a cliff at 180.
+  defp adaptive_voice_threshold(_amplitudes, first, last) when last <= first,
+    do: @voice_mean_amplitude
+
+  defp adaptive_voice_threshold(amplitudes, first, last) do
+    sorted =
+      first..(last - 1)
+      |> Enum.map(&elem(amplitudes, &1))
+      |> :lists.sort()
+      |> List.to_tuple()
+
+    count = tuple_size(sorted)
+    p10 = elem(sorted, div(count * 10, 100))
+    p95 = elem(sorted, min(count - 1, div(count * 95, 100)))
+
+    if p95 < @adaptive_voice_min_p95 or p95 < p10 * 3 do
+      @voice_mean_amplitude
+    else
+      floor_cut = div(p10 * 11, 5)
+      envelope_cut = div(p95, 8)
+
+      @voice_mean_amplitude
+      |> min(max(@min_voice_mean_amplitude, max(floor_cut, envelope_cut)))
+    end
+  end
+
+  defp voiced_tuple(amplitudes, threshold) do
+    case tuple_size(amplitudes) do
+      0 -> {}
+      count -> for(i <- 0..(count - 1), do: elem(amplitudes, i) >= threshold) |> List.to_tuple()
+    end
+  end
+
+  defp voice_sample_plan(segment_seconds, total_samples, voiced, amplitudes) do
     total_seconds = div(total_samples, @chunk_sample_rate_hz)
 
     0
@@ -702,7 +750,7 @@ defmodule SalixLlm.AudioChunker do
           )
       }
 
-      with_voice(plan, voiced)
+      with_voice(plan, amplitudes)
     end)
     |> merge_subframe_tail(total_samples)
   end
@@ -757,21 +805,37 @@ defmodule SalixLlm.AudioChunker do
   end
 
   # How long speech sounds in the chunk, and when its last voiced frame ends,
-  # both from the chunk's start.
-  defp with_voice(plan, voiced) do
+  # both from the chunk's start. `voiced_seconds` and `speech_end_seconds` use
+  # `@voice_mean_amplitude`; `adaptive_voiced_seconds` uses the chunk's
+  # noise-floor-bounded envelope threshold for recording word-budget checks.
+  defp with_voice(plan, amplitudes) do
     first = div(plan.start_sample, @voice_frame_samples)
 
     last =
       min(
         div(plan.start_sample + plan.expected_sample_count, @voice_frame_samples),
-        tuple_size(voiced)
+        tuple_size(amplitudes)
       )
 
-    voiced_in_chunk = for frame <- first..(last - 1)//1, elem(voiced, frame), do: frame
+    adaptive_threshold = adaptive_voice_threshold(amplitudes, first, last)
+
+    voiced_in_chunk =
+      for frame <- first..(last - 1)//1,
+          elem(amplitudes, frame) >= @voice_mean_amplitude,
+          do: frame
+
+    adaptive_voiced_count =
+      if adaptive_threshold == @voice_mean_amplitude do
+        length(voiced_in_chunk)
+      else
+        Enum.count(first..(last - 1)//1, &(elem(amplitudes, &1) >= adaptive_threshold))
+      end
+
     frame_seconds = @voice_frame_samples / @chunk_sample_rate_hz
 
     Map.merge(plan, %{
       voiced_seconds: length(voiced_in_chunk) * frame_seconds,
+      adaptive_voiced_seconds: adaptive_voiced_count * frame_seconds,
       speech_end_seconds:
         case List.last(voiced_in_chunk) do
           nil -> 0.0
@@ -885,7 +949,7 @@ defmodule SalixLlm.AudioChunker do
              format: "mp3",
              source_duration_seconds: rounded_duration_seconds(duration_seconds)
            },
-           Map.take(plan, [:voiced_seconds, :speech_end_seconds])
+           Map.take(plan, [:voiced_seconds, :adaptive_voiced_seconds, :speech_end_seconds])
          )
        end)}
     end

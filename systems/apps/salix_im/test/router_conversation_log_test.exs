@@ -1126,7 +1126,7 @@ defmodule SalixIM.RouterConversationLogTest do
            }
   end
 
-  test "Home omits Worker sends, unidentified receipts, and labelled Groups", ctx do
+  test "Home omits Worker sends and unidentified receipts", ctx do
     connect = %{"provider" => "telegram", "connect_id" => "telegram-one"}
     sent = {:ok, %{"message_id" => 42}}
     router = %{group_id: ctx.group, agent_id: ctx.agent["agent_id"], tool_call_id: "router"}
@@ -1154,34 +1154,6 @@ defmodule SalixIM.RouterConversationLogTest do
     assert reply["platform_message"]["content"] == [%{"type" => "text", "text" => "Router"}]
     SystemsClock.sleep(100)
     assert [^reply] = await_platform_messages(ctx)
-
-    {:ok, _} =
-      SalixStore.CasRecord.update(
-        Keys.ctl_group(ctx.group),
-        &Map.put(&1, "ifc", %{"mode" => "audit"})
-      )
-
-    assert ^sent = send_text.(%{router | tool_call_id: "labelled"}, "Labelled", sent)
-    SystemsClock.sleep(100)
-
-    assert {:ok, messages} =
-             SalixIM.Conversations.list_group_conversation_messages(
-               ctx.group,
-               ctx.conversation["conversation_id"]
-             )
-
-    assert length(messages) == 2
-    refute Enum.any?(messages, &Map.has_key?(&1, "platform_message"))
-    assert Enum.all?(messages, &SalixIM.ConversationMessage.internal_delivery?/1)
-
-    assert {:ok, message} =
-             SalixIM.Conversations.get_group_conversation_message(
-               ctx.group,
-               ctx.conversation["conversation_id"],
-               reply["message_id"]
-             )
-
-    refute Map.has_key?(message, "platform_message")
   end
 
   test "successful platform replies are visible facts without another agent input", ctx do

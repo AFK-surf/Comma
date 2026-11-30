@@ -23,6 +23,7 @@ defmodule CommaCore.Application do
         apple_auth_children() ++
         profile_avatar_children() ++
         [
+          {SystemsRuntime.TaskSupervisor, name: Comma.TaskSupervisor},
           Comma.Notifications.APNs.Transport.finch_child_spec(),
           Comma.Notifications.APNs.ProviderToken
         ]

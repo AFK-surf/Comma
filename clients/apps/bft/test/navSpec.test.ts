@@ -10,7 +10,7 @@ import {
 const allOff: BftCapabilities = {
   operations: false,
   triage: false,
-  information_flow: false,
+  data_policy: false,
   meetings: false,
   daily_brief: false,
   settings: false,

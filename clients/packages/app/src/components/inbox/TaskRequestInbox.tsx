@@ -26,6 +26,7 @@ import { taskStatusIcon } from "@comma/ui/components/task-workspace";
 import { ContentHeader } from "@comma/ui/components/content-header";
 import { TaskListItem } from "@comma/ui/components/TaskListItem";
 import { taskRequestAcceptBillingFailure } from "../billing/billingError";
+import { useActiveWorkspaceId } from "../activeWorkspace";
 import { toast } from "@comma/ui/components/toast";
 import { useNavigate, useParams } from "@tanstack/react-router";
 import {
@@ -38,7 +39,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { useWorkspacePreference } from "../activeWorkspace";
+import { usePeopleEnabled, useWorkspacePreference } from "../activeWorkspace";
 import { CommaAuthContext } from "../auth-context";
 import { useOptionalCommaClientSettings } from "../commaClientSettings";
 import { playRequestSound } from "../notifications/notificationSound";
@@ -197,7 +198,7 @@ export interface InboxRequestRow {
  */
 export function useRefreshRequestsOnReturn() {
   const call = useCall();
-  const peopleEnabled = useOptionalCommaClientSettings()?.peopleEnabled ?? false;
+  const peopleEnabled = usePeopleEnabled();
   useEffect(() => {
     const refresh = () => {
       if (document.visibilityState !== "hidden") {
@@ -362,7 +363,7 @@ export function useRequestArrivalToasts() {
       oldestCreatedAt,
     };
   }, [locale, messages, navigate, sent, sentScope]);
-  const peopleEnabled = useOptionalCommaClientSettings()?.peopleEnabled ?? false;
+  const peopleEnabled = usePeopleEnabled();
   // Someone took the account's invite link while the window is open: a toast, as a request's arrival raises one.
   const joinedSeen = useRef<{ workspace: string; ids: Set<string> } | null>(null);
   useEffect(() => {
@@ -517,6 +518,7 @@ export interface InboxSentRow {
    */
   updatedAt: number;
   sent: TaskRequestSent;
+  workspace?: string | undefined;
 }
 
 /** An invitation to a Task another person hosts, as an Inbox row: it waits for the person, as a request does. */
@@ -547,7 +549,7 @@ export type InboxRequestEntry =
 
 /** The people who took the account's invite links, as Inbox rows, the latest first. */
 export function useInboxJoinedRows(): InboxJoinedRow[] {
-  const peopleEnabled = useOptionalCommaClientSettings()?.peopleEnabled ?? false;
+  const peopleEnabled = usePeopleEnabled();
   const { grants, people } = useWaitingRequests();
   return useMemo(
     () =>
@@ -638,7 +640,7 @@ export function InboxJoinedRowView({
 
 /** The person's invitations to Tasks others host, as Inbox rows. */
 export function useInboxInvitationRows(): InboxInvitationRow[] {
-  const peopleEnabled = useOptionalCommaClientSettings()?.peopleEnabled ?? false;
+  const peopleEnabled = usePeopleEnabled();
   const { value } = useTopic(peopleEnabled ? { topic: "collaborations" } : null);
   return useMemo(
     () =>
@@ -658,7 +660,7 @@ export function useInboxInvitationRows(): InboxInvitationRow[] {
 
 /** The requests the person sent as Inbox rows, but those they withdrew. */
 export function useInboxSentRows(): InboxSentRow[] {
-  const { sent } = useWaitingRequests();
+  const { sent, workspace } = useWaitingRequests();
   return useMemo(
     () =>
       (sent ?? [])
@@ -670,8 +672,9 @@ export function useInboxSentRows(): InboxSentRow[] {
             (request.task_updated_at ?? request.decided_at ?? request.created_at ?? 0) *
             1000,
           sent: request,
+          workspace,
         })),
-    [sent]
+    [sent, workspace]
   );
 }
 
@@ -693,11 +696,15 @@ export function InboxSentRowView({
   const locale = useCommaLocale();
   const navigate = useNavigate();
   const call = useCall();
+  const { workspace } = useWaitingRequests();
   const rowRef = useRef<HTMLButtonElement | null>(null);
   const menu = useInboxItemMenu();
   const { sent } = row;
   const withdraw = () =>
-    void call("taskRequests.withdraw", { request: sent.id }).then(
+    void call("taskRequests.withdraw", {
+      request: sent.id,
+      ...(workspace ? { workspace } : {}),
+    }).then(
       () => {
         if (selected) void navigate({ replace: true, to: "/inbox" });
       },
@@ -730,6 +737,7 @@ export function InboxSentRowView({
                         source: "recipient-avatar",
                         request: sent.id,
                         revision: sent.workspace.owner.avatar_id,
+                        ...(workspace ? { workspace } : {}),
                       }
                     : undefined
                 }
@@ -786,6 +794,9 @@ function InboxSentRequestPane({ sent }: { sent: TaskRequestSent }) {
   const locale = useCommaLocale();
   const call = useCall();
   const navigate = useNavigate();
+  const { workspace: listWorkspace } = useWaitingRequests();
+  const activeWorkspaceId = useActiveWorkspaceId();
+  const scopedWorkspace = listWorkspace ?? activeWorkspaceId;
   const [busy, setBusy] = useState(false);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const owner = sent.workspace?.owner;
@@ -796,8 +807,14 @@ function InboxSentRequestPane({ sent }: { sent: TaskRequestSent }) {
     setBusy(true);
     const write =
       sent.status === "pending"
-        ? call("taskRequests.withdraw", { request: sent.id })
-        : call("taskRequests.hide", { request: sent.id });
+        ? call("taskRequests.withdraw", {
+            request: sent.id,
+            ...(scopedWorkspace ? { workspace: scopedWorkspace } : {}),
+          })
+        : call("taskRequests.hide", {
+            request: sent.id,
+            ...(scopedWorkspace ? { workspace: scopedWorkspace } : {}),
+          });
     void write.then(
       () => void navigate({ replace: true, to: "/inbox" }),
       (failure: unknown) => {
@@ -919,6 +936,7 @@ function InboxSentRequestPane({ sent }: { sent: TaskRequestSent }) {
                       source: "recipient-avatar",
                       request: sent.id,
                       revision: owner.avatar_id,
+                      ...(scopedWorkspace ? { workspace: scopedWorkspace } : {}),
                     }
                   : undefined
               }

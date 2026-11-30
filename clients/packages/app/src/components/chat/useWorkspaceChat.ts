@@ -6,7 +6,7 @@ import type { ChatWorkspaceResolution } from "@comma/chat-contract";
 import type { SessionProductLease } from "@comma/session-contract";
 import { useCallback, useEffect, useMemo } from "react";
 import type { CommaConversation } from "@comma/core/api-schemas";
-import { useSelectWorkspace } from "../activeWorkspace";
+import { useActiveWorkspace, useSelectWorkspace } from "../activeWorkspace";
 
 export type WorkspaceChatResolution =
   | {
@@ -60,27 +60,97 @@ export function useWorkspaceChat({
   const messages = useCommaMessages();
   const call = useCall();
   const selectWorkspace = useSelectWorkspace();
+  const activeWorkspace = useActiveWorkspace(!nativeDefault && !routeWorkspaceId);
+  const activeWorkspaceError =
+    !nativeDefault &&
+    !routeWorkspaceId &&
+    activeWorkspace?.status === "error" &&
+    Boolean(activeWorkspace.selected);
+  const selectedWorkspaceMissing =
+    !nativeDefault &&
+    !routeWorkspaceId &&
+    activeWorkspace?.status === "ready" &&
+    Boolean(activeWorkspace.selected) &&
+    !activeWorkspace.workspace;
+  const waitingForActiveWorkspace =
+    !nativeDefault &&
+    !routeWorkspaceId &&
+    activeWorkspace?.status === "loading" &&
+    Boolean(activeWorkspace.selected);
+  // Keep Home on a single unscoped `workspaceChat` topic (core resolves the active workspace
+  // and restarts it on `workspace.select`) so cold start never double-subscribes when the
+  // workspace list arrives.
   const workspace = nativeDefault ? undefined : routeWorkspaceId;
-  const { value, error } = useTopic({
-    topic: "workspaceChat",
-    ...(workspace ? { workspace } : {}),
-  });
+  const { value, error } = useTopic(
+    waitingForActiveWorkspace || activeWorkspaceError || selectedWorkspaceMissing
+      ? null
+      : {
+          topic: "workspaceChat",
+          ...(workspace ? { workspace } : {}),
+        }
+  );
   const defaultTitle = messages.chat_default_title();
   const unavailableMessage = messages.chat_unavailable();
   const state = useMemo(
     (): WorkspaceChatState =>
-      workspaceChatState(value, error !== null, defaultTitle, unavailableMessage),
-    [defaultTitle, error, unavailableMessage, value]
+      activeWorkspaceError
+        ? { status: "error", message: unavailableMessage }
+        : selectedWorkspaceMissing
+          ? { status: "hidden" }
+          : waitingForActiveWorkspace
+            ? { status: "loading" }
+            : workspaceChatState(
+                value,
+                error !== null,
+                defaultTitle,
+                unavailableMessage
+              ),
+    [
+      activeWorkspaceError,
+      defaultTitle,
+      error,
+      selectedWorkspaceMissing,
+      unavailableMessage,
+      value,
+      waitingForActiveWorkspace,
+    ]
   );
   const readyWorkspaceId = state.status === "ready" ? state.workspaceId : undefined;
   useEffect(() => {
-    if (readyWorkspaceId && activateWorkspace) selectWorkspace(readyWorkspaceId);
-  }, [activateWorkspace, readyWorkspaceId, selectWorkspace]);
+    if (!readyWorkspaceId || !activateWorkspace) return;
+    // Never let a background or default home resolution overwrite an explicitly selected workspace,
+    // nor persist a selection before the workspace list is ready (which would turn a failed or
+    // in-flight list fetch into `selected: true` and tear down the bootstrapped Home chat).
+    if (!nativeDefault && !routeWorkspaceId) {
+      if (activeWorkspace?.status !== "ready") return;
+      if (activeWorkspace.selected) return;
+      if (
+        activeWorkspace.workspace?.id &&
+        activeWorkspace.workspace.id !== readyWorkspaceId
+      ) {
+        return;
+      }
+    }
+    selectWorkspace(readyWorkspaceId);
+  }, [
+    activateWorkspace,
+    activeWorkspace?.selected,
+    activeWorkspace?.status,
+    activeWorkspace?.workspace?.id,
+    nativeDefault,
+    readyWorkspaceId,
+    routeWorkspaceId,
+    selectWorkspace,
+  ]);
   const retry = useCallback(() => {
+    if (activeWorkspaceError) {
+      void call("workspace.refresh", {}).catch(() => undefined);
+      return;
+    }
     void call("workspaceChat.retry", workspace ? { workspace } : {}).catch(
       () => undefined
     );
-  }, [call, workspace]);
+  }, [activeWorkspaceError, call, workspace]);
   return { retry, state };
 }
 

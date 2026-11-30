@@ -7,7 +7,7 @@ defmodule SalixMeet.PreparationRecentMeetings do
   (`operation: "recent_meetings"`), which enforces channel/chat authorization
   before and after reading (Slack public workspace channel; Feishu/Lark allows
   the designated notice chat per existing policy and requires public internal
-  groups for other chats) and attaches the channel's IFC `source_label`.
+  groups for other chats) and attaches the channel's `source_label`.
 
   Walks bounded keyset pages of `MeetingGroupProjections` and object-store
   reads under one shared monotonic scan budget (`@scan_deadline_ms`),

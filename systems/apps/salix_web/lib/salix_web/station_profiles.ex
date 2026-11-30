@@ -15,7 +15,9 @@ defmodule SalixWeb.StationProfiles do
   protocol, `systems/station/src/share`): it sends their profiles when the
   station connects (`station_profiles`), and the station asks it, over the
   same connection, for what it lends: `share.lend` (a subscription's
-  short-lived token, for each process it starts), `share.get`,
+  short-lived token, for each process it starts; a Codex one with the
+  `revision` a borrower names as `rejected` when the provider refused it),
+  `share.get`,
   `share.version` and `share.status`. An API key's profile carries its key.
   A subscription's login stays with Salix, which renews it. The platform
   model's profile carries a key of the station's connection, never the
@@ -63,6 +65,36 @@ defmodule SalixWeb.StationProfiles do
     end
   end
 
+  @doc """
+  What the profiles a station of `tenant` is sent are, by the profile id the
+  station names them with (`share_id/2`): `%{"kind" => "subscription" |
+  "api_key", "source" => source}` for a workspace account, `%{"kind" =>
+  "platform"}` for the platform's `worker` model. A station's usage names the
+  account of a model call with this id (`task.history`, `accounts`). Every
+  account of the workspace is named, also one no station is sent now (signed
+  out, turned off): a Task may have run on it before.
+  """
+  def account_kinds(tenant) do
+    platform = %{platform_id(tenant) => %{"kind" => "platform"}}
+
+    case SubscriptionStore.account_labels(tenant) do
+      {:ok, accounts} ->
+        Enum.reduce(accounts, platform, fn account, kinds ->
+          kind = if account["credential"] == "subscription", do: "subscription", else: "api_key"
+
+          said =
+            if is_binary(account["source"]),
+              do: %{"kind" => kind, "source" => account["source"]},
+              else: %{"kind" => kind}
+
+          Map.put(kinds, share_id(tenant, account["id"]), said)
+        end)
+
+      _ ->
+        platform
+    end
+  end
+
   # The authorization snapshot owns the account restriction. Never re-read a
   # stable Device here: a later generation may have a different account.
   defp accounts(tenant, owner) do
@@ -96,10 +128,10 @@ defmodule SalixWeb.StationProfiles do
   def handle(_connection, _method, _params), do: {:error, "bad share request"}
 
   @doc false
-  def handle(%{tenant_id: tenant} = connection, owner, method, %{"id" => id}) do
+  def handle(%{tenant_id: tenant} = connection, owner, method, %{"id" => id} = params) do
     if id == platform_id(tenant),
       do: handle_platform(connection, method),
-      else: handle_account(connection, owner, method, id)
+      else: handle_account(connection, owner, method, id, params)
   end
 
   defp authorized(%{owner_user_id: owner, tenant_id: tenant, group_id: group} = connection) do
@@ -122,14 +154,14 @@ defmodule SalixWeb.StationProfiles do
     end
   end
 
-  defp handle_account(connection, owner, method, id) do
+  defp handle_account(connection, owner, method, id, params) do
     tenant = connection.tenant_id
 
     with {:ok, accounts} <- accounts(tenant, owner),
          %{} = account <-
            Enum.find(accounts, &(share_id(tenant, &1["id"]) == id)) ||
              {:error, "this station does not share that"} do
-      answer(tenant, method, account)
+      answer(tenant, method, account, params)
     else
       {:error, reason} when is_binary(reason) -> {:error, reason}
       {:error, _} -> {:error, "the accounts are unavailable"}
@@ -186,25 +218,52 @@ defmodule SalixWeb.StationProfiles do
   defp answer_platform("share.lend", _shared), do: {:error, "only a subscription is lent"}
   defp answer_platform(method, _shared), do: {:error, "unknown share request #{method}"}
 
-  defp answer(tenant, "share.get", account) do
+  defp answer(tenant, "share.get", account, _params) do
     shared = share(tenant, account)
     {:ok, Map.merge(Map.take(shared, ~w(version profile email)), %{"allow" => nil})}
   end
 
-  defp answer(_tenant, "share.version", account), do: {:ok, %{"version" => version(account)}}
-  defp answer(_tenant, "share.status", _account), do: {:ok, %{"check" => nil, "quota" => nil}}
+  defp answer(_tenant, "share.version", account, _params),
+    do: {:ok, %{"version" => version(account)}}
 
-  defp answer(tenant, "share.lend", %{"credential" => "subscription"} = account) do
+  defp answer(_tenant, "share.status", _account, _params),
+    do: {:ok, %{"check" => nil, "quota" => nil}}
+
+  # `rejected`: the `revision` of a token lent before that the provider
+  # refused (a sandbox's Codex answered 401). The login is renewed once for
+  # every borrower that reports the same revision; a renewal the provider
+  # refuses marks the account for sign-in.
+  defp answer(tenant, "share.lend", %{"credential" => "subscription"} = account, params) do
     runtime = runtime(account)
+    rejected = if is_binary(params["rejected"]), do: params["rejected"]
 
-    case AccountPool.runtime_access(tenant, account["id"], runtime) do
-      {:ok, access} -> {:ok, lent(tenant, runtime, account["id"], access)}
-      {:error, _} -> {:error, "the account cannot be lent now"}
+    case AccountPool.runtime_access(tenant, account["id"], runtime, rejected) do
+      {:ok, access} ->
+        {:ok, lent(tenant, runtime, account["id"], access)}
+
+      {:error, _} ->
+        # A renewal in flight holds `login` with a deadline; one refused leaves none.
+        case SubscriptionStore.get(tenant, account["id"]) do
+          {:ok, %{"status" => "login"} = record}
+          when not is_map_key(record, "refresh_deadline") ->
+            {:error, signed_out()}
+
+          {:ok, %{"status" => "login", "refresh_deadline" => nil}} ->
+            {:error, signed_out()}
+
+          _ ->
+            {:error, "the account cannot be lent now"}
+        end
     end
   end
 
-  defp answer(_tenant, "share.lend", _account), do: {:error, "only a subscription is lent"}
-  defp answer(_tenant, method, _account), do: {:error, "unknown share request #{method}"}
+  defp answer(_tenant, "share.lend", _account, _params),
+    do: {:error, "only a subscription is lent"}
+
+  defp answer(_tenant, method, _account, _params),
+    do: {:error, "unknown share request #{method}"}
+
+  defp signed_out, do: "the subscription was signed out; sign in to it again in Settings"
 
   defp lent(_tenant, "claude", _id, access),
     do: %{
@@ -230,7 +289,8 @@ defmodule SalixWeb.StationProfiles do
         "access_token" => access["access_token"],
         "account_id" => access["chatgpt_account_id"]
       },
-      "expiresAt" => access["expires_at"] * 1_000
+      "expiresAt" => access["expires_at"] * 1_000,
+      "revision" => access["credential_revision"]
     }
   end
 

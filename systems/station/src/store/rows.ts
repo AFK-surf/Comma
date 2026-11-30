@@ -32,7 +32,7 @@ export type SessionRow = {
 };
 
 /// A runtime session a session ran in, with the runtime it ran (Store::runtimeSessions).
-export type RanIn = { id: string; runtime: string };
+export type RanIn = { id: string; runtime: string; profile?: string | null };
 
 /// A session as it is first recorded (what NewSession::default leaves out may be left out).
 export type NewSession = {

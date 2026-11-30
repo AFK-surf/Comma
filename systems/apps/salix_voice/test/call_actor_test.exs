@@ -448,17 +448,8 @@ defmodule SalixVoice.CallActorTest do
       [call] = :pg.get_members(@pg, {:call, id})
       watch(call)
 
-      settle_receive({:persona_resolve, _group_id, audience})
+      settle_receive({:persona_resolve, _group_id})
       settle_receive({:fake_model, model, {:started, model_opts}})
-
-      # The persona is read for the caller's own one-to-one, as voice ingress
-      # records it.
-      assert audience == %{
-               tenant_id: "ten_1",
-               connect_id: "conn_voice",
-               user_id: "key_1",
-               requester: "api_key:key_1:usr_creator"
-             }
 
       # The Router's identity replaces the caller profile.
       settle_refute_receive({:profile_decide, _, _, _}, 20)
@@ -499,7 +490,7 @@ defmodule SalixVoice.CallActorTest do
 
     test "without the Router's identity the call starts with the base instructions" do
       {:ok, %{call_id: _id}} = admit(%{carrier: :signal, key_id: nil})
-      settle_receive({:persona_resolve, _group_id, _audience})
+      settle_receive({:persona_resolve, _group_id})
       settle_receive({:fake_model, _model, {:started, model_opts}})
       assert model_opts.instructions == SalixVoice.CallActor.instructions()
       assert [%{"role" => "developer", "text" => "Greet the caller now" <> _}] = model_opts.input
@@ -520,7 +511,7 @@ defmodule SalixVoice.CallActorTest do
       watch(call)
 
       settle_receive({:fake_model, model, {:started, model_opts}})
-      settle_refute_receive({:persona_resolve, _, _}, 20)
+      settle_refute_receive({:persona_resolve, _}, 20)
       assert model_opts.voice == %{"id" => "voice_dot"}
       assert model_opts.instructions == SalixVoice.CallActor.instructions()
       assert [%{"role" => "developer", "text" => "Greet the caller now" <> _}] = model_opts.input
@@ -1075,6 +1066,371 @@ defmodule SalixVoice.CallActorTest do
     settle_receive({:fake_model, model, {:started, _}})
     Fake.emit(model, {:error, %{"code" => "invalid_api_key"}})
     await_end(call, :model_error)
+  end
+
+  test "CallActor stays in :metering_pending and withholds :voice_drained until durable metering succeeds with the same source_key" do
+    defmodule FailAllMetering do
+      def authorize(_attrs), do: :ok
+      def charge(_attrs), do: {:error, :db_unavailable}
+    end
+
+    defmodule FailRetryQueue do
+      def enqueue(_attrs, _label), do: {:error, :oban_unavailable}
+    end
+
+    defmodule OkRetryQueue do
+      def enqueue(attrs, label) do
+        if pid = SystemsRuntime.get_env(:salix_voice, :test_pid) do
+          SystemsRuntime.Proc.send(pid, {:durable_retry_enqueued, attrs, label})
+        end
+
+        {:ok, :queued}
+      end
+    end
+
+    prev_retry = SystemsRuntime.fetch_env(:salix_voice, :metering_retry_mod)
+    prev_retry_ms = SystemsRuntime.fetch_env(:salix_voice, :metering_retry_ms)
+
+    SystemsRuntime.put_env(:salix_voice, :metering_mod, FailAllMetering)
+    SystemsRuntime.put_env(:salix_voice, :metering_retry_mod, FailRetryQueue)
+    SystemsRuntime.put_env(:salix_voice, :metering_retry_ms, 50)
+
+    on_exit(fn ->
+      case prev_retry do
+        {:ok, val} -> SystemsRuntime.put_env(:salix_voice, :metering_retry_mod, val)
+        :error -> SystemsRuntime.delete_env(:salix_voice, :metering_retry_mod)
+      end
+
+      case prev_retry_ms do
+        {:ok, val} -> SystemsRuntime.put_env(:salix_voice, :metering_retry_ms, val)
+        :error -> SystemsRuntime.delete_env(:salix_voice, :metering_retry_ms)
+      end
+    end)
+
+    {call, info, model} = live_call()
+    monitor = SystemsRuntime.Proc.monitor(call)
+    drain_ref = SystemsRuntime.Proc.make_ref()
+
+    SystemsRuntime.Proc.send(call, {:voice_drain, SystemsRuntime.Proc.self(), drain_ref})
+    settle_receive({:fake_model, ^model, {:append, :instructions, nil, _notice}})
+    SystemsRuntime.Proc.send(call, :voice_drain_now)
+    settle_receive({:fake_model, ^model, :close})
+    Fake.emit(model, {:closed, "normal", %{"seconds" => 12}})
+
+    # First metering attempt fails -> actor must stay alive in :metering_pending and NOT emit :voice_drained
+    state = :sys.get_state(call, :infinity)
+    assert state.phase == :metering_pending
+    assert is_map(state.pending_metering_attrs)
+    expected_source_key = "voice:websocket:#{info.call_id}"
+    assert state.pending_metering_attrs.source_key == expected_source_key
+    refute_received {:voice_drained, ^drain_ref, _}
+
+    # Recover durable retry queue and trigger :retry_metering -> settles with same source_key, emits :voice_drained, stops :normal
+    SystemsRuntime.put_env(:salix_voice, :metering_retry_mod, OkRetryQueue)
+    SystemsRuntime.Proc.send(call, :retry_metering)
+
+    settle_receive({:durable_retry_enqueued, queued_attrs, _label})
+    assert queued_attrs.source_key == expected_source_key
+    settle_receive({:voice_drained, ^drain_ref, call_id})
+    assert call_id == info.call_id
+    settle_receive({:DOWN, ^monitor, :process, ^call, :normal})
+  end
+
+  test "MeteringSpool recovers voice metering across Pod replacement via shared S3 object storage with exact source_key, owner, and admission snapshot without double settlement" do
+    defmodule SpoolFailMetering do
+      def authorize(_attrs),
+        do: {:ok, %{authorized_at: ~U[2026-11-27 10:00:00.000000Z], binding_version: 11}}
+
+      def charge(_attrs), do: {:error, :db_unavailable}
+    end
+
+    defmodule SpoolFailRetry do
+      def enqueue(_attrs, _label), do: {:error, :oban_unavailable}
+    end
+
+    defmodule SpoolOkRetry do
+      def enqueue(attrs, label) do
+        if pid = SystemsRuntime.get_env(:salix_voice, :test_pid) do
+          SystemsRuntime.Proc.send(pid, {:spool_replayed, attrs, label})
+        end
+
+        {:ok, :queued}
+      end
+    end
+
+    defmodule BrokenSpoolBackend do
+      @behaviour SalixVoice.MeteringSpool
+      @impl true
+      def put(_k, _v), do: {:error, :storage_down}
+      @impl true
+      def list, do: {:ok, []}
+      @impl true
+      def get(_k), do: {:error, :not_found}
+      @impl true
+      def delete(_k), do: :ok
+    end
+
+    spool_dir =
+      Path.join(
+        System.tmp_dir!(),
+        "salix_voice_spool_test_#{SystemsRuntime.Proc.unique_integer([:positive])}"
+      )
+
+    prev_retry = SystemsRuntime.fetch_env(:salix_voice, :metering_retry_mod)
+    prev_dir = SystemsRuntime.fetch_env(:salix_voice, :metering_spool_dir)
+    prev_backend = SystemsRuntime.fetch_env(:salix_voice, :metering_spool_backend)
+
+    SystemsRuntime.put_env(:salix_voice, :metering_mod, SpoolFailMetering)
+    SystemsRuntime.put_env(:salix_voice, :metering_retry_mod, SpoolFailRetry)
+    SystemsRuntime.put_env(:salix_voice, :metering_spool_dir, spool_dir)
+
+    SystemsRuntime.put_env(
+      :salix_voice,
+      :metering_spool_backend,
+      SalixVoice.MeteringSpool.S3Backend
+    )
+
+    for key <- SalixVoice.MeteringSpool.list_entries(), do: SalixStore.S3.delete(key)
+
+    on_exit(fn ->
+      for key <- SalixVoice.MeteringSpool.list_entries(), do: SalixStore.S3.delete(key)
+
+      case prev_retry do
+        {:ok, val} -> SystemsRuntime.put_env(:salix_voice, :metering_retry_mod, val)
+        :error -> SystemsRuntime.delete_env(:salix_voice, :metering_retry_mod)
+      end
+
+      case prev_dir do
+        {:ok, val} -> SystemsRuntime.put_env(:salix_voice, :metering_spool_dir, val)
+        :error -> SystemsRuntime.delete_env(:salix_voice, :metering_spool_dir)
+      end
+
+      case prev_backend do
+        {:ok, val} -> SystemsRuntime.put_env(:salix_voice, :metering_spool_backend, val)
+        :error -> SystemsRuntime.delete_env(:salix_voice, :metering_spool_backend)
+      end
+
+      File.rm_rf!(spool_dir)
+    end)
+
+    {call, info, model} = live_call()
+    monitor = SystemsRuntime.Proc.monitor(call)
+    expected_source_key = "voice:websocket:#{info.call_id}"
+
+    SystemsRuntime.Proc.send(call, :voice_drain_now)
+    settle_receive({:fake_model, ^model, :close})
+    Fake.emit(model, {:closed, "normal", %{"seconds" => 15}})
+
+    # Verify actor entered :metering_pending and spooled to shared S3 storage, then terminate it
+    assert :sys.get_state(call, :infinity).phase == :metering_pending
+    assert [s3_key] = SalixVoice.MeteringSpool.list_entries()
+    assert String.starts_with?(s3_key, "salix-voice/metering-spool/")
+
+    SystemsRuntime.Proc.exit(call, :kill)
+    settle_receive({:DOWN, ^monitor, :process, ^call, :killed})
+    refute Process.alive?(call)
+
+    # Wipe container local temp dir (simulating a brand new replacement Pod filesystem)
+    File.rm_rf!(spool_dir)
+
+    # Restore Oban retry queue and drain from an independent process via shared object storage
+    SystemsRuntime.put_env(:salix_voice, :metering_retry_mod, SpoolOkRetry)
+    assert :ok = SalixVoice.MeteringSpool.drain_once()
+
+    assert_received {:spool_replayed, replayed, _label}
+    assert replayed.source_key == expected_source_key
+    assert replayed.authorized_at == ~U[2026-11-27 10:00:00.000000Z]
+    assert replayed.binding_version == 11
+    assert replayed.owner_snapshot["billing_account_id"] == "ba_voice"
+    assert SalixVoice.MeteringSpool.list_entries() == []
+
+    # Second drain_once produces zero duplicate settlements
+    assert :ok = SalixVoice.MeteringSpool.drain_once()
+    refute_received {:spool_replayed, _, _}
+
+    # Verify persist/3 failure is NEVER silently swallowed by SalixVoice.charge/3
+    SystemsRuntime.put_env(:salix_voice, :metering_retry_mod, SpoolFailRetry)
+    SystemsRuntime.put_env(:salix_voice, :metering_spool_backend, BrokenSpoolBackend)
+
+    assert {:error, {:spool_persist_failed, :oban_unavailable, :storage_down}} =
+             SalixVoice.charge(
+               info.group_id,
+               %{
+                 source_key: "voice:ws:broken_spool_1",
+                 carrier: :ws,
+                 components: [%{component: :model_seconds, meter_unit: :second, quantity: 5}]
+               },
+               "broken_spool_1"
+             )
+  end
+
+  test "MeteringSpool.S3Backend paginates across next tokens, settles later pages despite page-1 delete failure, and propagates S3.list errors" do
+    defmodule PaginatedSpoolS3 do
+      def list(_prefix, opts) do
+        case SystemsRuntime.get_env(:salix_voice, :test_s3_list_mode, :paginated) do
+          :fail ->
+            {:error, :s3_unavailable}
+
+          :paginated ->
+            case opts[:continuation_token] do
+              nil ->
+                {:ok,
+                 %{
+                   objects: [
+                     %{
+                       key: "salix-voice/metering-spool/page1.json",
+                       etag: "e1",
+                       size: 10,
+                       last_modified: ""
+                     }
+                   ],
+                   common_prefixes: [],
+                   next: "tok_page_2"
+                 }}
+
+              "tok_page_2" ->
+                {:ok,
+                 %{
+                   objects: [
+                     %{
+                       key: "salix-voice/metering-spool/page2.json",
+                       etag: "e2",
+                       size: 10,
+                       last_modified: ""
+                     }
+                   ],
+                   common_prefixes: [],
+                   next: nil
+                 }}
+            end
+        end
+      end
+
+      def get("salix-voice/metering-spool/page1.json", _opts) do
+        {:ok,
+         %{
+           body:
+             Jason.encode!(%{
+               "group_id" => "grp_p1",
+               "label" => "p1",
+               "attrs" => %{
+                 "source_key" => "voice:ws:page1_call",
+                 "carrier" => "ws",
+                 "owner_snapshot" => %{"billing_account_id" => "ba_p1"},
+                 "components" => [
+                   %{"component" => "model_seconds", "meter_unit" => "second", "quantity" => 5}
+                 ]
+               }
+             }),
+           etag: "e1",
+           meta: %{}
+         }}
+      end
+
+      def get("salix-voice/metering-spool/page2.json", _opts) do
+        {:ok,
+         %{
+           body:
+             Jason.encode!(%{
+               "group_id" => "grp_p2",
+               "label" => "p2",
+               "attrs" => %{
+                 "source_key" => "voice:ws:page2_call",
+                 "carrier" => "ws",
+                 "owner_snapshot" => %{"billing_account_id" => "ba_p2"},
+                 "components" => [
+                   %{"component" => "model_seconds", "meter_unit" => "second", "quantity" => 9}
+                 ]
+               }
+             }),
+           etag: "e2",
+           meta: %{}
+         }}
+      end
+
+      def delete("salix-voice/metering-spool/page1.json", _opts), do: {:error, :delete_denied}
+
+      def delete("salix-voice/metering-spool/page2.json", _opts) do
+        if pid = SystemsRuntime.get_env(:salix_voice, :test_pid) do
+          SystemsRuntime.Proc.send(pid, {:spool_page_deleted, "page2"})
+        end
+
+        :ok
+      end
+    end
+
+    defmodule PageSettleRetry do
+      def enqueue(attrs, _label) do
+        if pid = SystemsRuntime.get_env(:salix_voice, :test_pid) do
+          SystemsRuntime.Proc.send(pid, {:spool_page_settled, attrs.source_key})
+        end
+
+        {:ok, :queued}
+      end
+    end
+
+    prev_s3 = SystemsRuntime.fetch_env(:salix_store, :s3_backend)
+    prev_backend = SystemsRuntime.fetch_env(:salix_voice, :metering_spool_backend)
+    prev_retry = SystemsRuntime.fetch_env(:salix_voice, :metering_retry_mod)
+    prev_mode = SystemsRuntime.fetch_env(:salix_voice, :test_s3_list_mode)
+
+    parent = SystemsRuntime.Proc.self()
+    handler = "spool-telemetry-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+    SystemsRuntime.Telemetry.attach_many(
+      handler,
+      [
+        [:salix_voice, :metering, :spool_list_failed],
+        [:salix_voice, :metering, :spool_delete_failed]
+      ],
+      fn event, _measurements, _meta, _ ->
+        SystemsRuntime.Proc.send(parent, {:spool_telemetry, event})
+      end,
+      nil
+    )
+
+    SystemsRuntime.put_env(:salix_store, :s3_backend, PaginatedSpoolS3)
+
+    SystemsRuntime.put_env(
+      :salix_voice,
+      :metering_spool_backend,
+      SalixVoice.MeteringSpool.S3Backend
+    )
+
+    SystemsRuntime.put_env(:salix_voice, :metering_retry_mod, PageSettleRetry)
+    SystemsRuntime.put_env(:salix_voice, :test_s3_list_mode, :paginated)
+
+    on_exit(fn ->
+      SystemsRuntime.Telemetry.detach(handler)
+
+      for {app, key, prev} <- [
+            {:salix_store, :s3_backend, prev_s3},
+            {:salix_voice, :metering_spool_backend, prev_backend},
+            {:salix_voice, :metering_retry_mod, prev_retry},
+            {:salix_voice, :test_s3_list_mode, prev_mode}
+          ] do
+        case prev do
+          {:ok, val} -> SystemsRuntime.put_env(app, key, val)
+          :error -> SystemsRuntime.delete_env(app, key)
+        end
+      end
+    end)
+
+    # 1. Page-1 delete failure MUST NOT block Page-2 settlement or deletion, and reports error + telemetry
+    assert {:error,
+            {:partial_drain,
+             [{:delete_failed, "salix-voice/metering-spool/page1.json", :delete_denied}]}} =
+             SalixVoice.MeteringSpool.drain_once()
+
+    assert_received {:spool_page_settled, "voice:ws:page1_call"}
+    assert_received {:spool_page_settled, "voice:ws:page2_call"}
+    assert_received {:spool_page_deleted, "page2"}
+    assert_received {:spool_telemetry, [:salix_voice, :metering, :spool_delete_failed]}
+
+    # 2. S3.list error MUST propagate {:error, reason} (never :ok) and emit telemetry
+    SystemsRuntime.put_env(:salix_voice, :test_s3_list_mode, :fail)
+    assert {:error, :s3_unavailable} = SalixVoice.MeteringSpool.drain_once()
+    assert_received {:spool_telemetry, [:salix_voice, :metering, :spool_list_failed]}
   end
 
   defp attach_telemetry do

@@ -329,7 +329,7 @@ defmodule Comma.Release do
       %{rows: workspace_rows} =
         sql_query!(
           repo,
-          "SELECT salix_tenant_id FROM comma_workspaces WHERE kind = 'standard' AND salix_tenant_id = ANY($1)",
+          "SELECT salix_tenant_id FROM comma_workspaces WHERE kind IN ('standard', 'team') AND salix_tenant_id = ANY($1)",
           [tenant_ids]
         )
 

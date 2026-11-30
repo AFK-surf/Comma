@@ -75,7 +75,11 @@ export class ChatCoordinator implements ChatProvider {
       return undefined;
     });
     this.#skills = new SkillsCache(openBoundary, options.env);
-    this.#workspaceChat = new WorkspaceChatResolver(openBoundary, options.env);
+    this.#workspaceChat = new WorkspaceChatResolver(
+      openBoundary,
+      options.env,
+      options.activeWorkspaceId
+    );
   }
 
   state(): ChatRuntimeSnapshot {
@@ -104,6 +108,10 @@ export class ChatCoordinator implements ChatProvider {
 
   release(input: ChatReleaseInput): ChatCommandReceipt {
     return this.#leases.release(input);
+  }
+
+  disposeWorkspaceIdle(workspaceId: string): void {
+    this.#leases.disposeWorkspaceIdle(workspaceId);
   }
 
   setDraft(

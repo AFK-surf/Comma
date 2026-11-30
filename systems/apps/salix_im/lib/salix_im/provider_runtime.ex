@@ -18,8 +18,8 @@ defmodule SalixIM.ProviderRuntime do
   for the whole node. Every pass emits `[:salix, :operation, :stop]` with
   `operation: "provider_poll"` so a persistently failing pass is visible
   (`outcome: "scan_error"` for the bounded-scan cap, `"unavailable"` for a
-  store fault) instead of silent, and per-connect failures are logged with a
-  count rather than discarded.
+  store fault) instead of silent, and each failed connect is logged with its
+  provider, connect ID and reason rather than discarded.
   """
 
   use SystemsRuntime.Server
@@ -39,19 +39,42 @@ defmodule SalixIM.ProviderRuntime do
 
   def poll_once(providers \\ ["telegram", "wechat"]) do
     with {:ok, connects} <- ProviderConnects.list_runtime_provider_connects(providers) do
-      results = poll_connects(connects)
-      {:ok, results}
+      {:ok, Enum.zip(connects, poll_connects(connects))}
     end
   end
 
-  def poll_connect(%{"provider" => "telegram"} = connect), do: poll_telegram(connect)
+  # Every Pod runs this poller over the same connects. Telegram answers 409
+  # Conflict to a getUpdates call that overlaps another one for the same bot,
+  # so one Pod at a time polls a bot. Correctness still comes from the
+  # durable offset and the event receipt, not lease timing.
+  def poll_connect(%{"provider" => "telegram"} = connect) do
+    with_poll_lease(
+      SalixStore.Keys.ctl_im_telegram_poll_lease(connect["connect_id"]),
+      connect,
+      &poll_telegram/1
+    )
+  end
 
+  # Suppress redundant requests in the normal case. Correctness comes from
+  # the connect's pending-head CAS and Router source-ID deduplication, not
+  # lease timing: a stalled holder can overlap its successor.
   def poll_connect(%{"provider" => "wechat"} = connect) do
-    # Suppress redundant requests in the normal case. Correctness comes from
-    # the connect's pending-head CAS and Router source-ID deduplication, not
-    # lease timing: a stalled holder can overlap its successor.
-    key = SalixStore.Keys.ctl_im_wechat_poll_lease(connect["connect_id"])
+    with_poll_lease(
+      SalixStore.Keys.ctl_im_wechat_poll_lease(connect["connect_id"]),
+      connect,
+      fn current ->
+        if is_map(current["pending_wechat_poll"]),
+          do: drain_wechat_poll(current),
+          else: poll_wechat(current)
+      end
+    )
+  end
 
+  def poll_connect(_connect), do: {:ok, :ignored}
+
+  # The scanned record can be a pass old: another Pod may have advanced the
+  # cursor since. Poll from the record read under the lease.
+  defp with_poll_lease(key, connect, poll) do
     case SalixStore.Lease.acquire(key, SalixStore.ULID.generate()) do
       {:ok, lease} ->
         try do
@@ -59,11 +82,9 @@ defmodule SalixIM.ProviderRuntime do
                  ProviderConnects.get_active_connect_by_id(
                    connect["group_id"],
                    connect["connect_id"],
-                   "wechat"
+                   connect["provider"]
                  ) do
-            if is_map(current["pending_wechat_poll"]),
-              do: drain_wechat_poll(current),
-              else: poll_wechat(current)
+            poll.(current)
           end
         after
           SalixStore.Lease.release(lease)
@@ -76,8 +97,6 @@ defmodule SalixIM.ProviderRuntime do
         error
     end
   end
-
-  def poll_connect(_connect), do: {:ok, :ignored}
 
   defp poll_connects([]), do: []
 
@@ -168,14 +187,22 @@ defmodule SalixIM.ProviderRuntime do
   defp poll_outcome({:connect_scan_failed, _}), do: "error"
   defp poll_outcome(_reason), do: "unavailable"
 
+  # One line per failed connect, naming it and the reason: a count alone
+  # cannot tell an operator which bot to fix or why.
   defp log_connect_failures(results) do
-    case Enum.count(results, &match?({:error, _}, &1)) do
-      0 ->
-        :ok
+    Enum.each(results, fn
+      {connect, {:error, reason}} ->
+        Logger.warning(
+          "provider poll: #{connect["provider"]} connect #{connect["connect_id"]} failed: " <>
+            inspect(reason, limit: 20, printable_limit: 500),
+          provider: connect["provider"],
+          connect_id: connect["connect_id"],
+          group_id: connect["group_id"]
+        )
 
-      failed ->
-        Logger.warning("provider poll: #{failed}/#{length(results)} connects failed this pass")
-    end
+      _ ->
+        :ok
+    end)
   end
 
   defp emit_poll(started, outcome) do

@@ -2,19 +2,26 @@ import type { MiniAppVisibility } from "@comma/core-client";
 import { useCommaMessages } from "@comma/i18n/react";
 import { ChoiceList } from "@comma/ui/components/choice-list";
 import { useId } from "react";
+import { useIsTeamScope } from "../activeWorkspace";
 
-/** Who can open an app: only its owner's members, the Workspace, or anyone with its link. */
+/**
+ * Who can open an app: only its owner's members, the Workspace, or anyone with its link. A team workspace's app
+ * has no public link.
+ */
 export function MiniAppVisibilityPicker({
   value,
   onChange,
   disabled,
+  workspaceId,
 }: {
   value: MiniAppVisibility;
   onChange: (next: MiniAppVisibility) => void;
   disabled?: boolean;
+  workspaceId: string;
 }) {
   const messages = useCommaMessages();
   const labelId = useId();
+  const team = useIsTeamScope({ workspaceId });
   return (
     <div className="flex w-full flex-col gap-xs" data-testid="mini-app-visibility">
       <p className="text-sm text-secondary" id={labelId}>
@@ -26,16 +33,27 @@ export function MiniAppVisibilityPicker({
         name={`mini-app-visibility-${labelId}`}
         onChange={(next) => {
           const picked = next[0];
-          if (picked === "private" || picked === "workspace" || picked === "link")
+          if (
+            picked === "private" ||
+            picked === "workspace" ||
+            (picked === "link" && team === false)
+          )
             onChange(picked);
         }}
         options={[
           { id: "private", label: messages.mini_app_visibility_private() },
           { id: "workspace", label: messages.mini_app_visibility_workspace() },
-          { id: "link", label: messages.mini_app_visibility_link() },
+          ...(team === false
+            ? [{ id: "link", label: messages.mini_app_visibility_link() }]
+            : []),
         ]}
         value={[value]}
       />
+      {team ? (
+        <p className="text-xs text-tertiary">
+          {messages.team_workspace_public_link_unavailable()}
+        </p>
+      ) : null}
     </div>
   );
 }

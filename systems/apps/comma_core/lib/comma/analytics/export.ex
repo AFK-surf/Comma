@@ -41,7 +41,7 @@ defmodule Comma.Analytics.Export do
     workspaces =
       Repo.all(
         from(w in Comma.Data.Workspace,
-          where: w.salix_group_id in ^group_ids and w.kind == "standard"
+          where: w.salix_group_id in ^group_ids and w.kind in ["standard", "team"]
         )
       )
       |> Map.new(&{&1.salix_group_id, &1})

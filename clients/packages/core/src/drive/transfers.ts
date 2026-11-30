@@ -23,7 +23,12 @@ export interface TransferDeps {
   nodeFile(id: string): DriveFile | undefined;
   /** Any listed file. */
   file(id: string): DriveFile | undefined;
-  read(id: string): Effect.Effect<{ bytes: Uint8Array; mediaType: string }, CoreError>;
+  /** The current hosted Drive group id (captured at enqueue time to prevent cross-workspace reads). */
+  hostedGroup(): string;
+  read(
+    id: string,
+    expectedGroupId?: string
+  ): Effect.Effect<{ bytes: Uint8Array; mediaType: string }, CoreError>;
   /** Fails when the space takes no files on this device. */
   writable(space: string): Effect.Effect<void, CoreError>;
   run<O extends keyof LocalDriveOps>(
@@ -44,14 +49,18 @@ export interface TransferDeps {
 type Upload = { ref: string; space: string; path: string };
 
 const failed = (message: string) => new CoreError("failed", message);
+const staleTransfer = () =>
+  new CoreError("cancelled", "Transfer cancelled on workspace switch.");
 
 export class DriveTransfers {
   readonly #deps: TransferDeps;
-  readonly #permits = Semaphore.makeUnsafe(AT_ONCE);
+  #permits = Semaphore.makeUnsafe(AT_ONCE);
   #rows: DriveTransfer[] = [];
   /** What each upload row imports, while it may be retried. */
   readonly #uploads = new Map<string, Upload>();
   #seq = 0;
+  /** Monotonic epoch incremented on workspace/account switch so queued transfers never execute in the wrong domain. */
+  #epoch = 0;
 
   constructor(deps: TransferDeps) {
     this.#deps = deps;
@@ -66,8 +75,10 @@ export class DriveTransfers {
       const file = this.#deps.file(fileId);
       if (!file)
         return Effect.fail(new CoreError("not_found", "The file is not in Drive."));
+      const epoch = this.#epoch;
+      const groupId = this.#deps.hostedGroup();
       const id = this.#begin({ direction: "download", fileName: file.name, fileId });
-      return this.#download(id, file);
+      return this.#download(id, file, epoch, groupId);
     });
   }
 
@@ -77,6 +88,7 @@ export class DriveTransfers {
     folderPath: string | undefined,
     files: readonly { ref: string; name: string; relativeDir?: string | undefined }[]
   ): Effect.Effect<{ uploaded: number; failed: number }, CoreError> {
+    const epoch = this.#epoch;
     const planned = files.map((file) => {
       const folder = [folderPath, file.relativeDir].filter(Boolean).join("/");
       const path = driveWritePath(folder || undefined, file.name);
@@ -92,7 +104,7 @@ export class DriveTransfers {
       this.#uploads.set(id, { ref: file.ref, space, path });
       return id;
     });
-    return Effect.forEach(ids, (id) => Effect.result(this.#upload(id)), {
+    return Effect.forEach(ids, (id) => Effect.result(this.#upload(id, epoch)), {
       concurrency: "unbounded",
     }).pipe(
       Effect.map((results) => {
@@ -109,19 +121,21 @@ export class DriveTransfers {
         return Effect.fail(
           new CoreError("not_found", "There is no failed transfer to retry.")
         );
+      const epoch = this.#epoch;
       if (row.direction === "upload") {
         if (!this.#uploads.has(id))
           return Effect.fail(
             new CoreError("not_found", "The upload's file is no longer kept.")
           );
         this.#update(id, { status: "in_progress" });
-        return this.#upload(id).pipe(Effect.as(null));
+        return this.#upload(id, epoch).pipe(Effect.as(null));
       }
       const file = row.fileId ? this.#deps.file(row.fileId) : undefined;
       if (!file)
         return Effect.fail(new CoreError("not_found", "The file is not in Drive."));
+      const groupId = this.#deps.hostedGroup();
       this.#update(id, { status: "in_progress" });
-      return this.#download(id, file);
+      return this.#download(id, file, epoch, groupId);
     });
   }
 
@@ -130,9 +144,20 @@ export class DriveTransfers {
     return this.#drop((row) => row.status !== "in_progress");
   }
 
+  /** Another account or workspace (or none): nothing of the one before stays. */
+  clearSync(): void {
+    this.#epoch += 1;
+    // Give the new workspace fresh concurrency permits immediately so slow transfers from the previous workspace cannot starve it.
+    this.#permits = Semaphore.makeUnsafe(AT_ONCE);
+    if (this.#rows.length === 0 && this.#uploads.size === 0) return;
+    this.#release(this.#rows.map((row) => row.id));
+    this.#rows = [];
+    this.#deps.changed();
+  }
+
   /** Another account (or none): nothing of the one before stays. */
   clear(): Effect.Effect<void> {
-    return this.#drop(() => true);
+    return Effect.sync(() => this.clearSync());
   }
 
   #begin(row: Omit<DriveTransfer, "id" | "status">): string {
@@ -159,25 +184,48 @@ export class DriveTransfers {
   /** Marks the row by how `work` ended. */
   #settle<A>(
     id: string,
+    epoch: number,
     work: Effect.Effect<A, CoreError>,
     done: (a: A) => Partial<DriveTransfer>
   ): Effect.Effect<A, CoreError> {
-    return this.#permits
-      .withPermits(1)(work)
+    if (epoch !== this.#epoch) return Effect.fail(staleTransfer());
+    const permits = this.#permits;
+    return permits
+      .withPermits(1)(
+        Effect.suspend(() =>
+          epoch !== this.#epoch ? Effect.fail(staleTransfer()) : work
+        )
+      )
       .pipe(
         Effect.tap((a) =>
-          Effect.sync(() => this.#update(id, { status: "success", ...done(a) }))
+          Effect.sync(() => {
+            if (epoch === this.#epoch)
+              this.#update(id, { status: "success", ...done(a) });
+          })
         ),
-        Effect.tapError(() => Effect.sync(() => this.#update(id, { status: "error" }))),
+        Effect.tapError(() =>
+          Effect.sync(() => {
+            if (epoch === this.#epoch) this.#update(id, { status: "error" });
+          })
+        ),
         Effect.onInterrupt(() =>
-          Effect.sync(() => this.#update(id, { status: "error" }))
+          Effect.sync(() => {
+            if (epoch === this.#epoch) this.#update(id, { status: "error" });
+          })
         )
       );
   }
 
-  #download(id: string, file: DriveFile): Effect.Effect<DriveDownloaded, CoreError> {
+  #download(
+    id: string,
+    file: DriveFile,
+    epoch: number,
+    groupId: string
+  ): Effect.Effect<DriveDownloaded, CoreError> {
     const deps = this.#deps;
+    const isStale = () => epoch !== this.#epoch;
     const work = Effect.gen(function* () {
+      if (isStale()) return yield* Effect.fail(staleTransfer());
       const node = deps.node;
       // A file of this device's node streams from the node straight into Downloads.
       if (node && deps.nodeFile(file.id)) {
@@ -187,31 +235,38 @@ export class DriveTransfers {
           policy: file.deviceId ? `origin=${file.deviceId}` : "newest",
           fileName: file.name,
         });
+        if (isStale()) return yield* Effect.fail(staleTransfer());
         if (!saved) return yield* Effect.fail(failed("The file could not be saved."));
         return { transfer: id, saved };
       }
-      const { bytes, mediaType } = yield* deps.read(file.id);
+      const { bytes, mediaType } = yield* deps.read(file.id, groupId || undefined);
+      if (isStale()) return yield* Effect.fail(staleTransfer());
       const desktop = deps.desktop;
       if (!desktop) return { transfer: id, bytes, mediaType };
       const saved = yield* desktop
         .saveDownload(file.name, bytes)
         .pipe(Effect.mapError((error) => failed(error.message)));
+      if (isStale()) return yield* Effect.fail(staleTransfer());
       if (!saved) return yield* Effect.fail(failed("The file could not be saved."));
       return { transfer: id, saved };
     });
-    return this.#settle(id, work, (done) =>
+    return this.#settle(id, epoch, work, (done) =>
       "saved" in done ? { downloadRef: done.saved.downloadRef } : {}
     );
   }
 
-  #upload(id: string): Effect.Effect<void, CoreError> {
+  #upload(id: string, epoch: number): Effect.Effect<void, CoreError> {
     const deps = this.#deps;
     const upload = this.#uploads.get(id);
     if (!upload)
       return Effect.fail(
         new CoreError("not_found", "The upload's file is no longer kept.")
       );
-    const work = Effect.gen(function* () {
+    const work = Effect.gen({ self: this }, function* () {
+      if (epoch !== this.#epoch)
+        return yield* Effect.fail(
+          new CoreError("cancelled", "Transfer cancelled on workspace switch.")
+        );
       const node = deps.node;
       if (!node)
         return yield* Effect.fail(
@@ -220,11 +275,12 @@ export class DriveTransfers {
       yield* deps.writable(upload.space);
       yield* deps.run(node, "importStaged", upload);
     });
-    return this.#settle(id, work, () => ({
+    return this.#settle(id, epoch, work, () => ({
       fileId: driveFileIdFor(upload.space, upload.path),
     })).pipe(
       Effect.tap(() =>
         Effect.sync(() => {
+          if (epoch !== this.#epoch) return;
           deps.imported();
           // A landed upload is not retried: Main may forget its file.
           this.#release([id]);

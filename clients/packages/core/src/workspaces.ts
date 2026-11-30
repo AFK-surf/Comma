@@ -15,7 +15,12 @@ import {
   workspaceBootstrapSchema,
   workspaceSchema,
 } from "./comma/schemas.ts";
-import type { OnboardingWorkspace, ResolvedWorkspace } from "./contract.ts";
+import type {
+  OnboardingWorkspace,
+  ResolvedWorkspace,
+  WorkspaceSummary,
+  WorkspacesValue,
+} from "./contract.ts";
 import { API_LANE, type Ctx, Live } from "./ctx.ts";
 import type { SessionLease } from "./host.ts";
 
@@ -35,6 +40,20 @@ export function workspaceUsable(workspace: Pick<Workspace, "status">): boolean {
   return workspace.status === undefined || workspace.status === "ready";
 }
 
+export function toWorkspaceSummary(workspace: Workspace): WorkspaceSummary {
+  return {
+    id: workspace.id,
+    groupId: workspace.group_id,
+    name: workspace.name,
+    ...(workspace.kind !== undefined ? { kind: workspace.kind } : {}),
+    ...(workspace.org_id !== undefined ? { orgId: workspace.org_id } : {}),
+    ...(workspace.org_name !== undefined ? { orgName: workspace.org_name } : {}),
+    ...(workspace.cft_connected !== undefined
+      ? { cftConnected: workspace.cft_connected }
+      : {}),
+  };
+}
+
 export class Workspaces {
   readonly #ctx: Ctx;
   readonly #live: Live;
@@ -44,6 +63,8 @@ export class Workspaces {
   readonly #listeners = new Set<() => void>();
   #accountKey: string | null = null;
   #lease: SessionLease | null = null;
+  #cachedList: Workspace[] | null = null;
+  #cachedSummaries: WorkspaceSummary[] = [];
 
   constructor(ctx: Ctx) {
     this.#ctx = ctx;
@@ -61,6 +82,12 @@ export class Workspaces {
       stop: (topic) => this.#live.stop(topic),
       compute: (topic): Value => ({ ok: this.#resolved(String(topic.prefer ?? "")) }),
     });
+    ctx.kernel.source("workspaces", {
+      start: (topic) =>
+        this.#live.run(topic, this.refresh(Priority.shown).pipe(Effect.ignore)),
+      stop: (topic) => this.#live.stop(topic),
+      compute: (): Value => ({ ok: this.#workspacesValue() }),
+    });
     ctx.kernel.calls({
       // The workspace the app works in from now on, on every window of this device; kept with the account, so a
       // sign-out forgets it.
@@ -74,15 +101,24 @@ export class Workspaces {
           )
             throw CoreError.invalid("workspace is required");
           return ctx.session.account().pipe(
-            Effect.map((account) => {
+            Effect.flatMap((account) => {
+              const list = this.list(account);
+              if (list && !list.some((w) => w.id === workspace)) {
+                return Effect.fail(
+                  CoreError.invalid("workspace is not in active list")
+                );
+              }
               if (account.meta<string>(ACTIVE_WORKSPACE_META) !== workspace) {
                 account.setMeta(ACTIVE_WORKSPACE_META, workspace);
                 this.#changed();
               }
-              return null;
+              return Effect.succeed(null);
             })
           );
         },
+      },
+      "workspace.refresh": {
+        run: () => this.refresh(Priority.shown).pipe(Effect.as(null)),
       },
     });
     ctx.session.onChange(() => {
@@ -104,7 +140,7 @@ export class Workspaces {
         // admission could not send a request. All live workspace views share the resulting account document.
         const shown = ctx.kernel.store
           .liveTopics()
-          .find((topic) => topic.topic === "workspace");
+          .find((topic) => topic.topic === "workspace" || topic.topic === "workspaces");
         if (lease && shown)
           this.#live.run(shown, this.refresh(Priority.shown, true).pipe(Effect.ignore));
       }
@@ -122,6 +158,53 @@ export class Workspaces {
     return this.#resolved(prefer);
   }
 
+  /**
+   * Resolves a workspace for `account`: `prefer` when present in the active list (returning null under `strict` if an
+   * explicit `prefer` is absent so writes never fall back to another domain), else the selected active workspace, else
+   * the first workspace in the list. Returns `undefined` when the workspace list has not been loaded yet.
+   */
+  resolveForAccount(
+    account: Account,
+    prefer = "",
+    opts?: { strict?: boolean }
+  ): Workspace | null | undefined {
+    const list = this.list(account);
+    if (!list) return undefined;
+    if (prefer) {
+      const matched = list.find((w) => w.id === prefer);
+      if (matched) return matched;
+      if (opts?.strict) return null;
+    }
+    const active = account.meta<string>(ACTIVE_WORKSPACE_META) ?? "";
+    if (active) {
+      const matchedActive = list.find((w) => w.id === active);
+      if (matchedActive) return matchedActive;
+    }
+    return list[0] ?? null;
+  }
+
+  #workspacesValue(): WorkspacesValue {
+    const account = this.#ctx.session.current();
+    const list = account ? this.list(account) : null;
+    if (!list) {
+      return {
+        status: this.#listFailure ? "error" : "loading",
+        activeWorkspaceId: null,
+        workspaces: [],
+      };
+    }
+    const resolved = this.resolveForAccount(account!, "");
+    if (this.#cachedList !== list) {
+      this.#cachedList = list;
+      this.#cachedSummaries = list.map(toWorkspaceSummary);
+    }
+    return {
+      status: "ready",
+      activeWorkspaceId: resolved?.id ?? null,
+      workspaces: this.#cachedSummaries,
+    };
+  }
+
   #resolved(prefer: string): ResolvedWorkspace {
     const account = this.#ctx.session.current();
     const active = account?.meta<string>(ACTIVE_WORKSPACE_META) ?? "";
@@ -137,9 +220,7 @@ export class Workspaces {
       list.find((w) => w.id === prefer) ?? list.find((w) => w.id === active) ?? list[0];
     return {
       status: "ready",
-      workspace: workspace
-        ? { id: workspace.id, groupId: workspace.group_id, name: workspace.name }
-        : null,
+      workspace: workspace ? toWorkspaceSummary(workspace) : null,
       ...selected,
     };
   }
@@ -148,7 +229,8 @@ export class Workspaces {
     const { store } = this.#ctx.kernel;
     store.invalidate(ONBOARDING_WORKSPACE);
     for (const topic of store.liveTopics())
-      if (topic.topic === "workspace") store.invalidate(topic);
+      if (topic.topic === "workspace" || topic.topic === "workspaces")
+        store.invalidate(topic);
     for (const listener of this.#listeners) listener();
   }
 

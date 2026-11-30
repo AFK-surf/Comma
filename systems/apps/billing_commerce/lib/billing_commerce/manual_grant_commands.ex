@@ -58,6 +58,7 @@ defmodule BillingCommerce.ManualGrantCommands do
     with :ok <- validate_allowed_keys(attrs),
          {:ok, workspace_id} <- target_string(target, :workspace_id),
          {:ok, billing_account_id} <- target_string(target, :billing_account_id),
+         :ok <- forbid_team_managed_account(billing_account_id),
          {:ok, package_code} <- required_string(attrs, :package_code, 200),
          {:ok, package_version} <- required_string(attrs, :package_version, 200),
          {:ok, expires_at} <- datetime(attrs, :expires_at) do
@@ -126,6 +127,12 @@ defmodule BillingCommerce.ManualGrantCommands do
       "reason" => command.reason,
       "workspace_id" => command.workspace_id
     }
+  end
+
+  defp forbid_team_managed_account(account_id) do
+    if BillingCore.TeamWorkspacePools.team_managed_account?(account_id),
+      do: {:error, :team_workspace_billing_forbidden},
+      else: :ok
   end
 
   defp validate_allowed_keys(attrs) do

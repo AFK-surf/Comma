@@ -415,6 +415,54 @@ defmodule CommaWeb.SalixClientTaskRunTest do
     assert public["by_slot"]["auditor"]["unreadable"] == true
   end
 
+  # Station profile ids as Salix makes them: `sh-` and 24 base32 characters.
+  @subscription "sh-aaaaaaaaaaaaaaaaaaaaaaaa"
+  @platform "sh-bbbbbbbbbbbbbbbbbbbbbbbb"
+  @unnamed "sh-cccccccccccccccccccccccc"
+
+  # A profile id a station made itself may be readable: it never goes out.
+  test "Coding.Usage.public_usage gives each account's counters and kind, and nothing that names it" do
+    counts = %{
+      "modelCalls" => 2,
+      "inputTokens" => 200,
+      "cachedTokens" => 50,
+      "outputTokens" => 20
+    }
+
+    raw =
+      Map.merge(counts, %{
+        "model" => "claude-opus-5-5",
+        "accounts" => %{
+          @subscription =>
+            Map.merge(counts, %{
+              "kind" => "subscription",
+              "source" => "claude",
+              "email" => "owner@example.com",
+              "name" => "Owner's plan",
+              "account_id" => "acc_secret_1"
+            }),
+          @platform => Map.put(counts, "kind", "platform"),
+          @unnamed => Map.merge(counts, %{"kind" => "made-up", "source" => "Not A Source!"}),
+          "owner@example.com" => Map.put(counts, "kind", "subscription"),
+          "sh-bad" => 7
+        }
+      })
+
+    public = CommaWeb.Coding.Usage.public_usage(raw)
+    encoded = Jason.encode!(public)
+
+    refute encoded =~ "owner@example.com"
+    refute encoded =~ "Owner's plan"
+    refute encoded =~ "acc_secret_1"
+
+    assert public["accounts"] == %{
+             @subscription =>
+               Map.merge(counts, %{"kind" => "subscription", "source" => "claude"}),
+             @platform => Map.put(counts, "kind", "platform"),
+             @unnamed => Map.put(counts, "kind", "unknown")
+           }
+  end
+
   test "pick_primary_station_row selects primary deterministically regardless of station row order" do
     lead_row = %{
       session: "ses_lead",

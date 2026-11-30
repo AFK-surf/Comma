@@ -70,6 +70,16 @@ theorem historyCompaction_owner_control_frame_step {state event next : Term} {pr
       Except.ok (next, rest) = historyCompaction state event provider journal ∧ OwnerControlFrame state next :=
   step_iff historyCompaction_owner_control_frame
 
+theorem historyHandover_owner_control_frame {state event next : Term} {journal rest : List Term}
+    (call : historyHandover state event journal = .ok (next, rest)) : OwnerControlFrame state next := by
+  unfold historyHandover at call
+  owner_control_frame_walk call
+
+theorem historyHandover_owner_control_frame_step {state event next : Term} {journal rest : List Term} :
+    historyHandover state event journal = .ok (next, rest) ↔
+      Except.ok (next, rest) = historyHandover state event journal ∧ OwnerControlFrame state next :=
+  step_iff historyHandover_owner_control_frame
+
 owner_control_rule compactResult (state event)
 owner_control_rule storedResult (state event)
 owner_control_rule transcriptToolResult (state event)

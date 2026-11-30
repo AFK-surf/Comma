@@ -80,8 +80,6 @@ defmodule Salix.Telemetry do
     # round_config_refresh: how long background configuration reads take and
     # whether failures are keeping sessions on their previous snapshots.
     # decide: do runtime classifiers fail, hit budgets, or exceed expected latency?
-    # ifc_resolve: how long do an effect's IFC facts take to read, before the
-    # kernel decides? Slow ones log `ifc_resolve_slow` with atom counts by kind.
     # session_fence: how long does a Session's durable write take? Slow ones log
     # `session_fence_slow` with the fence's kind, each phase, each freeze call
     # and each write step.
@@ -98,7 +96,7 @@ defmodule Salix.Telemetry do
     # missing gateway or a full one. Hosts, users, addresses and fingerprints
     # stay out of labels.
     "salix_agent" =>
-      ~w(browser_command browser_storage_checkpoint conversation_log_consume conversation_log_admit ifc_decide ifc_resolve session_fence round_config_refresh session_kernel session_history_recent session_history_index session_history_discovery activation round lease claim schedule prepared_blob_cleanup provider_reply_obligation_rejection router_wait_yield session_work_notification_admission session_work_notification_wake loop_host_call loop_notify loop_event loop_build loop_reconcile loop_host_restart spinfoam_build script_run web_http_request ssh_connect ssh_connect_tailcat decide other),
+      ~w(browser_command browser_storage_checkpoint conversation_log_consume conversation_log_admit session_fence round_config_refresh session_kernel session_history_recent session_history_index session_history_discovery activation round lease claim schedule prepared_blob_cleanup provider_reply_obligation_rejection router_wait_yield session_work_notification_admission session_work_notification_wake loop_host_call loop_notify loop_event loop_build loop_reconcile loop_host_restart spinfoam_build script_run web_http_request ssh_connect ssh_connect_tailcat decide other),
     "salix_env" =>
       ~w(connector_metadata connector_heartbeat runtime_auth_read runtime_auth_status runtime_auth_verify runtime_auth_login_start runtime_auth_login_cancel runtime_auth_input_begin runtime_auth_input_submit runtime_auth_input_cancel other),
     "salix_calendar" => ~w(source_sync source_transition watch other),
@@ -113,15 +111,10 @@ defmodule Salix.Telemetry do
     # conversation_log_recovery: are indexed candidates completing, retained, or failing?
     # conversation_log_recovery_claim: can each Pod discover due work within its poll budget?
     # provider_log_delivery measures platform send/verification latency and failures.
-    # ifc_lark_members, ifc_feishu_members: does listing a Lark or Feishu
-    # group's members give the whole set (ok), a part (partial), a provider
-    # refusal (rejected), a provider failure (failed), or nothing (timeout,
-    # error)? Anything but ok leaves that group's writers unknown, so `enforce`
-    # refuses sends to it.
     # Which internal send stage accounts for latency or failure? Queue timing is local only.
     # Placement, call and actor are nested totals; do not sum all stages.
     "salix_im" =>
-      ~w(conversation_log_recovery conversation_log_recovery_claim provider_log_delivery im_send_total im_send_authorize im_send_conversation im_send_attachments im_send_participant im_send_placement im_send_call im_send_queue im_send_actor im_send_membership im_send_sender im_send_sender_fence im_send_prepare im_send_commit im_send_delivery im_send_result im_ingress provider_poll imessage_receive imessage_request telegram_send_message private_chat_status private_chat_status_start telegram_interaction_prompt telegram_interaction_response telegram_interaction_card slack_api_retry ifc_lark_members ifc_feishu_members slack_task_card feishu_task_card lark_task_card control_command conversation_search_delete_admission other),
+      ~w(conversation_log_recovery conversation_log_recovery_claim provider_log_delivery im_send_total im_send_authorize im_send_conversation im_send_attachments im_send_participant im_send_placement im_send_call im_send_queue im_send_actor im_send_membership im_send_sender im_send_sender_fence im_send_prepare im_send_commit im_send_delivery im_send_result im_ingress provider_poll imessage_receive imessage_request telegram_send_message private_chat_status private_chat_status_start telegram_interaction_prompt telegram_interaction_response telegram_interaction_card slack_api_retry slack_task_card feishu_task_card lark_task_card control_command conversation_search_delete_admission other),
     "salix_store" =>
       ~w(store_get store_put store_list compute_mutation compute_migration service_route other),
     # The agents' `/drive` mount: every list, read, write, delete and status

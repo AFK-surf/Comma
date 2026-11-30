@@ -551,7 +551,7 @@ defmodule CommaWeb.TelegramIntegrationTest do
     assert {:ok, %{payload: payload}} = SalixIM.ConversationSource.entry(binding, event)
     refute payload.no_wake
     assert payload.session_id == binding.session_id
-    assert SalixAgent.IFC.principal(payload.trusted_origin) == {:comma_user, c.user["id"]}
+    assert SalixAgent.Principal.from_origin(payload.trusted_origin) == {:comma_user, c.user["id"]}
     settle_receive({:interaction_input, ^router, delivered, _opts})
     assert delivered.content =~ "Review the delivery pipeline"
 

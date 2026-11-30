@@ -19,5 +19,8 @@ defmodule BillingCore.FeeControl.Decision do
             cache_ttl_ms: nil,
             query_performed: false,
             query_duration_ms: 0,
-            checked_at: nil
+            checked_at: nil,
+            exhaustion_scope: nil,
+            authorized_at: nil,
+            binding_version: nil
 end

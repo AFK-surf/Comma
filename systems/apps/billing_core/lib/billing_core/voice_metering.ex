@@ -17,10 +17,24 @@ defmodule BillingCore.VoiceMetering do
 
   @doc "Authorize a metered voice call against the current Group billing owner."
   def authorize(attrs) do
+    case authorize_with_decision(attrs) do
+      {:ok, _decision} -> :ok
+      {:error, _} = error -> error
+    end
+  end
+
+  @doc """
+  Authorize a metered voice call and return the full `BillingCore.FeeControl.Decision`
+  so callers (such as `SalixVoice`) can forward `authorized_at` and `binding_version`
+  to end-of-call settlement.
+  """
+  def authorize_with_decision(attrs) do
     owner = stringify(attrs[:owner_snapshot] || %{})
 
     if present?(owner["billing_account_id"]) do
       case BillingCore.FeeControl.authorize(%{
+             repo: attrs[:repo],
+             sql_runner: attrs[:sql_runner],
              billing_account_id: owner["billing_account_id"],
              resource_kind: :voice,
              action: :start,
@@ -33,12 +47,17 @@ defmodule BillingCore.VoiceMetering do
              row_context:
                Map.merge(owner, %{"entrypoint" => "voice_call", "actor_type" => "user"})
            }) do
-        {:ok, %{allowed?: true}} -> :ok
+        {:ok, %{allowed?: true} = decision} -> {:ok, decision}
         {:ok, decision} -> {:error, {:billing_unavailable, decision}}
         {:error, _} = error -> error
       end
     else
-      :ok
+      {:ok,
+       %BillingCore.FeeControl.Decision{
+         allowed?: true,
+         mode: :enforce,
+         reason: "unattributed"
+       }}
     end
   end
 
@@ -79,7 +98,11 @@ defmodule BillingCore.VoiceMetering do
           entrypoint: "voice_call",
           actor_type: "system",
           carrier: attrs[:carrier],
-          key_id: attrs[:key_id]
+          key_id: attrs[:key_id],
+          authorized_at:
+            attrs[:authorized_at] || attrs["authorized_at"] || owner["authorized_at"],
+          binding_version:
+            attrs[:binding_version] || attrs["binding_version"] || owner["binding_version"]
         })
         |> tap(&log_failure(&1, attrs))
     end

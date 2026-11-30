@@ -1,4 +1,4 @@
-import { useOptionalCommaClientSettings } from "../commaClientSettings";
+import { usePeopleEnabled } from "../activeWorkspace";
 import { InboxInvitationRowView } from "../people/Invitations";
 import { countTaskLoopRules } from "@comma/core/task-loop-filter";
 import { useTaskLoopRuleFilter } from "../tasks/useTaskLoopRuleFilter";
@@ -95,7 +95,7 @@ export function InboxView({
 }: InboxViewProps) {
   const locale = useCommaLocale();
   const messages = useCommaMessages();
-  const peopleEnabled = useOptionalCommaClientSettings()?.peopleEnabled ?? false;
+  const peopleEnabled = usePeopleEnabled();
   // The reader may widen the list up to half the window; its divider resets it.
   const railRef = useRef<HTMLElement | null>(null);
   const { width: railWidth, setWidth: setRailWidth } = useRailWidth(

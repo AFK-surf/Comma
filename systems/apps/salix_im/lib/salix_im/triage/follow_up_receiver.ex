@@ -188,7 +188,10 @@ defmodule SalixIM.Triage.FollowUpReceiver do
       {:ok, trigger}
     else
       nil -> {:stale, :source_message_missing}
-      {:error, _reason} -> {:error, :invalid_triage_follow_up_thread}
+      # The fresh read is the source authority. A trigger it no longer
+      # presents as a complete message (deleted or emptied) cannot become one
+      # on a retry of this same occurrence.
+      {:error, _reason} -> {:stale, :source_message_inadmissible}
     end
   end
 
@@ -246,6 +249,10 @@ defmodule SalixIM.Triage.FollowUpReceiver do
       {:conflict, _owner} -> {:stale, :source_route_changed}
       :unavailable -> {:error, :slack_route_unavailable}
       {:stale, _reason} = stale -> stale
+      # A pure verdict on the current authority and the fresh read of the
+      # trigger (for example a message now classified `system`): retrying the
+      # same occurrence returns it again, so it closes like any stale source.
+      {:error, :invalid_slack_triage_recheck} -> {:stale, :source_message_inadmissible}
       :off -> {:error, :triage_runtime_off}
       {:error, _reason} = error -> error
       _invalid -> {:error, :triage_follow_up_admission_failed}

@@ -264,15 +264,19 @@ defmodule SalixAgent.Tools.AsyncOps do
 
   # The person whose message this turn serves: their open phone or computer answers without a card.
   defp location_surface(ctx) do
-    case {SalixAgent.Tools.OAuth.conversation_surface(ctx), ctx[:ifc]} do
-      {nil, _ifc} ->
+    case SalixAgent.Tools.OAuth.conversation_surface(ctx) do
+      nil ->
         %{}
 
-      {surface, %{"requester" => "comma_user|" <> _ = requester}} ->
-        Map.update!(surface, "surface_ref", &Map.put(&1, "requester", requester))
+      surface ->
+        case SalixAgent.Principal.from_origin(ctx[:trusted_origin]) do
+          {:comma_user, _user} = person ->
+            requester = SalixAgent.Principal.encode!(person)
+            Map.update!(surface, "surface_ref", &Map.put(&1, "requester", requester))
 
-      {surface, _ifc} ->
-        surface
+          _not_a_person ->
+            surface
+        end
     end
   end
 
@@ -320,18 +324,7 @@ defmodule SalixAgent.Tools.AsyncOps do
       record when is_map(record) ->
         if terminal_result_record?(record) do
           content = terminal_result_content(record, args, locator)
-          result = apply_result_diagnostic_contract(record, content)
-
-          nested_ifc =
-            case record["result"] do
-              %{"ifc" => %{} = ifc} -> ifc
-              _ -> nil
-            end
-
-          case {result, record["ifc"] || nested_ifc} do
-            {text, %{} = ifc} when is_binary(text) -> {:tool_ifc, text, [], ifc}
-            _ -> result
-          end
+          apply_result_diagnostic_contract(record, content)
         else
           Jason.encode!(
             Map.merge(

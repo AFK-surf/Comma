@@ -2,7 +2,7 @@ import VerifiedKernel.Data
 
 /-! Admission of one tool call against the current terminal-reply scope.
 
-Destination authorization, IFC and disclosure checks run elsewhere. This gate
+Destination authorization and disclosure checks run elsewhere. This gate
 owns the channel welcome, Telegram interactive cards, and replies carried by
 runtime completion decisions. Only those three attach a terminal binding; an
 ordinary send passes unchanged. The host supplies the call's name, arguments,

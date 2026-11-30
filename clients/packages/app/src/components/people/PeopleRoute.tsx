@@ -35,8 +35,11 @@ import {
   MenuSection,
 } from "react-aria-components";
 import { nativePlatformClipboard } from "../../nativePlatformActions";
-import { useWorkspacePreference } from "../activeWorkspace";
-import { useOptionalCommaClientSettings } from "../commaClientSettings";
+import {
+  useIsTeamWorkspace,
+  usePeopleEnabledState,
+  useWorkspacePreference,
+} from "../activeWorkspace";
 import { useNearbyPeople } from "../nearby/useNearbyPeople";
 import { commaInboxConversationRailWidth } from "../shellGeometry";
 import { useNewTaskDialog } from "../tasks/station/NewTaskDialogContext";
@@ -68,14 +71,34 @@ type Pane =
  */
 export function PeopleRoute() {
   const m = useCommaMessages();
+  const call = useCall();
   const navigate = useNavigate();
-  const peopleEnabled = useOptionalCommaClientSettings()?.peopleEnabled ?? false;
+  const { enabled: peopleEnabled, loading: peopleLoading } = usePeopleEnabledState();
+  const isTeamWorkspace = useIsTeamWorkspace();
   const prefer = useWorkspacePreference();
   const { value } = useTopic(
     peopleEnabled && prefer !== undefined ? { topic: "taskRequests", prefer } : null
   );
+  const { value: colleaguesValue } = useTopic(
+    isTeamWorkspace && prefer !== undefined
+      ? { topic: "teamColleagues", workspace: prefer }
+      : null
+  );
+  const [connectingColleagueId, setConnectingColleagueId] = useState<string | null>(
+    null
+  );
   const workspace = value?.workspace ?? undefined;
   const people = value?.people ?? null;
+  const connectedIds = new Set((people ?? []).map((p) => p.id));
+  const connectedEmails = new Set(
+    (people ?? []).map((p) => p.email?.toLowerCase()).filter(Boolean)
+  );
+  const colleagues = (colleaguesValue?.colleagues ?? []).filter((c) => {
+    if (c.connected) return false;
+    if (c.commaUserId && connectedIds.has(c.commaUserId)) return false;
+    if (c.email && connectedEmails.has(c.email.toLowerCase())) return false;
+    return true;
+  });
   // A done Task's "same people" opens People on a new Task together with them, already filled in.
   const search = useSearch({ strict: false }) as {
     with?: string;
@@ -90,13 +113,30 @@ export function PeopleRoute() {
         ? { kind: "person", id: search.person }
         : { kind: "none" }
   );
+  // Reset right-hand detail pane and search params when switching workspaces so stale domain data is never kept open.
+  const prevWorkspaceRef = useRef<string | undefined>(prefer);
+  useEffect(() => {
+    if (
+      prevWorkspaceRef.current !== undefined &&
+      prefer !== undefined &&
+      prevWorkspaceRef.current !== prefer
+    ) {
+      setPane({ kind: "none" });
+      if (search.person || search.with || search.together) {
+        void navigate({ to: "/people", replace: true });
+      }
+    }
+    if (prefer !== undefined) prevWorkspaceRef.current = prefer;
+  }, [navigate, prefer, search.person, search.together, search.with]);
   // Opened again for another person (from Inbox while People shows): that person.
   useEffect(() => {
     if (search.person) setPane({ kind: "person", id: search.person });
   }, [search.person]);
   useEffect(() => {
-    if (!peopleEnabled) void navigate({ to: "/", replace: true });
-  }, [navigate, peopleEnabled]);
+    if (!peopleLoading && !peopleEnabled) void navigate({ to: "/", replace: true });
+  }, [navigate, peopleEnabled, peopleLoading]);
+  if (peopleLoading)
+    return <PageLoading indicator="spinner" label={m.people_loading()} />;
   if (!peopleEnabled) return null;
   const sorted = (people ?? []).toSorted((a, b) => nameOf(a).localeCompare(nameOf(b)));
   const open =
@@ -142,6 +182,7 @@ export function PeopleRoute() {
         {/* No one yet: the ways to add someone are here, not only behind the list's +. */}
         {people && people.length === 0 ? (
           <AddButtons
+            isTeamWorkspace={isTeamWorkspace}
             onStartByEmail={() => setPane({ kind: "start", with: [], byEmail: true })}
             workspace={workspace}
           />
@@ -163,11 +204,14 @@ export function PeopleRoute() {
           <h1 className="m-0 text-sm font-medium leading-5 tracking-[-0.14px] text-primary">
             {m.people_title()}
           </h1>
-          <AddMenu
-            disabled={value == null}
-            onStartByEmail={() => setPane({ kind: "start", with: [], byEmail: true })}
-            workspace={workspace}
-          />
+          {/* A Team workspace's people are its colleagues: none is added here. */}
+          {isTeamWorkspace ? null : (
+            <AddMenu
+              disabled={value == null}
+              onStartByEmail={() => setPane({ kind: "start", with: [], byEmail: true })}
+              workspace={workspace}
+            />
+          )}
         </ContentHeader>
         <ScrollArea
           className="min-h-0 flex-1"
@@ -196,8 +240,71 @@ export function PeopleRoute() {
               {(person) => <PersonRow person={person} />}
             </ListBox>
           )}
+          {isTeamWorkspace && colleagues.length > 0 ? (
+            <div
+              className="mt-md border-t border-secondary pt-sm"
+              data-testid="people-team-colleagues"
+            >
+              <p className="mb-xs px-md text-xs font-medium text-tertiary">
+                {m.people_colleagues_section()}
+              </p>
+              <div className="flex flex-col gap-px">
+                {colleagues.map((colleague) => {
+                  const displayName =
+                    colleague.name || colleague.email || colleague.bftUserId;
+                  const connecting = connectingColleagueId === colleague.bftUserId;
+                  return (
+                    <div
+                      className="flex min-w-0 items-center justify-between gap-sm rounded-lg px-md py-xs"
+                      key={colleague.bftUserId}
+                    >
+                      <div className="flex min-w-0 items-center gap-sm">
+                        <UserAvatar
+                          displayName={displayName}
+                          email={colleague.email ?? ""}
+                          size="xs"
+                        />
+                        <span className="truncate text-sm text-primary">
+                          {displayName}
+                        </span>
+                      </div>
+                      {colleague.connected ? (
+                        <span className="shrink-0 text-xs text-tertiary">
+                          {m.people_colleagues_connected()}
+                        </span>
+                      ) : (
+                        <Button
+                          hierarchy="tertiary-gray"
+                          isDisabled={
+                            connecting || !workspace || !colleague.workspaceId
+                          }
+                          onPress={() => {
+                            if (!workspace || !colleague.workspaceId) return;
+                            setConnectingColleagueId(colleague.bftUserId);
+                            void call("teamColleagues.connect", {
+                              workspace,
+                              targetWorkspaceId: colleague.workspaceId,
+                            })
+                              .catch(() => {
+                                toast.error(m.people_colleagues_connect_failed());
+                              })
+                              .finally(() => setConnectingColleagueId(null));
+                          }}
+                          size="xs"
+                        >
+                          {m.people_colleagues_connect()}
+                        </Button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          ) : null}
         </ScrollArea>
-        {people && people.length === 0 ? (
+        {people &&
+        people.length === 0 &&
+        (!isTeamWorkspace || colleagues.length === 0) ? (
           // As Inbox says it has nothing: on the rail's own middle, level with the detail pane's words beside it.
           <InboxState overlay testId="people-empty" title={m.people_empty_title()} />
         ) : null}
@@ -267,9 +374,11 @@ function useAddPeople(workspace: string | undefined) {
  * adds no one to People): working with someone right away by their email, no link to trade.
  */
 function AddButtons({
+  isTeamWorkspace,
   onStartByEmail,
   workspace,
 }: {
+  isTeamWorkspace: boolean;
   onStartByEmail: () => void;
   workspace: string | undefined;
 }) {
@@ -277,52 +386,56 @@ function AddButtons({
   const add = useAddPeople(workspace);
   return (
     <div className="flex flex-col items-center gap-lg">
-      <div className="flex flex-wrap items-center justify-center gap-sm">
-        {add.nearby.available ? (
-          <Button hierarchy="secondary-gray" onPress={add.nearby.open} size="sm">
-            {m.nearby_dialog_title()}
-          </Button>
-        ) : null}
-        {/* Each says on hover what it does: who sends the link, who opens it. */}
-        <Tooltip
-          content={m.people_add_link()}
-          placement="bottom"
-          supportingText={m.people_add_link_tooltip()}
-        >
+      {!isTeamWorkspace ? (
+        <div className="flex flex-wrap items-center justify-center gap-sm">
+          {add.nearby.available ? (
+            <Button hierarchy="secondary-gray" onPress={add.nearby.open} size="sm">
+              {m.nearby_dialog_title()}
+            </Button>
+          ) : null}
+          {/* Each says on hover what it does: who sends the link, who opens it. */}
+          <Tooltip
+            content={m.people_add_link()}
+            placement="bottom"
+            supportingText={m.people_add_link_tooltip()}
+          >
+            <Button
+              hierarchy="secondary-gray"
+              isDisabled={!workspace}
+              onPress={add.createInvite}
+              size="sm"
+            >
+              {m.people_add_link()}
+            </Button>
+          </Tooltip>
+          <Tooltip
+            content={m.people_add_enter()}
+            placement="bottom"
+            supportingText={m.people_add_enter_tooltip()}
+          >
+            <Button hierarchy="secondary-gray" onPress={add.enter} size="sm">
+              {m.people_add_enter()}
+            </Button>
+          </Tooltip>
+        </div>
+      ) : null}
+      {/* A sentence whose "by email" is the link: personal workspaces only (team workspaces use org colleagues). */}
+      {!isTeamWorkspace ? (
+        <p className="m-0 text-sm text-tertiary">
+          {m.people_start_by_email_before()}
           <Button
-            hierarchy="secondary-gray"
+            className="align-baseline"
+            data-testid="people-start-by-email"
+            hierarchy="link-color"
             isDisabled={!workspace}
-            onPress={add.createInvite}
+            onPress={onStartByEmail}
             size="sm"
           >
-            {m.people_add_link()}
+            {m.people_start_by_email_link()}
           </Button>
-        </Tooltip>
-        <Tooltip
-          content={m.people_add_enter()}
-          placement="bottom"
-          supportingText={m.people_add_enter_tooltip()}
-        >
-          <Button hierarchy="secondary-gray" onPress={add.enter} size="sm">
-            {m.people_add_enter()}
-          </Button>
-        </Tooltip>
-      </div>
-      {/* A sentence whose "by email" is the link: what it does is said around it. */}
-      <p className="m-0 text-sm text-tertiary">
-        {m.people_start_by_email_before()}
-        <Button
-          className="align-baseline"
-          data-testid="people-start-by-email"
-          hierarchy="link-color"
-          isDisabled={!workspace}
-          onPress={onStartByEmail}
-          size="sm"
-        >
-          {m.people_start_by_email_link()}
-        </Button>
-        {m.people_start_by_email_after()}
-      </p>
+          {m.people_start_by_email_after()}
+        </p>
+      ) : null}
       {add.dialogs}
     </div>
   );

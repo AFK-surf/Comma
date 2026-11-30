@@ -23,6 +23,7 @@ export class WorkspaceChats {
   readonly #resolve: (
     workspaceId?: string
   ) => Effect.Effect<ChatWorkspaceResolution, Error>;
+  readonly #activeWorkspaceId: (() => string | null | undefined) | undefined;
   readonly #values = new Map<string, WorkspaceChatValue>();
   /** Topics whose resolution is under way. */
   readonly #running = new Map<string, symbol>();
@@ -30,11 +31,13 @@ export class WorkspaceChats {
 
   constructor(
     ctx: Ctx,
-    resolve: (workspaceId?: string) => Effect.Effect<ChatWorkspaceResolution, Error>
+    resolve: (workspaceId?: string) => Effect.Effect<ChatWorkspaceResolution, Error>,
+    activeWorkspaceId?: () => string | null | undefined
   ) {
     this.#ctx = ctx;
     this.#live = new Live(ctx.runner);
     this.#resolve = resolve;
+    this.#activeWorkspaceId = activeWorkspaceId;
     ctx.kernel.source("workspaceChat", {
       start: (topic) => this.#start(topic),
       stop: (topic) => {
@@ -61,6 +64,33 @@ export class WorkspaceChats {
         if (!this.#running.has(topicKey(topic)) && !this.#values.has(topicKey(topic)))
           this.#start(topic);
     });
+  }
+
+  /**
+   * Whether a live unscoped `workspaceChat` subscription settled to `hidden` or a
+   * different workspace than `workspaceId` and must restart.
+   */
+  unscopedNeedsRestartFor(workspaceId: string): boolean {
+    const unscopedKey = topicKey({ topic: "workspaceChat" });
+    const value = this.#values.get(unscopedKey);
+    if (!value) return false;
+    if (value.status === "hidden") return true;
+    return value.status === "ready" && value.chat?.workspaceId !== workspaceId;
+  }
+
+  /** Invalidates and restarts unscoped `workspaceChat` topics when the active workspace switches. */
+  activeWorkspaceChanged(): void {
+    const unscopedKey = topicKey({ topic: "workspaceChat" });
+    this.#values.delete(unscopedKey);
+    for (const topic of this.#shown()) {
+      if (String(topic.workspace ?? "") !== "") continue;
+      const key = topicKey(topic);
+      this.#live.stop(topic);
+      this.#running.delete(key);
+      this.#values.delete(key);
+      this.#ctx.kernel.store.invalidate(topic);
+      this.#start(topic);
+    }
   }
 
   /** Resolves again a chat not found (failed, hidden, refused: `workspaceChat.retry`); one under way goes on. */
@@ -92,12 +122,24 @@ export class WorkspaceChats {
   #value(topic: Topic): WorkspaceChatValue {
     const value = this.#values.get(topicKey(topic));
     if (value) return value;
-    const kept = topic.workspace ? null : this.#kept();
+    const explicit = String(topic.workspace ?? "") || undefined;
+    const kept = this.#kept(explicit);
     return kept ? { status: "ready", chat: kept, kept: true } : LOADING;
   }
 
-  #kept(): WorkspaceChat | null {
-    return this.#ctx.session.current()?.meta<WorkspaceChat>(KEPT) ?? null;
+  #kept(workspace: string | undefined): WorkspaceChat | null {
+    const account = this.#ctx.session.current();
+    if (!account) return null;
+    const effective = workspace ?? this.#activeWorkspaceId?.();
+    if (effective === null) return null;
+    if (effective) {
+      const scoped = account.meta<WorkspaceChat>(`${KEPT}:${effective}`) ?? null;
+      if (scoped && scoped.workspaceId === effective) return scoped;
+      // Do not surface a personal workspace's legacy KEPT entry when another workspace is selected.
+      const legacy = account.meta<WorkspaceChat>(KEPT) ?? null;
+      return legacy && legacy.workspaceId === effective ? legacy : null;
+    }
+    return account.meta<WorkspaceChat>(KEPT) ?? null;
   }
 
   #set(topic: Topic, value: WorkspaceChatValue): void {
@@ -131,6 +173,20 @@ export class WorkspaceChats {
             return;
           }
           const resolution = answer.success;
+          if (!workspace) {
+            const currentActive = this.#activeWorkspaceId?.();
+            if (currentActive === null) {
+              this.#set(topic, { status: "hidden", chat: null, kept: false });
+              return;
+            }
+            if (
+              typeof currentActive === "string" &&
+              (resolution.status === "ready" || resolution.status === "provisioning") &&
+              resolution.workspaceId !== currentActive
+            ) {
+              continue;
+            }
+          }
           if (resolution.status === "provisioning") {
             const waitS = Math.min(
               Math.max(resolution.retryAfterSeconds, 1),
@@ -164,7 +220,9 @@ export class WorkspaceChats {
               ? {}
               : { updatedAt: resolution.updatedAt }),
           };
-          if (!workspace) account.value.setMeta(KEPT, chat);
+          account.value.setMeta(`${KEPT}:${chat.workspaceId}`, chat);
+          if (!workspace && !this.#activeWorkspaceId?.())
+            account.value.setMeta(KEPT, chat);
           this.#set(topic, { status: "ready", chat, kept: false });
           return;
         }

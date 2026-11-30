@@ -53,15 +53,14 @@ defmodule SalixAgent.MemoryToolsTest do
 
   # Dispatch through the ordinary registry path; role eligibility on the memory
   # entries makes them available to router sessions.
-  defp run(name, args, ctx, declaration \\ nil) do
+  defp run(name, args, ctx) do
     [res] =
       Tools.execute(
         [
           %{
             "id" => "t-#{SystemsRuntime.Proc.unique_integer([:positive])}",
             "name" => name,
-            "args" => args,
-            "ifc" => declaration
+            "args" => args
           }
         ],
         ctx
@@ -349,32 +348,6 @@ defmodule SalixAgent.MemoryToolsTest do
       assert refused.events in [nil, []]
     end
 
-    test "Easy preserves the shared memory writer whitelist", %{agent: a} do
-      writers(true, ["provider_user|imc-lark|ou_boss"])
-      context = a |> ctx(nil) |> sent_by(person("ou_new")) |> Map.put(:ifc_mode, :easy)
-
-      refused =
-        run(
-          "memory.write",
-          %{"path" => "/memory/semantic/people.md", "content" => "note"},
-          context,
-          %{"sources" => []}
-        )
-
-      assert refused.error
-      assert refused.content =~ "only by the people an administrator named"
-      assert refused.events in [nil, []]
-
-      allowed = sent_by(context, person("ou_boss"))
-
-      refute run(
-               "memory.write",
-               %{"path" => "/memory/semantic/people.md", "content" => "note"},
-               allowed,
-               %{"sources" => []}
-             ).error
-    end
-
     test "with the switch on a request with nobody to name is refused", %{agent: a} do
       writers(true, ["provider_user|imc-lark|ou_boss"])
       assert write(a, %{"provider" => "internal"}).error
@@ -421,7 +394,7 @@ defmodule SalixAgent.MemoryToolsTest do
       schedule = fn creator ->
         %{
           "provider" => "schedule",
-          "ifc" => %{"principal" => "provider_user|imc-lark|" <> creator}
+          "authority" => %{"principal" => "provider_user|imc-lark|" <> creator}
         }
       end
 
@@ -436,19 +409,6 @@ defmodule SalixAgent.MemoryToolsTest do
       origin = %{"provider" => "internal", "principal_ref" => %{"subject_id" => "usr_owner"}}
 
       assert write(a, origin).error
-
-      by_ifc =
-        run(
-          "memory.write",
-          %{"path" => "/memory/semantic/people.md", "content" => "- note"},
-          a
-          |> ctx(nil)
-          |> sent_by(origin)
-          |> Map.put(:ifc, %{"requester" => "comma_user|usr_owner"})
-        )
-
-      assert by_ifc.error
-      assert by_ifc.content =~ "only by the people an administrator named"
     end
 
     # A writer is a provider user on one connect. The same person on another

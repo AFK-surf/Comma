@@ -188,7 +188,6 @@ COPY systems/apps/comma_web/mix.exs apps/comma_web/
 COPY systems/apps/salix_store/mix.exs apps/salix_store/
 COPY systems/apps/salix_calendar/mix.exs apps/salix_calendar/
 COPY systems/apps/salix_agent/mix.exs apps/salix_agent/
-COPY systems/apps/salix_ifc/mix.exs apps/salix_ifc/
 COPY systems/apps/salix_cluster/mix.exs apps/salix_cluster/
 COPY systems/apps/salix_web/mix.exs apps/salix_web/
 COPY systems/apps/salix_llm/mix.exs apps/salix_llm/

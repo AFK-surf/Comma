@@ -295,6 +295,12 @@ defmodule Salix.Bindings.TriageEvaluator do
                                  target) is evaluated normally; other must return silence/outside_authority with
                                  delegations=[]; human self or mixed must return silence/duplicate with delegations=[].
                                  Independent source-backed context_candidates may still be retained.
+                               - A message directed in plain text to another person or another agent/bot without
+                                 @mentioning Comma (ignoring client attribution footers such as `*Sent using* Comma ...`
+                                 or product-name mentions of Comma) is not a request to Comma: stay silent
+                                 (no_actionable_request) with delegations=[] unless available evidence directly settles
+                                 an unanswered fact or corrects a concrete error, and never reply merely to state that
+                                 Comma lacks access or tools.
                                - Bot-authored or human-posted operational alerts are not routine chatter merely because
                                  no human addressed Comma. For an unresolved alert, delegate useful diagnostic work
                                  silently while evidence is missing (do not restate the alert or post a checklist);

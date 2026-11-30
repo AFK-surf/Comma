@@ -4526,8 +4526,7 @@ defmodule Salix.Bindings.MeetingCalendarTest do
         "sources_label" => [
           "scope|#{group["connect_id"]}|@#{user}",
           "scope|#{group["connect_id"]}|CPUBLIC"
-        ],
-        "declassified" => []
+        ]
       }
 
       assert {:ok, _} =
@@ -4615,7 +4614,7 @@ defmodule Salix.Bindings.MeetingCalendarTest do
     assert length(personal_posts()) == 2
   end
 
-  test "public-source reports reject private, cross-connect and other-recipient sources with IFC off",
+  test "public-source reports reject private, cross-connect and other-recipient sources",
        %{group: group} do
     {plan, _raw, group} = personal_fixture(group)
     assert {:ok, context} = SalixMeet.PersonalPreparation.context(plan)
@@ -4629,8 +4628,7 @@ defmodule Salix.Bindings.MeetingCalendarTest do
         ] do
       assert {:error, :meeting_personal_source_not_visible} =
                SalixMeet.PersonalPreparation.submit(plan, connect, "UPENG", "Advice", %{
-                 "sources_label" => labels,
-                 "declassified" => []
+                 "sources_label" => labels
                })
     end
 
@@ -4646,8 +4644,7 @@ defmodule Salix.Bindings.MeetingCalendarTest do
 
     assert {:ok, _} =
              SalixMeet.PersonalPreparation.submit(plan, connect, "UPENG", "Public advice", %{
-               "sources_label" => ["scope|#{connect}|@UPENG", "scope|#{connect}|CPUBLIC"],
-               "declassified" => []
+               "sources_label" => ["scope|#{connect}|@UPENG", "scope|#{connect}|CPUBLIC"]
              })
 
     MockExternalHTTP.stub("POST", "/api/conversations.info", %{
@@ -4686,8 +4683,7 @@ defmodule Salix.Bindings.MeetingCalendarTest do
       "sources_label" => ["scope|#{connect}|@UPENG", "scope|#{connect}|CPUBLIC"],
       "source_files" => [
         %{"connect_id" => connect, "channel" => "CPUBLIC", "file_id" => "FTRANSCRIPT"}
-      ],
-      "declassified" => []
+      ]
     }
 
     revoked = %{"ok" => true, "file" => %{"id" => "FTRANSCRIPT", "channels" => []}}
@@ -4751,8 +4747,7 @@ defmodule Salix.Bindings.MeetingCalendarTest do
 
     for user <- ["UPENG", "UJINFEI"] do
       evidence = %{
-        "sources_label" => ["scope|#{group["connect_id"]}|@#{user}"],
-        "declassified" => []
+        "sources_label" => ["scope|#{group["connect_id"]}|@#{user}"]
       }
 
       assert {:ok, _} =
@@ -5000,8 +4995,7 @@ defmodule Salix.Bindings.MeetingCalendarTest do
 
     assert {:ok, %{"status" => "saved"}} =
              SalixMeet.PersonalPreparation.submit(plan, connect, "UPENG", nil, %{
-               "sources_label" => ["scope|#{connect}|@UPENG"],
-               "declassified" => []
+               "sources_label" => ["scope|#{connect}|@UPENG"]
              })
 
     schedule_id = plan["preparation"]["schedule_ids"]["personal"]
@@ -5125,12 +5119,6 @@ defmodule Salix.Bindings.MeetingCalendarTest do
                  Map.take(group, ~w(tenant_id group_id connect_id provider workspace_id)),
                  %{"bot_token" => "xoxb-personal-test", "oauth_completed_at" => 1}
                )
-             )
-
-    assert {:ok, _} =
-             SalixStore.CasRecord.update(
-               Keys.ctl_group(group["group_id"]),
-               &Map.put(&1, "ifc", %{"mode" => "off"})
              )
 
     MockExternalHTTP.stub("POST", "/api/users.lookupByEmail", fn request ->

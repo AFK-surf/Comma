@@ -41,7 +41,20 @@ struct PhoneUsageView: View {
         if !model.unlimited {
             SettingsSection(Text("Current plan")) {
                 SettingsRow(Text("Plan"), value: Text(model.planName))
-                if let subscription = model.subscription {
+                if model.managedByOrg, let pool = model.teamPool,
+                   let cap = pool.int64("member_cap_credits"), cap > 0 {
+                    let used = pool.int64("member_used_credits") ?? 0
+                    let percent = min(100, Int((Double(used) / Double(cap)) * 100.0))
+                    VStack(alignment: .leading, spacing: GroupedSurface.groupSpacing) {
+                        HStack {
+                            Text("Monthly allowance").frame(maxWidth: .infinity, alignment: .leading)
+                            Text("\(percent)% used").foregroundStyle(CommaTheme.textTertiary)
+                        }
+                        ProgressView(value: Double(percent), total: 100).tint(CommaTheme.brandSolid)
+                            .accessibilityLabel("Monthly allowance").accessibilityValue(Text("\(percent)% used"))
+                    }.surfaceRowFrame(vertical: GroupedSurface.inset)
+                }
+                if !model.managedByOrg, let subscription = model.subscription {
                     SettingsRow(Text("Status"), value: subscriptionStatus(subscription.string("status")))
                 }
                 if let usage = model.usage, let percent = usage.int("usedPercent") {
@@ -66,7 +79,7 @@ struct PhoneUsageView: View {
                 SettingsSection(Text("Credit balances")) {
                     ForEach(Array(model.grants.enumerated()), id: \.offset) { _, grant in
                         VStack(alignment: .leading, spacing: 4) {
-                            SettingsRow(grantTitle(grant.string("source_type")), value: Text(grant.int("remaining_credits") ?? 0, format: .number))
+                            SettingsRow(grantTitle(grant.string("source_type")), value: Text(grant.int64("remaining_credits") ?? 0, format: .number))
                             if let expiry = PhoneUsageModel.date(grant.string("expires_at")) {
                                 Text("Expires \(expiry.formatted(date: .abbreviated, time: .omitted))")
                                     .font(.footnote).foregroundStyle(CommaTheme.textTertiary)
@@ -147,7 +160,7 @@ struct PhoneUsageView: View {
     }
 
     private func planCredits(_ plan: NSDictionary) -> Text {
-        let credits = (plan.int("grant_credits") ?? 0).formatted(.number.notation(.compactName))
+        let credits = (plan.int64("grant_credits") ?? 0).formatted(.number.notation(.compactName))
         guard plan.string("mode") == "subscription" else { return Text("\(credits) credits") }
         return Text("\(credits) credits / month")
     }

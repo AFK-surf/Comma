@@ -1,7 +1,7 @@
 defmodule SalixAgent.MigrationNotice do
   @moduledoc false
 
-  @version 75
+  @version 76
   @superseded_versions [
     11,
     18,
@@ -81,6 +81,9 @@ defmodule SalixAgent.MigrationNotice do
     }
   end
 
+  defp summary(76),
+    do: "Information-flow control is removed: calls take no ifc declaration"
+
   defp summary(75),
     do:
       "Ask the user before creating a Task or binding a Worker when where or how to run is uncertain"
@@ -97,8 +100,7 @@ defmodule SalixAgent.MigrationNotice do
     do: "Routers choose what a Task request's sender gets, with task_request.report"
 
   defp summary(71),
-    do:
-      "After an IFC refusal, tell the waiting person; end_turn no_reply marks deliberate silence"
+    do: "end_turn no_reply marks deliberate silence"
 
   defp summary(70), do: "Routers read received images themselves, HEIC included"
 
@@ -127,7 +129,7 @@ defmodule SalixAgent.MigrationNotice do
 
   defp summary(59), do: "A completed answer accompanies the terminal decision"
 
-  defp summary(58), do: "BridgeForTeams Routers may choose a Worker's or a Task's model"
+  defp summary(58), do: "Comma for Teams Routers may choose a Worker's or a Task's model"
   defp summary(57), do: "Workers can be bound to a station; external runtimes are retired"
   defp summary(56), do: "Comma Routers create Tasks without a Worker"
   defp summary(55), do: "Routers may run a Task on a Cloud VM or station"
@@ -178,6 +180,10 @@ defmodule SalixAgent.MigrationNotice do
 
   defp summary(_version), do: "migration notice changed"
 
+  defp content(76),
+    do:
+      "Information-flow control (IFC) is removed. Tool calls, call envelopes, end_turn replies and scripts no longer take an ifc object or ifc.sources, and no call is refused or held for its sources. Earlier instructions, notices and tool help about ifc declarations, src: references, information-flow refusals, declassification confirmations and the ifc help topic no longer apply; omit ifc from every call. Continue silently; this notice requests no new work."
+
   defp content(75),
     do:
       "Routers: before creating a Task (im_api.internal.task.create) or creating or rebinding a Worker (agent.create_worker, agent.rebind_runtime), unless the request, an attached local file, a configured Group default or Worker binding, or one unambiguous environment clearly settles both where to run (personal computer vs sandbox/Cloud VM vs inside Salix, or which of several connected computers) and how to run (station runtime vs sandbox vs Salix worker), ask the user first instead of guessing. Ask with a question card in Comma chat, or briefly in the same thread or chat on Slack, iMessage, Feishu or other external IMs, and end the turn blocked until they answer. Automatic and explicit placement onto one of several connected personal computers is now refused on external IMs as well as in Comma chat until the person chooses. Continue silently; this notice requests no new work."
@@ -196,7 +202,7 @@ defmodule SalixAgent.MigrationNotice do
 
   defp content(71),
     do:
-      "After an IFC refusal that leaves a person's request unanswered, send a generic explanation with sources: [] before settling, unless they told you not to reply. It names no source content or restricted details. If that send is refused too, settle. Set no_reply=true on end_turn when you deliberately send no reply to the people in this activation: they asked for silence, or nothing they said needs an answer. Leave it out when work continues elsewhere and a reply will still come."
+      "Set no_reply=true on end_turn when you deliberately send no reply to the people in this activation: they asked for silence, or nothing they said needs an answer. Leave it out when work continues elsewhere and a reply will still come."
 
   defp content(70),
     do:
@@ -236,19 +242,19 @@ defmodule SalixAgent.MigrationNotice do
 
   defp content(61),
     do:
-      "Routers: people can set a Group's default place to run Tasks in the product's settings (Comma: Settings > Models; BridgeForTeams: the Agent Swarm settings): inside Salix (the default), the Cloud VM, or a station. im_api.internal.task.create without runs_on now runs the Task there, unless its Worker is bound to a station or it has a model not of kind runtime, which runs inside Salix. The place is checked as one you name: an offline station, a Cloud VM that is off or not running, or a person's own computer for a Loop refuses the Task; tell the user. Give runs_on {kind: salix} to run a Task inside Salix whatever the default is. Existing Tasks are unchanged. Continue silently; this notice requests no new work."
+      "Routers: people can set a Group's default place to run Tasks in the product's settings (Comma: Settings > Models; Comma for Teams: the Agent Swarm settings): inside Salix (the default), the Cloud VM, or a station. im_api.internal.task.create without runs_on now runs the Task there, unless its Worker is bound to a station or it has a model not of kind runtime, which runs inside Salix. The place is checked as one you name: an offline station, a Cloud VM that is off or not running, or a person's own computer for a Loop refuses the Task; tell the user. Give runs_on {kind: salix} to run a Task inside Salix whatever the default is. Existing Tasks are unchanged. Continue silently; this notice requests no new work."
 
   defp content(60),
     do:
-      "Routers: im_api.internal.task.create without model and without runs_on now runs the Group's default Task model, which people set in the product's settings (Comma: Settings > Models; the platform model unless they changed it). Where none is set, the Worker's model applies as before. BridgeForTeams Routers: when the user named a model, pass it as model on each Task that should run it, including Tasks for a Worker created with that model; do not rely on the Worker's model. On a station, model {kind: runtime, provider: codex | claude} without a model id runs that station's default model; on the Cloud VM that is the platform model with Codex. Existing Tasks are unchanged. Continue silently; this notice requests no new work."
+      "Routers: im_api.internal.task.create without model and without runs_on now runs the Group's default Task model, which people set in the product's settings (Comma: Settings > Models; the platform model unless they changed it). Where none is set, the Worker's model applies as before. Comma for Teams Routers: when the user named a model, pass it as model on each Task that should run it, including Tasks for a Worker created with that model; do not rely on the Worker's model. On a station, model {kind: runtime, provider: codex | claude} without a model id runs that station's default model; on the Cloud VM that is the platform model with Codex. Existing Tasks are unchanged. Continue silently; this notice requests no new work."
 
   defp content(59),
     do:
-      "Routers: this replaces older opening and final-answer instructions in stored prompts and notices, including notice 48's separate completion rule. If you can answer immediately, call end_turn directly with outcome=done and reply matching its disclosed schema. Use the same form for completed work with an unsent final answer. Do not send that answer through call and then end it in another round. Use a standalone opening or progress send only while work remains. Then continue that work. A successful standalone send proves delivery, not completion. If the answer was already sent, omit reply. Current-source routing and IFC authorization do not change. Put any required ifc declaration inside reply. With reply, the runtime settles only after a successful send. Existing script instructions remain unchanged. Continue silently. This notice requests no new work."
+      "Routers: this replaces older opening and final-answer instructions in stored prompts and notices, including notice 48's separate completion rule. If you can answer immediately, call end_turn directly with outcome=done and reply matching its disclosed schema. Use the same form for completed work with an unsent final answer. Do not send that answer through call and then end it in another round. Use a standalone opening or progress send only while work remains. Then continue that work. A successful standalone send proves delivery, not completion. If the answer was already sent, omit reply. Current-source routing does not change. With reply, the runtime settles only after a successful send. Existing script instructions remain unchanged. Continue silently. This notice requests no new work."
 
   defp content(58),
     do:
-      "BridgeForTeams Routers: agent.create_worker with runtime {kind: internal} and im_api.internal.task.create now accept model {kind: catalog, model, reasoning_effort?, allow_paid?, profile_id?} from agent.models; a Task may also choose the platform model. When the user names a model or asks for a Worker that uses one, use it instead of refusing. Read current help before the first call. Existing Workers and Tasks are unchanged. Continue silently; this notice requests no new work."
+      "Comma for Teams Routers: agent.create_worker with runtime {kind: internal} and im_api.internal.task.create now accept model {kind: catalog, model, reasoning_effort?, allow_paid?, profile_id?} from agent.models; a Task may also choose the platform model. When the user names a model or asks for a Worker that uses one, use it instead of refusing. Read current help before the first call. Existing Workers and Tasks are unchanged. Continue silently; this notice requests no new work."
 
   defp content(57),
     do:
@@ -284,11 +290,11 @@ defmodule SalixAgent.MigrationNotice do
   end
 
   defp content(50) do
-    "Earlier history may show a completed reply as call with reply_mode=final and final_outcome, or show a running placeholder after that reply completed. Those were old runtime representations, not instructions for the next reply. Do not copy their call shape. For an immediately answerable request or completed work with an unsent final answer, use the directly named end_turn tool with outcome=done and reply matching its disclosed schema. Do not wrap end_turn in call. Put an ifc source declaration inside reply when needed. The runtime sends the reply and settles only after success. A completed reply receipt proves delivery; do not poll or resend it. Use a standalone send for progress, then continue the work. If essential human input blocks all progress, use end_turn with outcome=blocked, a reason, and an optional unsent question in reply. If the reply was already delivered, end_turn omits reply. This replaces earlier reply-completion instructions. Continue the current request silently; this notice requests no new work."
+    "Earlier history may show a completed reply as call with reply_mode=final and final_outcome, or show a running placeholder after that reply completed. Those were old runtime representations, not instructions for the next reply. Do not copy their call shape. For an immediately answerable request or completed work with an unsent final answer, use the directly named end_turn tool with outcome=done and reply matching its disclosed schema. Do not wrap end_turn in call. The runtime sends the reply and settles only after success. A completed reply receipt proves delivery; do not poll or resend it. Use a standalone send for progress, then continue the work. If essential human input blocks all progress, use end_turn with outcome=blocked, a reason, and an optional unsent question in reply. If the reply was already delivered, end_turn omits reply. This replaces earlier reply-completion instructions. Continue the current request silently; this notice requests no new work."
   end
 
   defp content(49) do
-    "If the requested work is complete and the current-source reply is unsent, call end_turn with outcome=done and reply matching its disclosed schema. Include an ifc source declaration in reply when needed. The runtime uses the disclosed IM or Comma operation, sends the reply, and settles only after a successful result. If essential human input blocks all work, use outcome=blocked with a reason and an optional unsent question in reply. A standalone send only delivers its message. Continue independent work after an opening or progress reply, then call end_turn without reply. Do not repeat a successful send. This replaces earlier reply-completion instructions in stored prompts and migration notices. Continue silently; this notice requests no new work."
+    "If the requested work is complete and the current-source reply is unsent, call end_turn with outcome=done and reply matching its disclosed schema. The runtime uses the disclosed IM or Comma operation, sends the reply, and settles only after a successful result. If essential human input blocks all work, use outcome=blocked with a reason and an optional unsent question in reply. A standalone send only delivers its message. Continue independent work after an opening or progress reply, then call end_turn without reply. Do not repeat a successful send. This replaces earlier reply-completion instructions in stored prompts and migration notices. Continue silently; this notice requests no new work."
   end
 
   defp content(47) do

@@ -31,36 +31,6 @@ defmodule SalixWeb.StationToolCallsTest do
     def sign(claims), do: {:ok, "assertion-for-" <> claims.workspace_id}
   end
 
-  defmodule Facts do
-    @moduledoc """
-    The production IFC facts (`SalixIM.IFC.Facts`), each request kept for the
-    test to read. The Task's readers (`source_refs.ifc_members`, sealed when a
-    Task is made from a person's request) are added here: the Task of these
-    tests is the fake port's, so the production facts have no record of it.
-    """
-    def mode(tenant_id, group_id), do: SalixIM.IFC.Facts.mode(tenant_id, group_id)
-
-    def resolve(request) do
-      Process.put(:ifc_test_requests, [request | Process.get(:ifc_test_requests, [])])
-
-      with {:ok, reply} <- SalixIM.IFC.Facts.resolve(request) do
-        [atom] = task_label()
-        members = Process.get(:ifc_test_task_members, ["comma_user|usr_owner"])
-
-        {:ok, put_in(reply, ["membership", atom], %{"members" => members, "revision" => 1})}
-      end
-    end
-
-    def consume_receipt(request), do: SalixIM.IFC.Facts.consume_receipt(request)
-
-    def task_label do
-      SalixIM.IFC.Ingress.conversation_block(%{
-        "conversation_id" => "cnv_tools",
-        "conversation_kind" => "agent_task"
-      })["label"]
-    end
-  end
-
   defmodule Task do
     @moduledoc "The Task: its record, Worker and Messages."
     def last(_group, _conversation), do: {:ok, %{"message_id" => "msg_latest"}}
@@ -83,6 +53,17 @@ defmodule SalixWeb.StationToolCallsTest do
 
     def participants(_group, _conversation),
       do: {:ok, SystemsRuntime.Agent.get(__MODULE__, & &1.participants)}
+
+    def task_loop_worker(_group, _conversation, agent_id) do
+      case SystemsRuntime.Agent.get(__MODULE__, & &1.participants)
+           |> Enum.find(fn p ->
+             p["actor_type"] == "agent" and p["agent_id"] == agent_id and
+               p["state"] == "active" and SalixIM.TaskSessionSlots.primary_worker?(p)
+           end) do
+        %{"payload" => %{"session_id" => sid}} when is_binary(sid) and sid != "" -> {:ok, sid}
+        _ -> {:error, :task_worker_missing}
+      end
+    end
 
     def append(_group, _conversation, _agent, attrs) do
       SystemsRuntime.Agent.get_and_update(__MODULE__, fn state ->
@@ -462,392 +443,6 @@ defmodule SalixWeb.StationToolCallsTest do
     request
   end
 
-  test "under enforce, the call acts for the Task's owner under the Task's label: a write and its read go through",
-       %{view: view} do
-    previous = SystemsRuntime.get_env(:salix_agent, :ifc_facts_mod)
-    SystemsRuntime.put_env(:salix_agent, :ifc_facts_mod, Facts)
-
-    {:ok, _} =
-      Salix.Control.Groups.update(
-        view.group_id,
-        %{"ifc" => %{"mode" => "enforce"}},
-        view.tenant_id
-      )
-
-    on_exit(fn ->
-      if previous,
-        do: SystemsRuntime.put_env(:salix_agent, :ifc_facts_mod, previous),
-        else: SystemsRuntime.delete_env(:salix_agent, :ifc_facts_mod)
-    end)
-
-    assert {:ok, %{"tools" => tools}} = StationTasks.tools(view, params(%{}))
-    write_schema = Enum.find(tools, &(&1["name"] == "fs.write_file"))["input_schema"]
-
-    assert {:error, _} =
-             SalixAgent.Tools.validate_schema(%{"path" => "/x", "content" => "x"}, write_schema)
-
-    assert :ok =
-             SalixAgent.Tools.validate_schema(
-               %{"path" => "/x", "content" => "x", "ifc" => %{"sources" => []}},
-               write_schema
-             )
-
-    assert {:ok, %{"content" => rejected}} =
-             StationTasks.tool_call(
-               view,
-               params(%{
-                 "tool" => "fs.write_file",
-                 "args" => %{"path" => "/enforced.md", "content" => "undeclared"}
-               })
-             )
-
-    assert Jason.decode!(rejected)["guidance_reason"] == "invalid_params"
-    refute Jason.decode!(rejected)["clause"]
-
-    assert {:ok, %{"error" => false} = written} =
-             StationTasks.tool_call(
-               view,
-               params(%{
-                 "tool" => "fs.write_file",
-                 "args" => %{
-                   "path" => "/enforced.md",
-                   "content" => "kept under the Task's label",
-                   "ifc" => %{"sources" => ["src:q-1"]}
-                 }
-               })
-             )
-
-    assert written["content"] =~ "wrote", "the write did not go through: " <> written["content"]
-
-    assert {:ok, %{"error" => false, "content" => read}} =
-             StationTasks.tool_call(
-               view,
-               params(%{
-                 "tool" => "fs.read_file",
-                 "args" => %{"path" => "/enforced.md", "ifc" => %{"sources" => []}}
-               })
-             )
-
-    assert read =~ "kept under the Task's label"
-
-    # The kernel decided for the Task's owner, delegated through this station,
-    # with the Task's own label as the activation's scope.
-    # (The write's own decision; the read-back's reader check asks as the owner.)
-    delegated = fn request ->
-      match?({:ok, {:schedule, _, _}}, SalixIFC.Codec.decode_principal(request["requester"]))
-    end
-
-    assert request = Enum.find(Process.get(:ifc_test_requests, []), delegated)
-
-    assert {:ok, {:schedule, "station:dev-sbx-cnv_tools", {:comma_user, "usr_owner"}}} =
-             SalixIFC.Codec.decode_principal(request["requester"])
-
-    assert %{"provider" => "schedule", "schedule_id" => "station:dev-sbx-cnv_tools"} =
-             request["trusted_origin"]
-
-    # A manual is a record of this round, labelled as the Task's: the owner reads it.
-    assert {:ok, %{"error" => false, "content" => manual}} =
-             StationTasks.tool_call(
-               view,
-               params(%{
-                 "tool" => "help",
-                 "args" => %{"tool" => "fs.read_file", "ifc" => %{"sources" => []}}
-               })
-             )
-
-    assert manual =~ "fs.read_file"
-
-    # The same file, once the Task's readers are someone else: not for this requester.
-    Process.put(:ifc_test_task_members, ["comma_user|usr_other"])
-
-    assert {:ok, %{"error" => "label_not_this_task"}} =
-             StationTasks.tool_call(
-               view,
-               params(%{
-                 "tool" => "fs.read_file",
-                 "args" => %{"path" => "/enforced.md", "ifc" => %{"sources" => []}}
-               })
-             )
-  end
-
-  test "under enforce, a Task asked for in a provider chat acts for that person, and a Task with no one is refused",
-       %{view: view} do
-    previous = SystemsRuntime.get_env(:salix_agent, :ifc_facts_mod)
-    SystemsRuntime.put_env(:salix_agent, :ifc_facts_mod, Facts)
-
-    {:ok, _} =
-      Salix.Control.Groups.update(
-        view.group_id,
-        %{"ifc" => %{"mode" => "enforce"}},
-        view.tenant_id
-      )
-
-    on_exit(fn ->
-      if previous,
-        do: SystemsRuntime.put_env(:salix_agent, :ifc_facts_mod, previous),
-        else: SystemsRuntime.delete_env(:salix_agent, :ifc_facts_mod)
-    end)
-
-    # A Slack or Feishu person has no Comma account, so the Task has no owner;
-    # its creation recorded who asked (`ifc_requester`).
-    person = "provider_user|imc_lark|ou_asker"
-    Process.put(:ifc_test_task_members, [person])
-
-    SystemsRuntime.Agent.update(Task, fn state ->
-      state
-      |> Map.put(:owner, nil)
-      |> put_in([:record, "source_refs"], %{"ifc_requester" => person})
-    end)
-
-    assert {:ok, %{"error" => false} = written} =
-             StationTasks.tool_call(
-               view,
-               params(%{
-                 "tool" => "fs.write_file",
-                 "args" => %{
-                   "path" => "/asked.md",
-                   "content" => "for the person who asked",
-                   "ifc" => %{"sources" => ["src:q-1"]}
-                 }
-               })
-             )
-
-    assert written["content"] =~ "wrote", "the write did not go through: " <> written["content"]
-
-    assert {:ok, %{"error" => false, "content" => read}} =
-             StationTasks.tool_call(
-               view,
-               params(%{
-                 "tool" => "fs.read_file",
-                 "args" => %{"path" => "/asked.md", "ifc" => %{"sources" => []}}
-               })
-             )
-
-    assert read =~ "for the person who asked"
-
-    assert Enum.any?(Process.get(:ifc_test_requests, []), fn request ->
-             SalixIFC.Codec.decode_principal(request["requester"]) ==
-               {:ok,
-                {:schedule, "station:dev-sbx-cnv_tools", {:provider_user, "imc_lark", "ou_asker"}}}
-           end)
-
-    SystemsRuntime.Agent.update(Task, &put_in(&1, [:record, "source_refs"], %{}))
-
-    assert {:ok, %{"error" => "no_requester"}} =
-             StationTasks.tool_call(
-               view,
-               params(%{
-                 "tool" => "fs.read_file",
-                 "args" => %{"path" => "/asked.md", "ifc" => %{"sources" => []}}
-               })
-             )
-  end
-
-  test "easy returns non-IM Task content without the hard Task audience rule", %{view: view} do
-    previous = SystemsRuntime.get_env(:salix_agent, :ifc_facts_mod)
-    SystemsRuntime.put_env(:salix_agent, :ifc_facts_mod, Facts)
-
-    {:ok, _} =
-      Salix.Control.Groups.update(view.group_id, %{"ifc" => %{"mode" => "easy"}}, view.tenant_id)
-
-    on_exit(fn ->
-      if previous,
-        do: SystemsRuntime.put_env(:salix_agent, :ifc_facts_mod, previous),
-        else: SystemsRuntime.delete_env(:salix_agent, :ifc_facts_mod)
-    end)
-
-    assert {:ok, %{"error" => false}} =
-             StationTasks.tool_call(
-               view,
-               params(%{
-                 "tool" => "fs.write_file",
-                 "args" => %{
-                   "path" => "/easy.md",
-                   "content" => "Task content",
-                   "ifc" => %{"sources" => ["src:q-1"]}
-                 }
-               })
-             )
-
-    Process.put(:ifc_test_task_members, ["comma_user|usr_other"])
-
-    assert {:ok, %{"error" => false, "content" => read}} =
-             StationTasks.tool_call(
-               view,
-               params(%{
-                 "tool" => "fs.read_file",
-                 "args" => %{"path" => "/easy.md", "ifc" => %{"sources" => []}}
-               })
-             )
-
-    assert read =~ "Task content"
-  end
-
-  test "easy does not return IM content from a file without requester membership", %{
-    view: view,
-    r: r
-  } do
-    previous = SystemsRuntime.get_env(:salix_agent, :ifc_facts_mod)
-    SystemsRuntime.put_env(:salix_agent, :ifc_facts_mod, Facts)
-
-    {:ok, _} =
-      Salix.Control.Groups.update(view.group_id, %{"ifc" => %{"mode" => "easy"}}, view.tenant_id)
-
-    on_exit(fn ->
-      if previous,
-        do: SystemsRuntime.put_env(:salix_agent, :ifc_facts_mod, previous),
-        else: SystemsRuntime.delete_env(:salix_agent, :ifc_facts_mod)
-    end)
-
-    {_result, events} =
-      SalixAgent.Tools.write_file(
-        %{"path" => "/private-im.md", "content" => "private IM message"},
-        %{
-          agent_id: r.agent_id,
-          ifc: %{"items" => []},
-          ifc_evidence: %{"sources_label" => ["scope|missing_connection|private_channel"]}
-        }
-      )
-
-    assert {:ok, _} =
-             SalixAgent.AgentWorkspace.seed_operation(
-               r.agent_id,
-               "seed-private-im",
-               %{},
-               events
-             )
-
-    assert {:ok, %{"error" => "label_not_this_task"} = denied} =
-             StationTasks.tool_call(
-               view,
-               params(%{
-                 "tool" => "fs.read_file",
-                 "args" => %{"path" => "/private-im.md"}
-               })
-             )
-
-    refute inspect(denied) =~ "private IM message"
-  end
-
-  test "an enforce Task can query local help without sources", %{view: view} do
-    previous = SystemsRuntime.get_env(:salix_agent, :ifc_facts_mod)
-    SystemsRuntime.put_env(:salix_agent, :ifc_facts_mod, Facts)
-    on_exit(fn -> SystemsRuntime.put_env(:salix_agent, :ifc_facts_mod, previous) end)
-
-    {:ok, _} =
-      Salix.Control.Groups.update(
-        view.group_id,
-        %{"ifc" => %{"mode" => "enforce"}},
-        view.tenant_id
-      )
-
-    assert {:ok, %{"error" => false, "content" => content}} =
-             StationTasks.tool_call(
-               view,
-               params(%{
-                 "tool" => "help",
-                 "args" => %{"tool" => "ifc"}
-               })
-             )
-
-    assert Jason.decode!(content)["manual"]
-    # An explicitly malformed declaration must not become a metadata default.
-    assert {:ok, result} =
-             StationTasks.tool_call(
-               view,
-               params(%{
-                 "tool" => "help",
-                 "args" => %{"tool" => "ifc", "ifc" => nil}
-               })
-             )
-
-    refute result["content"] && Jason.decode!(result["content"])["manual"]
-  end
-
-  test "a staged attachment reaches only its Task's reader", %{view: view, r: r} do
-    old_facts = SystemsRuntime.get_env(:salix_agent, :ifc_facts_mod)
-    old_workspace = SystemsRuntime.get_env(:salix_im, :agent_workspace_mod)
-    SystemsRuntime.put_env(:salix_agent, :ifc_facts_mod, Facts)
-    SystemsRuntime.put_env(:salix_im, :agent_workspace_mod, Salix.Bindings.IMAgentWorkspace)
-
-    on_exit(fn ->
-      SystemsRuntime.put_env(:salix_agent, :ifc_facts_mod, old_facts)
-      SystemsRuntime.put_env(:salix_im, :agent_workspace_mod, old_workspace)
-    end)
-
-    {:ok, _} =
-      Salix.Control.Groups.update(
-        view.group_id,
-        %{"ifc" => %{"mode" => "enforce"}},
-        view.tenant_id
-      )
-
-    {:ok, ref} = SalixStore.Blob.put_stream(r.agent_id, ["private task attachment"])
-
-    assert {:ok, [_], []} =
-             SalixIM.ProviderAttachments.stage(
-               r.agent_id,
-               [%{"path" => "/staged.bin", "to_blob" => fn _ -> {:ok, ref} end}],
-               Facts.task_label()
-             )
-
-    call =
-      params(%{
-        "tool" => "fs.read_file",
-        "args" => %{"path" => "/staged.bin", "ifc" => %{"sources" => []}}
-      })
-
-    assert {:ok, %{"error" => false, "content" => content}} = StationTasks.tool_call(view, call)
-    assert content =~ "private task attachment"
-    Process.put(:ifc_test_task_members, ["comma_user|usr_other"])
-
-    assert {:ok, %{"error" => "label_not_this_task"} = denied} =
-             StationTasks.tool_call(view, call)
-
-    refute inspect(denied) =~ "private task attachment"
-  end
-
-  test "under audit, a result for someone else still goes back: the refusal is only recorded",
-       %{view: view} do
-    previous = SystemsRuntime.get_env(:salix_agent, :ifc_facts_mod)
-    SystemsRuntime.put_env(:salix_agent, :ifc_facts_mod, Facts)
-
-    {:ok, _} =
-      Salix.Control.Groups.update(view.group_id, %{"ifc" => %{"mode" => "audit"}}, view.tenant_id)
-
-    on_exit(fn ->
-      if previous,
-        do: SystemsRuntime.put_env(:salix_agent, :ifc_facts_mod, previous),
-        else: SystemsRuntime.delete_env(:salix_agent, :ifc_facts_mod)
-    end)
-
-    assert {:ok, %{"error" => false}} =
-             StationTasks.tool_call(
-               view,
-               params(%{
-                 "tool" => "fs.write_file",
-                 "args" => %{
-                   "path" => "/audited.md",
-                   "content" => "someone else's",
-                   "ifc" => %{"sources" => ["src:q-1"]}
-                 }
-               })
-             )
-
-    Process.put(:ifc_test_task_members, ["comma_user|usr_other"])
-
-    assert {:ok, %{"error" => false, "content" => read}} =
-             StationTasks.tool_call(
-               view,
-               params(%{
-                 "tool" => "fs.read_file",
-                 "args" => %{"path" => "/audited.md", "ifc" => %{"sources" => []}}
-               })
-             )
-
-    assert read =~ "someone else's"
-  end
-
   test "a malformed request is a bad request", %{view: view} do
     assert {:error, :bad_request} = StationTasks.tool_call(view, params(%{"tool" => ""}))
 
@@ -878,5 +473,171 @@ defmodule SalixWeb.StationToolCallsTest do
 
     assert {:error, :station_connection_changed} = StationTasks.tool_call(view, call)
     assert {:error, :station_connection_changed} = StationTasks.tools(view, params(%{}))
+  end
+
+  test "the sandbox lists and runs loop.sdk -> loop.build -> loop.create -> loop.webhook -> loop.get",
+       %{r: r, view: view} do
+    session_id = SalixStore.Ids.new_session_id()
+    set_worker_session_id!(r.agent_id, session_id)
+
+    previous_builder = SystemsRuntime.get_env(:salix_agent, :loop_webhook_url_builder)
+
+    SystemsRuntime.put_env(:salix_agent, :loop_webhook_url_builder, fn token ->
+      "https://hooks.test/loops/" <> token
+    end)
+
+    on_exit(fn ->
+      if previous_builder,
+        do: SystemsRuntime.put_env(:salix_agent, :loop_webhook_url_builder, previous_builder),
+        else: SystemsRuntime.delete_env(:salix_agent, :loop_webhook_url_builder)
+    end)
+
+    assert {:ok, %{"tools" => tools}} = StationTasks.tools(view, params(%{}))
+    names = MapSet.new(tools, & &1["name"])
+
+    for tool <-
+          ~w(loop.sdk loop.build loop.create loop.list loop.get loop.webhook loop.pause loop.resume loop.delete) do
+      assert MapSet.member?(names, tool)
+    end
+
+    # Pre-create a pending requested Loop for this Task to verify loop.create binds to it.
+    {:ok, pending} =
+      SalixAgent.Loops.request_task_loop(%{
+        "tenant_id" => r.tenant_id,
+        "group_id" => r.group_id,
+        "agent_id" => r.agent_id,
+        "task_conversation_id" => r.conversation_id,
+        "trigger" => %{"events" => "PR review comments"}
+      })
+
+    assert {:ok, %{"error" => false, "content" => sdk_doc}} =
+             StationTasks.tool_call(view, params(%{"tool" => "loop.sdk", "args" => %{}}))
+
+    assert sdk_doc =~ "spinfoam.h"
+
+    source = """
+    #include "spinfoam.h"
+    SF_MAIN sf_i64 main(void) { return 0; }
+    """
+
+    assert {:ok, %{"error" => false, "content" => build_json}} =
+             StationTasks.tool_call(
+               view,
+               params(%{
+                 "tool" => "loop.build",
+                 "args" => %{"source" => source, "path" => "/loops/main.elf"}
+               })
+             )
+
+    assert %{"state" => "succeeded", "path" => "/loops/main.elf"} = Jason.decode!(build_json)
+
+    assert {:ok, %{"error" => false, "content" => create_json}} =
+             StationTasks.tool_call(
+               view,
+               params(%{
+                 "tool" => "loop.create",
+                 "args" => %{"path" => "/loops/main.elf", "name" => "pr-watcher"}
+               })
+             )
+
+    created = Jason.decode!(create_json)
+    assert created["loop_id"] == pending["loop_id"]
+    assert created["status"] == "active"
+
+    assert {:ok, %{"error" => false, "content" => webhook_json}} =
+             StationTasks.tool_call(
+               view,
+               params(%{
+                 "tool" => "loop.webhook",
+                 "args" => %{"loop_id" => pending["loop_id"], "action" => "enable"}
+               })
+             )
+
+    webhooked = Jason.decode!(webhook_json)
+    assert String.starts_with?(webhooked["webhook_url"], "https://hooks.test/loops/")
+
+    assert {:ok, %{"error" => false, "content" => get_json}} =
+             StationTasks.tool_call(
+               view,
+               params(%{"tool" => "loop.get", "args" => %{"loop_id" => pending["loop_id"]}})
+             )
+
+    got = Jason.decode!(get_json)
+    assert got["loop_id"] == pending["loop_id"]
+    assert got["webhook_url"] == webhooked["webhook_url"]
+
+    assert {:ok, %{"error" => false, "content" => list_json}} =
+             StationTasks.tool_call(view, params(%{"tool" => "loop.list", "args" => %{}}))
+
+    assert [%{"loop_id" => loop_id}] = Jason.decode!(list_json)
+    assert loop_id == pending["loop_id"]
+
+    # Clean up the loop so no background loop lingers after test exit.
+    assert {:ok, %{"error" => false}} =
+             StationTasks.tool_call(
+               view,
+               params(%{"tool" => "loop.delete", "args" => %{"loop_id" => pending["loop_id"]}})
+             )
+  end
+
+  test "sandbox tool calls do not expose session_id to schedule.create and refuse secondary slots calling loop.create",
+       %{r: r, view: view} do
+    session_id = SalixStore.Ids.new_session_id()
+    set_worker_session_id!(r.agent_id, session_id)
+
+    # Non-loop tools must NOT receive ctx.session_id even when the primary worker has one.
+    assert {:ok, %{"tool" => "schedule.create", "error" => true, "content" => content}} =
+             StationTasks.tool_call(
+               view,
+               params(%{
+                 "tool" => "schedule.create",
+                 "args" => %{
+                   "prompt" => "should not schedule",
+                   "run_at" => "2030-01-01T00:00:00Z"
+                 }
+               })
+             )
+
+    assert content =~ "session_id"
+
+    # A secondary slot on a multi-session Task is refused from calling loop.* tools.
+    assert :ok =
+             StationTaskSessions.join(%{
+               tenant_id: r.tenant_id,
+               group_id: r.group_id,
+               conversation_id: r.conversation_id,
+               agent_id: r.agent_id,
+               device_id: r.device_id,
+               session: "ember:c-secondary",
+               start: %{"slot" => "reviewer", "is_primary" => false}
+             })
+
+    assert {:ok, %{"error" => "forbidden", "message" => msg}} =
+             StationTasks.tool_call(
+               view,
+               %{
+                 "task" => r.conversation_id,
+                 "session" => "ember:c-secondary",
+                 "tool" => "loop.create",
+                 "args" => %{"path" => "/loops/main.elf"}
+               }
+             )
+
+    assert msg =~ "primary worker slot"
+  end
+
+  defp set_worker_session_id!(agent_id, session_id) do
+    SystemsRuntime.Agent.update(Task, fn state ->
+      participants =
+        Enum.map(state.participants, fn
+          %{"agent_id" => ^agent_id} = p ->
+            Map.put(p, "payload", %{"session_id" => session_id})
+
+          p ->
+            p
+        end)
+
+      %{state | participants: participants}
+    end)
   end
 end

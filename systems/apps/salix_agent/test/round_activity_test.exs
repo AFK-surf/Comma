@@ -545,7 +545,7 @@ defmodule SalixAgent.RoundActivityTest do
            id: "terminal-comma-reply",
            name: "end_turn",
            args:
-             ~s({"outcome":"done","reply":{"tool":"im_api.internal.send_message","ifc":{"sources":[]},"params":{"connect_id":"internal","conversation_id":#{Jason.encode!(conversation_id)},"content":[{"type":"text","text":#{Jason.encode!(visible_text)}}]}}})
+             ~s({"outcome":"done","reply":{"tool":"im_api.internal.send_message","params":{"connect_id":"internal","conversation_id":#{Jason.encode!(conversation_id)},"content":[{"type":"text","text":#{Jason.encode!(visible_text)}}]}}})
          }
        ]}
     ])
@@ -608,7 +608,7 @@ defmodule SalixAgent.RoundActivityTest do
                Enum.any?(message.tool_calls || [], fn call ->
                  call["id"] == "terminal-comma-reply" and
                    call["name"] == "end_turn" and
-                   get_in(call, ["args", "reply", "ifc"]) == %{"sources" => []}
+                   get_in(call, ["args", "reply", "tool"]) == "im_api.internal.send_message"
                end)
            end)
 

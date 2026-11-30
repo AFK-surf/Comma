@@ -249,10 +249,6 @@ defmodule SalixAgent.ToolsTest do
     [result] = Tools.execute([wrap.(name, %{})], denied)
     assert result.status == "guidance"
     assert result.guidance_reason == "not_callable"
-
-    # An enabled IFC mode reports the unavailable tool before the missing declaration.
-    [result] = Tools.execute([wrap.(name, %{})], Map.put(denied, :ifc_mode, :enforce))
-    assert result.guidance_reason == "not_callable"
   end
 
   test "grep finds matching lines across files", %{ctx: ctx} do
@@ -292,18 +288,6 @@ defmodule SalixAgent.ToolsTest do
 
     assert [%{"type" => "vfs_copy"}, %{"type" => "vfs_delete", "path" => "/src/a.txt"}] =
              mv.events
-  end
-
-  test "a device read carries the Group's audience, not agent-private", %{ctx: ctx} do
-    # device.list and device.get send nothing anywhere; their result is the
-    # Group's device roster, which every member of the Group can list.
-    SystemsRuntime.put_env(:salix_agent, :env_dispatch, FakeEnvDispatch)
-    labelling = ctx |> Map.put(:group_id, "grp_1") |> Map.put(:ifc, %{"items" => []})
-
-    [r] = Tools.execute([call("device.list", %{})], labelling)
-
-    assert r.error == false
-    assert r.ifc == %{"label" => ["group|grp_1"]}
   end
 
   test "Copy streams VFS source to a remote destination", %{ctx: ctx, agent: agent} do

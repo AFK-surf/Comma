@@ -7,7 +7,7 @@ defmodule SalixIM.SlackMirrorServeTest do
 
   use SalixAgent.TestSupport.Settle
   alias SalixIM.Provider.Slack
-  alias SalixStore.{Repo, SlackMirrorOutbox}
+  alias SalixStore.Repo
 
   defmodule Mirror do
     @moduledoc false
@@ -78,6 +78,62 @@ defmodule SalixIM.SlackMirrorServeTest do
     end
   end
 
+  # 200 hits, newest first, keyed like the ClickHouse reader: the page after
+  # (ts_us, channel) holds the hits ordered strictly before it.
+  defmodule BulkReader do
+    @moduledoc false
+    @base_us 1_787_000_000_000_000
+
+    def hits do
+      for n <- 199..0//-1 do
+        ts_us = @base_us + n * 1_000_000
+        seconds = div(ts_us, 1_000_000)
+        ts = "#{seconds}.000000"
+
+        text =
+          if rem(n, 5) == 0,
+            do: "short deploy note #{n}",
+            else:
+              String.duplicate("部署流水线日志记录", 60) <>
+                " Deploy #{n} " <> String.duplicate("测试环境回滚", 80)
+
+        %{
+          "type" => "message",
+          "ts" => ts,
+          "text" => text,
+          "user" => "U1",
+          "channel" => if(rem(n, 2) == 0, do: "C9", else: "C8"),
+          "ts_us" => ts_us
+        }
+      end
+    end
+
+    def search(scope, opts) do
+      SystemsRuntime.Proc.send(SystemsRuntime.Proc.self(), {:bulk_search, scope, opts})
+      limit = Keyword.fetch!(opts, :limit)
+
+      rest =
+        case {opts[:cursor_ts_us], opts[:cursor_channel_id]} do
+          {nil, nil} ->
+            hits()
+
+          {ts_us, channel} ->
+            Enum.filter(hits(), &({&1["ts_us"], &1["channel"]} < {ts_us, channel}))
+        end
+
+      page = Enum.take(rest, limit)
+      last = List.last(page)
+      has_more? = length(rest) > limit
+
+      {:ok,
+       %{
+         messages: Enum.map(page, &Map.delete(&1, "ts_us")),
+         next_cursor: if(has_more?, do: {last["ts_us"], last["channel"]}, else: nil),
+         has_more?: has_more?
+       }}
+    end
+  end
+
   defmodule NoHistoryReader do
     @moduledoc false
     def read_thread(_scope, _root_ts, _opts), do: {:error, :unused}
@@ -141,6 +197,58 @@ defmodule SalixIM.SlackMirrorServeTest do
     assert scope == %{"tenant_id" => "ten1_mirror", "workspace_id" => "T_MIRROR"}
     assert opts[:patterns] == ["%deploy%"]
     refute Map.has_key?(scope, "channel_id")
+  end
+
+  test "slack.search pages fit 48 KB, cut long text to a hit window, and resume without loss" do
+    SystemsRuntime.put_env(:salix_im, :slack_message_mirror_mod, Mirror)
+    SystemsRuntime.put_env(:salix_im, :slack_triage_clickhouse_reader_mod, BulkReader)
+
+    pages = search_all(%{"query" => "deploy", "count" => 200}, [])
+
+    assert_received {:bulk_search, _scope, opts}
+    assert opts[:limit] == 50
+
+    for page <- pages do
+      assert byte_size(Jason.encode!(page)) <= 48 * 1024
+    end
+
+    # A long page is cut by bytes before count, and the cut page still says
+    # there is more.
+    assert Enum.any?(pages, &(length(&1["messages"]) < 50 and &1["has_more"] == true))
+
+    messages = Enum.flat_map(pages, & &1["messages"])
+    expected = BulkReader.hits()
+
+    assert Enum.map(messages, &{&1["channel"], &1["ts"]}) ==
+             Enum.map(expected, &{&1["channel"], &1["ts"]})
+
+    for {message, hit} <- Enum.zip(messages, expected) do
+      if String.length(hit["text"]) <= 400 do
+        assert message["text"] == hit["text"]
+        refute Map.has_key?(message, "truncated")
+      else
+        assert message["truncated"] == true
+        assert String.starts_with?(message["text"], "...")
+        assert String.ends_with?(message["text"], "...")
+        assert message["text"] =~ ~r/Deploy \d+/
+        assert String.valid?(message["text"])
+        assert String.length(message["text"]) <= 366
+        assert is_binary(message["permalink"])
+      end
+    end
+  end
+
+  defp search_all(params, acc) do
+    assert {:ok, page} = Slack.call(%{}, connect(), "slack.search", params)
+    acc = [page | acc]
+
+    if page["has_more"] do
+      cursor = page["response_metadata"]["next_cursor"]
+      assert cursor != ""
+      search_all(Map.put(params, "cursor", cursor), acc)
+    else
+      Enum.reverse(acc)
+    end
   end
 
   defp connect do

@@ -67,20 +67,20 @@ defmodule SalixVoice.Preview do
     with {:ok, settings} <- settings(),
          :ok <- (opts[:admit] || fn -> :ok end).(),
          :ok <- SalixVoice.readiness(),
-         :ok <- authorize(group_id, settings) do
-      make(voice, language, settings, group_id)
+         {:ok, admission} <- authorize(group_id, settings) do
+      make(voice, language, settings, group_id, admission)
     end
   end
 
   # A custom voice's sample is its Group's, admitted as a call is.
-  defp authorize(nil, _settings), do: :ok
+  defp authorize(nil, _settings), do: {:ok, %{}}
 
   defp authorize(group_id, settings),
-    do: SalixVoice.authorize(%{group_id: group_id, sku: settings["gpt_live_model"]})
+    do: SalixVoice.authorize_decision(%{group_id: group_id, sku: settings["gpt_live_model"]})
 
   # Starts the task that makes the sample and waits for it as long as a
   # making can take. The task, not the caller, owns the model to its end.
-  defp make(voice, language, settings, group_id) do
+  defp make(voice, language, settings, group_id, admission) do
     caller = SystemsRuntime.Proc.self()
     ref = SystemsRuntime.Proc.make_ref()
     timers = timers()
@@ -88,8 +88,8 @@ defmodule SalixVoice.Preview do
     {:ok, task} =
       SystemsRuntime.TaskSupervisor.start_child(SalixVoice.TaskSupervisor, fn ->
         result =
-          with {:ok, wav, seconds} <- run(voice, language, settings) do
-            if group_id, do: meter(group_id, settings, seconds)
+          with {:ok, wav, seconds} <- run(voice, language, settings),
+               :ok <- maybe_meter(group_id, settings, seconds, admission) do
             {:ok, wav}
           end
 
@@ -322,7 +322,16 @@ defmodule SalixVoice.Preview do
     end
   end
 
-  defp meter(group_id, settings, seconds) do
+  defp maybe_meter(nil, _settings, _seconds, _admission), do: :ok
+
+  defp maybe_meter(group_id, settings, seconds, admission) do
+    case meter(group_id, settings, seconds, admission) do
+      :ok -> :ok
+      {:error, reason} -> {:error, {:metering_failed, reason}}
+    end
+  end
+
+  defp meter(group_id, settings, seconds, admission) do
     id = SalixVoice.new_call_id()
 
     SalixVoice.charge(
@@ -335,7 +344,10 @@ defmodule SalixVoice.Preview do
         provider: "openai",
         sku: settings["gpt_live_model"],
         components: [%{component: :model_seconds, meter_unit: :second, quantity: seconds}],
-        metered_at: SystemsClock.utc_now()
+        metered_at: SystemsClock.utc_now(),
+        authorized_at: admission[:authorized_at],
+        binding_version: admission[:binding_version],
+        owner_snapshot: admission[:owner_snapshot]
       },
       "preview=#{id}"
     )

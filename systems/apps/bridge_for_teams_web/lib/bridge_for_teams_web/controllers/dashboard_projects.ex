@@ -13,7 +13,7 @@ defmodule BridgeForTeamsWeb.DashboardProjects do
   """
   use Gettext, backend: BridgeForTeamsWeb.Gettext
 
-  alias BridgeForTeams.{Departments, InformationFlow, Projects}
+  alias BridgeForTeams.{Departments, Projects}
   alias BridgeForTeamsWeb.Dashboard.CoreComponents
 
   @admin_org_roles ~w(owner admin)
@@ -39,7 +39,6 @@ defmodule BridgeForTeamsWeb.DashboardProjects do
     if can_manage do
       catalog = Departments.list_org_project_catalog(org.id)
       proj_by_id = Map.new(catalog, &{&1.id, &1})
-      ifc_on = InformationFlow.ifc_on_project_ids(org, catalog)
       grants = Departments.list_search_grants(org.id)
       grants_by_subj = Enum.group_by(grants, &{&1.subject_kind, &1.subject_id})
 
@@ -66,8 +65,7 @@ defmodule BridgeForTeamsWeb.DashboardProjects do
             %{
               "id" => proj.id,
               "name" => proj.name,
-              "department_id" => proj.department_id,
-              "ifc_on" => MapSet.member?(ifc_on, proj.id)
+              "department_id" => proj.department_id
             }
           end),
         "projects" =>

@@ -77,49 +77,15 @@ defmodule SalixAgent.ImageRefs do
   def reader(ctx) do
     fn
       {:request_image, block} ->
-        projected_block(block, ctx)
+        resolve_block(block, ctx)
 
       {:request_result, seq} ->
         case ctx[:async_result_resolver] || ctx["async_result_resolver"] do
-          resolver when is_function(resolver, 1) -> project_result(resolver.(seq), ctx)
+          resolver when is_function(resolver, 1) -> resolver.(seq)
           _ -> :error
         end
     end
   end
-
-  defp project_result({:ok, record} = result, %{ifc_projection: %{} = projection}) do
-    block = record["result"] || record[:result] || %{}
-    label = SalixAgent.IFC.ContextProjection.label(block) |> SalixIFC.Codec.encode_label()
-
-    if SalixAgent.IFC.ContextProjection.visible_label?(label, projection),
-      do: result,
-      else: :error
-  end
-
-  defp project_result(result, _ctx), do: result
-
-  # Read label and immutable blob ref from one manifest snapshot. A later path
-  # replacement cannot substitute bytes after the visibility decision.
-  defp projected_block(%{"type" => "image"} = block, %{ifc_projection: %{} = projection} = ctx) do
-    case block do
-      %{"file_ref" => %{"environment_id" => "vfs", "path" => path}} ->
-        with {:ok, entry} <- SalixAgent.AgentWorkspace.entry(ctx_agent_id(ctx), path),
-             true <-
-               SalixAgent.IFC.ContextProjection.visible_label?(entry["ifc_label"], projection),
-             size when is_integer(size) and size <= @max_inline_bytes <- entry["size"],
-             {:ok, body} <- SalixStore.Blob.get(ctx_agent_id(ctx), entry["ref"]) do
-          resolve_block(block, Map.put(ctx, :ifc_image_body, {path, body}))
-        else
-          _ -> []
-        end
-
-      _ ->
-        # A mutable remote path has no owner-held snapshot audience.
-        []
-    end
-  end
-
-  defp projected_block(block, ctx), do: resolve_block(block, ctx)
 
   # Only a tool read reaches here as an image — the kernel hands every inbound
   # attachment over as a file — so this is the last gate before bytes become
@@ -279,8 +245,6 @@ defmodule SalixAgent.ImageRefs do
       true -> {:error, :unsupported_format}
     end
   end
-
-  defp read_body(%{ifc_image_body: {path, body}}, path, _block), do: {:ok, body}
 
   defp read_body(ctx, path, %{
          "file_ref" => %{

@@ -43,12 +43,12 @@ defmodule SalixAgent.Loops.Capabilities do
 
   spinfoam receives the complete Loop allowlist and rejects other names.
   This module rechecks that allowlist and the current incarnation before
-  dispatch. The Agent's tool disclosure and IFC checks remain authoritative.
+  dispatch. The Agent's tool disclosure remains authoritative.
   """
 
   require Logger
 
-  alias SalixAgent.{IFC, Loops, SessionToolDispatch, ToolDisclosure, Tools}
+  alias SalixAgent.{Loops, Principal, SessionToolDispatch, ToolDisclosure, Tools}
   alias SalixAgent.Loops.{Reconciler, TaskOwner}
 
   # `arguments` was the exact-equality pin spinfoam applied per capability;
@@ -67,7 +67,7 @@ defmodule SalixAgent.Loops.Capabilities do
   # that acts on a connected device or its environments.
   @environment_prefixes ~w(env. device.)
 
-  # External calls admitted alongside environment tools. These use public-egress IFC.
+  # External calls admitted alongside environment tools.
   # decide returns typed judgments without granting access to the selected source.
   @external_request_tools ~w(web.http_request decide composio.execute)
 
@@ -87,7 +87,8 @@ defmodule SalixAgent.Loops.Capabilities do
           required(:session_id) => String.t(),
           required(:tenant_id) => String.t(),
           required(:group_id) => String.t(),
-          required(:ifc) => map(),
+          # The person the Loop acts for, encoded (`SalixAgent.Principal`).
+          optional(:creator) => String.t() | nil,
           optional(:name) => String.t() | nil,
           optional(:task_conversation_id) => String.t() | nil
         }
@@ -129,6 +130,10 @@ defmodule SalixAgent.Loops.Capabilities do
     Enum.filter(registered, &(&1 in @live_activity_tools))
   end
 
+  # A Loop's Worker creates child Tasks for a run, in a sandbox or inside
+  # Salix, as any Worker does from within its own Task
+  # (`SalixIM.Provider.Internal`), in every Group.
+
   @doc "The complete allowlist."
   @spec allowed_names() :: [String.t()]
   def allowed_names,
@@ -139,20 +144,8 @@ defmodule SalixAgent.Loops.Capabilities do
           environment_tool_names() ++
           external_request_tool_names() ++
           live_activity_tool_names() ++
-          ["im_api.internal.read_conversation"] ++
-          task_create_names()
+          ["im_api.internal.read_conversation", "im_api.internal.task.create"]
       )
-
-  # Where a Group's Cloud VM is retired, a Loop's Worker creates sandbox Tasks
-  # for a run that needs a machine (`SalixIM.Provider.Internal`), in place of
-  # the Cloud VM that `env.exec` reached. The allowlist names it wherever
-  # sandboxes are set up; the Loop's disclosure offers it, and the provider
-  # takes it, only where its Group's Cloud VM is retired.
-  defp task_create_names do
-    if SalixAgent.Sandboxes.enabled?(),
-      do: ["im_api.internal.task.create"],
-      else: []
-  end
 
   @doc """
   The whole Loop allowlist plus the tools the Loop's product binding pins,
@@ -383,16 +376,13 @@ defmodule SalixAgent.Loops.Capabilities do
   defp check_tool_destination(_tool_name, _arguments), do: :ok
 
   defp execute_tool(loop, tool_name, arguments, max_result_bytes) do
-    {arguments, declaration} = SalixAgent.IFC.Declaration.lift(arguments)
-
     call = %{
       id:
         "loop:" <>
           loop.loop_id <>
           ":" <> Integer.to_string(SystemsRuntime.Proc.unique_integer([:positive])),
       name: tool_name,
-      args: arguments,
-      ifc: SalixAgent.IFC.Declaration.runtime_sources(declaration)
+      args: arguments
     }
 
     ctx = tool_ctx(loop, tool_name)
@@ -483,7 +473,6 @@ defmodule SalixAgent.Loops.Capabilities do
     origin = origin(loop)
     agent = loop_agent(loop.agent_id)
     role = agent && agent["role"]
-    ifc_mode = IFC.mode_for(loop.tenant_id, loop.group_id)
 
     base = %{
       agent_id: loop.agent_id,
@@ -495,7 +484,6 @@ defmodule SalixAgent.Loops.Capabilities do
       loop_id: loop.loop_id,
       task_conversation_id: loop[:task_conversation_id],
       round_id: "loop:" <> loop.loop_id <> ":" <> Integer.to_string(loop.incarnation),
-      ifc_mode: ifc_mode,
       defer_tool_observations: true,
       # A Loop calls tools as its Agent's rounds do, under the same purpose
       # policy: a Collaborative Task's Worker's Loop reaches no more than the
@@ -528,9 +516,6 @@ defmodule SalixAgent.Loops.Capabilities do
         do: Map.merge(ctx, %{trusted_origin: origin, trusted_origins: [origin]}),
         else: ctx
     end)
-    |> then(fn ctx ->
-      if ifc_mode == :off, do: ctx, else: Map.put(ctx, :ifc, activation_wire(loop, origin))
-    end)
   end
 
   # A pinned MCP read is the one dynamic MCP tool this call may use.
@@ -541,23 +526,6 @@ defmodule SalixAgent.Loops.Capabilities do
   end
 
   defp pinned_mcp_entries(_loop, _tool_name, _ctx), do: []
-
-  # Under audit or enforce the check needs the activation wire a round would
-  # carry: the Loop's target Session labelled with the Loop's sealed origin
-  # as the requesting command. A Session that cannot be read yields no wire,
-  # which the check reads as "nothing authorized" (fail closed).
-  defp activation_wire(_loop, nil), do: nil
-
-  defp activation_wire(loop, origin) do
-    case SalixAgent.InternalSessionStore.read(loop.agent_id, loop.session_id) do
-      {:ok, session} -> IFC.Context.build(session, trusted_origin: origin)
-      _ -> nil
-    end
-  rescue
-    _ -> nil
-  catch
-    _kind, _reason -> nil
-  end
 
   defp loop_agent(agent_id) do
     case SalixAgent.Control.get(agent_id) do
@@ -610,7 +578,6 @@ defmodule SalixAgent.Loops.Capabilities do
     agent_id = record["agent_id"] || record[:agent_id]
     session_id = record["session_id"] || record[:session_id]
     name = record["name"] || record[:name]
-    ifc = record["ifc"] || record[:ifc] || %{}
     label = if name in [nil, ""], do: loop_id, else: "#{name} (#{loop_id})"
 
     payload =
@@ -621,7 +588,7 @@ defmodule SalixAgent.Loops.Capabilities do
         role: "user",
         source_sent_at_ms: SystemsClock.system_time(:millisecond)
       }
-      |> put_origin(IFC.loop_origin(loop_id, ifc["creator"], ifc["label"]))
+      |> put_origin(Principal.loop_origin(loop_id, Loops.creator(record)))
 
     result =
       with :ok <- authorize_source(loop_id) do
@@ -744,10 +711,7 @@ defmodule SalixAgent.Loops.Capabilities do
   defp put_origin(payload, nil), do: payload
   defp put_origin(payload, origin), do: Map.put(payload, :trusted_origin, origin)
 
-  defp origin(loop) do
-    ifc = loop.ifc || %{}
-    IFC.loop_origin(loop.loop_id, ifc["creator"], ifc["label"])
-  end
+  defp origin(loop), do: Principal.loop_origin(loop.loop_id, loop[:creator])
 
   defp loop_record(loop) do
     %{
@@ -757,7 +721,7 @@ defmodule SalixAgent.Loops.Capabilities do
       "session_id" => loop.session_id,
       "task_conversation_id" => loop[:task_conversation_id],
       "name" => loop[:name],
-      "ifc" => loop.ifc
+      "creator" => loop[:creator]
     }
   end
 

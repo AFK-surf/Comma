@@ -63,7 +63,6 @@ const toolWork = new Map<string, ToolWork>([
   ["composio.request_connection", "access"],
   ["mcp_manager.authorize", "access"],
   ["permission.request", "approval"],
-  ["ifc.request_declassification", "approval"],
   ["location.request", "location"],
   ["calendar.list_items", "calendarRead"],
   ["calendar.get_item", "calendarRead"],

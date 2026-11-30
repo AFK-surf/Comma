@@ -7,15 +7,7 @@ defmodule SalixAgent.SessionHistory.Episodes do
   The fact never enters model context. `history.list` and `history.get` replay
   every summary by seq; `history.search` lists summaries that a later
   compaction replaced as episodes.
-
-  The fact carries the join of the labels of what the summary covers: the
-  compacted messages and the previous summary. Content with no label, and a
-  previous summary with no fact, count as agent-private.
   """
-
-  alias SalixAgent.IFC.{Context, FileLabels}
-  alias SalixAgent.InternalSession
-  alias SalixIFC.{Codec, Label}
 
   @kind "compaction_summary"
   @recovery_marker "System recovery summary:"
@@ -32,7 +24,7 @@ defmodule SalixAgent.SessionHistory.Episodes do
   events hold no model-written summary (a provider compaction or a recovery
   summary).
   """
-  def facts(events, state, created_at) when is_list(events) do
+  def facts(events, _state, created_at) when is_list(events) do
     case Enum.find(events, &summary_event?/1) do
       %{"summary" => summary} = event ->
         [
@@ -45,8 +37,7 @@ defmodule SalixAgent.SessionHistory.Episodes do
             "event" => %{
               "summary" => redact(unwrap(summary)),
               "compacted_through" => event["compacted_through"],
-              "summary_sequence" => event["summary_sequence"],
-              "label" => summary_label(state, event["compacted_through"])
+              "summary_sequence" => event["summary_sequence"]
             },
             "created_at" => created_at
           }
@@ -56,74 +47,6 @@ defmodule SalixAgent.SessionHistory.Episodes do
         []
     end
   end
-
-  # The join of the compacted messages' labels and the previous summary's.
-  defp summary_label(state, through) do
-    through = if is_integer(through), do: through, else: 0
-
-    messages =
-      (InternalSession.get(state, :messages) || [])
-      |> Enum.filter(&(field(&1, :role) != "event" and (field(&1, :id) || 0) <= through))
-      |> Enum.map(&message_label/1)
-
-    (messages ++ previous_label(state))
-    |> Label.join_all()
-    |> Codec.encode_label()
-  end
-
-  # The record's own IFC block, else the one sealed onto its trusted origin
-  # (the same order as the kernel's provenance query).
-  defp message_label(message) do
-    origin = field(message, :trusted_origin)
-
-    block =
-      Enum.find([field(message, :ifc), is_map(origin) && field(origin, :ifc)], &is_map/1)
-
-    raw = if block, do: field(block, :label)
-    Codec.decode_label(raw, Context.private())
-  end
-
-  defp previous_label(state) do
-    summary = InternalSession.get(state, :summary)
-    provider = InternalSession.get(state, :provider_compaction)
-
-    if (is_binary(summary) and String.trim(summary) != "") or
-         (is_map(provider) and map_size(provider) > 0) do
-      # Only the fact of the summary now in context counts: a provider or
-      # recovery compaction since then wrote none, and fails closed.
-      sequence = InternalSession.get(state, :summary_sequence)
-
-      previous =
-        (InternalSession.get(state, :events) || [])
-        |> Enum.reverse()
-        |> Enum.find(
-          &(is_map(&1) and &1["kind"] == @kind and
-              get_in(&1, ["event", "summary_sequence"]) == sequence)
-        )
-
-      case previous do
-        nil -> [Context.private()]
-        fact -> [Codec.decode_label(get_in(fact, ["event", "label"]), Context.private())]
-      end
-    else
-      []
-    end
-  end
-
-  defp field(map, key) when is_map(map),
-    do: Map.get(map, key) || Map.get(map, Atom.to_string(key))
-
-  defp field(_value, _key), do: nil
-
-  @doc "The encoded label a summary fact record carries, or nil."
-  def label(%{data: data}) when is_map(data) do
-    case get_in(data, ["event", "label"]) do
-      [_ | _] = label -> label
-      _ -> nil
-    end
-  end
-
-  def label(_record), do: nil
 
   defp summary_event?(%{"type" => "compaction", "summary" => summary}) when is_binary(summary),
     do: not String.contains?(summary, @recovery_marker)
@@ -180,23 +103,21 @@ defmodule SalixAgent.SessionHistory.Episodes do
   @doc """
   Ranks summary rows for folded search terms. The rows of one summary (its
   index parts) count together: summaries matching more distinct terms first,
-  then more occurrences, then newer. One hit per summary, with the joined
-  label of its rows.
+  then more occurrences, then newer. One hit per summary.
   """
   def rank(rows, terms) do
     rows
     |> Enum.uniq_by(&{&1["seq"], &1["part"]})
     |> Enum.group_by(& &1["seq"])
     |> Enum.map(fn {seq, parts} -> score(seq, Enum.sort_by(parts, & &1["part"]), terms) end)
-    |> Enum.filter(fn {matched, _count, _seq, _best, _label} -> matched > 0 end)
-    |> Enum.sort_by(fn {matched, count, seq, _best, _label} -> {-matched, -count, -seq} end)
+    |> Enum.filter(fn {matched, _count, _seq, _best} -> matched > 0 end)
+    |> Enum.sort_by(fn {matched, count, seq, _best} -> {-matched, -count, -seq} end)
     |> Enum.take(@limit)
-    |> Enum.map(fn {matched, _count, seq, best, label} ->
+    |> Enum.map(fn {matched, _count, seq, best} ->
       %{
         "seq" => seq,
         "matched_terms" => matched,
-        "snippet" => snippet(best["text"], terms),
-        "label" => label
+        "snippet" => snippet(best["text"], terms)
       }
     end)
   end
@@ -216,12 +137,7 @@ defmodule SalixAgent.SessionHistory.Episodes do
         {-Enum.count(c, &(&1 > 0)), -Enum.sum(c), row["part"]}
       end)
 
-    label =
-      parts
-      |> Enum.map(&(&1["label"] || Codec.encode_label(Context.private())))
-      |> Enum.reduce(&FileLabels.join_encoded(&2, &1))
-
-    {matched, count, seq, best, label}
+    {matched, count, seq, best}
   end
 
   defp occurrences(text, term), do: length(:binary.matches(text, term))

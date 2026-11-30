@@ -224,8 +224,7 @@ private def noticeText (binding : Term) : String :=
 
 /-- The send operation of the failure notice. The runtime dispatches it; it is
 not a model call and the transcript does not record it. Its text is the
-runtime's own, so it declares no sources: IFC then checks it against nothing
-in the context, which may hold other places' content. -/
+runtime's own. -/
 private def noticeCall (binding : Term) : Term :=
   let model := key binding "failure_reason" == b "model"
   let summary := b (noticeText binding)
@@ -246,8 +245,7 @@ private def noticeCall (binding : Term) : Term :=
   let intent := if model then [(b "reply_mode", b "progress")]
     else [(b "reply_mode", b "final"), (b "final_outcome", b "blocked")]
   .map [(b "id", key binding "tool_call_id"), (b "name", b "call"),
-    (b "args", .map ([(b "tool", tool), (b "params", params),
-      (b "ifc", .map [(b "sources", list [])])] ++ intent)),
+    (b "args", .map ([(b "tool", tool), (b "params", params)] ++ intent)),
     (b "runtime_failure_reply", binding)]
 
 /-- The transcript record of the failure notice `call`: a no-wake runtime

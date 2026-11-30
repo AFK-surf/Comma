@@ -95,7 +95,13 @@ defmodule BridgeForTeams.ProjectIMConnectsTest do
     def call(%{request_path: "/open-apis/bot/v3/info"} = conn, _opts) do
       conn
       |> put_resp_content_type("application/json")
-      |> send_resp(200, Jason.encode!(%{"code" => 0, "bot" => %{"open_id" => "ou_test_bot"}}))
+      |> send_resp(
+        200,
+        Jason.encode!(%{
+          "code" => 0,
+          "bot" => %{"open_id" => "ou_test_bot", "app_name" => "Feishu Org Bot"}
+        })
+      )
     end
   end
 

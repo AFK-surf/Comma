@@ -44,8 +44,7 @@ defmodule SalixAgent.ActivationLatencyTest do
       {:salix_store, :s3_backend, SalixStore.S3.Fake},
       {:salix_agent, :llm, ImmediateLLM},
       {:salix_agent, :agent_observability_mod, Observer},
-      {:salix_agent, :activation_latency_test_pid, SystemsRuntime.Proc.self()},
-      {:salix_agent, :ifc_facts_mod, nil}
+      {:salix_agent, :activation_latency_test_pid, SystemsRuntime.Proc.self()}
     ]
 
     previous =
@@ -71,7 +70,7 @@ defmodule SalixAgent.ActivationLatencyTest do
 
   @tag :activation_latency
   @tag timeout: 120_000
-  test "resident Router activation with 16 MB history stays within 500 ms without IFC or LLM latency" do
+  test "resident Router activation with 16 MB history stays within 500 ms without LLM latency" do
     agent_id = SalixAgent.TestSupport.new_agent_id()
 
     agent =
@@ -90,9 +89,6 @@ defmodule SalixAgent.ActivationLatencyTest do
 
     {:ok, actor} =
       InternalSessionFleet.ensure_started(agent_id, session_id, process_on_init: false)
-
-    {:ok, config} = SalixAgent.AgentRuntimeConfig.resolve(agent_id)
-    assert SalixAgent.IFC.mode_for(config.tenant_id, config.group_id) == :off
 
     assert {:ok, :committed} =
              InternalSessionActor.stage_delivery(actor, %{
@@ -113,6 +109,6 @@ defmodule SalixAgent.ActivationLatencyTest do
     IO.puts("resident Router activation: #{ms} ms")
 
     assert ms <= 500,
-           "resident Router activation took #{ms} ms (budget 500 ms, IFC off, fake S3, immediate LLM)"
+           "resident Router activation took #{ms} ms (budget 500 ms, fake S3, immediate LLM)"
   end
 end

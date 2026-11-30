@@ -1,7 +1,7 @@
 defmodule Salix.Bindings.IMAgentControlTest do
   @moduledoc """
-  The IM control port's binding: session status and compaction through
-  `SalixAgent.Runtime`, and the Router session switch used by client clear.
+  The IM control port's binding: session status and handover through
+  `SalixAgent.Runtime`, and the dashboard Router session switch.
   """
   use SystemsClock.Case, async: false
 
@@ -25,7 +25,7 @@ defmodule Salix.Bindings.IMAgentControlTest do
     :ok
   end
 
-  test "client clear uses the real dashboard switch and preserves the retired session" do
+  test "client clear runs a same-session handover and dashboard switch retires the old session" do
     previous_control = SystemsRuntime.get_env(:salix_im, :agent_control_mod)
     previous_execution = SystemsRuntime.get_env(:salix_im, :control_command_execution)
     SystemsRuntime.put_env(:salix_im, :agent_control_mod, IMAgentControl)
@@ -81,21 +81,20 @@ defmodule Salix.Bindings.IMAgentControlTest do
 
     assert {:ok, first} = SalixIM.RouterConversationInput.append_user_message(group_id, attrs)
     assert {:ok, updated} = SalixIM.GroupDirectory.get_agent(agent_id)
-    new_session_id = updated["router_session_id"]
-    assert new_session_id != old_session_id
-    refute SystemsRuntime.Proc.alive?(old_actor)
-    assert {:ok, retired} = SalixAgent.TestSupport.SessionData.read(agent_id, old_session_id)
+    assert updated["router_session_id"] == old_session_id
+    assert SystemsRuntime.Proc.alive?(old_actor)
+    assert {:ok, handed_over} = SalixAgent.TestSupport.SessionData.read(agent_id, old_session_id)
     assert old_session.messages != []
-    assert retired.messages == old_session.messages
-    assert {:ok, fresh} = SalixAgent.TestSupport.SessionData.read(agent_id, new_session_id)
-    assert fresh.messages == []
-    assert fresh.input_queue == []
+    assert handed_over.messages == old_session.messages
+    assert handed_over.summary_sequence == 1
+    assert handed_over.compacted_through == 1
+    assert handed_over.handover["mode"] == "clear"
 
     assert {:ok, retry} = SalixIM.RouterConversationInput.append_user_message(group_id, attrs)
     refute retry["inserted"]
 
-    assert {:ok, %{"router_session_id" => ^new_session_id}} =
-             SalixIM.GroupDirectory.get_agent(agent_id)
+    assert {:ok, after_retry} = SalixAgent.TestSupport.SessionData.read(agent_id, old_session_id)
+    assert after_retry.summary_sequence == 1
 
     assert {:ok, [command, reply]} =
              SalixIM.Conversations.list_group_conversation_messages(
@@ -106,7 +105,18 @@ defmodule Salix.Bindings.IMAgentControlTest do
 
     assert command["delivery_filter"] == %{"participant_ids" => []}
     assert reply["delivery_filter"] == %{"participant_ids" => []}
-    assert hd(reply["content"])["text"] =~ new_session_id
+    assert hd(reply["content"])["text"] =~ "Started a new context generation (same session)."
+
+    assert {:ok, %{"router_session_id" => new_session_id}} =
+             IMAgentControl.switch_router_session(agent_id, agent["tenant_id"], old_session_id)
+
+    assert new_session_id != old_session_id
+    refute SystemsRuntime.Proc.alive?(old_actor)
+    assert {:ok, retired} = SalixAgent.TestSupport.SessionData.read(agent_id, old_session_id)
+    assert retired.messages == old_session.messages
+    assert {:ok, fresh} = SalixAgent.TestSupport.SessionData.read(agent_id, new_session_id)
+    assert fresh.messages == []
+    assert fresh.input_queue == []
 
     assert {:error, {:stale_router_session, ^new_session_id}} =
              IMAgentControl.switch_router_session(agent_id, agent["tenant_id"], old_session_id)

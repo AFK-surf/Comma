@@ -190,6 +190,48 @@ defmodule SalixIM.Triage.FollowUpReceiverTest do
     assert {:error, :not_found} = Schedules.get(schedule_id)
   end
 
+  test "a trigger the fresh read no longer presents as admissible closes instead of retrying every sweep",
+       %{authority: authority} do
+    system_ts = "1788093225.000001"
+    emptied_ts = "1788093226.000001"
+    due_ms = 1_788_096_250_000
+
+    %{entry_id: system_entry, schedule_id: system_schedule} =
+      seed_follow_up!(authority, system_ts, due_ms)
+
+    %{entry_id: emptied_entry, schedule_id: emptied_schedule} =
+      seed_follow_up!(authority, emptied_ts, due_ms)
+
+    # The thread reader classifies a message that now carries a non-content
+    # Slack subtype as `system`; a deleted message reads back with no text.
+    SystemsRuntime.put_env(:salix_im, :follow_up_receiver_messages, [
+      Map.put(trigger_message(system_ts), "actor_kind", "system"),
+      Map.put(trigger_message(emptied_ts), "text", "")
+    ])
+
+    assert {:ok, %{fired: fired, failed: []}} = Schedules.run_once(now: due_ms)
+    assert Enum.sort(fired) == Enum.sort([system_schedule, emptied_schedule])
+    assert {:error, :not_found} = Schedules.get(system_schedule)
+    assert {:error, :not_found} = Schedules.get(emptied_schedule)
+    assert %{rows: [[0]]} = Repo.query!("SELECT count(*) FROM schedules")
+
+    assert {:ok, entries} = TriageProductRuntime.list_context("project-follow-up")
+
+    assert [
+             {^system_entry, :stopped, "source_authority_stale"},
+             {^emptied_entry, :stopped, "source_authority_stale"}
+           ] =
+             entries
+             |> Enum.map(&{&1.entry_id, &1.state, &1.payload["resolved_reason"]})
+             |> Enum.sort_by(&(elem(&1, 0) == emptied_entry))
+
+    assert {:ok, page} = SalixIM.ProviderReceipts.list_slack_triage_page(:all, nil, 25)
+
+    refute Enum.any?(page.receipts, fn receipt ->
+             get_in(receipt, ["triage_event", "source_mode"]) == "scheduled_recheck"
+           end)
+  end
+
   test "an expired follow-up older than 7 days with a prior wakeup stops without admitting a recheck",
        %{authority: authority} do
     trigger_ts = "1788093250.000001"

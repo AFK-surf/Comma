@@ -11,6 +11,10 @@ defmodule Comma.Accounts.SessionIssuer do
 
   def issue(%{"id" => user_id} = user, opts) when is_binary(user_id) and is_list(opts) do
     with {:ok, session} <- Accounts.create_session(user_id, opts) do
+      if user["kind"] == "registered" and is_binary(user["email"]) and user["email"] != "" do
+        Comma.Workers.ClaimPendingTeamBindings.enqueue(user_id, user["email"])
+      end
+
       {:ok,
        %{
          "token" => session["token"],

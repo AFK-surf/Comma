@@ -49,8 +49,8 @@ defmodule BridgeForTeams.Memberships do
       {:ok, :unmanaged} ->
         :ok
 
-      {:ok, seats} ->
-        if count_org_members(org.id) < seats, do: :ok, else: {:error, :teams_seat_limit}
+      {:ok, _seats} ->
+        :ok
 
       {:error, _} = error ->
         error
@@ -324,15 +324,48 @@ defmodule BridgeForTeams.Memberships do
   end
 
   @doc "Remove an org membership."
-  @spec remove_org_member(Ecto.UUID.t(), Ecto.UUID.t(), keyword()) :: :ok | {:error, term()}
+  @spec remove_org_member(Ecto.UUID.t(), Ecto.UUID.t(), keyword()) ::
+          :ok | {:ok, :converged | :pending_sync} | {:error, term()}
   def remove_org_member(org_id, user_id, opts \\ []) do
-    revoking_station_credentials(user_id, fn -> StationMembers.org_groups(org_id) end, fn ->
-      if audit_enabled?(opts) do
-        remove_org_member_with_audit(org_id, user_id, opts)
-      else
-        delete_org_member(org_id, user_id)
-      end
-    end)
+    case Repo.transaction(fn ->
+           remove_result =
+             if audit_enabled?(opts) do
+               remove_org_member_with_audit(org_id, user_id, opts)
+             else
+               delete_org_member(org_id, user_id)
+             end
+
+           with :ok <- remove_result,
+                {:ok, cascade_sync} <-
+                  BridgeForTeams.TeamWorkspaceBindings.cascade_suspend_in_tx(
+                    org_id,
+                    user_id,
+                    opts
+                  ) do
+             revocations =
+               StationMembers.revoke_removed(StationMembers.org_groups(org_id), user_id)
+
+             {revocations, cascade_sync}
+           else
+             {:error, reason} -> Repo.rollback(reason)
+           end
+         end) do
+      {:ok, {revocations, cascade_sync}} ->
+        SalixStore.Stations.Events.publish(revocations)
+        sync_result = BridgeForTeams.TeamWorkspaceBindings.settle_cascade_suspend(cascade_sync)
+
+        if Keyword.get(opts, :return_sync_status, false) do
+          case sync_result do
+            {:pending_sync, _reason} -> {:ok, :pending_sync}
+            _ -> {:ok, :converged}
+          end
+        else
+          :ok
+        end
+
+      {:error, reason} ->
+        {:error, reason}
+    end
   end
 
   # A removed member's station credentials are checked offline for up to 30

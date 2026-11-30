@@ -1778,7 +1778,7 @@ defmodule CommaWeb.CommaEventsContractTest do
     notes = plugin!.("Paged notes")
     sheets = plugin!.("Paged sheets")
 
-    ask = fn plugin_id, tool_call_id ->
+    ask = fn plugin_id, tool_call_id, conversation_id ->
       SalixAgent.Tools.PluginInstall.request_install(
         %{"plugin_id" => plugin_id, "reason" => "To keep the meeting notes."},
         %{
@@ -1789,7 +1789,7 @@ defmodule CommaWeb.CommaEventsContractTest do
           tenant_id: tenant,
           trusted_origin: %{
             "provider" => "internal",
-            "conversation_id" => conversation["id"],
+            "conversation_id" => conversation_id,
             "message_id" => "msg-plugin-page",
             "principal_ref" => %{"namespace" => "comma_user", "subject_id" => user["id"]}
           }
@@ -1797,12 +1797,17 @@ defmodule CommaWeb.CommaEventsContractTest do
       )
     end
 
-    assert {_content, _events} = ask.(notes, "call-notes")
+    assert {_content, _events} = ask.(notes, "call-notes", conversation["id"])
     {:ok, [waiting]} = SalixAgent.CapabilityRequests.list_group(group, tenant, status: "pending")
 
     # More newer pending requests than one page of the Group's requests holds.
+    # A chat shows one card per plugin, so each of them is in its own chat.
     SystemsClock.advance(2_000)
-    for n <- 1..101, do: assert({_content, _events} = ask.(sheets, "call-sheets-#{n}"))
+
+    for n <- 1..101 do
+      assert {_content, _events} =
+               ask.(sheets, "call-sheets-#{n}", SalixStore.Ids.new_conversation_id())
+    end
 
     user_req(
       session["token"],

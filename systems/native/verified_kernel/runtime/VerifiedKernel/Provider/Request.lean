@@ -198,8 +198,23 @@ def endpoint (protocol : String) (cfg : Term) (mode : String) : KernelM Term := 
   if protocol == "anthropic" && bindingControls cfg then headers ← withBindingBeta headers
   return .tuple [b (base ++ path), list headers]
 
+/-- An acknowledged assistant message (`Session.Attachments.acknowledged`) without its replayed
+Claude thinking. -/
+def withoutThinking (m : Term) : Term :=
+  let key := if m.has (a "provider_meta") then a "provider_meta" else b "provider_meta"
+  let pm := m.get key
+  if field m "acknowledged" != a "true" || !pm.isMap then m
+  else m.put key (removeKey (removeKey pm (a "anthropic_thinking")) (b "anthropic_thinking"))
+
+/-- The messages whose Claude thinking a request replays. Vertex AI binds replayed thinking to
+its conversation prefix and has no `drop_block`, so a prefix that changed after acknowledgement
+fails every later request. There the thinking of acknowledged turns is not replayed. The
+current turn keeps its thinking: its prefix is read at one watermark. -/
+def thinkingReplay (protocol : String) (cfg : Term) (messages : List Term) : List Term :=
+  if protocol == "anthropic" && vertex cfg then messages.map withoutThinking else messages
+
 def encodedBody (protocol : String) (cfg : Term) (messages tools : List Term) (mode : String) : KernelM Term := do
-  let messages := Messages.settledTurns (protocol == "responses") messages
+  let messages := thinkingReplay protocol cfg (Messages.settledTurns (protocol == "responses") messages)
   let messages := if protocol == "anthropic" then messages else messages.map scrub
   let tools := if protocol == "anthropic" then tools else tools.map scrub
   encode (scrub (← body protocol cfg messages tools mode))

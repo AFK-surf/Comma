@@ -685,6 +685,28 @@ defmodule SalixStore.TriageProductRuntimeTest do
     assert Enum.find(entries, &(&1.state == :active)).payload["value"] == "Peng"
   end
 
+  test "a long mixed-language query keeps its CJK terms and needs two matching terms" do
+    insert_active_context!("office-door", "上海办公室厕所密码", "门锁密码本周已更新")
+    insert_active_context!("digest", "Weekly digest", "Posted in slack")
+    insert_active_context!("rollout", "Agent rollout", "Bot rollout finished")
+
+    # 45 ASCII words and 39 CJK bigrams. Whichever script the collation sorts
+    # first, a plain slice of the first 32 sorted terms loses the other one.
+    task =
+      "Agent bot backlog branch build cache channel check ci cleanup commit config " <>
+        "context deploy diff docs draft fix flaky follow gate github issue job label " <>
+        "lint log merge migrate monitor owner patch pipeline pr queue release repo " <>
+        "review runner slack staging station summary sync thread " <>
+        "查上海办公室厕所最新密码 请把发布流程整理成文档并同步给全体同事周五之前完成评审工作"
+
+    assert {:ok, entries} = TriageProductRuntime.list_active_context("project-1", query: task)
+    assert entries |> Enum.map(& &1.entry_id) |> Enum.sort() == ["office-door", "rollout"]
+
+    # A query with one term still matches an entry with that one term.
+    assert {:ok, [%{entry_id: "digest"}]} =
+             TriageProductRuntime.list_active_context("project-1", query: "slack")
+  end
+
   test "a retryable failure is audited and returned to pending" do
     seed_obligation!("run-retry", [])
     assert {:ok, [first]} = TriageProductRuntime.claim_obligations("pod-a")
@@ -706,6 +728,24 @@ defmodule SalixStore.TriageProductRuntimeTest do
              TriageProductRuntime.settle_claim(second, audit_effect(:applied))
 
     assert %{rows: [[2]]} = Repo.query!("SELECT count(*) FROM triage_product_effect_attempts")
+  end
+
+  defp insert_active_context!(entry_id, subject, value) do
+    Repo.query!(
+      """
+      INSERT INTO triage_context_entries
+        (entry_id, project_id, agent_id, kind, subject_key, value_key, evidence_key,
+         state, payload, inserted_at, updated_at)
+      VALUES ($1, 'project-1', 'agent-1', 'project_fact', $2, $3, $4, 'active', $5, now(), now())
+      """,
+      [
+        entry_id,
+        Crypto.hex("#{entry_id}-subject"),
+        Crypto.hex("#{entry_id}-value"),
+        Crypto.hex("#{entry_id}-evidence"),
+        %{"subject" => subject, "value" => value, "confidence" => "explicit", "source_refs" => []}
+      ]
+    )
   end
 
   defp seed_obligation!(

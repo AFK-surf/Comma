@@ -52,6 +52,7 @@ const MAX_PROVISIONING_WAIT_SECONDS = 10;
 import { z } from "zod";
 import type { Account } from "../account.ts";
 import type { ChatSessionIdentity, TaskSummary } from "../contract.ts";
+import type { Workspaces } from "../workspaces.ts";
 import { readFile } from "../files.ts";
 import type { Ctx } from "../ctx.ts";
 import type { ClientLocation } from "../location-sharing.ts";
@@ -221,6 +222,8 @@ const ACCOUNT_WAIT_MS = 10_000;
 
 export class Chat {
   readonly #ctx: Ctx;
+  readonly #workspaces: Workspaces | undefined;
+  #activeWorkspaceId: string | null | undefined;
   /** Conversations the coordinator does not hold (a Task a station hosts): their views are shown and acted on there. */
   hosted: HostedConversations | undefined;
   /** Told a Task's facts (status, title, version) each time a chat's read of its conversation changes them. */
@@ -282,8 +285,10 @@ export class Chat {
     return this.#locale;
   }
 
-  constructor(ctx: Ctx) {
+  constructor(ctx: Ctx, workspaces?: Workspaces) {
     this.#ctx = ctx;
+    this.#workspaces = workspaces;
+    this.#activeWorkspaceId = this.#resolvedActiveWorkspaceId();
     this.#env = coreChatEnv(ctx);
     // Kept on the device: a conversation a window shows keeps itself current through its channel.
     this.#store = new ChatStore(ctx, this.#env, (target) =>
@@ -351,9 +356,32 @@ export class Chat {
       this.#invalidate();
     });
     // After the session's own change above: a resolution starts on the coordinator of the new session.
-    this.#workspaceChats = new WorkspaceChats(ctx, (workspaceId) =>
-      this.#coordinator.resolveWorkspaceChat(workspaceId)
+    this.#workspaceChats = new WorkspaceChats(
+      ctx,
+      (workspaceId) => this.#coordinator.resolveWorkspaceChat(workspaceId),
+      () => this.#resolvedActiveWorkspaceId()
     );
+    workspaces?.onChange(() => {
+      const prev = this.#activeWorkspaceId;
+      const next = this.#resolvedActiveWorkspaceId();
+      this.#activeWorkspaceId = next;
+      if (typeof prev === "string" && prev !== next) {
+        this.#coordinator.disposeWorkspaceIdle(prev);
+        this.#workspaceChats.activeWorkspaceChanged();
+        return;
+      }
+      if ((prev === null && next !== null) || (prev === undefined && next === null)) {
+        this.#workspaceChats.activeWorkspaceChanged();
+        return;
+      }
+      if (
+        prev === undefined &&
+        typeof next === "string" &&
+        this.#workspaceChats.unscopedNeedsRestartFor(next)
+      ) {
+        this.#workspaceChats.activeWorkspaceChanged();
+      }
+    });
     this.#calls();
   }
 
@@ -684,12 +712,23 @@ export class Chat {
       : this.#coordinator.state().revision;
   }
 
+  #resolvedActiveWorkspaceId(): string | null | undefined {
+    const resolved = this.#workspaces?.resolve("");
+    if (!resolved) return undefined;
+    if (resolved.status !== "ready") {
+      return resolved.selected ? null : undefined;
+    }
+    if (resolved.workspace) return resolved.workspace.id;
+    return resolved.selected ? null : undefined;
+  }
+
   #create(): ChatCoordinator {
     const ctx = this.#ctx;
     const env = this.#env;
     const options = {
       env,
       store: this.#store,
+      activeWorkspaceId: () => this.#resolvedActiveWorkspaceId(),
       createSessionBoundApi: () => {
         const account = ctx.session.current();
         if (!account) throw new StaleChatSessionError();

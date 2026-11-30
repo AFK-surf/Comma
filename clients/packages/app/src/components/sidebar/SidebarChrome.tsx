@@ -1,4 +1,8 @@
+import { useCall, useTopic } from "@comma/core-client";
+import type { TeamWorkspaceInvitation, WorkspaceSummary } from "@comma/core/contract";
 import { useCommaMessages } from "@comma/i18n/react";
+import { Badge } from "@comma/ui/components/Badge";
+import { Button } from "@comma/ui/components/Button";
 import { CallIcon, CheckIcon, ChevronRightSmallIcon } from "@comma/ui/components/icons";
 import {
   Menu,
@@ -19,8 +23,10 @@ import {
   leftRailNavClassName,
 } from "@comma/ui/components/left-rail";
 import { useLocation, useNavigate, useRouter } from "@tanstack/react-router";
+import { Button as AriaButton } from "react-aria-components";
 import {
   useCallback,
+  useEffect,
   useMemo,
   useRef,
   useState,
@@ -39,6 +45,12 @@ import {
   useRefreshRequestsOnReturn,
   useRequestArrivalToasts,
 } from "../inbox/TaskRequestInbox";
+import {
+  useActiveWorkspace,
+  usePeopleEnabled,
+  useSelectWorkspace,
+  useWorkspaces,
+} from "../activeWorkspace";
 import { useCommaAuth } from "../auth-context";
 import { useCommaClientSettings } from "../commaClientSettings";
 import { UserAvatar } from "../UserAvatar";
@@ -89,7 +101,7 @@ export function SidebarChrome() {
   const inboxUnread = useInboxTabUnread();
   const { isGuest = false } = useCommaAuth();
   const storedOrder = settings.sidebarNavOrder;
-  const peopleEnabled = settings.peopleEnabled;
+  const peopleEnabled = usePeopleEnabled(!isGuest);
   // A guest Session has only Home's Router chat; People stays hidden until enabled in Debug.
   const settledOrder = useMemo(
     () =>
@@ -123,36 +135,278 @@ export function SidebarChrome() {
 
   return (
     <div className="comma-sidebar-body flex min-h-0 flex-1 flex-col items-center justify-between pt-sm">
-      <nav
-        aria-label={messages.nav_primary()}
-        className={cx("comma-sidebar-nav", leftRailNavClassName)}
-        ref={listRef}
-      >
-        {order.map((id) => {
-          const item = sidebarItems[id as SidebarNavItemId];
-          return (
-            <div
-              className="comma-sidebar-nav-row"
-              data-nav-id={id}
-              data-testid="comma-sidebar-nav-row"
-              key={id}
-              ref={(element) => registerRow(id, element)}
-              {...rowProps(id)}
-            >
-              {item.id === "home" ? (
-                <HomeSidebarNavLink item={item} tooltipDisabled={dragging} />
-              ) : (
-                <SidebarNavLink
-                  badge={item.id === "inbox" && inboxUnread}
-                  item={item}
-                  tooltipDisabled={dragging}
-                />
-              )}
-            </div>
-          );
-        })}
-      </nav>
+      <div className="flex w-full flex-col items-center gap-xs">
+        {!isGuest ? <SidebarWorkspaceSwitcher /> : null}
+        <nav
+          aria-label={messages.nav_primary()}
+          className={cx("comma-sidebar-nav", leftRailNavClassName)}
+          ref={listRef}
+        >
+          {order.map((id) => {
+            const item = sidebarItems[id as SidebarNavItemId];
+            return (
+              <div
+                className="comma-sidebar-nav-row"
+                data-nav-id={id}
+                data-testid="comma-sidebar-nav-row"
+                key={id}
+                ref={(element) => registerRow(id, element)}
+                {...rowProps(id)}
+              >
+                {item.id === "home" ? (
+                  <HomeSidebarNavLink item={item} tooltipDisabled={dragging} />
+                ) : (
+                  <SidebarNavLink
+                    badge={item.id === "inbox" && inboxUnread}
+                    item={item}
+                    tooltipDisabled={dragging}
+                  />
+                )}
+              </div>
+            );
+          })}
+        </nav>
+      </div>
       <SidebarSettingsItem />
+    </div>
+  );
+}
+
+function workspaceInitials(workspace: WorkspaceSummary): string {
+  const source = (workspace.orgName || workspace.name || "W").trim();
+  const parts = source.split(/\s+/).filter(Boolean);
+  if (parts.length >= 2) {
+    return `${parts[0]![0] ?? ""}${parts[1]![0] ?? ""}`.toUpperCase();
+  }
+  return source.slice(0, 2).toUpperCase();
+}
+
+function isWorkspaceDetailPath(pathname: string): boolean {
+  return (
+    pathname.startsWith("/tasks/") ||
+    pathname.startsWith("/chat/") ||
+    pathname.startsWith("/apps/") ||
+    pathname.startsWith("/drive/")
+  );
+}
+
+function SidebarWorkspaceSwitcher() {
+  const messages = useCommaMessages();
+  const call = useCall();
+  const navigate = useNavigate();
+  const location = useLocation();
+  const selectWorkspace = useSelectWorkspace();
+  const active = useActiveWorkspace()?.workspace ?? null;
+  const workspacesValue = useWorkspaces();
+  const invitationsValue = useTopic({ topic: "teamWorkspaceInvitations" }).value;
+  const workspaces = workspacesValue?.workspaces ?? [];
+  const invitations = invitationsValue?.invitations ?? [];
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [busyBindingId, setBusyBindingId] = useState<string | null>(null);
+  const triggerRef = useRef<HTMLSpanElement>(null);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onFocus = () => {
+      void call("teamWorkspaceInvitations.refresh", { minIntervalMs: 30_000 }).catch(
+        () => undefined
+      );
+    };
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [call]);
+
+  const visible = workspaces.length >= 2 || invitations.length > 0;
+  if (!visible) return null;
+
+  const current =
+    workspaces.find((w) => w.id === active?.id) ?? active ?? workspaces[0] ?? null;
+  const isTeam = current?.kind === "team";
+  const currentLabel = isTeam
+    ? (current?.orgName ?? current?.name ?? messages.workspace_team_badge())
+    : current?.kind === "guest"
+      ? current.name || messages.workspace_personal_label()
+      : messages.workspace_personal_label();
+
+  const handleSelectWorkspace = (target: WorkspaceSummary) => {
+    setMenuOpen(false);
+    if (target.id === current?.id) return;
+    if (
+      isWorkspaceDetailPath(location.pathname) ||
+      Boolean((location.search as Record<string, unknown> | undefined)?.workspace)
+    ) {
+      void navigate({
+        to: isWorkspaceDetailPath(location.pathname) ? "/" : location.pathname,
+        search: {},
+        replace: true,
+      });
+    }
+    selectWorkspace(target.id);
+  };
+
+  const handleInvitation = async (
+    invitation: TeamWorkspaceInvitation,
+    decision: "accept" | "decline"
+  ) => {
+    setBusyBindingId(invitation.bindingId);
+    try {
+      if (decision === "accept") {
+        const result = await call("teamWorkspaceInvitations.accept", {
+          bindingId: invitation.bindingId,
+          bindingVersion: invitation.bindingVersion,
+        });
+        toast.success(
+          messages.workspace_invitation_accepted({ orgName: invitation.orgName })
+        );
+        if (result.workspace?.id) {
+          if (isWorkspaceDetailPath(location.pathname)) {
+            void navigate({ to: "/" });
+          }
+          selectWorkspace(result.workspace.id);
+        }
+      } else {
+        await call("teamWorkspaceInvitations.decline", {
+          bindingId: invitation.bindingId,
+          bindingVersion: invitation.bindingVersion,
+        });
+        toast.info(messages.workspace_invitation_declined());
+      }
+    } catch {
+      toast.error(messages.workspace_invitation_failed());
+    } finally {
+      setBusyBindingId(null);
+    }
+  };
+
+  return (
+    <div
+      className="mb-xs flex w-full flex-col items-center px-xs"
+      data-testid="sidebar-workspace-switcher"
+    >
+      <MenuTrigger isOpen={menuOpen} onOpenChange={setMenuOpen}>
+        <SidebarItemTooltip
+          isDisabled={menuOpen}
+          label={`${messages.nav_workspace_switcher()}: ${currentLabel}`}
+          triggerRef={triggerRef}
+        >
+          <AriaButton
+            aria-label={messages.nav_workspace_switcher()}
+            className={cx(
+              "relative flex size-9 cursor-default items-center justify-center rounded-lg border text-center outline-none transition-colors",
+              isTeam
+                ? "border-brand-subtle bg-secondary text-primary"
+                : "border-secondary bg-primary text-secondary hover:bg-secondary",
+              menuOpen && "ring-1 ring-brand"
+            )}
+            data-testid="sidebar-workspace-switcher-button"
+            data-workspace-kind={isTeam ? "team" : (current?.kind ?? "standard")}
+          >
+            <span
+              className="flex items-center justify-center text-xs font-semibold leading-none tracking-tight text-primary"
+              ref={triggerRef}
+            >
+              {current ? workspaceInitials(current) : "P"}
+            </span>
+            {invitations.length > 0 ? (
+              <span
+                aria-hidden="true"
+                className="absolute -right-0.5 -top-0.5 size-2 rounded-full bg-brand-solid ring-2 ring-primary"
+              />
+            ) : null}
+          </AriaButton>
+        </SidebarItemTooltip>
+        <MenuPopover offset={6} placement="right top">
+          <div className="flex min-w-64 flex-col rounded-xl border border-secondary bg-primary p-1 shadow-lg">
+            <Menu
+              aria-label={messages.nav_workspace_switcher()}
+              className={cx(
+                menuCompactClasses,
+                "w-full border-0 bg-transparent p-0 shadow-none"
+              )}
+            >
+              {workspaces.map((ws) => {
+                const wsIsTeam = ws.kind === "team";
+                const wsLabel = wsIsTeam
+                  ? (ws.orgName ?? ws.name)
+                  : ws.kind === "guest"
+                    ? ws.name || messages.workspace_personal_label()
+                    : messages.workspace_personal_label();
+                const selected = ws.id === current?.id;
+                return (
+                  <MenuItem
+                    id={`ws-${ws.id}`}
+                    key={ws.id}
+                    onAction={() => handleSelectWorkspace(ws)}
+                    shortcut={
+                      selected ? (
+                        <CheckIcon className="size-4" />
+                      ) : wsIsTeam ? (
+                        <Badge color="gray" size="sm">
+                          {messages.workspace_team_badge()}
+                        </Badge>
+                      ) : undefined
+                    }
+                    textValue={wsLabel}
+                  >
+                    {wsLabel}
+                  </MenuItem>
+                );
+              })}
+            </Menu>
+            {invitations.length > 0 ? (
+              <div
+                className="mt-1 border-t border-secondary px-2 py-2"
+                data-testid="sidebar-workspace-invitations"
+              >
+                <p className="mb-1.5 text-xs font-medium text-tertiary">
+                  {messages.workspace_invitation_section()}
+                </p>
+                <div className="flex flex-col gap-2">
+                  {invitations.map((inv) => {
+                    const busy = busyBindingId === inv.bindingId;
+                    return (
+                      <div
+                        className="flex flex-col gap-1.5 rounded-lg bg-secondary/50 p-2"
+                        key={`${inv.bindingId}:${inv.bindingVersion}`}
+                      >
+                        <div className="text-xs font-medium text-primary">
+                          {messages.workspace_invitation_title({
+                            orgName: inv.orgName,
+                          })}
+                        </div>
+                        <div className="text-xs text-tertiary">
+                          {messages.workspace_invitation_body({
+                            orgName: inv.orgName,
+                            email: inv.commaEmail,
+                          })}
+                        </div>
+                        <div className="flex items-center justify-end gap-1.5 pt-0.5">
+                          <Button
+                            hierarchy="tertiary-gray"
+                            isDisabled={busy}
+                            onPress={() => void handleInvitation(inv, "decline")}
+                            size="xs"
+                          >
+                            {messages.workspace_invitation_decline()}
+                          </Button>
+                          <Button
+                            hierarchy="primary"
+                            isDisabled={busy}
+                            onPress={() => void handleInvitation(inv, "accept")}
+                            size="xs"
+                          >
+                            {messages.workspace_invitation_accept()}
+                          </Button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : null}
+          </div>
+        </MenuPopover>
+      </MenuTrigger>
     </div>
   );
 }

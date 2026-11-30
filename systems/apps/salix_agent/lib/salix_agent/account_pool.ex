@@ -1513,7 +1513,7 @@ defmodule SalixAgent.AccountPool do
 
       attempts =
         for record <- keys, {:ok, request, protocol} <- [key_route(record, model)] do
-          {:platform_key, %{"source" => "platform", served: served},
+          {:platform_key, %{"source" => "platform", served: served, account_id: record["id"]},
            fn -> open_platform_key(base, record, request, protocol) end}
         end
 
@@ -1544,10 +1544,13 @@ defmodule SalixAgent.AccountPool do
     {:error, meta} =
       SalixAgent.LLM.Error.http("catalog", 503, "credits do not cover the platform model")
 
+    availability = SalixAgent.BillingAvailability.error(decision)
+    funding = Map.merge(availability["funding"] || %{}, %{"source" => "platform"})
+
     {:error,
      meta
-     |> Map.merge(SalixAgent.BillingAvailability.error(decision))
-     |> Map.merge(%{"retryable" => false, "funding" => %{"source" => "platform"}})}
+     |> Map.merge(availability)
+     |> Map.merge(%{"retryable" => false, "funding" => funding})}
   end
 
   @doc "Whether a tenant's Profile can serve a catalog model at all."
@@ -2126,7 +2129,8 @@ defmodule SalixAgent.AccountPool do
 
   defp key_attempts(tenant, base, model, keys) do
     for record <- keys, {:ok, request, protocol} <- [key_route(record, model)] do
-      {:api_key, funding(record["source"] || "custom", record),
+      {:api_key,
+       funding(record["source"] || "custom", record) |> Map.put(:account_id, record["id"]),
        fn -> open_key(tenant, base, record, request, protocol, "tenant") end}
     end
   end
@@ -2391,6 +2395,20 @@ defmodule SalixAgent.AccountPool do
       :ok ->
         run_attempts(rest, calls, started?, identity, last)
 
+      {:ok, decision} when is_map(decision) ->
+        rest =
+          Enum.map(rest, fn
+            {:platform_key, %{served: served} = funding, prepare} when is_map(served) ->
+              {:platform_key,
+               Map.put(funding, :served, Map.put(served, "admission_decision", decision)),
+               prepare}
+
+            other ->
+              other
+          end)
+
+        run_attempts(rest, calls, started?, identity, last)
+
       {:error, decision} ->
         rest = Enum.reject(rest, &match?({:platform_key, _, _}, &1))
 
@@ -2412,9 +2430,16 @@ defmodule SalixAgent.AccountPool do
          last
        ) do
     {served, funding} = Map.pop(funding, :served)
+    {account, funding} = Map.pop(funding, :account_id)
 
     case prepare.() do
       nil ->
+        # A key Profile whose sealed key does not open (or has none) serves
+        # nothing; say which, since the request may then end as a bare 503.
+        Log.context([account_id: account], fn ->
+          Log.emit("catalog_attempt_unavailable", outcome: "error", error_code: "unavailable")
+        end)
+
         run_attempts(rest, calls, started?, identity, last)
 
       opts ->
@@ -2426,8 +2451,12 @@ defmodule SalixAgent.AccountPool do
               {:subscription, model} ->
                 dispatch_pool(opts, call, started?, identity, on_received, model)
 
+              # Each key's own answer, so a failed catalog dispatch shows
+              # which Profile failed and how, as a subscription attempt does.
               kind when kind in [:api_key, :platform_key] ->
-                call.(opts)
+                Log.context([account_id: account], fn ->
+                  Log.span("catalog_key_attempt", [], fn -> call.(opts) end)
+                end)
             end
 
           case tag_funding(result, funding) do

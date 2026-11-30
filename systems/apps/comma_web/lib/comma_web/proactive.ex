@@ -156,10 +156,10 @@ defmodule CommaWeb.Proactive do
   defp link_target(url), do: url |> String.replace(" ", "%20") |> String.replace(")", "%29")
 
   def scope(ctx) do
-    principal = SalixAgent.IFC.principal(ctx[:trusted_origin])
+    principal = SalixAgent.Principal.from_origin(ctx[:trusted_origin])
 
     with true <- not is_nil(principal),
-         {:ok, user_id} <- principal_owner(SalixIFC.Principal.key(principal), ctx),
+         {:ok, user_id} <- principal_owner(SalixAgent.Principal.key(principal), ctx),
          {:ok, workspace} <-
            Comma.Workspaces.authorize_group(%{"id" => user_id}, %{}, ctx[:group_id]),
          true <- workspace["salix_tenant_id"] == ctx[:tenant_id] do

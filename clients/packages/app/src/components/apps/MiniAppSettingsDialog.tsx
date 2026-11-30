@@ -19,6 +19,7 @@ import { toast } from "@comma/ui/components/toast";
 import { useState } from "react";
 import { MiniAppScreenshots } from "./MiniAppScreenshots";
 import { MiniAppLinkField } from "./MiniAppLinkField";
+import { useIsTeamScope } from "../activeWorkspace";
 
 type Messages = ReturnType<typeof useCommaMessages>;
 
@@ -141,6 +142,8 @@ function AppSettings({
   const messages = useCommaMessages();
   const call = useCall();
   const owner = app.workspace_id === workspaceId;
+  // A team workspace's app stays in its organization: no public link.
+  const team = useIsTeamScope({ workspaceId });
   const [secret, setSecret] = useState<{ name: string; value: string }>();
   const [deleting, setDeleting] = useState(false);
   const target = { workspace: workspaceId, app: app.id };
@@ -157,6 +160,9 @@ function AppSettings({
       id: "app.visibility",
       density: "compact",
       title: messages.mini_app_visibility(),
+      ...(team
+        ? { description: messages.team_workspace_public_link_unavailable() }
+        : {}),
       control: {
         type: "dropdown",
         ariaLabel: messages.mini_app_visibility(),
@@ -164,10 +170,13 @@ function AppSettings({
         items: [
           { id: "private", label: messages.mini_app_visibility_private() },
           { id: "workspace", label: messages.mini_app_visibility_workspace() },
-          { id: "link", label: messages.mini_app_visibility_link() },
+          ...(team === false || app.visibility === "link"
+            ? [{ id: "link", label: messages.mini_app_visibility_link() }]
+            : []),
         ],
         onChange: (visibility) => {
-          if (!isVisibility(visibility)) return;
+          if (!isVisibility(visibility) || (team !== false && visibility === "link"))
+            return;
           // Anyone with the link needs the link: it is made at once.
           change(async () => {
             await call("miniApps.update", { ...target, visibility });

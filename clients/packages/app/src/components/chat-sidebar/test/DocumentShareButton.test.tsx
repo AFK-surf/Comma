@@ -78,3 +78,42 @@ it("says a link shows another version than the page, and moves the link to the p
     { group: "grp", conversation: "cnv", message: "m2", index: 1 },
   ]);
 });
+
+it("offers no public link for a team workspace's document, and reads none", async () => {
+  const calls: [string, unknown][] = [];
+  const core = createScriptedCore({
+    values: (topic) =>
+      topic.topic === "workspaces"
+        ? {
+            status: "ready",
+            activeWorkspaceId: "ws_team",
+            workspaces: [
+              {
+                id: "ws_personal",
+                groupId: "grp_p",
+                name: "Personal",
+                kind: "standard",
+              },
+              { id: "ws_team", groupId: "grp", name: "Acme", kind: "team" },
+            ],
+          }
+        : topic.topic === "workspace"
+          ? {
+              status: "ready",
+              selected: true,
+              workspace: { id: "ws_team", groupId: "grp", name: "Acme", kind: "team" },
+            }
+          : undefined,
+    calls: (name, params) => {
+      calls.push([name, params]);
+      return null;
+    },
+  });
+  render(core.wrap(<DocumentShareButton target={target} />));
+  fireEvent.click(screen.getByRole("button", { name: "Share" }));
+  expect(
+    await screen.findByTestId("document-share-team-unavailable")
+  ).toHaveTextContent("Public links aren't available in team workspaces.");
+  expect(screen.queryByRole("button", { name: "Create public link" })).toBeNull();
+  expect(calls).toEqual([]);
+});

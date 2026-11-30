@@ -182,6 +182,60 @@ describe("the Codex driver", { concurrency: true }, () => {
     assert.equal(classifyCodexError({ serverOverloaded: null }), "rate_limit");
   });
 
+  // Its login lasting days, or about to run out (0: as a lent login whose end is not known).
+  for (const until of [4_102_444_800_000, 0]) {
+    test(`a borrowed login refused (no codexErrorInfo) fails as auth; the next thread opened starts the app-server on a login lent anew${until === 0 ? " (one about to run out)" : ""}`, async () => {
+      const lends: boolean[] = [];
+      const p = profile({ credential: "subscription", source: "codex" });
+      const d = driver({ lent: { borrowed: (x) => x.id === p.id, write: async (_x, rejected) => (lends.push(rejected), until) } });
+      const a = listen();
+      const one = await d.open(options(p), a.push);
+      await one.prompt("fail:login");
+      await a.until(ended(1));
+      assert.deepEqual(outcome(a.events), { kind: "failed", reason: "auth", message: "workspace routing discovery unauthorized (401)" });
+      await one.dispose();
+      const b = listen();
+      const again = await d.open(options(p, { resume: one.id() }), b.push);
+      await again.prompt("say:back");
+      await b.until(ended(1));
+      assert.deepEqual(outcome(b.events), { kind: "completed" });
+      assert.deepEqual(lends, [false, true]);
+      assert.equal(starts(p.dump).length, 2);
+      if (until !== 0) {
+        // Started on the new login, it is not started again.
+        await d.open(options(p), () => {});
+        assert.equal(starts(p.dump).length, 2);
+      }
+    });
+  }
+
+  test("a borrowed login refused while another thread's turn runs: lent anew once that turn ends", async () => {
+    const lends: boolean[] = [];
+    const p = profile({ credential: "subscription", source: "codex" });
+    const d = driver({ lent: { borrowed: (x) => x.id === p.id, write: async (_x, rejected) => (lends.push(rejected), 4_102_444_800_000) } });
+    const a = listen();
+    const b = listen();
+    const one = await d.open(options(p), a.push);
+    const other = await d.open(options(p), b.push);
+    const g = gates(p.dump, "refused");
+    await other.prompt("gate:2:1:refused");
+    await b.until((e) => deltas(e).length >= 1);
+    await one.prompt("fail:login");
+    await a.until(ended(1));
+    await one.dispose();
+    let opened = false;
+    const again = d.open(options(p, { resume: one.id() }), () => {}).then((s) => ((opened = true), s));
+    await g.open("a");
+    await eventually(g.said);
+    assert.equal(opened, false, "waits for the turn on the refused login to end");
+    assert.equal(starts(p.dump).length, 1);
+    await g.open("b");
+    await b.until(ended(1));
+    await again;
+    assert.deepEqual(lends, [false, true]);
+    assert.equal(starts(p.dump).length, 2);
+  });
+
   test("abort interrupts the running turn by its id; steer adds to it, and is refused with nothing running", async () => {
     const d = driver();
     const p = profile();

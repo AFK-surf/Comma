@@ -124,14 +124,11 @@ defmodule SalixIM.AgentDeliveryPayload do
          {:ok, trusted_origin} <-
            provider_router_trusted_origin(group, metadata, source_message_id, trusted_source_text)
            |> bind_triage_handoff(Keyword.get(opts, :trusted_triage_handoff), router_agent) do
-      {rendered_content, trusted_origin} =
-        router_message_content(group, content, metadata, trusted_origin)
-
       {:ok,
        %{
          "participant_payload" => %{"session_id" => session_id},
          "delivery_session_name" => Keyword.get(opts, :session_name, "Comma"),
-         "content" => rendered_content,
+         "content" => router_message_content(group, content, metadata),
          "trusted_origin" => trusted_origin,
          "source_sent_at_ms" => provider_source_time(metadata),
          "provider_reply_obligation" =>
@@ -244,18 +241,6 @@ defmodule SalixIM.AgentDeliveryPayload do
 
       origin
       |> Map.put("principal_ref", principal_ref)
-      # The audience this content entered with, sealed beside the identity it
-      # entered with. Assigned from provider facts, never from the model, and
-      # never revised afterwards: a stored label records what the audience was
-      # (docs/verification.md).
-      |> Map.put(
-        "ifc",
-        SalixIM.IFC.Ingress.provider_block(
-          group,
-          Map.put(metadata, "source_actor_type", source_actor_type),
-          principal_ref
-        )
-      )
       |> reject_blank()
     end
   end
@@ -341,29 +326,8 @@ defmodule SalixIM.AgentDeliveryPayload do
     end
   end
 
-  defp router_message_content(group, content, metadata, origin) do
-    if SalixIM.IFC.Ingress.enabled?(group) do
-      ingress = get_in(origin || %{}, ["ifc", "label"])
-
-      segments =
-        [
-          %{"content" => to_string_safe(content), "label" => ingress},
-          %{
-            "content" => String.trim_trailing(task_creation_context(group), "\n"),
-            "label" => ["group|" <> group["group_id"]]
-          },
-          %{"content" => source_context(metadata), "label" => ingress}
-        ]
-        |> Enum.reject(&(&1["content"] == ""))
-
-      origin =
-        if is_map(origin), do: Map.put(origin, "projection_segments", segments), else: origin
-
-      {Enum.map_join(segments, "\n", & &1["content"]), origin}
-    else
-      {task_creation_context(group) <> provider_message_content(content, metadata), origin}
-    end
-  end
+  defp router_message_content(group, content, metadata),
+    do: task_creation_context(group) <> provider_message_content(content, metadata)
 
   def provider_message_content(content, metadata) do
     content = to_string_safe(content)
@@ -574,6 +538,7 @@ defmodule SalixIM.AgentDeliveryPayload do
            |> Enum.reject(fn {_key, value} -> value == "" end)
            |> Enum.map(fn {key, value} -> key <> "=" <> reminder_value(value) end)) ++
           recipient_identity_lines(metadata) ++
+          im_guest_trial_lines(provider, metadata) ++
           ["</system-reminder>"]
 
       Enum.join(lines, "\n")
@@ -588,6 +553,24 @@ defmodule SalixIM.AgentDeliveryPayload do
       identity -> ["recipient_im_identity=" <> identity]
     end
   end
+
+  defp im_guest_trial_lines(provider, %{"guest_signup_url" => url} = metadata)
+       when provider in ["imessage", "telegram"] and is_binary(url) and url != "" do
+    connect_id = trim(metadata["connect_id"])
+    send_tool = "im_api.#{provider}.send_message"
+
+    [
+      "guest_trial=true",
+      "guest_signup_url=" <> reminder_value(url),
+      "This user is in an unbound #{provider} guest preview (Router-only: no Tasks, Workers, Cloud VM, devices, or external accounts). " <>
+        "Reply directly on #{provider} using #{send_tool} with connect_id=#{connect_id}. " <>
+        "During normal chat, just answer naturally and never mention credits, balances, billing, or limits. " <>
+        "Only if they ask to create a Task, run background work, connect accounts, or sign up, invite them to create a free Comma account using the exact guest_signup_url above. " <>
+        "Never ask them to pay or add credits."
+    ]
+  end
+
+  defp im_guest_trial_lines(_provider, _metadata), do: []
 
   defp provider_reply_help_hint(
          "slack",
@@ -679,6 +662,11 @@ defmodule SalixIM.AgentDeliveryPayload do
   # An API message has no reply channel of its own: the calling system posted
   # it and is not listening. Whatever needs saying goes to the group's people
   # through the channels the group already has.
+  defp provider_reply_help_hint("imessage", _metadata),
+    do:
+      "Reply in this iMessage chat with im_api.imessage.send_message using the source connect_id. " <>
+        "iMessage shows plain text without Markdown. Read help for im_api.imessage operations on first use."
+
   defp provider_reply_help_hint("api", _metadata),
     do:
       "This message was posted by an external system holding one of this group's named inbound API keys. There is no reply channel to that system. To inform people, use the group's existing channels (the Comma conversation, Slack, Feishu); to act, create a Task as for any other message."

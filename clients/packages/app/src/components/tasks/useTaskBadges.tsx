@@ -17,7 +17,7 @@ import {
 } from "./taskChips";
 import { taskLoopFilterKey } from "./taskLoopLabels";
 import { requestPersonKey } from "./requestPeople";
-import { useOptionalCommaClientSettings } from "../commaClientSettings";
+import { usePeopleEnabled } from "../activeWorkspace";
 import { TaskTogetherChip } from "../people/TogetherChip";
 import { taskOriginKey, taskOriginLabel, type TaskOriginKey } from "./taskOrigin";
 import type { TasksFilterLink } from "./taskChips";
@@ -270,7 +270,7 @@ export function TaskBadgeChips({
   together?: readonly string[] | undefined;
 }) {
   const messages = useCommaMessages();
-  const peopleEnabled = useOptionalCommaClientSettings()?.peopleEnabled ?? false;
+  const peopleEnabled = usePeopleEnabled();
   const isMonoid = runsOn?.kind === "stillfail";
   const showOriginChip =
     origin && !(isMonoid && (origin === "comma" || origin === "monoid"));

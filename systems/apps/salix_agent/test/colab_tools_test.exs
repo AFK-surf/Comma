@@ -19,7 +19,6 @@ defmodule SalixAgent.Colab.ToolsTest do
 
   alias SalixAgent.{CapabilityRequests, PluginStore, ToolDisclosure, Tools}
   alias SalixAgent.Colab.{Account, Leases, Pool}
-  alias SalixAgent.IFC.Destination
   alias SalixAgent.Tools.Colab
   alias SalixStore.{Ids, Repo, TenantProfiles}
 
@@ -181,32 +180,6 @@ defmodule SalixAgent.Colab.ToolsTest do
     assert {:error, :plugin_disabled} = Pool.authorize(ctx, tenant, "colab.stop")
   end
 
-  test "IFC Destination classification and additional_destinations for all 5 colab.* tools", %{
-    ctx: ctx
-  } do
-    assert {:read, %{}} = Destination.describe("colab.status", %{}, ctx)
-    assert {:none, %{}} = Destination.describe("colab.stop", %{"vm_id" => "colab_1"}, ctx)
-    assert {:egress, %{"kind" => "public"}} = Destination.describe("colab.exec", %{}, ctx)
-    assert {:egress, %{"kind" => "public"}} = Destination.describe("colab.upload", %{}, ctx)
-    assert {:egress, %{"kind" => "public"}} = Destination.describe("colab.download", %{}, ctx)
-
-    assert [{:persist, %{"kind" => "drive", "path" => "/drive/out.png", "group_id" => g}}] =
-             Destination.additional_destinations(
-               "colab.download",
-               %{"destination" => "/drive/out.png"},
-               ctx
-             )
-
-    assert g == ctx.group_id
-
-    assert [{:persist, %{"kind" => "agent_private"}}] =
-             Destination.additional_destinations(
-               "colab.download",
-               %{"destination" => "/outputs/out.png"},
-               ctx
-             )
-  end
-
   test "ToolDisclosure gates colab.* by group active account, guest policy, and owner leases", %{
     tenant: tenant,
     group: group,
@@ -283,7 +256,7 @@ defmodule SalixAgent.Colab.ToolsTest do
     refute Enum.any?(disc_other["tools"], &String.starts_with?(&1["name"], "colab."))
   end
 
-  test "cross-scope isolation (session vs task), {group} audience label, and CapabilityRequests.complete_plugin_install_strict/3",
+  test "cross-scope isolation (session vs task) and CapabilityRequests.complete_plugin_install_strict/3",
        %{tenant: tenant, group: group, agent: agent, user_id: user_id, ctx: ctx} do
     assert :ok = CapabilityRequests.complete_plugin_install_strict(group, tenant, "google-colab")
 
@@ -308,10 +281,7 @@ defmodule SalixAgent.Colab.ToolsTest do
 
     assert %{"ok" => false, "error" => %{"code" => "vm_not_found"}} = Jason.decode!(body)
 
-    ifc_ctx = Map.put(ctx, :ifc, %{})
-    assert {:tool_ifc, json, [], %{"label" => encoded_label}} = Colab.status(%{}, ifc_ctx)
-    assert is_list(encoded_label)
-    decoded = Jason.decode!(json)
+    decoded = Jason.decode!(Colab.status(%{}, ctx))
     assert [%{"email" => "al***@gmail.com"}] = decoded["accounts"]
     assert [%{"vm_id" => vm_id}] = decoded["vms"]
     assert vm_id == active.vm_id
@@ -368,7 +338,7 @@ defmodule SalixAgent.Colab.ToolsTest do
     end
   end
 
-  test "raised exception inside Drive stream during colab.upload still carries {group} IFC label and never leaks raw exception",
+  test "raised exception inside Drive stream during colab.upload never leaks raw exception",
        %{tenant: tenant, group: group, user_id: user_id, ctx: ctx} do
     prev_drive = SystemsRuntime.get_env(:salix_agent, :drive_mod)
     SystemsRuntime.put_env(:salix_agent, :drive_mod, RaisingDrive)
@@ -420,7 +390,7 @@ defmodule SalixAgent.Colab.ToolsTest do
     end)
 
     disc = ToolDisclosure.materialize_static("worker", :internal, ctx)
-    exec_ctx = ctx |> Map.put(:ifc, %{}) |> Map.put(:tool_disclosure, disc)
+    exec_ctx = Map.put(ctx, :tool_disclosure, disc)
 
     [tool_res] =
       Tools.execute(
@@ -439,8 +409,6 @@ defmodule SalixAgent.Colab.ToolsTest do
       )
 
     assert tool_res.error == true
-    assert is_list(get_in(tool_res, [:ifc, "label"]))
-    assert Enum.any?(get_in(tool_res, [:ifc, "label"]), &String.contains?(&1, group))
     refute tool_res.content =~ "stream timeout secret"
 
     [nul_res] =
@@ -456,12 +424,10 @@ defmodule SalixAgent.Colab.ToolsTest do
       )
 
     assert nul_res.error == true
-    assert is_list(get_in(nul_res, [:ifc, "label"]))
-    assert Enum.any?(get_in(nul_res, [:ifc, "label"]), &String.contains?(&1, group))
     assert nul_res.content =~ "invalid_argument"
   end
 
-  test "transfer failures carry {group} IFC label and never leak raw upstream error bodies", %{
+  test "transfer failures never leak raw upstream error bodies", %{
     tenant: tenant,
     group: group,
     user_id: user_id,
@@ -477,8 +443,6 @@ defmodule SalixAgent.Colab.ToolsTest do
       Plug.Conn.send_resp(conn, 502, "SENSITIVE_UPSTREAM_BODY_SECRET")
     end)
 
-    ifc_ctx = Map.put(ctx, :ifc, %{})
-
     result =
       Colab.download(
         %{
@@ -486,20 +450,16 @@ defmodule SalixAgent.Colab.ToolsTest do
           "source" => "/content/out.txt",
           "destination" => "/outputs/out.txt"
         },
-        ifc_ctx
+        ctx
       )
 
-    assert {:tool_ifc, {:tool_failure, json, "colab_http_error", "user_reportable", msg, []},
-            %{"label" => encoded_label}} = result
-
-    assert is_list(encoded_label)
-    assert Enum.any?(encoded_label, &String.contains?(&1, group))
+    assert {:tool_failure, json, "colab_http_error", "user_reportable", msg, []} = result
     refute json =~ "SENSITIVE_UPSTREAM_BODY_SECRET"
     refute msg =~ "SENSITIVE_UPSTREAM_BODY_SECRET"
     assert %{"ok" => false, "error" => %{"status" => 502}} = Jason.decode!(json)
 
     disc = ToolDisclosure.materialize_static("worker", :internal, ctx)
-    exec_ctx = ifc_ctx |> Map.put(:tool_disclosure, disc)
+    exec_ctx = Map.put(ctx, :tool_disclosure, disc)
 
     [tool_res] =
       Tools.execute(
@@ -518,7 +478,6 @@ defmodule SalixAgent.Colab.ToolsTest do
       )
 
     assert tool_res.error == true
-    assert is_list(get_in(tool_res, [:ifc, "label"]))
     refute tool_res.content =~ "SENSITIVE_UPSTREAM_BODY_SECRET"
   end
 end

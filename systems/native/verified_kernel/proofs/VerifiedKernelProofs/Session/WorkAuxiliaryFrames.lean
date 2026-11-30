@@ -441,6 +441,40 @@ theorem historyCompaction_auxiliary_frame_step {s e t : Term} {provider : Bool} 
     historyCompaction s e provider j = .ok (t, r) ↔ Except.ok (t, r) = historyCompaction s e provider j ∧ AuxiliaryFrame s t :=
   step_iff historyCompaction_auxiliary_frame
 
+set_option backward.split false in
+/-- A handover moves watermarks and clears the context prefix; it never rewrites the message list. -/
+theorem historyHandover_auxiliary_frame {s e t : Term} {j r : List Term}
+    (h : historyHandover s e j = .ok (t, r)) : AuxiliaryFrame s t := by
+  unfold historyHandover at h
+  repeat' first
+    | (execution_head_is h "VerifiedKernel.Session.recomputeContext"
+       exact recomputeContext_auxiliary_frame h)
+    | (execution_head_is h "Pure.pure"
+       have same := pure_ok h
+       subst t
+       exact auxiliary_frame_refl _)
+    | (execution_head_is h "Bind.bind"
+       have bound := bind_ok h
+       clear h
+       obtain ⟨value, _, prior, h⟩ := bound
+       first
+         | (execution_head_is prior "VerifiedKernel.Data.write"
+            refine auxiliary_frame_trans (write_auxiliary_frame prior (by keys_absent) (by keys_absent)) ?_)
+         | (execution_head_is prior "VerifiedKernel.Session.pruneResultRefs"
+            refine auxiliary_frame_trans (pruneResultRefs_auxiliary_frame prior) ?_)
+         | (execution_head_is prior "VerifiedKernel.Session.pruneCompactResults"
+            refine auxiliary_frame_trans (pruneCompactResults_auxiliary_frame prior) ?_)
+         | (execution_head_is prior "Pure.pure"
+            have same := pure_ok prior
+            subst value)
+         | skip)
+    | dsimp only at h
+    | split at h
+
+theorem historyHandover_auxiliary_frame_step {s e t : Term} {j r : List Term} :
+    historyHandover s e j = .ok (t, r) ↔ Except.ok (t, r) = historyHandover s e j ∧ AuxiliaryFrame s t :=
+  step_iff historyHandover_auxiliary_frame
+
 theorem transcriptToolResult_auxiliary_frame {s e t : Term} {j r : List Term}
     (h : transcriptToolResult s e j = .ok (t, r)) : AuxiliaryFrame s t := by
   unfold transcriptToolResult at h

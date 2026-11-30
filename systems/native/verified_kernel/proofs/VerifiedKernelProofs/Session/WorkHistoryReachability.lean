@@ -97,6 +97,8 @@ theorem inner_auxiliary_numbers {s e t : Term} {j r : List Term}
   obtain ⟨_, h⟩ | ⟨_, h⟩ := h
   · exact (historyCompaction_auxiliary_frame h).numbers numbers
   obtain ⟨_, h⟩ | ⟨_, h⟩ := h
+  · exact (historyHandover_auxiliary_frame h).numbers numbers
+  obtain ⟨_, h⟩ | ⟨_, h⟩ := h
   · exact compactResult_auxiliary_numbers h sorted numbers
   obtain ⟨_, h⟩ | ⟨_, h⟩ := h
   · exact archiveAdvance_auxiliary_numbers h sorted numbers

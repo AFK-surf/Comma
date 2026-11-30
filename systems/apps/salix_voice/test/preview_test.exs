@@ -222,4 +222,32 @@ defmodule SalixVoice.PreviewTest do
 
     settle_refute_receive({:fake_model, _, {:started, _}}, 20)
   end
+
+  test "Preview.sample returns an error when both durable enqueue and direct metering fail" do
+    defmodule PreviewFailMetering do
+      def authorize(_attrs), do: :ok
+      def charge(_attrs), do: {:error, :db_unavailable}
+    end
+
+    defmodule PreviewFailRetry do
+      def enqueue(_attrs, _label), do: {:error, :oban_unavailable}
+    end
+
+    prev_retry = SystemsRuntime.fetch_env(:salix_voice, :metering_retry_mod)
+    SystemsRuntime.put_env(:salix_voice, :metering_mod, PreviewFailMetering)
+    SystemsRuntime.put_env(:salix_voice, :metering_retry_mod, PreviewFailRetry)
+
+    on_exit(fn ->
+      case prev_retry do
+        {:ok, val} -> SystemsRuntime.put_env(:salix_voice, :metering_retry_mod, val)
+        :error -> SystemsRuntime.delete_env(:salix_voice, :metering_retry_mod)
+      end
+    end)
+
+    {model, _opts} = sample(@custom, "en", group_id: "grp_1")
+    speak(model, <<1, 2, 3, 4>>)
+    settle_receive({:fake_model, ^model, :close})
+    Fake.emit(model, {:closed, "normal", %{"seconds" => 3}})
+    settle_receive({:sample, {:error, {:metering_failed, :oban_unavailable}}})
+  end
 end

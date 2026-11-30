@@ -49,7 +49,8 @@ defmodule SalixVoice do
          :ok <- configured(settings),
          :ok <- node_capacity(settings),
          :ok <- group_free(attrs.group_id),
-         :ok <- authorize(Map.put(attrs, :sku, settings["gpt_live_model"])) do
+         {:ok, billing_admission} <-
+           authorize_decision(Map.put(attrs, :sku, settings["gpt_live_model"])) do
       call_id = new_call_id()
       carrier_call_id = attrs[:carrier_call_id] || call_id
 
@@ -73,6 +74,7 @@ defmodule SalixVoice do
             call_id: call_id,
             carrier_call_id: carrier_call_id,
             settings: settings,
+            billing_admission: billing_admission,
             started_at_ms: SystemsClock.system_time(:millisecond)
           })
 
@@ -89,17 +91,34 @@ defmodule SalixVoice do
 
   @doc false
   def authorize(attrs) do
+    case authorize_decision(attrs) do
+      {:ok, _admission} -> :ok
+      {:error, _} = error -> error
+    end
+  end
+
+  @doc false
+  # Authorizes a voice call or preview and captures server-side admission facts
+  # (`authorized_at`, `binding_version`) so in-flight calls that finish after a
+  # Team Workspace suspension still settle once under their admission version.
+  def authorize_decision(attrs) do
     case SystemsRuntime.get_env(:salix_voice, :metering_mod) do
       nil ->
-        :ok
+        {:ok, %{}}
 
       mod ->
         directory =
           SystemsRuntime.get_env(:salix_voice, :group_directory_mod, SalixIM.GroupDirectory)
 
         with {:ok, group} <- directory.get_group(attrs.group_id),
-             :ok <- mod.authorize(Map.put(attrs, :owner_snapshot, group["billing_owner"])) do
-          :ok
+             owner = group["billing_owner"],
+             auth_attrs = Map.put(attrs, :owner_snapshot, owner),
+             {:ok, admission} <-
+               normalize_authorize_result(
+                 call_metering_authorize(mod, auth_attrs),
+                 owner
+               ) do
+          {:ok, admission}
         else
           {:error, {:billing_unavailable, decision}} ->
             {:error, SalixAgent.BillingAvailability.error(decision)}
@@ -110,37 +129,253 @@ defmodule SalixVoice do
     end
   end
 
+  defp call_metering_authorize(mod, auth_attrs) do
+    if Code.ensure_loaded?(mod) and function_exported?(mod, :authorize_with_decision, 1) do
+      mod.authorize_with_decision(auth_attrs)
+    else
+      mod.authorize(auth_attrs)
+    end
+  end
+
+  defp normalize_authorize_result({:ok, decision}, owner) when is_map(decision) do
+    authorized_at =
+      Map.get(decision, :authorized_at) || Map.get(decision, "authorized_at") ||
+        SystemsClock.utc_now()
+
+    binding_version =
+      Map.get(decision, :binding_version) || Map.get(decision, "binding_version") ||
+        lookup_team_binding_version(owner, authorized_at)
+
+    {:ok, compact_admission(authorized_at, binding_version, owner)}
+  end
+
+  defp normalize_authorize_result(:ok, owner) do
+    authorized_at = SystemsClock.utc_now()
+    binding_version = lookup_team_binding_version(owner, authorized_at)
+    {:ok, compact_admission(authorized_at, binding_version, owner)}
+  end
+
+  defp normalize_authorize_result({:error, _} = error, _owner), do: error
+  defp normalize_authorize_result(_other, _owner), do: {:error, :fee_control_error}
+
+  defp compact_admission(authorized_at, binding_version, owner) do
+    %{}
+    |> then(&if(authorized_at, do: Map.put(&1, :authorized_at, authorized_at), else: &1))
+    |> then(&if(binding_version, do: Map.put(&1, :binding_version, binding_version), else: &1))
+    |> then(&if(is_map(owner), do: Map.put(&1, :owner_snapshot, owner), else: &1))
+  end
+
+  defp lookup_team_binding_version(owner, at) when is_map(owner) do
+    ba_id = owner["billing_account_id"] || owner[:billing_account_id]
+    pools = :"Elixir.BillingCore.TeamWorkspacePools"
+
+    if is_binary(ba_id) and String.starts_with?(ba_id, "ba_team_ws_") and
+         Code.ensure_loaded?(pools) and function_exported?(pools, :get_member_summary, 2) do
+      case apply(pools, :get_member_summary, [ba_id, at]) do
+        {:ok, %{binding_version: v}} when is_integer(v) -> v
+        _ -> nil
+      end
+    else
+      nil
+    end
+  rescue
+    _ -> nil
+  catch
+    :exit, _ -> nil
+  end
+
+  defp lookup_team_binding_version(_owner, _at), do: nil
+
   @doc false
   # Charges one ended model session (a call or a voice sample) to the Group's
-  # billing owner, off the caller's process. `attrs` is
-  # `BillingCore.VoiceMetering.charge/1`'s, without the owner snapshot.
+  # billing owner. When `:metering_retry_mod` is configured (production), the
+  # durable retry intent (with exact `source_key`, `owner_snapshot`,
+  # `authorized_at`, and `binding_version`) is persisted synchronously BEFORE
+  # returning `:ok` to the caller so a node exit right after call finalization
+  # can never drop settlement. Immediate settlement then runs asynchronously
+  # using the same idempotent `source_key`.
   def charge(group_id, attrs, label) do
-    case SystemsRuntime.get_env(:salix_voice, :metering_mod) do
-      nil ->
+    mod = SystemsRuntime.get_env(:salix_voice, :metering_mod)
+    retry_mod = SystemsRuntime.get_env(:salix_voice, :metering_retry_mod)
+
+    cond do
+      not Enum.any?(attrs.components, &(&1.quantity > 0)) ->
         :ok
 
-      mod ->
-        if Enum.any?(attrs.components, &(&1.quantity > 0)) do
-          directory =
-            SystemsRuntime.get_env(:salix_voice, :group_directory_mod, SalixIM.GroupDirectory)
+      retry_mod != nil ->
+        charge_attrs = Map.put(attrs, :owner_snapshot, resolve_owner_snapshot(group_id, attrs))
 
-          SystemsRuntime.TaskSupervisor.start_child(SalixVoice.TaskSupervisor, fn ->
-            try do
-              owner =
-                case directory.get_group(group_id) do
-                  {:ok, group} when is_map(group) -> group["billing_owner"]
-                  _ -> nil
+        case persist_metering_intent(retry_mod, charge_attrs, label) do
+          :ok ->
+            if mod != nil do
+              SystemsRuntime.TaskSupervisor.start_child(SalixVoice.TaskSupervisor, fn ->
+                try do
+                  mod.charge(charge_attrs)
+                catch
+                  kind, reason ->
+                    Logger.warning(
+                      "voice metering immediate attempt failed #{label} #{inspect({kind, reason})}; durable retry already persisted"
+                    )
                 end
-
-              mod.charge(Map.put(attrs, :owner_snapshot, owner))
-            catch
-              kind, reason ->
-                Logger.error("voice metering failed #{label} #{inspect({kind, reason})}")
+              end)
             end
-          end)
+
+            :ok
+
+          {:error, reason} ->
+            case direct_charge_fallback(mod, charge_attrs) do
+              :ok ->
+                Logger.warning(
+                  "voice metering durable enqueue failed #{label} #{inspect(reason)}; direct charge succeeded"
+                )
+
+                :ok
+
+              {:error, _fallback_reason} ->
+                # Persist to the Pod-independent spool so even if the caller exits
+                # or the Pod is replaced before retry succeeds, any Pod can recover
+                # and settle with the exact original source_key.
+                case SalixVoice.MeteringSpool.persist(group_id, charge_attrs, label) do
+                  :ok ->
+                    :telemetry.execute(
+                      [:salix_voice, :metering, :failed],
+                      %{count: 1},
+                      %{carrier: to_string(charge_attrs[:carrier] || "unknown")}
+                    )
+
+                    Logger.error(
+                      "voice metering durable enqueue failed #{label} #{inspect(reason)}; persisted to spool"
+                    )
+
+                    {:error, reason}
+
+                  {:error, spool_reason} ->
+                    :telemetry.execute(
+                      [:salix_voice, :metering, :spool_failed],
+                      %{count: 1},
+                      %{carrier: to_string(charge_attrs[:carrier] || "unknown")}
+                    )
+
+                    Logger.error(
+                      "voice metering durable enqueue and spool persist failed #{label} enqueue=#{inspect(reason)} spool=#{inspect(spool_reason)}"
+                    )
+
+                    {:error, {:spool_persist_failed, reason, spool_reason}}
+                end
+            end
         end
 
+      mod != nil ->
+        SystemsRuntime.TaskSupervisor.start_child(SalixVoice.TaskSupervisor, fn ->
+          charge_attrs = Map.put(attrs, :owner_snapshot, resolve_owner_snapshot(group_id, attrs))
+          charge_with_retry(mod, charge_attrs, label, 3)
+        end)
+
         :ok
+
+      true ->
+        :ok
+    end
+  end
+
+  @doc false
+  # Replays a previously spooled metering intent without re-spooling on failure.
+  def settle_persisted(group_id, charge_attrs, label) when is_map(charge_attrs) do
+    mod = SystemsRuntime.get_env(:salix_voice, :metering_mod)
+    retry_mod = SystemsRuntime.get_env(:salix_voice, :metering_retry_mod)
+
+    resolved =
+      Map.put(charge_attrs, :owner_snapshot, resolve_owner_snapshot(group_id, charge_attrs))
+
+    cond do
+      retry_mod != nil ->
+        case persist_metering_intent(retry_mod, resolved, label) do
+          :ok -> :ok
+          {:error, reason} -> direct_charge_fallback(mod, resolved) |> map_settle_error(reason)
+        end
+
+      mod != nil ->
+        direct_charge_fallback(mod, resolved)
+
+      true ->
+        {:error, :billing_adapter_not_configured}
+    end
+  end
+
+  defp map_settle_error(:ok, _enqueue_reason), do: :ok
+  defp map_settle_error({:error, _fallback_reason}, enqueue_reason), do: {:error, enqueue_reason}
+
+  defp resolve_owner_snapshot(group_id, attrs) do
+    case Map.get(attrs, :owner_snapshot) do
+      snapshot when is_map(snapshot) ->
+        snapshot
+
+      _ ->
+        directory =
+          SystemsRuntime.get_env(:salix_voice, :group_directory_mod, SalixIM.GroupDirectory)
+
+        case directory.get_group(group_id) do
+          {:ok, group} when is_map(group) -> group["billing_owner"]
+          _ -> nil
+        end
+    end
+  end
+
+  defp persist_metering_intent(retry_mod, charge_attrs, label) do
+    case retry_mod.enqueue(charge_attrs, label) do
+      :ok -> :ok
+      {:ok, _} -> :ok
+      {:error, reason} -> {:error, reason}
+      other -> {:error, {:unexpected_enqueue_result, other}}
+    end
+  catch
+    kind, reason -> {:error, {:exception, kind, reason}}
+  end
+
+  defp direct_charge_fallback(nil, _charge_attrs), do: {:error, :billing_adapter_not_configured}
+
+  defp direct_charge_fallback(mod, charge_attrs) do
+    case mod.charge(charge_attrs) do
+      :ok -> :ok
+      {:ok, _} -> :ok
+      {:unattributed, _} -> :ok
+      {:error, reason} -> {:error, reason}
+      _other -> :ok
+    end
+  catch
+    kind, reason -> {:error, {:exception, kind, reason}}
+  end
+
+  # Reuses the same idempotent `source_key` across bounded in-process attempts
+  # when `:metering_retry_mod` is not configured (standalone `salix_voice` tests).
+  defp charge_with_retry(mod, charge_attrs, label, attempts_left) do
+    result =
+      try do
+        mod.charge(charge_attrs)
+      catch
+        kind, reason -> {:error, {:exception, kind, reason}}
+      end
+
+    case result do
+      {:error, reason} when attempts_left > 1 ->
+        Logger.warning(
+          "voice metering transient failure #{label} attempts_left=#{attempts_left - 1} reason=#{inspect(reason)}"
+        )
+
+        charge_with_retry(mod, charge_attrs, label, attempts_left - 1)
+
+      {:error, reason} ->
+        :telemetry.execute(
+          [:salix_voice, :metering, :failed],
+          %{count: 1},
+          %{carrier: to_string(charge_attrs[:carrier] || "unknown")}
+        )
+
+        Logger.error("voice metering failed #{label} #{inspect(reason)}")
+        {:error, reason}
+
+      other ->
+        other
     end
   end
 

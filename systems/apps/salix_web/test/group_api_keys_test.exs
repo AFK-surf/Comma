@@ -169,7 +169,7 @@ defmodule Salix.Control.GroupApiKeysTest do
              )
   end
 
-  test "the information-flow principal wraps the creator", ctx do
+  test "a key's principal wraps the creator", ctx do
     {:ok, from_comma} =
       GroupApiKeys.create(ctx.group_id, ctx.tenant_id, %{"name" => "Comma"}, "comma_user:usr_1")
 

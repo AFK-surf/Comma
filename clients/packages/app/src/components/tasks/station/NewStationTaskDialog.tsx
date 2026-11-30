@@ -61,7 +61,7 @@ import {
 } from "./newTaskChoice";
 import { useTaskAttachments } from "./useTaskAttachments";
 import { RequestPersonAvatar } from "../RequestPersonAvatar";
-import { useOptionalCommaClientSettings } from "../../commaClientSettings";
+import { usePeopleEnabled } from "../../activeWorkspace";
 import { startFailure } from "../../people/startFailure";
 import {
   taskCreateBillingFailure,
@@ -413,7 +413,7 @@ export function NewStationTaskDialog({
     request ? null : { topic: "taskRequests", prefer: workspace }
   );
   const targets = targetsTopic.value?.targets ?? null;
-  const peopleEnabled = useOptionalCommaClientSettings()?.peopleEnabled ?? false;
+  const peopleEnabled = usePeopleEnabled();
   const [kind, setKind] = useState<Kind>(requestTo ? "request" : "task");
   const asking = kind === "request";
   // A Task together, started here as from People: with one of the person's People, its first message, no files.

@@ -154,7 +154,7 @@ export const AgentsLive = (control: Control, managed: boolean) =>
       const codex = new CodexDriver({
         data,
         currentProfile: (id) => settings().profiles.find((p) => p.id === id),
-        lent: { borrowed, write: (p) => sharing!.lendCodex(p) },
+        lent: { borrowed, write: (p, rejected) => sharing!.lendCodex(p, rejected) },
       });
       const hub: Hub = new Hub({
         config: settings,

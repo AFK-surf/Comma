@@ -380,6 +380,8 @@
     <string name="ds_usage_load_failed">无法加载用量</string>
     <string name="ds_usage_low">可用额度即将用完。</string>
     <string name="ds_usage_no_subscription">暂无有效订阅</string>
+    <string name="ds_usage_managed_by">由 %1$s 统一管理</string>
+    <string name="ds_usage_org_fallback">所属组织</string>
     <string name="ds_usage_none_left">额度已用完。补充额度后才能启动付费任务。</string>
     <string name="ds_usage_other">其他额度</string>
     <string name="ds_usage_past_due">付款逾期</string>

@@ -250,7 +250,7 @@ test("a member does not see admin-only destinations", async ({ page }) => {
       capabilities: {
         operations: false,
         triage: false,
-        information_flow: false,
+        data_policy: false,
         meetings: false,
         daily_brief: false,
         settings: false,

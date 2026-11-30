@@ -1257,14 +1257,6 @@ defmodule SalixIM.ProviderTest do
     end
   end
 
-  # A deployment whose Cloud VM is retired (`SalixIM.Sandboxes`): there a
-  # Worker may create sandbox Tasks of its own.
-  defmodule CloudVMRetired do
-    @moduledoc false
-    def enabled?, do: true
-    def cloud_vm_retired?(_group_id), do: true
-  end
-
   defmodule RecordingDismissals do
     @behaviour SalixIM.Ports.TaskPanelDismissals
 
@@ -1561,7 +1553,7 @@ defmodule SalixIM.ProviderTest do
            true <- is_binary(source_tool_call_id) and source_tool_call_id != "",
            true <- is_binary(content),
            {:ok, payload} when is_map(payload) <-
-             Jason.decode(String.replace(content, ~r/^\[src:a-[^\]\n]+\]\n/, "")),
+             Jason.decode(content),
            {:ok, result_content} <- result_content(payload) do
         {:ok, source_tool_call_id, result_content}
       else
@@ -1706,7 +1698,7 @@ defmodule SalixIM.ProviderTest do
           role == "runtime" and type in ["tool_call_completed", "tool_call_failed"] and
               is_binary(source_tool_call_id) ->
             with {:ok, payload} when is_map(payload) <-
-                   Jason.decode(String.replace(content, ~r/^\[src:a-[^\]\n]+\]\n/, "")),
+                   Jason.decode(content),
                  result when is_map(result) <- payload["result"] || payload["result_page"],
                  result_content when is_binary(result_content) <- result["content"] do
               {source_tool_call_id, result_content}
@@ -6700,147 +6692,6 @@ defmodule SalixIM.ProviderTest do
       assert length(MockSlack.requests("chat.update")) == 1
     end
 
-    test "a declassification request reaches the requester as a card only they can act on", %{
-      group_id: group_id,
-      tenant: tenant,
-      slack_connect_id: connect_id
-    } do
-      MockSlack.respond("conversations.open", %{"ok" => true, "channel" => %{"id" => "D9"}})
-      MockSlack.respond("chat.postMessage", %{"ok" => true, "channel" => "D9", "ts" => "9.1"})
-
-      assert :ok =
-               SalixIM.IFC.SlackConfirmation.post(%{
-                 "request_id" => "req_ifc_card",
-                 "group_id" => group_id,
-                 "tenant_id" => tenant,
-                 "request_type" => "ifc_declassify",
-                 "status" => "pending",
-                 "request_payload" => %{
-                   "ifc_declassify" => %{
-                     "requester" => "provider_user|#{connect_id}|U_A",
-                     "source_atoms" => ["scope|#{connect_id}|@U_A"],
-                     "destination_atoms" => ["scope|#{connect_id}|C_TEAM"],
-                     "source_names" => ["私聊"],
-                     "destination_names" => ["#team"],
-                     "summary" => "把你私聊里的交接清单发到 #team"
-                   }
-                 }
-               })
-
-      # Asked in that person's own conversation with the bot, and nowhere else.
-      assert MockSlack.last_request("conversations.open").params["users"] == "U_A"
-
-      posted = MockSlack.last_request("chat.postMessage")
-      assert posted.params["channel"] == "D9"
-
-      blocks = Jason.decode!(posted.params["blocks"])
-      rendered = Jason.encode!(blocks)
-
-      # The card names the flow and carries the buttons that decide it.
-      assert rendered =~ "ifc_declassify:approve"
-      assert rendered =~ "ifc_declassify:deny"
-      assert rendered =~ "req_ifc_card"
-      assert rendered =~ "私聊"
-      assert rendered =~ "#team"
-      assert rendered =~ "把你私聊里的交接清单发到 #team"
-    end
-
-    test "a signed declassification button is answered only by the person it was asked of", %{
-      group_id: group_id,
-      tenant: tenant,
-      slack_connect_id: connect_id
-    } do
-      request = %{
-        "request_id" => "req_ifc_1",
-        "group_id" => group_id,
-        "tenant_id" => tenant,
-        "request_type" => "ifc_declassify",
-        "status" => "pending",
-        "request_payload" => %{
-          "ifc_declassify" => %{
-            "capability" => "ifc_declassify",
-            "requester" => "provider_user|#{connect_id}|U_A",
-            "source_atoms" => ["scope|#{connect_id}|@U_A"],
-            "destination_atoms" => ["scope|#{connect_id}|C_TEAM"],
-            "source_names" => ["私聊"],
-            "destination_names" => ["#team"],
-            "summary" => "把你私聊里的交接清单发到 #team"
-          }
-        }
-      }
-
-      SalixIM.Test.IFCCapabilityRequestsStub.install(request)
-      on_exit(&SalixIM.Test.IFCCapabilityRequestsStub.uninstall/0)
-
-      payload = fn user_id ->
-        %{
-          "type" => "block_actions",
-          "api_app_id" => "A1",
-          "team" => %{"id" => "T1"},
-          "channel" => %{"id" => "D1"},
-          "user" => %{"id" => user_id},
-          "message" => %{"ts" => "1.3", "text" => "确认转发"},
-          "actions" => [
-            %{
-              "type" => "button",
-              "action_id" => "ifc_declassify:approve",
-              "value" => "req_ifc_1"
-            }
-          ]
-        }
-      end
-
-      # Someone else pressing the button decides nothing. The card is a
-      # question for one person, and a forwarded or replayed payload is not
-      # that person.
-      foreign = payload.("U_B")
-      foreign_body = "payload=" <> URI.encode_www_form(Jason.encode!(foreign))
-
-      assert {:error, {:ignored, :ifc_declassify_wrong_user}} =
-               SalixIM.ProviderHTTP.handle_slack_interaction(
-                 "A1",
-                 foreign,
-                 sign_slack_body(foreign_body, "task-card-signing-secret"),
-                 foreign_body
-               )
-
-      refute_received {:ifc_stub_decided, _group, _request, _attrs, _tenant}
-
-      # An unsigned press never reaches the handler at all.
-      own = payload.("U_A")
-      own_body = "payload=" <> URI.encode_www_form(Jason.encode!(own))
-
-      assert {:error, :invalid_signature} =
-               SalixIM.ProviderHTTP.handle_slack_interaction(
-                 "A1",
-                 own,
-                 [{"x-slack-request-timestamp", "1"}, {"x-slack-signature", "v0=bad"}],
-                 own_body
-               )
-
-      refute_received {:ifc_stub_decided, _group, _request, _attrs, _tenant}
-
-      MockSlack.respond("chat.update", %{"ok" => true, "channel" => "D1", "ts" => "1.3"})
-
-      assert {:ok, :accepted} =
-               SalixIM.ProviderHTTP.handle_slack_interaction(
-                 "A1",
-                 own,
-                 sign_slack_body(own_body, "task-card-signing-secret"),
-                 own_body
-               )
-
-      assert_received {:ifc_stub_decided, ^group_id, "req_ifc_1", %{"approved" => true}, ^tenant}
-
-      # The card is replaced by what was decided, so it cannot be pressed
-      # twice from a message left in the conversation.
-      update = MockSlack.last_request("chat.update")
-      assert update.params["channel"] == "D1"
-      assert update.params["ts"] == "1.3"
-      assert update.params["text"] =~ "已确认转发"
-      refute Jason.decode!(update.params["blocks"]) |> Jason.encode!() =~ "ifc_declassify:approve"
-    end
-
     test "dynamic Slack message APIs reject every model-owned Block Kit payload", %{
       agent_id: agent_id,
       slack_connect_id: connect_id
@@ -11135,50 +10986,7 @@ defmodule SalixIM.ProviderTest do
         assert error =~ message
       end
 
-      for {requester, members} <- [
-            {"system", []},
-            {"provider_user|cnx1|U_A", ["provider_user|cnx1|U_A"]}
-          ] do
-        labelled_metadata =
-          put_in(metadata, ["tool_context", "ifc_evidence"], %{
-            "requester" => requester,
-            "sources_label" => ["scope|cnx1|C_PRIVATE"]
-          })
-
-        assert {:ok, _} =
-                 call(
-                   agent_id,
-                   "internal",
-                   "internal.task.create",
-                   "internal",
-                   params,
-                   labelled_metadata
-                 )
-
-        settle_receive({:task_create, ^group_id, ^agent_id, ^target_agent_id, labelled_attrs})
-        assert labelled_attrs["source_refs"]["ifc_members"] == members
-        assert labelled_attrs["source_refs"]["ifc_provenance"] == ["scope|cnx1|C_PRIVATE"]
-      end
-
-      denied_metadata =
-        put_in(metadata, ["tool_context", "ifc_requester"], "provider_user|cnx1|U_A")
-
-      assert {:ok, _} =
-               call(
-                 agent_id,
-                 "internal",
-                 "internal.task.create",
-                 "internal",
-                 params,
-                 denied_metadata
-               )
-
-      settle_receive({:task_create, ^group_id, ^agent_id, ^target_agent_id, denied_attrs})
-      assert denied_attrs["source_refs"]["ifc_requester"] == "provider_user|cnx1|U_A"
-      refute Map.has_key?(denied_attrs["source_refs"], "ifc_members")
-      refute Map.has_key?(denied_attrs["source_refs"], "ifc_provenance")
-
-      # With the check off, nothing about the call says who asked but its origin.
+      # Nothing about the call says who asked but its origin.
       off_metadata =
         put_in(metadata, ["tool_context", "trusted_origin"], %{
           "principal_ref" => %{"subject_id" => "usr_asker"}
@@ -11196,7 +11004,6 @@ defmodule SalixIM.ProviderTest do
 
       settle_receive({:task_create, ^group_id, ^agent_id, ^target_agent_id, off_attrs})
       assert off_attrs["source_refs"]["ifc_requester"] == "comma_user|usr_asker"
-      refute Map.has_key?(off_attrs["source_refs"], "ifc_members")
 
       refute attrs["source_refs"]["parent_conversation_id"] == params["parent_conversation_id"]
       refute attrs["source_refs"]["parent_message_id"] == params["parent_message_id"]
@@ -11351,9 +11158,9 @@ defmodule SalixIM.ProviderTest do
           tenant
         )
 
-      # The forged role changes nothing: the Worker is answered as a Worker, which
-      # creates no Task here, where the Cloud VM is not retired (`SalixIM.Sandboxes`).
-      assert {:error, "a Worker creates no Task here: the Group's Cloud VM is not retired" <> _} =
+      # The forged role changes nothing: the Worker is answered as a Worker, whose
+      # Task names no Worker (`agent_id` is a Router's choice).
+      assert {:error, "a Worker's Task takes " <> refusal} =
                call(
                  worker["agent_id"],
                  "internal",
@@ -11363,31 +11170,12 @@ defmodule SalixIM.ProviderTest do
                  %{"tool_context" => %{"role" => "router"}}
                )
 
+      assert refusal =~ "not agent_id"
+
       settle_refute_receive({:task_create, _, _, _, _})
 
-      # Where the Cloud VM is retired a Worker may create sandbox Tasks, but
-      # the forged role still takes it no further than a Worker's checks: a
-      # Router's parameters are refused, and a Worker's own only from within
-      # its own Task, which this call names none of.
-      previous_sandboxes = SystemsRuntime.get_env(:salix_im, :sandboxes_mod)
-      SystemsRuntime.put_env(:salix_im, :sandboxes_mod, CloudVMRetired)
-      on_exit(fn -> restore(:salix_im, :sandboxes_mod, previous_sandboxes) end)
-
-      assert {:error,
-              "a Worker's Task takes content, title, runs_on, repo, model, files only, not agent_id"} =
-               call(
-                 worker["agent_id"],
-                 "internal",
-                 "internal.task.create",
-                 "internal",
-                 %{
-                   "agent_id" => Ids.new_agent_id(group_id),
-                   "content" => "x",
-                   "runs_on" => %{"kind" => "sandbox"}
-                 },
-                 %{"tool_context" => %{"role" => "router"}}
-               )
-
+      # A Worker's own parameters are taken only from within its own Task,
+      # which this call names none of.
       assert {:error, "a Worker creates a Task only from within its own Task"} =
                call(
                  worker["agent_id"],
@@ -17421,15 +17209,13 @@ defmodule SalixIM.ProviderTest do
         limit: 50
       )
 
-    assert [origin] =
+    assert [_origin] =
              for(
                message <- messages,
                origin = get_in(message, ["agent_input", :trusted_origin]),
                origin["source_message_id"] == source_id,
                do: origin
              )
-
-    assert SalixAgent.IFC.ChannelOnboarding.origin?(origin)
   end
 
   test "Feishu inbound delivers a group message that mentions the bot", %{
@@ -19171,6 +18957,54 @@ defmodule SalixIM.ProviderTest do
       "im_provider:telegram:tg-runtime:301",
       "runtime telegram"
     )
+  end
+
+  test "Telegram runtime leaves a bot to the Pod already polling it", %{group_id: group_id} do
+    start_supervised!(MockProviderRuntime)
+    base_url = BanditServer.serve!(MockProviderRuntime)
+    prev = SystemsRuntime.get_env(:salix_im, :telegram_api_base_url)
+    SystemsRuntime.put_env(:salix_im, :telegram_api_base_url, "#{base_url}")
+    on_exit(fn -> restore(:salix_im, :telegram_api_base_url, prev) end)
+
+    connect =
+      seed_connect(group_id, "tg-leased", "telegram", %{
+        "status" => "connected",
+        "bot_token" => "123:abc",
+        "bot_user_id" => "900"
+      })
+
+    # Telegram answers 409 Conflict to overlapping getUpdates calls for one
+    # bot, so a second Pod must not send its own.
+    assert {:ok, other_pod} =
+             SalixStore.Lease.acquire(Keys.ctl_im_telegram_poll_lease("tg-leased"), "other-pod")
+
+    assert {:ok, :busy} = SalixIM.ProviderRuntime.poll_connect(connect)
+    assert MockProviderRuntime.requests(:telegram) == []
+
+    :ok = SalixStore.Lease.release(other_pod)
+    assert {:ok, :idle} = SalixIM.ProviderRuntime.poll_connect(connect)
+    assert [_] = MockProviderRuntime.requests(:telegram)
+  end
+
+  test "a failed provider poll names the connect and the reason", %{group_id: group_id} do
+    prev = SystemsRuntime.get_env(:salix_im, :telegram_api_base_url)
+    SystemsRuntime.put_env(:salix_im, :telegram_api_base_url, "http://127.0.0.1:1")
+    on_exit(fn -> restore(:salix_im, :telegram_api_base_url, prev) end)
+
+    seed_connect(group_id, "tg-unreachable", "telegram", %{
+      "status" => "connected",
+      "bot_token" => "123:abc",
+      "bot_user_id" => "900"
+    })
+
+    log =
+      capture_log(fn ->
+        SalixIM.ProviderRuntime.handle_info(:poll, %{providers: ["telegram"], interval_ms: 60_000})
+      end)
+
+    assert log =~ "provider poll: telegram connect tg-unreachable failed:"
+    assert log =~ "econnrefused"
+    refute log =~ "123:abc"
   end
 
   test "WeChat inbound records context and delivers canonical Router input",

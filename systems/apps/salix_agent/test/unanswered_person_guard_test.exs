@@ -59,7 +59,7 @@ defmodule SalixAgent.UnansweredPersonGuardTest do
   test "an attempt to reach the person or hand the work on lets done settle" do
     done = end_turn(%{"outcome" => "done"})
 
-    # A send counts whether it succeeded or IFC refused it.
+    # A send counts whether it succeeded or was refused.
     send = %{
       "id" => "s",
       "name" => "call",
@@ -80,7 +80,7 @@ defmodule SalixAgent.UnansweredPersonGuardTest do
 
   test "a source with no person, or an activation compaction hides, is not guarded" do
     done = end_turn(%{"outcome" => "done"})
-    schedule = %{"provider" => "schedule", "schedule_id" => "sch_1", "ifc" => %{}}
+    schedule = %{"provider" => "schedule", "schedule_id" => "sch_1", "authority" => %{}}
 
     refute refused?(done, session(schedule))
     refute refused?(done, session(@person, [], %{compacted_through: 1}))

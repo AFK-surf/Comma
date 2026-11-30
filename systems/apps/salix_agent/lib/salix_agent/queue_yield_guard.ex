@@ -11,7 +11,7 @@ defmodule SalixAgent.QueueYieldGuard do
   its own, after seeing the queue, and two people waited 407 s and 429 s
   before their first model call.
 
-  The guard leaves admission and IFC alone. It engages for a round when all of
+  The guard leaves admission alone. It engages for a round when all of
   these hold on the session the round's response is accepted against:
 
   - the session is a Router's;

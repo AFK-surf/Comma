@@ -83,6 +83,177 @@ defmodule CommaWeb.SalixClient do
   end
 
   @impl true
+  def list_router_session_transcript(workspace, opts \\ []) when is_map(workspace) do
+    limit = Keyword.get(opts, :limit, 200)
+
+    case router_session_transcript(workspace, limit) do
+      {:ok, [_ | _] = messages} ->
+        {:ok, messages}
+
+      {:ok, []} ->
+        router_conversation_im_transcript(workspace, limit)
+
+      other ->
+        other
+    end
+  end
+
+  defp router_session_transcript(workspace, limit) do
+    with {:ok, router} <-
+           SalixAgent.Control.get_including_archived(
+             workspace["router_agent_id"],
+             workspace["salix_tenant_id"]
+           ),
+         {:ok, session_id} <- SalixStore.RuntimeIds.persisted_router_session_id(router),
+         {:ok, result} <-
+           SalixAgent.Runtime.get_session_messages(router, session_id, history: {:tail, limit}) do
+      {:ok, extract_im_transcript(result["messages"] || [])}
+    else
+      {:error, :not_found} -> {:ok, []}
+      {:error, :not_router_agent} -> {:ok, []}
+      other -> other
+    end
+  end
+
+  defp router_conversation_im_transcript(workspace, limit) do
+    group_id = workspace["default_group_id"]
+    tenant_id = workspace["salix_tenant_id"]
+    bounded_limit = min(max(limit, 1), 1_000)
+
+    with true <- is_binary(group_id) and is_binary(tenant_id),
+         {:ok, group} <- Salix.Control.Groups.get(group_id, tenant_id),
+         {:ok, conversation_id} <- SalixIM.ConversationIds.group_router(group),
+         {:ok, messages} <-
+           SalixIM.Conversations.list_group_conversation_messages(group_id, conversation_id,
+             tail: bounded_limit
+           ) do
+      {:ok, extract_router_conversation_im_messages(messages)}
+    else
+      false -> {:ok, []}
+      {:error, :not_found} -> {:ok, []}
+      other -> other
+    end
+  end
+
+  defp extract_router_conversation_im_messages(messages) when is_list(messages) do
+    Enum.flat_map(messages, fn
+      %{"platform_message" => %{"provider" => provider, "role" => role, "content" => content}} =
+          msg
+      when provider in ["imessage", "telegram"] and role in ["user", "assistant"] and
+             is_list(content) and content != [] ->
+        [
+          %{
+            "role" => role,
+            "created_at" => msg["created_at"],
+            "content" => content
+          }
+        ]
+
+      %{"actor_type" => "system", "metadata" => %{"provider" => provider}} = msg
+      when provider in ["imessage", "telegram"] ->
+        text = clean_im_user_text(conversation_message_text(msg["content"]))
+
+        if text == "" do
+          []
+        else
+          [
+            %{
+              "role" => "user",
+              "created_at" => msg["created_at"],
+              "content" => [%{"type" => "text", "text" => text}]
+            }
+          ]
+        end
+
+      _other ->
+        []
+    end)
+  end
+
+  defp conversation_message_text(text) when is_binary(text), do: text
+
+  defp conversation_message_text(blocks) when is_list(blocks) do
+    blocks
+    |> Enum.flat_map(fn
+      %{"type" => "text", "text" => text} when is_binary(text) -> [text]
+      _ -> []
+    end)
+    |> Enum.join("\n")
+  end
+
+  defp conversation_message_text(_other), do: ""
+
+  defp extract_im_transcript(messages) when is_list(messages) do
+    Enum.flat_map(messages, fn
+      %{"role" => "user"} = msg ->
+        text = clean_im_user_text(msg["content"])
+
+        if text == "" do
+          []
+        else
+          [
+            %{
+              "role" => "user",
+              "created_at" => msg["created_at"],
+              "content" => [%{"type" => "text", "text" => text}]
+            }
+          ]
+        end
+
+      %{"role" => "assistant"} = msg ->
+        replies = extract_im_assistant_replies(msg)
+
+        Enum.map(replies, fn text ->
+          %{
+            "role" => "assistant",
+            "created_at" => msg["created_at"],
+            "content" => [%{"type" => "text", "text" => text}]
+          }
+        end)
+
+      _other ->
+        []
+    end)
+  end
+
+  defp clean_im_user_text(text) when is_binary(text) do
+    text
+    |> String.replace(~r/<system-reminder>.*?<\/system-reminder>\s*/us, "")
+    |> String.replace(~r/\A\[iMessage reply target:[^\]]*\]\s*/u, "")
+    |> String.trim()
+  end
+
+  defp clean_im_user_text(_other), do: ""
+
+  defp extract_im_assistant_replies(msg) do
+    tool_replies =
+      (msg["tool_calls"] || [])
+      |> Enum.flat_map(fn
+        %{"name" => name, "input" => input}
+        when name in ["im_api.imessage.send_message", "im_api.telegram.send_message"] and
+               is_map(input) ->
+          text = get_in(input, ["params", "text"]) || input["text"]
+          if is_binary(text) and String.trim(text) != "", do: [String.trim(text)], else: []
+
+        _ ->
+          []
+      end)
+
+    if tool_replies != [] do
+      tool_replies
+    else
+      case msg["content"] do
+        text when is_binary(text) ->
+          trimmed = String.trim(text)
+          if trimmed == "", do: [], else: [trimmed]
+
+        _ ->
+          []
+      end
+    end
+  end
+
+  @impl true
   def verify_workspace_scope(workspace) when is_map(workspace) do
     tenant_id = workspace["salix_tenant_id"]
     group_id = workspace["default_group_id"]
@@ -647,6 +818,40 @@ defmodule CommaWeb.SalixClient do
       SalixAgent.Colab.Account.retire_tenant(tenant_id)
     end
   end
+
+  def suspend_workspace_scope(workspace) when is_map(workspace) do
+    if workspace_reactivated?(workspace) do
+      {:skip, :reactivated}
+    else
+      tenant_id = workspace["salix_tenant_id"]
+      group_id = workspace["default_group_id"]
+
+      with :ok <-
+             connects_retired(
+               SalixIM.ProviderConnects.delete_group_im_connects(tenant_id, group_id)
+             ),
+           :ok <- SalixStore.Compute.request_group_stop(group_id) do
+        :ok
+      end
+    end
+  end
+
+  defp workspace_reactivated?(%{"id" => ws_id, "binding_version" => job_version})
+       when is_binary(ws_id) and is_integer(job_version) do
+    case Comma.Repo.get(Comma.Data.Workspace, ws_id) do
+      %Comma.Data.Workspace{kind: "team", status: "suspended", binding_version: current_v}
+      when current_v <= job_version ->
+        false
+
+      %Comma.Data.Workspace{} ->
+        true
+
+      nil ->
+        false
+    end
+  end
+
+  defp workspace_reactivated?(_workspace), do: false
 
   @impl true
   def retire_collaboration_group(%{"salix_tenant_id" => tenant_id, "group_id" => group_id})

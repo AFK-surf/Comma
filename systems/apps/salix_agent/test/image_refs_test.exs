@@ -81,24 +81,6 @@ defmodule SalixAgent.ImageRefsTest do
     end
   end
 
-  test "late stored results cannot replace a visible placeholder with a foreign body" do
-    {:ok, domain} = SalixIFC.Codec.decode_label(["scope|connect|alice"])
-    projection = %{destinations: [domain], facts: SalixIFC.Facts.new()}
-
-    foreign = %{
-      "result" => %{"content" => "FOREIGN", "ifc" => %{"label" => ["scope|connect|bob"]}}
-    }
-
-    resolver = fn _ -> {:ok, foreign} end
-
-    assert ImageRefs.reader(%{async_result_resolver: resolver}).({:request_result, 7}) ==
-             {:ok, foreign}
-
-    assert ImageRefs.reader(%{async_result_resolver: resolver, ifc_projection: projection}).(
-             {:request_result, 7}
-           ) == :error
-  end
-
   test "async device screenshot reaches each model protocol without a workspace copy", %{
     agent: agent
   } do
@@ -283,36 +265,6 @@ defmodule SalixAgent.ImageRefsTest do
     agent
   end
 
-  test "projected image reads reject a path replaced by a foreign-labelled blob", %{agent: agent} do
-    {:ok, domain} = SalixIFC.Codec.decode_label(["scope|connect|alice"])
-    projection = %{destinations: [domain], facts: SalixIFC.Facts.new()}
-    ctx = %{agent_id: agent, model_supports_images: true, ifc_projection: projection}
-
-    block = %{
-      "type" => "image",
-      "file_ref" => %{"environment_id" => "vfs", "path" => "/pic.png"},
-      "mime_type" => "image/png"
-    }
-
-    reader = ImageRefs.reader(ctx)
-    assert reader.({:request_image, block}) == []
-    {:ok, event} = AgentWorkspace.prepare_write(agent, "/pic.png", @png)
-
-    assert {:ok, _} =
-             AgentWorkspace.seed_operation(agent, "foreign-replacement", %{}, [
-               Map.put(event, "ifc_label", ["scope|connect|bob"])
-             ])
-
-    assert reader.({:request_image, block}) == []
-
-    assert {:ok, _} =
-             AgentWorkspace.seed_operation(agent, "visible-replacement", %{}, [
-               Map.put(event, "ifc_label", ["scope|connect|alice"])
-             ])
-
-    assert [%{"type" => "image_url"}] = reader.({:request_image, block})
-  end
-
   defp image_read_content(path, size) do
     Jason.encode!([
       %{
@@ -459,7 +411,7 @@ defmodule SalixAgent.ImageRefsTest do
   # An async image result replaces its completion notice's content. The model
   # must still see which call completed, or it waits for a call that is done
   # and fetches the same image again.
-  test "an async image completion keeps the notice's call, status and source ref", %{agent: a} do
+  test "an async image completion keeps the notice's call and status", %{agent: a} do
     fetched = image_read_content("/pic.png", 8)
 
     read_record =
@@ -500,14 +452,14 @@ defmodule SalixAgent.ImageRefsTest do
         type: "tool_call_completed",
         source_tool_call_id: call,
         result_seq: 56,
-        content: ~s([src:a-56]\n{"status":"completed","tool_call_id":"#{call}"})
+        content: ~s({"status":"completed","tool_call_id":"#{call}"})
       }
 
       ctx = %{agent_id: a, async_result_resolver: fn 56 -> {:ok, record} end}
       [projected] = ImageRefs.inline([message], ctx)
       assert projected.role == "user"
 
-      assert [%{"type" => "text", "text" => "[src:a-56]\n" <> notice}, image, _summary] =
+      assert [%{"type" => "text", "text" => notice}, image, _summary] =
                Jason.decode!(projected.content)
 
       assert %{

@@ -160,14 +160,14 @@ defmodule SalixAgent.PersonalPreparationReviewTest do
     )
 
     evidence = %{
-      "decision" => %{"sources" => [%{"ref" => "src:a-1"}, %{"ref" => "src:a-2"}]},
+      "decision" => %{"sources" => [%{"ref" => "identity"}, %{"ref" => "original"}]},
       "sources_label" => ["scope|connect|@UPENG", "scope|connect|CPUBLIC"],
-      "source_files" => [],
-      "declassified" => []
+      "source_files" => []
     }
 
     {:ok,
-     ctx: %{agent_id: agent, session_id: session, ifc_mode: :off, ifc_evidence: evidence},
+     ctx: %{agent_id: agent, session_id: session},
+     evidence: evidence,
      original: original,
      actor_pid: pid}
   end
@@ -192,7 +192,7 @@ defmodule SalixAgent.PersonalPreparationReviewTest do
 
     assert_raise RuntimeError, fn ->
       publish(
-        Map.put(args(), "source_refs", ["src:a-1", "src:a-4"]),
+        Map.put(args(), "sources", ["identity", "private-memory"]),
         ctx
       )
     end
@@ -202,7 +202,7 @@ defmodule SalixAgent.PersonalPreparationReviewTest do
   end
 
   test "first publication saves the independent review from full originals, never the draft or private index",
-       %{ctx: ctx, original: original} do
+       %{ctx: ctx, evidence: expected, original: original} do
     started_at = SystemsClock.utc_now()
 
     report = """
@@ -227,10 +227,15 @@ defmodule SalixAgent.PersonalPreparationReviewTest do
     assert DateTime.compare(reviewed_at, started_at) != :lt
     assert DateTime.compare(reviewed_at, SystemsClock.utc_now()) != :gt
     assert input["draft"] == "Wrong draft"
-    assert Enum.any?(input["original_evidence"], &(&1["content"] == original))
+
+    assert Enum.any?(
+             input["original_evidence"],
+             &(Map.delete(Jason.decode!(&1["content"]), "source_label") == Jason.decode!(original))
+           )
+
     refute Jason.encode!(messages) =~ "UNDECLARED PRIVATE INDEX"
     assert_received {:saved, "connect", "UPENG", ^report, evidence}
-    assert evidence == ctx.ifc_evidence
+    assert evidence == expected
   end
 
   test "source text cannot redirect review to an undeclared private stored result", %{
@@ -254,7 +259,7 @@ defmodule SalixAgent.PersonalPreparationReviewTest do
         })
     )
 
-    request = Map.put(args(), "source_refs", ["src:a-1", "src:a-2", "src:a-5"])
+    request = Map.put(args(), "sources", ["identity", "original", "public-pointer"])
     publish(request, ctx)
     assert_received {:review, messages, [], _}
     refute Jason.encode!(messages) =~ "UNDECLARED PRIVATE BODY"
@@ -279,12 +284,11 @@ defmodule SalixAgent.PersonalPreparationReviewTest do
       pid,
       ctx,
       source_events(4, "search", "meeting.preparation.read_shared_source", content, %{
-        "label" => ["scope|connect|CPUBLIC", "scope|connect|CPRIVATE"],
-        "items" => [%{"index" => 0, "label" => ["scope|connect|CPUBLIC"]}]
+        "label" => ["scope|connect|CPUBLIC"]
       })
     )
 
-    request = Map.put(args(), "source_refs", ["src:a-1", "src:a-4#0"])
+    request = Map.put(args(), "sources", ["identity", "search#0"])
     publish(request, ctx)
     assert_received {:review, messages, [], _}
     assert Jason.encode!(messages) =~ "PUBLIC HIT"
@@ -339,40 +343,39 @@ defmodule SalixAgent.PersonalPreparationReviewTest do
         })
     )
 
-    request = Map.put(args(), "source_refs", ["src:a-1", "src:a-4", "src:a-5", "src:a-6"])
+    request = Map.put(args(), "sources", ["identity", "file-a", "file-a-page2", "file-b"])
     publish(request, ctx)
 
     assert_received {:review, messages, [], _}
     [_, %{content: user_payload}] = messages
     decoded = Jason.decode!(user_payload)
-    # src:a-5 resolved to the exact same transcript as src:a-4 and must be deduplicated
+    # file-a-page2 resolves to the same transcript as file-a and is deduplicated.
     assert Enum.map(decoded["original_evidence"], & &1["ref"]) == [
-             "src:a-1",
-             "src:a-4",
-             "src:a-6"
+             "identity",
+             "file-a",
+             "file-b"
            ]
 
     assert_received {:saved, "connect", "UPENG", "Reviewed reminder", evidence}
 
     assert evidence["decision"]["sources"] == [
-             %{"ref" => "src:a-1"},
-             %{"ref" => "src:a-4"},
-             %{"ref" => "src:a-5"},
-             %{"ref" => "src:a-6"}
+             %{"ref" => "identity"},
+             %{"ref" => "file-a"},
+             %{"ref" => "file-a-page2"},
+             %{"ref" => "file-b"}
            ]
 
     assert length(evidence["source_files"]) == 2
   end
 
-  test "IFC-enforced canonical tool execution saves exactly one reviewed report", %{ctx: ctx} do
+  test "canonical tool execution saves exactly one reviewed report", %{ctx: ctx} do
     group = SalixStore.Ids.group_id_from_agent!(ctx.agent_id)
-    SalixAgent.TestSupport.create_control_group!(group, %{"ifc" => %{"mode" => "enforce"}})
+    SalixAgent.TestSupport.create_control_group!(group, %{})
 
     ctx =
       ctx
       |> Map.merge(%{
         group_id: group,
-        ifc_mode: :enforce,
         role: "worker",
         runtime_kind: :internal,
         llm_tool_envelope: true
@@ -394,10 +397,8 @@ defmodule SalixAgent.PersonalPreparationReviewTest do
             name: "call",
             args: %{
               "tool" => "meeting.preparation.publish_personal_report",
-              "params" => Map.delete(args(), "source_refs"),
-              "ifc" => %{"sources" => args()["source_refs"]}
-            },
-            ifc_evidence: ctx.ifc_evidence
+              "params" => args()
+            }
           }
         ],
         ctx
@@ -411,7 +412,7 @@ defmodule SalixAgent.PersonalPreparationReviewTest do
     refute_received {:saved, _, _, _, _}
   end
 
-  test "public review works with IFC off and derives evidence only from stored original labels",
+  test "public review derives evidence only from stored original labels",
        %{
          ctx: ctx,
          actor_pid: pid
@@ -424,7 +425,6 @@ defmodule SalixAgent.PersonalPreparationReviewTest do
     assert evidence == %{
              "sources_label" => ["scope|connect|@UPENG", "scope|connect|CPUBLIC"],
              "source_files" => [],
-             "declassified" => [],
              "decision" => %{"sources" => Enum.map(refs, &%{"ref" => &1})}
            }
 
@@ -441,29 +441,28 @@ defmodule SalixAgent.PersonalPreparationReviewTest do
     refute Jason.encode!(messages) =~ "UNDECLARED PRIVATE INDEX"
   end
 
-  test "public review requires original labels and rejects declassified or private-memory sources",
+  test "public review requires original labels and rejects private-memory sources",
        %{
          ctx: ctx,
          actor_pid: pid
        } do
     {ctx, recipient, refs} = public_review_sources(pid, ctx)
 
-    for {ifc, tool} <- [
+    for {label, tool} <- [
           {nil, "meeting.preparation.read_shared_source"},
-          {%{"label" => nil}, "meeting.preparation.read_shared_source"},
-          {%{"label" => [], "declassified" => ["private"]},
-           "meeting.preparation.read_shared_source"},
-          {%{"label" => []}, "meeting.preparation.read_team_memory"},
-          {%{"label" => []}, "im_api.slack.get_channel_history"}
+          {%{"label" => []}, "meeting.preparation.read_shared_source"},
+          {%{"label" => ["scope|connect|CPUBLIC"]}, "meeting.preparation.read_team_memory"},
+          {%{"label" => ["scope|connect|CPUBLIC"]}, "im_api.slack.get_channel_history"}
         ] do
       id = 1_000 + SystemsRuntime.Proc.unique_integer([:positive, :monotonic])
-      seed_more(pid, ctx, source_events(id, "refused-#{id}", tool, "UNSUPPORTED", ifc))
+      content = Jason.encode!(%{"messages" => [%{"user" => "UPENG", "text" => "UNSUPPORTED"}]})
+      seed_more(pid, ctx, source_events(id, "refused-#{id}", tool, content, label))
 
       assert {:error, :personal_review_source_unavailable} =
                PersonalPreparationReview.review_public(
                  "Wrong draft",
                  recipient,
-                 [hd(refs), "src:a-#{id}"],
+                 [hd(refs), "refused-#{id}"],
                  ctx
                )
 
@@ -495,13 +494,11 @@ defmodule SalixAgent.PersonalPreparationReviewTest do
       )
     )
 
-    ctx = Map.put(ctx, :ifc_evidence, %{"source_files" => [%{"file_id" => "FORGED"}]})
-
     assert {:ok, _, evidence} =
              PersonalPreparationReview.review_public(
                "Wrong draft",
                recipient,
-               [hd(refs), "src:a-6"],
+               [hd(refs), "original-file"],
                ctx
              )
 
@@ -540,14 +537,7 @@ defmodule SalixAgent.PersonalPreparationReviewTest do
         )
     )
 
-    # Caller-provided IFC evidence is deliberately untrusted in the public path.
-    ctx = %{
-      ctx
-      | ifc_mode: :off,
-        ifc_evidence: %{"sources_label" => [], "declassified" => ["forged"]}
-    }
-
-    {ctx, recipient, ["src:a-4", "src:a-5"]}
+    {ctx, recipient, ["public-identity", "public-original"]}
   end
 
   test "verifies contiguous cursor chains and rejects search hits masquerading as expanded replies",
@@ -701,7 +691,9 @@ defmodule SalixAgent.PersonalPreparationReviewTest do
     )
 
     # Search hits sharing thread_ts do NOT satisfy thread expansion
-    _ = publish(Map.put(args(), "source_refs", ["src:a-1", "src:a-4", "src:a-5", "src:a-6"]), ctx)
+    _ =
+      publish(Map.put(args(), "sources", ["identity", "hist-p1", "hist-p2", "search-hits"]), ctx)
+
     assert_received {:review, [%{role: "summary"}, %{role: "user", content: p_search}], [], _}
     payload_search = Jason.decode!(p_search)
 
@@ -711,7 +703,7 @@ defmodule SalixAgent.PersonalPreparationReviewTest do
 
     # Time-bounded replies (oldest/latest) do NOT clear unexpanded_thread
     _ =
-      publish(Map.put(args(), "source_refs", ["src:a-1", "src:a-4", "src:a-5", "src:a-11"]), ctx)
+      publish(Map.put(args(), "sources", ["identity", "hist-p1", "hist-p2", "rep-bounded"]), ctx)
 
     assert_received {:review, [%{role: "summary"}, %{role: "user", content: p_bounded}], [], _}
     payload_bounded = Jason.decode!(p_bounded)
@@ -723,7 +715,7 @@ defmodule SalixAgent.PersonalPreparationReviewTest do
     # Time-bounded terminal replies MUST NOT mask a truncated unbounded replies chain
     _ =
       publish(
-        Map.put(args(), "source_refs", ["src:a-1", "src:a-4", "src:a-5", "src:a-11", "src:a-7"]),
+        Map.put(args(), "sources", ["identity", "hist-p1", "hist-p2", "rep-bounded", "rep-p1"]),
         ctx
       )
 
@@ -742,7 +734,7 @@ defmodule SalixAgent.PersonalPreparationReviewTest do
     # Replies page 1 + page 3 (missing page 2) MUST still report truncated_page with missing_cursor "p2"
     _ =
       publish(
-        Map.put(args(), "source_refs", ["src:a-1", "src:a-4", "src:a-5", "src:a-7", "src:a-9"]),
+        Map.put(args(), "sources", ["identity", "hist-p1", "hist-p2", "rep-p1", "rep-p3"]),
         ctx
       )
 
@@ -761,13 +753,13 @@ defmodule SalixAgent.PersonalPreparationReviewTest do
     # Contiguous history (p1+p2) + contiguous replies (p1+p2+p3) clears incomplete_sources completely
     _ =
       publish(
-        Map.put(args(), "source_refs", [
-          "src:a-1",
-          "src:a-4",
-          "src:a-5",
-          "src:a-7",
-          "src:a-8",
-          "src:a-9"
+        Map.put(args(), "sources", [
+          "identity",
+          "hist-p1",
+          "hist-p2",
+          "rep-p1",
+          "rep-p2",
+          "rep-p3"
         ]),
         ctx
       )
@@ -778,7 +770,7 @@ defmodule SalixAgent.PersonalPreparationReviewTest do
 
     # Pointer-only recent_meetings result alone cannot pass require_original_content
     assert_raise RuntimeError, ~r/personal_review_no_supported_action/, fn ->
-      publish(Map.put(args(), "source_refs", ["src:a-1", "src:a-10"]), ctx)
+      publish(Map.put(args(), "sources", ["identity", "recent-ptrs"]), ctx)
     end
   end
 
@@ -793,14 +785,7 @@ defmodule SalixAgent.PersonalPreparationReviewTest do
     )
   end
 
-  defp publish(args, ctx) do
-    {refs, args} = Map.pop(args, "source_refs")
-
-    MeetingPreparation.publish_personal_report(
-      args,
-      Map.put(ctx, :ifc_declaration, %{sources: refs})
-    )
-  end
+  defp publish(args, ctx), do: MeetingPreparation.publish_personal_report(args, ctx)
 
   defp args,
     do: %{
@@ -809,10 +794,21 @@ defmodule SalixAgent.PersonalPreparationReviewTest do
       "connect_id" => "connect",
       "user_id" => "UPENG",
       "report" => "Wrong draft",
-      "source_refs" => ["src:a-1", "src:a-2"]
+      "sources" => ["identity", "original"]
     }
 
-  defp source_events(message_id, id, name, content, ifc \\ nil, input \\ nil) do
+  # A meeting preparation read names whose content it returned in its own
+  # result (`source_label`).
+  defp source_events(message_id, id, name, content, label \\ nil, input \\ nil) do
+    content =
+      case {label, Jason.decode(content)} do
+        {%{"label" => source_label}, {:ok, %{} = decoded}} ->
+          Jason.encode!(Map.put(decoded, "source_label", source_label))
+
+        _unlabelled ->
+          content
+      end
+
     [
       %{
         "type" => "async_tool_call_started",
@@ -825,7 +821,6 @@ defmodule SalixAgent.PersonalPreparationReviewTest do
         "tool_call_id" => id,
         "result" =>
           %{"name" => name, "content" => content, "error" => false}
-          |> then(fn result -> if is_nil(ifc), do: result, else: Map.put(result, "ifc", ifc) end)
           |> then(fn result ->
             if is_nil(input), do: result, else: Map.put(result, "input", input)
           end)

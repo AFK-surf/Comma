@@ -46,8 +46,7 @@ defmodule SalixAgent.OAuthCredentials do
       triggers refresh.
   """
 
-  alias SalixAgent.OAuthStore
-  alias SalixIFC.Codec
+  alias SalixAgent.{OAuthStore, Principal}
 
   # willow resolver.go: refreshLeeway = 60 * time.Second.
   @refresh_leeway_ms 60_000
@@ -186,11 +185,11 @@ defmodule SalixAgent.OAuthCredentials do
   """
   @spec acting_for(map()) :: String.t() | nil
   def acting_for(ctx) do
-    ctx[:trusted_origin] |> SalixAgent.IFC.principal() |> person_ref()
+    ctx[:trusted_origin] |> Principal.from_origin() |> person_ref()
   end
 
-  defp person_ref({:provider_user, _, _} = person), do: Codec.encode_principal!(person)
-  defp person_ref({:comma_user, _} = person), do: Codec.encode_principal!(person)
+  defp person_ref({:provider_user, _, _} = person), do: Principal.encode!(person)
+  defp person_ref({:comma_user, _} = person), do: Principal.encode!(person)
   # A station or a schedule acts for the person it was delegated by.
   defp person_ref({:schedule, _, person}), do: person_ref(person)
   defp person_ref(_), do: nil

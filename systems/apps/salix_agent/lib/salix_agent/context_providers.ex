@@ -100,6 +100,15 @@ defmodule SalixAgent.ContextProviders do
         do: current,
         else: Map.put(current, "condensed_workspace", workspace_state)
 
+    {catalog_messages, catalog_state} =
+      SalixAgent.PluginCatalogContext.prepare(session, session_config, known)
+
+    # Present only for a Router that can request plugin installs.
+    current =
+      if empty_map?(catalog_state),
+        do: current,
+        else: Map.put(current, SalixAgent.PluginCatalogContext.provider(), catalog_state)
+
     messages =
       cond do
         get_in(known, ["model_context", "version"]) != 1 and
@@ -116,7 +125,8 @@ defmodule SalixAgent.ContextProviders do
         queue_messages ++
         retirement_messages ++
         budget_messages ++
-        workspace_messages ++ SalixAgent.UnsettledReplyNotice.prepare(session)
+        workspace_messages ++
+        catalog_messages ++ SalixAgent.UnsettledReplyNotice.prepare(session)
 
     if messages == [] and current == known do
       :none

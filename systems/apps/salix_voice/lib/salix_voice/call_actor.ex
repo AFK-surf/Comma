@@ -120,6 +120,7 @@ defmodule SalixVoice.CallActor do
       key_name: args[:key_name],
       principal: args[:principal],
       display_name: args[:display_name],
+      billing_admission: args[:billing_admission] || %{},
       model_settings: Map.take(settings, @model_setting_fields),
       sku: settings["gpt_live_model"] || "gpt-live-1",
       timers: timers,
@@ -153,6 +154,7 @@ defmodule SalixVoice.CallActor do
       phase: :live,
       end_reason: nil,
       ended_mono: nil,
+      pending_metering_attrs: nil,
       drain_waiters: [],
       timer_refs: %{},
       group_monitor: nil
@@ -195,7 +197,7 @@ defmodule SalixVoice.CallActor do
     actor = SystemsRuntime.Proc.self()
     group_id = state.group_id
     connect_id = state.connect_id
-    audience = persona_audience(state)
+    one_to_one? = one_to_one?(state)
     deadline_ms = SystemsClock.monotonic_time(:millisecond) + state.timers.profile_ms
 
     # The preferences are read within the profile deadline too. They reach
@@ -204,8 +206,8 @@ defmodule SalixVoice.CallActor do
       prefs = preferences.voice_preferences(group_id, connect_id)
       SystemsRuntime.Proc.send(actor, {:call_preferences, prefs})
 
-      if prefs["router_calls"] == true and audience != nil,
-        do: {:persona, persona.resolve(group_id, audience)},
+      if prefs["router_calls"] == true and one_to_one?,
+        do: {:persona, persona.resolve(group_id)},
         else: profile.resolve(group_id, deadline_ms)
     end
 
@@ -235,12 +237,20 @@ defmodule SalixVoice.CallActor do
 
     state = %{state | model_settings: nil}
 
-    result = with :ok <- SalixVoice.authorize(state), do: safe_start_model(state.model_mod, opts)
+    result =
+      with {:ok, admission} <- SalixVoice.authorize_decision(state),
+           {:ok, pid} <- safe_start_model(state.model_mod, opts) do
+        {:ok, pid, admission}
+      end
 
     case result do
-      {:ok, pid} ->
+      {:ok, pid, admission} ->
         schedule(
-          %{state | model_pid: pid},
+          %{
+            state
+            | model_pid: pid,
+              billing_admission: Map.merge(state.billing_admission || %{}, admission)
+          },
           :model_start,
           state.timers.model_start_ms,
           :model_start_timeout
@@ -289,32 +299,10 @@ defmodule SalixVoice.CallActor do
   defp apply_profile(state, {:error, code}), do: {code, state}
   defp apply_profile(state, _result), do: {"error", state}
 
-  # Who hears a call that speaks as the Router: its caller alone, recorded
-  # the way voice ingress records it (`call_metadata/1`). A Signal group call
-  # mixes every member of the group into one stream, so it has no such
-  # audience and never speaks as the Router.
-  defp persona_audience(%{caller: %{"kind" => "signal_group"}}), do: nil
-
-  defp persona_audience(state) do
-    metadata = call_metadata(state)
-
-    %{
-      tenant_id: state.tenant_id,
-      connect_id: state.connect_id,
-      user_id: metadata["from_user_id"],
-      requester: state.principal || caller_principal(state)
-    }
-  end
-
-  defp caller_principal(%{connect_id: connect_id, caller: %{"value" => value}})
-       when is_binary(connect_id) and is_binary(value) do
-    case SalixIFC.Codec.encode_principal({:provider_user, connect_id, value}) do
-      {:ok, encoded} -> encoded
-      :error -> nil
-    end
-  end
-
-  defp caller_principal(_state), do: nil
+  # Only a call its caller alone hears speaks as the Router. A Signal group
+  # call mixes every member of the group into one stream.
+  defp one_to_one?(%{caller: %{"kind" => "signal_group"}}), do: false
+  defp one_to_one?(_state), do: true
 
   defp stop_profile(%{profile_task: {task, _started}} = state) do
     SystemsRuntime.Task.shutdown(task, :brutal_kill)
@@ -596,6 +584,13 @@ defmodule SalixVoice.CallActor do
 
   def handle_info(:voice_drain_now, state), do: state |> end_call(:draining) |> noreply()
 
+  def handle_info(:retry_metering, %{phase: :metering_pending} = state) do
+    state = cancel(state, :retry_metering)
+    state |> attempt_finalize_metering() |> noreply()
+  end
+
+  def handle_info(:retry_metering, state), do: {:noreply, state}
+
   def handle_info({:timer, name, event}, state) do
     state = %{state | timer_refs: Map.delete(state.timer_refs, name)}
     state |> timer(event) |> noreply()
@@ -660,6 +655,9 @@ defmodule SalixVoice.CallActor do
   end
 
   defp timer(state, :model_close_wait), do: finalize(state)
+
+  defp timer(%{phase: :metering_pending} = state, :retry_metering),
+    do: attempt_finalize_metering(state)
 
   defp timer(%{profile_task: {task, _started}} = state, :profile_deadline) do
     SystemsRuntime.Task.shutdown(task, :brutal_kill)
@@ -1215,22 +1213,37 @@ defmodule SalixVoice.CallActor do
       state.end_reason
     )
 
-    meter(state)
-
-    # Leave synchronously so the call is gone from `:pg` before the actor stops.
-    _ = :pg.leave(@pg, {:call, state.call_id}, SystemsRuntime.Proc.self())
-    _ = :pg.leave(@pg, :calls, SystemsRuntime.Proc.self())
-
-    for {from, ref} <- state.drain_waiters,
-        do: SystemsRuntime.Proc.send(from, {:voice_drained, ref, state.call_id})
-
-    %{state | phase: :finalized, drain_waiters: []}
+    attrs = state.pending_metering_attrs || metering_attrs(state)
+    attempt_finalize_metering(%{state | pending_metering_attrs: attrs})
   end
 
   defp finalize(state), do: state
 
-  defp meter(state),
-    do: SalixVoice.charge(state.group_id, metering_attrs(state), "call=#{state.call_id}")
+  defp attempt_finalize_metering(%{pending_metering_attrs: attrs} = state) when is_map(attrs) do
+    case SalixVoice.charge(state.group_id, attrs, "call=#{state.call_id}") do
+      :ok ->
+        # Leave synchronously so the call is gone from `:pg` before the actor stops.
+        _ = :pg.leave(@pg, {:call, state.call_id}, SystemsRuntime.Proc.self())
+        _ = :pg.leave(@pg, :calls, SystemsRuntime.Proc.self())
+
+        for {from, ref} <- state.drain_waiters,
+            do: SystemsRuntime.Proc.send(from, {:voice_drained, ref, state.call_id})
+
+        %{state | phase: :finalized, pending_metering_attrs: nil, drain_waiters: []}
+
+      {:error, reason} ->
+        Logger.warning(
+          "voice call metering deferred call=#{state.call_id} reason=#{inspect(reason)}; scheduling retry"
+        )
+
+        %{state | phase: :metering_pending}
+        |> schedule(:retry_metering, metering_retry_ms(), :retry_metering)
+    end
+  end
+
+  defp metering_retry_ms do
+    SystemsRuntime.get_env(:salix_voice, :metering_retry_ms, 500)
+  end
 
   @doc false
   def metering_attrs(state) do
@@ -1260,6 +1273,8 @@ defmodule SalixVoice.CallActor do
     carrier_seconds =
       if is_integer(carrier_start), do: ceil_seconds(state.ended_mono - carrier_start), else: 0
 
+    admission = Map.get(state, :billing_admission) || %{}
+
     %{
       source_key: "voice:#{state.carrier}:#{state.carrier_call_id}",
       call_id: state.call_id,
@@ -1274,7 +1289,10 @@ defmodule SalixVoice.CallActor do
         %{component: :model_seconds, meter_unit: :second, quantity: model_seconds},
         %{component: :carrier_seconds, meter_unit: :second, quantity: carrier_seconds}
       ],
-      metered_at: SystemsClock.utc_now()
+      metered_at: SystemsClock.utc_now(),
+      authorized_at: admission[:authorized_at],
+      binding_version: admission[:binding_version],
+      owner_snapshot: admission[:owner_snapshot]
     }
   end
 
@@ -1304,7 +1322,30 @@ defmodule SalixVoice.CallActor do
         _ -> state
       end
 
-    _ = finalize(state)
+    state = finalize(state)
+
+    if state.phase == :metering_pending and is_map(state.pending_metering_attrs) do
+      case SalixVoice.MeteringSpool.persist(
+             state.group_id,
+             state.pending_metering_attrs,
+             "call=#{state.call_id}"
+           ) do
+        :ok ->
+          :ok
+
+        {:error, spool_reason} ->
+          :telemetry.execute(
+            [:salix_voice, :metering, :spool_failed],
+            %{count: 1},
+            %{carrier: to_string(state.carrier || "unknown")}
+          )
+
+          Logger.error(
+            "voice call terminate spool persist failed call=#{state.call_id} reason=#{inspect(spool_reason)}"
+          )
+      end
+    end
+
     :ok
   end
 

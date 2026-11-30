@@ -1,0 +1,1391 @@
+defmodule BridgeForTeams.TeamWorkspaceBridge do
+  @moduledoc """
+  BFT-side implementation of the `Comma.Ports.CftBridge` cross-subsystem
+  contract (team-workspace-design-v3.md §4.2).
+
+  Called by Comma (locally or via `:erpc`) for:
+    * Pending binding claim, listing, acceptance (idempotent + crash-safe), and decline.
+    * Account deletion notification from Comma.
+    * Live Salix conversation audience evaluation
+      (`SalixIM.ConversationAudience.verify_conversation_audience/2`) and member binding resolution for CFT -> Team
+      Workspace task delegation & receipt verification.
+    * Org-scoped active colleague listing and RBAC-enforced Team Workspace -> CFT
+      Swarm discovery and message delivery (billed to `ba_teams_<org.id>`).
+  """
+
+  import Ecto.Query
+
+  alias BillingCore.TeamWorkspacePools
+  alias BridgeForTeams.{Agents, Memberships, Orgs, Projects, Repo}
+  alias BridgeForTeams.Ports.CommaTeamWorkspace
+  alias BridgeForTeams.Salix.Client, as: SalixClient
+
+  alias BridgeForTeams.Schema.{
+    Agent,
+    Organization,
+    OrgMemberCommaBinding,
+    OrgMembership,
+    OrgSsoIdentity,
+    Project,
+    ProjectMembership,
+    User
+  }
+
+  alias BridgeForTeams.Workers.TeamWorkspaceSync
+
+  @doc """
+  Claim all `pending_signup` (or unclaimed `pending_acceptance`) bindings whose
+  normalized `comma_email` matches `verified_email`, locking `comma_user_id`
+  and transitioning them to `"pending_acceptance"`.
+  """
+  @spec claim_pending_bindings(String.t(), String.t()) :: {:ok, [map()]} | {:error, term()}
+  def claim_pending_bindings(comma_user_id, verified_email)
+      when is_binary(comma_user_id) and comma_user_id != "" and is_binary(verified_email) do
+    case OrgMemberCommaBinding.normalize_email(verified_email) do
+      nil ->
+        {:ok, []}
+
+      normalized ->
+        candidates =
+          from(b in OrgMemberCommaBinding,
+            join: o in Organization,
+            on: o.id == b.org_id,
+            join: m in OrgMembership,
+            on: m.org_id == b.org_id and m.user_id == b.user_id,
+            where:
+              b.comma_email == ^normalized and
+                b.status in ["pending_signup", "pending_acceptance"] and
+                (is_nil(b.comma_user_id) or b.comma_user_id == ^comma_user_id),
+            order_by: [asc: b.created_at, asc: b.id],
+            select: {b, o}
+          )
+          |> Repo.all()
+
+        claimed =
+          Enum.reduce(candidates, [], fn {binding, org}, acc ->
+            case claim_one(binding, comma_user_id, normalized) do
+              {:ok, updated} -> [invitation_dto(updated, org) | acc]
+              {:error, _reason} -> acc
+            end
+          end)
+          |> Enum.reverse()
+
+        {:ok, claimed}
+    end
+  end
+
+  def claim_pending_bindings(_, _), do: {:error, :invalid_claim_params}
+
+  @doc "List pending Team Workspace invitations awaiting this Comma user's consent or provisioning retry."
+  @spec list_pending_invitations(String.t()) :: {:ok, [map()]} | {:error, term()}
+  def list_pending_invitations(comma_user_id)
+      when is_binary(comma_user_id) and comma_user_id != "" do
+    invitations =
+      from(b in OrgMemberCommaBinding,
+        join: o in Organization,
+        on: o.id == b.org_id,
+        join: m in OrgMembership,
+        on: m.org_id == b.org_id and m.user_id == b.user_id,
+        where:
+          b.comma_user_id == ^comma_user_id and b.status in ["pending_acceptance", "provisioning"],
+        order_by: [asc: b.created_at, asc: b.id],
+        select: {b, o}
+      )
+      |> Repo.all()
+      |> Enum.map(fn {binding, org} -> invitation_dto(binding, org) end)
+
+    {:ok, invitations}
+  end
+
+  def list_pending_invitations(_), do: {:error, :invalid_comma_user_id}
+
+  @doc """
+  Accept a pending Team Workspace invitation.
+
+  Idempotent and crash-safe:
+    * Allows re-entry from `"provisioning"` for the same `(comma_user_id, binding_version)`.
+    * Returns the existing binding + workspace summary if already `"active"` at the same version.
+    * Rolls status back from `"provisioning"` to `"pending_acceptance"` (conditioned on the same
+      `binding_version`) if `provision_member_workspace/1` fails before returning a workspace.
+    * Compensates with `suspend_member_cap` + `suspend_member_workspace` if a concurrent revocation
+      bumped `binding_version` after `provision_member_workspace/1` already created a workspace.
+  """
+  @spec accept_member_binding(map()) ::
+          {:ok, map()} | {:error, :stale_binding_version | term()}
+  def accept_member_binding(%{
+        comma_user_id: comma_user_id,
+        binding_id: binding_id,
+        binding_version: binding_version
+      })
+      when is_binary(comma_user_id) and comma_user_id != "" and is_binary(binding_id) and
+             is_integer(binding_version) and binding_version >= 1 do
+    now = SystemsClock.utc_now()
+
+    case mark_provisioning(binding_id, binding_version, comma_user_id, now) do
+      {:ok, {:already_active, binding, org}} ->
+        {:ok,
+         %{
+           binding: binding_dto(binding, org),
+           workspace: %{
+             "id" => binding.team_workspace_id,
+             "kind" => "team",
+             "org_id" => org.id,
+             "owner_user_id" => binding.comma_user_id,
+             "billing_account_id" => binding.team_billing_account_id
+           }
+         }}
+
+      {:ok, {:provisioning, binding, org}} ->
+        provision_and_activate(binding, org, comma_user_id)
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  def accept_member_binding(_), do: {:error, :invalid_accept_params}
+
+  @doc "Decline a pending Team Workspace invitation."
+  @spec decline_member_binding(map()) :: :ok | {:error, :stale_binding_version | term()}
+  def decline_member_binding(%{
+        comma_user_id: comma_user_id,
+        binding_id: binding_id,
+        binding_version: binding_version
+      })
+      when is_binary(comma_user_id) and comma_user_id != "" and is_binary(binding_id) and
+             is_integer(binding_version) and binding_version >= 1 do
+    now = SystemsClock.utc_now()
+
+    case Repo.transaction(fn ->
+           binding =
+             from(b in OrgMemberCommaBinding, where: b.id == ^binding_id, lock: "FOR UPDATE")
+             |> Repo.one()
+
+           cond do
+             is_nil(binding) ->
+               Repo.rollback(:not_found)
+
+             binding.comma_user_id != comma_user_id ->
+               Repo.rollback(:forbidden)
+
+             binding.binding_version != binding_version ->
+               Repo.rollback(:stale_binding_version)
+
+             binding.status != "pending_acceptance" ->
+               Repo.rollback(:invalid_binding_state)
+
+             true ->
+               binding
+               |> OrgMemberCommaBinding.changeset(%{
+                 status: "unbound",
+                 binding_version: binding.binding_version + 1,
+                 revoked_at: now
+               })
+               |> Repo.update()
+               |> case do
+                 {:ok, _updated} -> :ok
+                 {:error, reason} -> Repo.rollback(reason)
+               end
+           end
+         end) do
+      {:ok, :ok} -> :ok
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  def decline_member_binding(_), do: {:error, :invalid_decline_params}
+
+  @doc """
+  Handle notification from Comma that a member deleted their personal Comma
+  account. Verifies locked identity and exact `binding_version` (never accepts
+  future versions > current), atomically bumps `binding_version`, marks the
+  binding `"suspended"`, enqueues durable sync, and safely suspends the
+  BillingCore member cap.
+  """
+  @spec notify_member_account_deleted(map()) ::
+          {:ok, %{binding_version: pos_integer(), status: String.t()}}
+          | {:error, :stale_binding_version | term()}
+  def notify_member_account_deleted(%{
+        org_id: org_id,
+        bft_user_id: bft_user_id,
+        comma_user_id: comma_user_id,
+        workspace_id: workspace_id,
+        binding_id: binding_id,
+        binding_version: binding_version
+      })
+      when is_binary(org_id) and is_binary(bft_user_id) and is_binary(comma_user_id) and
+             comma_user_id != "" and is_binary(binding_id) and
+             is_integer(binding_version) and binding_version >= 1 do
+    now = SystemsClock.utc_now()
+
+    tx_result =
+      Repo.transaction(fn ->
+        binding =
+          from(b in OrgMemberCommaBinding, where: b.id == ^binding_id, lock: "FOR UPDATE")
+          |> Repo.one()
+
+        cond do
+          is_nil(binding) ->
+            Repo.rollback(:not_found)
+
+          binding.org_id != org_id or binding.user_id != bft_user_id ->
+            Repo.rollback(:not_found)
+
+          not is_binary(binding.comma_user_id) or binding.comma_user_id == "" or
+              binding.comma_user_id != comma_user_id ->
+            Repo.rollback(:forbidden)
+
+          is_binary(binding.team_workspace_id) and binding.team_workspace_id != "" and
+              binding.team_workspace_id != workspace_id ->
+            Repo.rollback(:forbidden)
+
+          (not is_binary(binding.team_workspace_id) or binding.team_workspace_id == "") and
+              not (binding.status == "provisioning" and is_binary(workspace_id) and
+                       workspace_id != "") ->
+            Repo.rollback(:invalid_binding_state)
+
+          binding.binding_version > binding_version and
+              binding.status in ["suspended", "unbound"] ->
+            {:already_suspended, binding}
+
+          binding.binding_version != binding_version ->
+            Repo.rollback(:stale_binding_version)
+
+          true ->
+            new_version = binding.binding_version + 1
+            locked_workspace_id = binding.team_workspace_id || workspace_id
+            locked_comma_user_id = binding.comma_user_id
+
+            suspend_params = %{
+              binding_id: binding.id,
+              binding_version: new_version,
+              revoked_from_version: binding.binding_version,
+              org_id: binding.org_id,
+              bft_user_id: binding.user_id,
+              target_workspace_id: locked_workspace_id,
+              target_comma_user_id: locked_comma_user_id,
+              op: "suspend",
+              idempotency_key: "bft:suspend:#{binding.id}:v#{new_version}"
+            }
+
+            with {:ok, updated} <-
+                   binding
+                   |> OrgMemberCommaBinding.changeset(%{
+                     status: "suspended",
+                     binding_version: new_version,
+                     team_workspace_id: locked_workspace_id,
+                     revoked_at: now
+                   })
+                   |> Repo.update(),
+                 {:ok, outbox_row} <- TeamWorkspaceSync.enqueue_suspend(suspend_params) do
+              {:suspended, updated, outbox_row, suspend_params}
+            else
+              {:error, reason} -> Repo.rollback(reason)
+            end
+        end
+      end)
+
+    case tx_result do
+      {:ok, {:already_suspended, binding}} ->
+        # Drain any uncommitted credit-cap outbox rows (including crash-recovery
+        # `commit_at_us` probes) before returning V2 to Comma, so Comma's delete
+        # worker never calls `suspend_member_cap` and overwrites `updated_at`
+        # before an already-committed `O1` is detected.
+        with :ok <- BridgeForTeams.TeamWorkspaceBindings.settle_pending_credit_caps(binding.id) do
+          {:ok, %{binding_version: binding.binding_version, status: binding.status}}
+        end
+
+      {:ok, {:suspended, updated, outbox_row, suspend_params}} ->
+        # Drain any uncommitted credit-cap outbox rows before suspending the
+        # BillingCore cap or returning V2 to Comma; on transient probe failure
+        # return `{:error, {:transient, reason}}` so Comma replays safely.
+        with :ok <-
+               BridgeForTeams.TeamWorkspaceBindings.settle_pending_credit_caps(
+                 suspend_params.binding_id
+               ) do
+          case TeamWorkspaceSync.safe_suspend_member_cap(%{
+                 org_id: suspend_params.org_id,
+                 bft_user_id: suspend_params.bft_user_id,
+                 workspace_id: suspend_params.target_workspace_id,
+                 binding_id: suspend_params.binding_id,
+                 binding_version: suspend_params.binding_version
+               }) do
+            :ok ->
+              mark_outbox_done(outbox_row, now)
+              {:ok, %{binding_version: updated.binding_version, status: "suspended"}}
+
+            {:error, _transient} ->
+              # Durable outbox row remains pending for Reconciler retry.
+              {:ok, %{binding_version: updated.binding_version, status: "suspended"}}
+          end
+        end
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  def notify_member_account_deleted(_), do: {:error, :invalid_account_deleted_params}
+
+  @doc """
+  Resolve an active member binding and evaluate the exact conversation's
+  `audience_scope` (`:internal_only | :external_or_mixed | :unknown`) via live
+  Salix connect and `SalixIM.ConversationAudience` reads.
+
+  Fail-closed: `origin_message_ref` flags may only tighten to
+  `:external_or_mixed`, never relax or bypass live Salix verification.
+  """
+  @spec resolve_member_binding(map()) ::
+          {:ok, map()} | {:error, :not_cft_org | :not_member | :not_bound | term()}
+  def resolve_member_binding(%{org_salix_tenant_id: tenant_id, group_id: group_id} = params)
+      when is_binary(tenant_id) and tenant_id != "" and is_binary(group_id) and group_id != "" do
+    origin_message_ref = Map.get(params, :origin_message_ref)
+    origin_thread_id = Map.get(params, :origin_thread_id)
+    connect_id = Map.get(params, :connect_id) || extract_connect_id(origin_message_ref)
+
+    with {:ok, org} <- get_org_by_salix_tenant(tenant_id),
+         {:ok, project} <- get_active_org_project_by_group(org.id, group_id),
+         connect_info = fetch_live_connect(group_id, connect_id),
+         {:ok, binding} <- find_active_binding_for_sender(org.id, params, connect_info),
+         {:ok, _org_role} <- ensure_org_member(org.id, binding.user_id) do
+      can_access_group = match?({:ok, _}, Memberships.project_role(project.id, binding.user_id))
+
+      audience_scope =
+        evaluate_audience_scope(
+          org.salix_tenant_id,
+          group_id,
+          connect_id,
+          origin_message_ref,
+          origin_thread_id,
+          connect_info
+        )
+
+      {:ok,
+       %{
+         org_id: org.id,
+         bft_user_id: binding.user_id,
+         comma_user_id: binding.comma_user_id,
+         team_workspace_id: binding.team_workspace_id,
+         binding_id: binding.id,
+         binding_version: binding.binding_version,
+         audience_scope: audience_scope,
+         can_access_group: can_access_group
+       }}
+    end
+  end
+
+  def resolve_member_binding(_), do: {:error, :invalid_resolve_params}
+
+  @doc """
+  Two-step receipt verification before delivering a `task_request.report` back
+  to a CFT conversation.
+
+  Re-verifies:
+    1. Originating project still belongs to `org_id` and is not archived.
+    2. Original sender is still an org member, still has `Memberships.project_role`,
+       and still holds an active binding (matching `sender_binding_id` /
+       `sender_binding_version` when supplied).
+    3. Recipient is still an org member and their binding matches
+       `(binding_id, binding_version)` with `status == "active"`.
+    4. Live Salix evaluation of the originating conversation's `audience_scope`
+       is strictly `:internal_only`.
+  """
+  @spec verify_receipt_delivery(map()) ::
+          {:ok, %{allowed: boolean(), reason: atom() | nil}} | {:error, term()}
+  def verify_receipt_delivery(
+        %{
+          org_id: org_id,
+          sender_bft_user_id: sender_bft_user_id,
+          recipient_bft_user_id: recipient_bft_user_id,
+          binding_id: binding_id,
+          binding_version: binding_version,
+          origin_group_id: origin_group_id,
+          origin_message_ref: origin_message_ref
+        } = params
+      )
+      when is_binary(org_id) and is_binary(sender_bft_user_id) and
+             is_binary(recipient_bft_user_id) and is_binary(binding_id) and
+             is_integer(binding_version) and is_binary(origin_group_id) do
+    origin_thread_id = Map.get(params, :origin_thread_id)
+    connect_id = Map.get(params, :connect_id) || extract_connect_id(origin_message_ref)
+
+    with {:ok, org, project} <- verify_org_and_project(org_id, origin_group_id),
+         :ok <- verify_sender_access(org.id, project.id, sender_bft_user_id, params),
+         :ok <-
+           verify_recipient_binding(
+             org.id,
+             recipient_bft_user_id,
+             binding_id,
+             binding_version
+           ),
+         :ok <-
+           verify_internal_audience(
+             org.salix_tenant_id,
+             origin_group_id,
+             connect_id,
+             origin_message_ref,
+             origin_thread_id
+           ) do
+      {:ok, %{allowed: true, reason: nil}}
+    else
+      {:deny, reason} -> {:ok, %{allowed: false, reason: reason}}
+    end
+  end
+
+  def verify_receipt_delivery(_), do: {:error, :invalid_receipt_verify_params}
+
+  @doc "List all active Team Comma Workspace bindings in an organization."
+  @spec list_active_org_bindings(Ecto.UUID.t()) :: {:ok, [map()]} | {:error, term()}
+  def list_active_org_bindings(org_id) when is_binary(org_id) do
+    case Ecto.UUID.cast(org_id) do
+      {:ok, uuid} ->
+        rows =
+          from(b in OrgMemberCommaBinding,
+            join: m in OrgMembership,
+            on: m.org_id == b.org_id and m.user_id == b.user_id,
+            join: u in User,
+            on: u.id == b.user_id,
+            where:
+              b.org_id == ^uuid and b.status == "active" and
+                not is_nil(b.comma_user_id) and not is_nil(b.team_workspace_id),
+            order_by: [asc_nulls_last: u.name, asc_nulls_last: u.email, asc: u.id],
+            select: {b, u}
+          )
+          |> Repo.all()
+          |> Enum.map(fn {b, u} ->
+            %{
+              binding_id: b.id,
+              binding_version: b.binding_version,
+              org_id: b.org_id,
+              bft_user_id: b.user_id,
+              comma_user_id: b.comma_user_id,
+              comma_email: b.comma_email,
+              team_workspace_id: b.team_workspace_id,
+              team_billing_account_id: b.team_billing_account_id,
+              name: u.name || u.email,
+              email: u.email
+            }
+          end)
+
+        {:ok, rows}
+
+      :error ->
+        {:error, :invalid_org_id}
+    end
+  end
+
+  def list_active_org_bindings(_), do: {:error, :invalid_org_id}
+
+  @doc """
+  List Agent Swarms (projects) in `org_id` accessible to `bft_user_id`, strictly
+  enforcing active Team Workspace binding and `Memberships.project_role/2` RBAC
+  in a single bounded query (zero N+1).
+  """
+  @spec list_accessible_swarms(Ecto.UUID.t(), Ecto.UUID.t()) :: {:ok, [map()]} | {:error, term()}
+  def list_accessible_swarms(org_id, bft_user_id)
+      when is_binary(org_id) and is_binary(bft_user_id) do
+    with {:ok, org_uuid} <- cast_uuid(org_id, :invalid_org_id),
+         {:ok, user_uuid} <- cast_uuid(bft_user_id, :invalid_user_id),
+         {:ok, org_role} <- ensure_org_member(org_uuid, user_uuid),
+         :ok <- require_active_org_binding(org_uuid, user_uuid) do
+      swarms =
+        if org_role in ["owner", "admin"] do
+          org_uuid
+          |> Projects.list_projects()
+          |> Enum.map(&swarm_dto(&1, "admin"))
+        else
+          from(p in Project,
+            join: m in ProjectMembership,
+            on: m.project_id == p.id,
+            where: p.org_id == ^org_uuid and m.user_id == ^user_uuid and is_nil(p.archived_at),
+            order_by: [asc: p.name, asc: p.id],
+            select: {p, m.role}
+          )
+          |> Repo.all()
+          |> Enum.map(fn {project, role} -> swarm_dto(project, role) end)
+        end
+
+      {:ok, swarms}
+    end
+  end
+
+  def list_accessible_swarms(_, _), do: {:error, :invalid_swarm_query}
+
+  @doc """
+  Send a message from a Team Comma Workspace to a CFT Agent Swarm, enforcing
+  active Team Workspace binding, `Memberships.project_role/2` RBAC, and billing
+  to `ba_teams_<org.id>` via `BridgeForTeams.Agents.deliver/3`.
+
+  Normalizes `SalixAgent.deliver/3`'s `{:ok, :created | :duplicate}` response
+  to a map matching the `Comma.Ports.CftBridge` contract and forwards a stable
+  `source_message_id` for idempotent delivery.
+  """
+  @spec send_to_swarm(Ecto.UUID.t(), Ecto.UUID.t(), Ecto.UUID.t(), map()) ::
+          {:ok, map()} | {:error, term()}
+  def send_to_swarm(org_id, bft_user_id, swarm_id, payload)
+      when is_binary(org_id) and is_binary(bft_user_id) and is_binary(swarm_id) and
+             is_map(payload) do
+    with {:ok, org_uuid} <- cast_uuid(org_id, :invalid_org_id),
+         {:ok, user_uuid} <- cast_uuid(bft_user_id, :invalid_user_id),
+         {:ok, swarm_uuid} <- cast_uuid(swarm_id, :invalid_swarm_id),
+         {:ok, source_message_id} <- require_source_message_id(payload),
+         {:ok, org} <- Orgs.get_org(org_uuid),
+         {:ok, _org_role} <- ensure_org_member(org.id, user_uuid),
+         :ok <- require_active_org_binding(org.id, user_uuid),
+         {:ok, project} <- get_active_org_project(org.id, swarm_uuid),
+         {:ok, _project_role} <- require_project_access(project.id, user_uuid),
+         {:ok, _seats_or_unmanaged} <- BillingCore.TeamsAccess.check(org.billing_account_id),
+         {:ok, router} <- find_project_router(project.id) do
+      delivery_payload =
+        payload
+        |> Map.put("org_id", org.id)
+        |> Map.put("bft_user_id", user_uuid)
+        |> Map.put("billing_account_id", org.billing_account_id)
+        |> Map.put("source_message_id", source_message_id)
+
+      case Agents.deliver(router, delivery_payload,
+             actor_user_id: user_uuid,
+             source_message_id: source_message_id
+           ) do
+        {:ok, status} when is_atom(status) ->
+          {:ok,
+           %{
+             "delivered" => true,
+             "status" => Atom.to_string(status),
+             "swarm_id" => project.id,
+             "salix_group_id" => project.salix_group_id,
+             "router_agent_id" => router.salix_agent_id,
+             "source_message_id" => source_message_id
+           }}
+
+        {:ok, %{} = map} ->
+          {:ok,
+           map
+           |> Map.put_new("delivered", true)
+           |> Map.put_new("swarm_id", project.id)
+           |> Map.put_new("salix_group_id", project.salix_group_id)
+           |> Map.put_new("router_agent_id", router.salix_agent_id)
+           |> Map.put_new("source_message_id", source_message_id)}
+
+        {:error, reason} ->
+          {:error, reason}
+      end
+    end
+  end
+
+  def send_to_swarm(_, _, _, _), do: {:error, :invalid_send_params}
+
+  # ---- live audience_scope evaluation (fail-closed) ----
+
+  @external_channel_types ~w(ext_shared external shared)
+  @external_chat_types ~w(external mixed group_external)
+
+  @doc false
+  @spec evaluate_audience_scope(
+          String.t(),
+          String.t(),
+          String.t() | nil,
+          term(),
+          String.t() | nil,
+          {:ok, map()} | :error | nil
+        ) :: :internal_only | :external_or_mixed | :unknown
+  def evaluate_audience_scope(
+        tenant_id,
+        group_id,
+        connect_id,
+        origin_message_ref,
+        origin_thread_id,
+        preloaded_connect \\ nil
+      ) do
+    case origin_message_ref do
+      %{} = ref when map_size(ref) > 0 ->
+        ctx = extract_ref_context(ref)
+
+        with :ok <- verify_ref_consistency(group_id, connect_id, ref, ctx, origin_thread_id),
+             effective_connect_id
+             when is_binary(effective_connect_id) and effective_connect_id != "" <-
+               connect_id || fetch_any(ctx, ["connect_id"]) || fetch_any(ref, ["connect_id"]) do
+          # Explicit flags in origin_message_ref may ONLY tighten to :external_or_mixed,
+          # never relax or bypass live Salix verification.
+          if explicitly_external_ref?(ctx, ref) do
+            :external_or_mixed
+          else
+            connect_result =
+              preloaded_connect || fetch_live_connect(group_id, effective_connect_id)
+
+            case connect_result do
+              {:ok, connect} ->
+                # Only Slack / Feishu / Lark connects emit explicit `member_scope`.
+                # Telegram / QQ / WeCom omit it and must NEVER default to "organization".
+                connect_scope = fetch_any(connect, ["member_scope"])
+
+                cond do
+                  connect_scope == "external" ->
+                    :external_or_mixed
+
+                  connect_scope == "organization" ->
+                    evaluate_live_conversation_structure(
+                      tenant_id,
+                      group_id,
+                      effective_connect_id,
+                      ctx
+                    )
+
+                  true ->
+                    :unknown
+                end
+
+              _unavailable_or_missing ->
+                :unknown
+            end
+          end
+        else
+          _ -> :unknown
+        end
+
+      _missing_or_unstructured ->
+        :unknown
+    end
+  end
+
+  # Single-hop live authoritative audience verification on the Salix node
+  # (`SalixIM.ConversationAudience.verify_conversation_audience/2`). Never trusts
+  # cached `ScopeFact.observed_at` or stale member lists; fails closed to
+  # `:unknown` on any error or unsupported response.
+  defp evaluate_live_conversation_structure(tenant_id, group_id, connect_id, ctx) do
+    scope_id = fetch_any(ctx, ["channel_id", "chat_id", "conversation_id"])
+
+    if is_binary(scope_id) and scope_id != "" do
+      case SalixClient.call_optional(:verify_conversation_audience, [
+             tenant_id,
+             group_id,
+             connect_id,
+             scope_id
+           ]) do
+        {:ok, scope} when scope in [:internal_only, :external_or_mixed, :unknown] ->
+          scope
+
+        _error_or_unsupported ->
+          :unknown
+      end
+    else
+      :unknown
+    end
+  end
+
+  defp verify_ref_consistency(group_id, connect_id, ref, ctx, origin_thread_id) do
+    ref_group = fetch_any(ref, ["group_id"]) || fetch_any(ctx, ["group_id"])
+    ref_connect = fetch_any(ctx, ["connect_id"]) || fetch_any(ref, ["connect_id"])
+
+    ref_thread =
+      fetch_any(ctx, ["thread_ts", "message_thread_id", "root_message_id"]) ||
+        fetch_any(ref, ["thread_ts", "origin_thread_id"])
+
+    has_origin_thread? = is_binary(origin_thread_id) and origin_thread_id != ""
+    has_ref_thread? = is_binary(ref_thread) and ref_thread != ""
+
+    cond do
+      is_binary(ref_group) and ref_group != "" and ref_group != group_id ->
+        :mismatch
+
+      is_binary(connect_id) and connect_id != "" and is_binary(ref_connect) and ref_connect != "" and
+          ref_connect != connect_id ->
+        :mismatch
+
+      (has_origin_thread? or has_ref_thread?) and origin_thread_id != ref_thread ->
+        :mismatch
+
+      true ->
+        :ok
+    end
+  end
+
+  defp fetch_live_connect(group_id, connect_id)
+       when is_binary(group_id) and is_binary(connect_id) and connect_id != "" do
+    case SalixClient.impl().list_group_im_connects(group_id, nil) do
+      {:ok, connects} when is_list(connects) ->
+        case Enum.find(connects, fn c ->
+               (c["connect_id"] || c["id"] || c[:connect_id] || c[:id]) == connect_id
+             end) do
+          %{} = connect -> {:ok, connect}
+          nil -> :error
+        end
+
+      _ ->
+        :error
+    end
+  rescue
+    _ -> :error
+  end
+
+  defp fetch_live_connect(_, _), do: :error
+
+  defp extract_ref_context(ref) do
+    case fetch_any(ref, ["context", "provider_context"]) do
+      %{} = ctx -> ctx
+      _ -> ref
+    end
+  end
+
+  defp extract_connect_id(%{} = ref) do
+    ctx = extract_ref_context(ref)
+    fetch_any(ctx, ["connect_id"]) || fetch_any(ref, ["connect_id"])
+  end
+
+  defp extract_connect_id(_), do: nil
+
+  defp explicitly_external_ref?(ctx, ref) do
+    explicit_scope = fetch_any(ctx, ["audience_scope"]) || fetch_any(ref, ["audience_scope"])
+
+    explicit_scope in [:external_or_mixed, "external_or_mixed"] or
+      true_flag?(ctx, ref, "is_ext_shared") or
+      true_flag?(ctx, ref, "is_external") or
+      true_flag?(ctx, ref, "external") or
+      true_flag?(ctx, ref, "shared") or
+      true_flag?(ctx, ref, "has_external_participants") or
+      fetch_any(ctx, ["channel_type"]) in @external_channel_types or
+      fetch_any(ctx, ["chat_type"]) in @external_chat_types
+  end
+
+  defp true_flag?(ctx, ref, key) do
+    fetch_any(ctx, [key]) == true or fetch_any(ref, [key]) == true
+  end
+
+  defp fetch_any(%{} = map, keys) do
+    Enum.reduce_while(keys, nil, fn key, _acc ->
+      case fetch_key(map, key) do
+        {:ok, val} when not is_nil(val) -> {:halt, val}
+        _ -> {:cont, nil}
+      end
+    end)
+  end
+
+  defp fetch_any(_, _), do: nil
+
+  defp fetch_key(map, key) do
+    case Map.fetch(map, key) do
+      {:ok, _} = found ->
+        found
+
+      :error ->
+        try do
+          atom_key = String.to_existing_atom(key)
+          Map.fetch(map, atom_key)
+        rescue
+          ArgumentError -> :error
+        end
+    end
+  end
+
+  # ---- internal helpers ----
+
+  defp provision_and_activate(binding, org, comma_user_id) do
+    # Settle any uncommitted credit-cap updates (including crash-recovery
+    # `commit_at_us` probes) BEFORE issuing `provision_member_workspace` RPC, so
+    # Comma/Billing never upsert a new generation cap and overwrite the prior
+    # cap's `updated_at` before an already-committed `O1` is detected.
+    with :ok <- BridgeForTeams.TeamWorkspaceBindings.settle_pending_credit_caps(binding.id),
+         {:ok, pool} <- TeamWorkspacePools.ensure_pool(org.id, org.billing_account_id) do
+      case CommaTeamWorkspace.impl().provision_member_workspace(%{
+             org_id: org.id,
+             org_name: org.name,
+             org_salix_tenant_id: org.salix_tenant_id,
+             bft_user_id: binding.user_id,
+             comma_user_id: comma_user_id,
+             binding_id: binding.id,
+             binding_version: binding.binding_version,
+             idempotency_key: "bft:provision:#{binding.id}:v#{binding.binding_version}"
+           }) do
+        {:ok, workspace} ->
+          activate_provisioned_workspace(binding, org, pool, comma_user_id, workspace)
+
+        {:error, reason} ->
+          if pre_creation_refusal?(reason) do
+            revert_provisioning_to_pending(binding.id, binding.binding_version)
+          end
+
+          {:error, reason}
+      end
+    else
+      {:error, reason} ->
+        if pre_creation_refusal?(reason) do
+          revert_provisioning_to_pending(binding.id, binding.binding_version)
+        end
+
+        {:error, reason}
+    end
+  end
+
+  defp pre_creation_refusal?(reason)
+       when reason in [
+              :missing_comma_user_id,
+              :invalid_params,
+              :forbidden,
+              :not_found,
+              :user_not_found,
+              :org_not_found,
+              :validation_error
+            ],
+       do: true
+
+  defp pre_creation_refusal?({:validation_error, _}), do: true
+  defp pre_creation_refusal?(_), do: false
+
+  defp activate_provisioned_workspace(binding, org, pool, comma_user_id, workspace) do
+    with :ok <- BridgeForTeams.TeamWorkspaceBindings.settle_pending_credit_caps(binding.id),
+         {:ok, workspace_id, member_billing_account_id} <- extract_workspace_identity(workspace),
+         {:ok, _cap} <-
+           TeamWorkspacePools.upsert_member_cap(%{
+             member_billing_account_id: member_billing_account_id,
+             pool_billing_account_id: pool.pool_billing_account_id,
+             org_id: org.id,
+             bft_user_id: binding.user_id,
+             comma_user_id: comma_user_id,
+             workspace_id: workspace_id,
+             binding_id: binding.id,
+             binding_version: binding.binding_version,
+             cap_credits: nil,
+             actor_user_id: binding.bound_by_user_id
+           }),
+         {:ok, active_binding} <-
+           finalize_active_binding(
+             binding.id,
+             binding.binding_version,
+             workspace_id,
+             member_billing_account_id
+           ) do
+      {:ok,
+       %{
+         binding: binding_dto(active_binding, org),
+         workspace: workspace
+       }}
+    else
+      {:error, :stale_binding_version} ->
+        # Concurrent revocation superseded this binding after Comma created workspace_id.
+        # Only compensate when DB confirms a real revocation, reusing its exact revocation version.
+        case extract_workspace_identity(workspace) do
+          {:ok, workspace_id, _ba_id} ->
+            compensate_stale_provision(binding, comma_user_id, workspace_id)
+
+          _ ->
+            :ok
+        end
+
+        {:error, :stale_binding_version}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp compensate_stale_provision(binding, comma_user_id, workspace_id) do
+    case find_matching_revocation_outbox(
+           binding.id,
+           binding.binding_version,
+           comma_user_id,
+           workspace_id
+         ) do
+      {:ok, %{binding_version: revocation_version, billing_workspace_id: billing_ws_id}} ->
+        _ =
+          TeamWorkspaceSync.perform(%{
+            "op" => "suspend",
+            "binding_id" => binding.id,
+            "binding_version" => revocation_version,
+            "org_id" => binding.org_id,
+            "bft_user_id" => binding.user_id,
+            "billing_workspace_id" => billing_ws_id,
+            "target_workspace_id" => workspace_id,
+            "target_comma_user_id" => comma_user_id,
+            "idempotency_key" =>
+              "bft:compensate:#{binding.id}:v#{revocation_version}:#{workspace_id}"
+          })
+
+        :ok
+
+      :none ->
+        :ok
+    end
+  end
+
+  # Only replay the exact durable revocation outbox row that targeted this
+  # `(binding_id, comma_user_id)` generation at a version strictly above
+  # `expected_version`. Prefer an exact `target_workspace_id == workspace_id`
+  # match; otherwise match the earliest pre-revocation (`target_workspace_id == nil`)
+  # row and preserve `billing_workspace_id: nil` so BillingCore's `(v, nil)`
+  # watermark is never collided with while Comma suspends `workspace_id`.
+  defp find_matching_revocation_outbox(binding_id, expected_version, comma_user_id, workspace_id) do
+    rows =
+      from(r in BridgeForTeams.Schema.ReconcileOutbox,
+        where:
+          r.aggregate == "team_workspace_binding" and r.aggregate_id == ^binding_id and
+            r.op == "team_workspace_sync",
+        order_by: [asc: r.created_at, asc: r.id]
+      )
+      |> Repo.all()
+
+    matching =
+      Enum.filter(rows, fn row ->
+        payload = row.payload || %{}
+        v = payload["binding_version"]
+        revoked_from = payload["revoked_from_version"]
+        row_comma_user_id = payload["target_comma_user_id"]
+        row_workspace_id = payload["target_workspace_id"]
+
+        workspace_matches? =
+          is_nil(row_workspace_id) or row_workspace_id == "" or row_workspace_id == workspace_id
+
+        payload["op"] == "suspend" and revoked_from == expected_version and is_integer(v) and
+          v > expected_version and row_comma_user_id == comma_user_id and workspace_matches?
+      end)
+
+    chosen =
+      Enum.find(matching, fn row ->
+        (row.payload || %{})["target_workspace_id"] == workspace_id
+      end) ||
+        List.first(matching)
+
+    case chosen do
+      nil ->
+        :none
+
+      row ->
+        payload = row.payload || %{}
+
+        {:ok,
+         %{
+           binding_version: payload["binding_version"],
+           billing_workspace_id: payload["target_workspace_id"]
+         }}
+    end
+  end
+
+  defp revert_provisioning_to_pending(binding_id, expected_version) do
+    from(b in OrgMemberCommaBinding,
+      where:
+        b.id == ^binding_id and b.binding_version == ^expected_version and
+          b.status == "provisioning"
+    )
+    |> Repo.update_all(set: [status: "pending_acceptance"])
+
+    :ok
+  end
+
+  defp claim_one(%OrgMemberCommaBinding{} = binding, comma_user_id, normalized_email) do
+    Repo.transaction(fn ->
+      locked =
+        from(b in OrgMemberCommaBinding, where: b.id == ^binding.id, lock: "FOR UPDATE")
+        |> Repo.one()
+
+      case locked do
+        %OrgMemberCommaBinding{
+          status: status,
+          comma_user_id: current_uid,
+          comma_email: ^normalized_email,
+          binding_version: version
+        }
+        when status in ["pending_signup", "pending_acceptance"] and
+               version == binding.binding_version and
+               (is_nil(current_uid) or current_uid == comma_user_id) ->
+          with {:ok, _org_role} <- ensure_org_member(locked.org_id, locked.user_id),
+               {:ok, updated} <-
+                 locked
+                 |> OrgMemberCommaBinding.changeset(%{
+                   comma_user_id: comma_user_id,
+                   status: "pending_acceptance"
+                 })
+                 |> Repo.update() do
+            updated
+          else
+            {:error, reason} -> Repo.rollback(reason)
+          end
+
+        _ ->
+          Repo.rollback(:not_claimable)
+      end
+    end)
+  end
+
+  defp mark_provisioning(binding_id, binding_version, comma_user_id, now) do
+    Repo.transaction(fn ->
+      binding =
+        from(b in OrgMemberCommaBinding, where: b.id == ^binding_id, lock: "FOR UPDATE")
+        |> Repo.one()
+
+      cond do
+        is_nil(binding) ->
+          Repo.rollback(:not_found)
+
+        binding.comma_user_id != comma_user_id ->
+          Repo.rollback(:forbidden)
+
+        binding.binding_version != binding_version ->
+          Repo.rollback(:stale_binding_version)
+
+        binding.status == "active" and is_binary(binding.team_workspace_id) ->
+          case Repo.get(Organization, binding.org_id) do
+            %Organization{} = org -> {:already_active, binding, org}
+            nil -> Repo.rollback(:org_not_found)
+          end
+
+        binding.status not in ["pending_acceptance", "provisioning"] ->
+          Repo.rollback(:invalid_binding_state)
+
+        true ->
+          with {:ok, _role} <- ensure_org_member(binding.org_id, binding.user_id),
+               %Organization{} = org <- Repo.get(Organization, binding.org_id),
+               {:ok, updated} <-
+                 binding
+                 |> OrgMemberCommaBinding.changeset(%{
+                   status: "provisioning",
+                   accepted_at: binding.accepted_at || now
+                 })
+                 |> Repo.update() do
+            {:provisioning, updated, org}
+          else
+            nil -> Repo.rollback(:org_not_found)
+            {:error, reason} -> Repo.rollback(reason)
+          end
+      end
+    end)
+  end
+
+  defp finalize_active_binding(binding_id, expected_version, workspace_id, billing_account_id) do
+    Repo.transaction(fn ->
+      binding =
+        from(b in OrgMemberCommaBinding, where: b.id == ^binding_id, lock: "FOR UPDATE")
+        |> Repo.one()
+
+      cond do
+        is_nil(binding) ->
+          Repo.rollback(:not_found)
+
+        binding.binding_version == expected_version and binding.status == "active" and
+            binding.team_workspace_id == workspace_id ->
+          binding
+
+        binding.binding_version == expected_version and
+            binding.status in ["provisioning", "pending_acceptance"] ->
+          binding
+          |> OrgMemberCommaBinding.changeset(%{
+            status: "active",
+            team_workspace_id: workspace_id,
+            team_billing_account_id: billing_account_id
+          })
+          |> Repo.update()
+          |> case do
+            {:ok, updated} -> updated
+            {:error, reason} -> Repo.rollback(reason)
+          end
+
+        true ->
+          Repo.rollback(:stale_binding_version)
+      end
+    end)
+  end
+
+  defp extract_workspace_identity(%{} = ws) do
+    ws_id = ws["id"] || ws[:id] || ws["workspace_id"] || ws[:workspace_id]
+
+    if is_binary(ws_id) and ws_id != "" do
+      ba_id =
+        ws["billing_account_id"] || ws[:billing_account_id] ||
+          TeamWorkspacePools.member_billing_account_id(ws_id)
+
+      {:ok, ws_id, ba_id}
+    else
+      {:error, :invalid_provisioned_workspace}
+    end
+  end
+
+  defp extract_workspace_identity(_), do: {:error, :invalid_provisioned_workspace}
+
+  defp get_org_by_salix_tenant(tenant_id) do
+    case Repo.get_by(Organization, salix_tenant_id: tenant_id) do
+      nil -> {:error, :not_cft_org}
+      %Organization{} = org -> {:ok, org}
+    end
+  end
+
+  defp get_active_org_project_by_group(org_id, group_id) do
+    case Repo.one(
+           from p in Project,
+             where:
+               p.org_id == ^org_id and p.salix_group_id == ^group_id and is_nil(p.archived_at)
+         ) do
+      nil -> {:error, :not_found}
+      %Project{} = project -> {:ok, project}
+    end
+  end
+
+  defp get_active_org_project(org_id, project_id) do
+    case Repo.one(
+           from p in Project,
+             where: p.org_id == ^org_id and p.id == ^project_id and is_nil(p.archived_at)
+         ) do
+      nil -> {:error, :not_found}
+      %Project{} = project -> {:ok, project}
+    end
+  end
+
+  defp find_active_binding_for_sender(org_id, %{comma_user_id: comma_user_id}, _connect_info)
+       when is_binary(comma_user_id) and comma_user_id != "" do
+    case Repo.one(
+           from b in OrgMemberCommaBinding,
+             where:
+               b.org_id == ^org_id and b.comma_user_id == ^comma_user_id and b.status == "active" and
+                 not is_nil(b.team_workspace_id)
+         ) do
+      nil -> {:error, :not_bound}
+      %OrgMemberCommaBinding{} = binding -> {:ok, binding}
+    end
+  end
+
+  defp find_active_binding_for_sender(
+         org_id,
+         %{subject: subject} = params,
+         connect_info
+       )
+       when is_binary(subject) and subject != "" do
+    provider = resolve_verified_provider(connect_info, Map.get(params, :origin_message_ref))
+    raw_subject_type = Map.get(params, :provider_subject_type)
+
+    with true <- is_binary(provider) and provider in OrgSsoIdentity.providers(),
+         {:ok, subject_type} <-
+           resolve_controlled_subject_type(provider, raw_subject_type, subject) do
+      matches =
+        from(i in OrgSsoIdentity,
+          join: b in OrgMemberCommaBinding,
+          on: b.org_id == i.org_id and b.user_id == i.user_id,
+          where:
+            i.org_id == ^org_id and i.provider == ^provider and
+              i.provider_subject_type == ^subject_type and i.provider_subject == ^subject and
+              b.status == "active" and not is_nil(b.comma_user_id) and
+              not is_nil(b.team_workspace_id),
+          select: b,
+          limit: 2
+        )
+        |> Repo.all()
+
+      case matches do
+        [%OrgMemberCommaBinding{} = binding] -> {:ok, binding}
+        _ -> {:error, :not_bound}
+      end
+    else
+      _ -> {:error, :not_bound}
+    end
+  end
+
+  defp find_active_binding_for_sender(_org_id, _params, _connect_info), do: {:error, :not_bound}
+
+  defp resolve_controlled_subject_type(_provider, raw_type, _subject)
+       when is_binary(raw_type) do
+    if raw_type in OrgSsoIdentity.subject_types(), do: {:ok, raw_type}, else: :error
+  end
+
+  defp resolve_controlled_subject_type(provider, nil, subject)
+       when provider in ["feishu", "lark"] and is_binary(subject) do
+    cond do
+      String.starts_with?(subject, "ou_") -> {:ok, "open_id"}
+      String.starts_with?(subject, "on_") -> {:ok, "union_id"}
+      true -> :error
+    end
+  end
+
+  defp resolve_controlled_subject_type(_provider, _raw_type, _subject), do: :error
+
+  defp resolve_verified_provider({:ok, %{} = connect}, _origin_ref) do
+    fetch_any(connect, ["provider"])
+  end
+
+  defp resolve_verified_provider(_connect_info, %{} = origin_ref) do
+    fetch_any(origin_ref, ["provider"])
+  end
+
+  defp resolve_verified_provider(_, _), do: nil
+
+  defp ensure_org_member(org_id, user_id) do
+    case Memberships.org_role(org_id, user_id) do
+      {:ok, role} -> {:ok, role}
+      {:error, :not_found} -> {:error, :not_member}
+    end
+  end
+
+  defp require_active_org_binding(org_id, user_id) do
+    exists? =
+      from(b in OrgMemberCommaBinding,
+        where:
+          b.org_id == ^org_id and b.user_id == ^user_id and b.status == "active" and
+            not is_nil(b.team_workspace_id)
+      )
+      |> Repo.exists?()
+
+    if exists?, do: :ok, else: {:error, :not_bound}
+  end
+
+  defp require_project_access(project_id, user_id) do
+    case Memberships.project_role(project_id, user_id) do
+      {:ok, role} -> {:ok, role}
+      {:error, :not_found} -> {:error, :forbidden}
+    end
+  end
+
+  defp find_project_router(project_id) do
+    router =
+      from(a in Agent,
+        where:
+          a.project_id == ^project_id and a.role == "router" and not is_nil(a.salix_agent_id),
+        order_by: [asc: a.created_at, asc: a.id],
+        limit: 1
+      )
+      |> Repo.one()
+
+    case router do
+      nil -> {:error, :router_not_found}
+      %Agent{} = agent -> {:ok, agent}
+    end
+  end
+
+  defp verify_org_and_project(org_id, group_id) do
+    with {:ok, org_uuid} <- cast_uuid(org_id, :invalid_org_id),
+         {:ok, org} <- Orgs.get_org(org_uuid),
+         {:ok, project} <- get_active_org_project_by_group(org.id, group_id) do
+      {:ok, org, project}
+    else
+      _ -> {:deny, :project_not_found}
+    end
+  end
+
+  defp verify_sender_access(org_id, project_id, sender_bft_user_id, params) do
+    with {:ok, sender_uuid} <- cast_uuid(sender_bft_user_id, :invalid_user_id),
+         {:ok, _org_role} <- Memberships.org_role(org_id, sender_uuid),
+         {:ok, _project_role} <- Memberships.project_role(project_id, sender_uuid),
+         :ok <- verify_sender_binding(org_id, sender_uuid, params) do
+      :ok
+    else
+      {:deny, reason} -> {:deny, reason}
+      _ -> {:deny, :sender_project_access_revoked}
+    end
+  end
+
+  defp verify_sender_binding(org_id, sender_uuid, params) do
+    sender_bid = Map.get(params, :sender_binding_id)
+    sender_ver = Map.get(params, :sender_binding_version)
+
+    with true <- is_binary(sender_bid) and is_integer(sender_ver),
+         {:ok, bid_uuid} <- cast_uuid(sender_bid, :invalid_binding_id),
+         %OrgMemberCommaBinding{status: "active", binding_version: ^sender_ver} <-
+           Repo.get_by(OrgMemberCommaBinding,
+             id: bid_uuid,
+             org_id: org_id,
+             user_id: sender_uuid
+           ) do
+      :ok
+    else
+      _ -> {:deny, :sender_binding_inactive_or_stale}
+    end
+  end
+
+  defp require_source_message_id(payload) do
+    case fetch_any(payload, ["source_message_id", "client_request_id", "idempotency_key"]) do
+      id when is_binary(id) ->
+        case String.trim(id) do
+          "" -> {:error, :missing_source_message_id}
+          trimmed -> {:ok, trimmed}
+        end
+
+      _ ->
+        {:error, :missing_source_message_id}
+    end
+  end
+
+  defp verify_recipient_binding(org_id, recipient_bft_user_id, binding_id, binding_version) do
+    with {:ok, recipient_uuid} <- cast_uuid(recipient_bft_user_id, :invalid_user_id),
+         {:ok, binding_uuid} <- cast_uuid(binding_id, :invalid_binding_id),
+         {:ok, _org_role} <- Memberships.org_role(org_id, recipient_uuid),
+         %OrgMemberCommaBinding{
+           status: "active",
+           binding_version: ^binding_version
+         } <-
+           Repo.get_by(OrgMemberCommaBinding,
+             id: binding_uuid,
+             org_id: org_id,
+             user_id: recipient_uuid
+           ) do
+      :ok
+    else
+      _ -> {:deny, :binding_inactive_or_stale}
+    end
+  end
+
+  defp verify_internal_audience(
+         tenant_id,
+         group_id,
+         connect_id,
+         origin_message_ref,
+         origin_thread_id
+       ) do
+    case evaluate_audience_scope(
+           tenant_id,
+           group_id,
+           connect_id,
+           origin_message_ref,
+           origin_thread_id
+         ) do
+      :internal_only -> :ok
+      :external_or_mixed -> {:deny, :external_audience}
+      :unknown -> {:deny, :unknown_audience}
+    end
+  end
+
+  defp mark_outbox_done(%{id: id}, now) when is_binary(id) do
+    from(r in BridgeForTeams.Schema.ReconcileOutbox, where: r.id == ^id and r.status == "pending")
+    |> Repo.update_all(set: [status: "done", processed_at: now, attempts: 1])
+
+    :ok
+  end
+
+  defp mark_outbox_done(_, _), do: :ok
+
+  defp swarm_dto(%Project{} = project, role) do
+    %{
+      swarm_id: project.id,
+      name: project.name,
+      slug: project.slug,
+      salix_group_id: project.salix_group_id,
+      role: role
+    }
+  end
+
+  defp invitation_dto(%OrgMemberCommaBinding{} = b, %Organization{} = org) do
+    %{
+      "binding_id" => b.id,
+      "binding_version" => b.binding_version,
+      "org_id" => org.id,
+      "org_name" => org.name,
+      "comma_email" => b.comma_email,
+      "invited_at" => b.bound_at || b.created_at
+    }
+  end
+
+  defp binding_dto(%OrgMemberCommaBinding{} = b, %Organization{} = org) do
+    %{
+      binding_id: b.id,
+      binding_version: b.binding_version,
+      org_id: org.id,
+      org_name: org.name,
+      bft_user_id: b.user_id,
+      comma_user_id: b.comma_user_id,
+      comma_email: b.comma_email,
+      team_workspace_id: b.team_workspace_id,
+      team_billing_account_id: b.team_billing_account_id,
+      status: b.status
+    }
+  end
+
+  defp cast_uuid(value, err) do
+    case Ecto.UUID.cast(value) do
+      {:ok, uuid} -> {:ok, uuid}
+      :error -> {:error, err}
+    end
+  end
+end

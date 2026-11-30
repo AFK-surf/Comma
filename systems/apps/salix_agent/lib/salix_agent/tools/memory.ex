@@ -48,19 +48,15 @@ defmodule SalixAgent.Tools.Memory do
       onto the VFS row; the Salix manifest has no provenance column, so the
       provenance argument has no equivalent and is dropped.
     * `/memory/scoped/<name>.md` is a Salix path family willow has no
-      equivalent of: the per-audience memory home of
-      `docs/verification.md` §8. Group memory is readable
-      by the whole Group, so a note taken from a DM or a private channel
-      cannot live there; a scoped note's audience is whatever the write itself
-      drew on. The unsupported-path guidance therefore names it, which is the
-      one place that string diverges from willow's.
+      equivalent of: one note per topic, kept apart from the semantic files.
+      The unsupported-path guidance therefore names it, which is the one
+      place that string diverges from willow's.
     * "Today" is the node's local date (willow `memorySnapshotNow().Local()`);
       Salix uses `:calendar.local_time/0`. No test-override seam is kept —
       `today_episode_path/0` is public for tests instead.
   """
 
   alias SalixAgent.{AgentWorkspace, StorageAuthorization}
-  alias SalixAgent.IFC.FileLabels, as: Labels
 
   @get_tool_name "memory.get"
   @search_tool_name "memory.search"
@@ -221,9 +217,7 @@ defmodule SalixAgent.Tools.Memory do
         Jason.encode!(%{"path" => path, "exists" => false})
 
       {:ok, content} ->
-        read_result(path, content, args)
-        |> Jason.encode!()
-        |> Labels.one(path, ctx)
+        path |> read_result(content, args) |> Jason.encode!()
 
       {:error, reason} ->
         raise "read failed: #{inspect(reason)}"
@@ -233,28 +227,17 @@ defmodule SalixAgent.Tools.Memory do
   @doc """
   Reads one memory file for an already-authorized cross-agent caller.
   This is not a registry tool. The caller owns authorization and owner selection.
-  Body and audience come from the same manifest entry, without a second label read.
   """
   def read_workspace_file(owner_id, args) do
     with {:ok, path} <- workspace_read_path(args) do
       case AgentWorkspace.entry(owner_id, path) do
         {:ok, entry} ->
           with {:ok, content} <- SalixStore.Blob.get(owner_id, entry["ref"]) do
-            label =
-              entry["ifc_label"]
-              |> SalixIFC.Codec.decode_label(SalixIFC.Label.new([:agent_private]))
-              |> SalixIFC.Codec.encode_label()
-
-            {:ok, Map.put(read_result(path, content, args), "__ifc__", %{"label" => label})}
+            {:ok, read_result(path, content, args)}
           end
 
         {:error, :not_found} ->
-          {:ok,
-           %{
-             "path" => path,
-             "exists" => false,
-             "__ifc__" => %{"label" => ["agent_private"]}
-           }}
+          {:ok, %{"path" => path, "exists" => false}}
 
         {:error, reason} ->
           {:error, reason}
@@ -355,13 +338,7 @@ defmodule SalixAgent.Tools.Memory do
     {top, rest} = hits |> Enum.sort_by(fn {score, _match} -> -score end) |> Enum.split(limit)
     matches = Enum.map(top, fn {_score, match} -> match end)
 
-    # Each match names its own file, so each carries that file's audience and
-    # citing one hit is exactly as restrictive as citing the file. Without
-    # that, one note under `/memory/scoped/` would drag every later search
-    # down to its audience.
-    %{"matches" => matches, "truncated" => rest != []}
-    |> Jason.encode!()
-    |> Labels.per_hit(Enum.map(matches, & &1["path"]), ctx)
+    Jason.encode!(%{"matches" => matches, "truncated" => rest != []})
   end
 
   defp normalize_limit(limit) when limit <= 0, do: 10
@@ -508,24 +485,11 @@ defmodule SalixAgent.Tools.Memory do
     end
   end
 
-  defp requester_key(ctx) do
-    principal =
-      case Map.get(ctx, :ifc) do
-        %{"requester" => requester} when is_binary(requester) ->
-          case SalixIFC.Codec.decode_principal(requester) do
-            {:ok, principal} -> principal
-            :error -> nil
-          end
-
-        _no_context ->
-          SalixAgent.IFC.principal(Map.get(ctx, :trusted_origin))
-      end
-
-    person_key(principal)
-  end
+  defp requester_key(ctx),
+    do: ctx |> Map.get(:trusted_origin) |> SalixAgent.Principal.from_origin() |> person_key()
 
   defp person_key({:provider_user, _connect, _user} = principal),
-    do: SalixIFC.Codec.encode_principal!(principal)
+    do: SalixAgent.Principal.encode!(principal)
 
   defp person_key({:schedule, _id, creator}), do: person_key(creator)
   defp person_key({:api_key, _id, creator}), do: person_key(creator)
@@ -536,10 +500,9 @@ defmodule SalixAgent.Tools.Memory do
       raise "#{@write_tool_name} write mode is not allowed for daily memory; use append mode on today's file"
     end
 
-    # A full replacement: nothing of the old note survives, so the new
-    # content's audience is the whole story. Append mode below is the other
-    # case — it keeps what was there, and inherits its audience (§8).
-    prepare_write!(StorageAuthorization.replacing_content(ctx), path, content)
+    # A full replacement: nothing of the old note survives. Append mode below
+    # keeps what was there.
+    prepare_write!(ctx, path, content)
   end
 
   defp execute_write(ctx, path, content, "append") do
@@ -596,23 +559,7 @@ defmodule SalixAgent.Tools.Memory do
   def allowed_write_path?(path) when is_binary(path),
     do: environment_path?(path) or daily_path?(path) or scoped_path?(path)
 
-  @doc """
-  True when `path` is a per-audience memory home
-  (`docs/verification.md` §8, §15).
-
-  Group memory is readable by the whole Group, so a note taken from a DM or a
-  private channel cannot legally live there — writing one is a flow out of its
-  audience and needs a person's confirmation. `/memory/scoped/<name>.md` is
-  where such a note goes instead: its audience is the join of whatever the
-  write itself drew on, so nothing leaves the audience it came from and no
-  receipt is required. A later read carries that same audience back.
-
-  Deliberately no audience in the path. §8 sketched `/memory/scoped/<atom>/…`,
-  but the model never sees an audience atom — it cites `src:` refs and the
-  labels stay runtime-side (§7) — so a path naming one is a path the model
-  cannot write. The sources it declares say the same thing, and the runtime
-  records the answer on the file.
-  """
+  @doc "True when `path` is a note under `/memory/scoped/`, kept apart from Group memory."
   @spec scoped_path?(String.t()) :: boolean()
   def scoped_path?(path) do
     if String.starts_with?(path, @scoped_dir) and String.ends_with?(path, ".md") do

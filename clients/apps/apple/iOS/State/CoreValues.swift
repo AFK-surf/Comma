@@ -16,7 +16,13 @@ extension NSDictionary {
     func int(_ key: String) -> Int? {
         guard let number = self[key] as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
         let value = number.doubleValue
-        return value == value.rounded() && abs(value) < 9.0e15 ? Int(value) : nil
+        return value == value.rounded() && abs(value) <= 9.0e15 ? Int(value) : nil
+    }
+
+    func int64(_ key: String) -> Int64? {
+        guard let number = self[key] as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
+        let value = number.doubleValue
+        return value == value.rounded() && abs(value) <= 9.0e15 ? Int64(value) : nil
     }
 
     func double(_ key: String) -> Double? {

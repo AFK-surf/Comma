@@ -55,8 +55,9 @@ defmodule SalixAgent.LlmResolver do
           resolve_runtime(agent_id)
 
         model ->
-          with {:ok, record} <- SalixAgent.Control.get_record(agent_id) do
-            session_llm(model, record["tenant_id"])
+          with {:ok, record} <- SalixAgent.Control.get_record(agent_id),
+               {:ok, llm} <- session_llm(model, record["tenant_id"]) do
+            {:ok, SalixAgent.AgentModel.with_handover(llm, record)}
           end
       end
 

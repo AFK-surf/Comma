@@ -33,7 +33,7 @@ defmodule SalixIM.Release do
     TaskConversationStatus
   }
 
-  alias SalixIM.ProviderIdentityAudit
+  alias SalixIM.{ProviderConnects, ProviderIdentityAudit}
 
   @doc """
   Cut over flat conversations and normalize their delivery records.
@@ -147,6 +147,33 @@ defmodule SalixIM.Release do
     {:ok, _} = ensure_started.(:salix_store)
     :ok = ensure_release_conversation_owners()
     run_migration!(SalixIM.Migrations.TaskGraphRetirement, "Task graph retirement")
+  end
+
+  @doc """
+  Replace the legacy display name of one Feishu or Lark connect (#5912)
+  through `SalixIM.ProviderConnects.replace_legacy_app_name/5`, which writes
+  `app_name` and `updated_at` only, in one CAS that still requires the
+  `:expected` name (default `"Bridge"`). A dry run unless `apply: true`. Any
+  refusal raises, so a runbook step exits nonzero. It needs no writer quiesce.
+
+      bin/comma eval 'SalixIM.Release.replace_legacy_app_name(tenant_id, group_id, connect_id, name)'
+      bin/comma eval 'SalixIM.Release.replace_legacy_app_name(tenant_id, group_id, connect_id, name, apply: true)'
+  """
+  def replace_legacy_app_name(tenant_id, group_id, connect_id, app_name, opts \\ []) do
+    ensure_started = Keyword.get(opts, :ensure_started, &Application.ensure_all_started/1)
+    {:ok, _} = ensure_started.(:salix_store)
+
+    case ProviderConnects.replace_legacy_app_name(
+           tenant_id,
+           group_id,
+           connect_id,
+           app_name,
+           dry_run: Keyword.get(opts, :apply, false) != true,
+           expected: Keyword.get(opts, :expected, "Bridge")
+         ) do
+      {:ok, result} -> result
+      {:error, reason} -> raise "legacy app_name replacement refused: #{inspect(reason)}"
+    end
   end
 
   defp require_no_writers!(opts, operation) do

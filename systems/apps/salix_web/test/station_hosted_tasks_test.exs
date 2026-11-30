@@ -4,8 +4,7 @@ defmodule SalixWeb.StationHostedTasksTest do
   behind `SalixIM.Ports.StationHostedTasks`): `internal.task.list` lists them
   from the Task index, `internal.read_conversation` reads one and
   `internal.send_message` writes in it through the station's Connector
-  (`task.read`, `task.say`), also where the Group enforces IFC, and a station
-  that is offline answers neither.
+  (`task.read`, `task.say`), and a station that is offline answers neither.
   """
   use SystemsClock.Case, async: false
   use SalixAgent.TestSupport.Settle, scope: ["Elixir.SalixWeb", "Elixir.SalixEnv"]
@@ -61,11 +60,6 @@ defmodule SalixWeb.StationHostedTasksTest do
            }}
       end
     end
-  end
-
-  defmodule EnforcingFacts do
-    @moduledoc "An IFC facts resolver for a Group that enforces."
-    def mode(_tenant_id, _group_id), do: %{"mode" => "enforce"}
   end
 
   setup do
@@ -290,16 +284,10 @@ defmodule SalixWeb.StationHostedTasksTest do
                        "requester_name" => "Hosted"
                      }}
 
-    # A Group that enforces information-flow checks reads it too: the IFC
-    # check labels the unlabelled read, not this port.
-    SystemsRuntime.put_env(:salix_agent, :ifc_facts_mod, __MODULE__.EnforcingFacts)
-    on_exit(fn -> SystemsRuntime.delete_env(:salix_agent, :ifc_facts_mod) end)
-
     assert {:ok, %{"through_seq" => 2}} =
              router_call(context.router, "internal.read_conversation", %{"conversation_id" => ref})
 
     assert_received {:asked, ^run_id, "task.read", %{"task" => "EMBER/1792.000100"}}
-    SystemsRuntime.delete_env(:salix_agent, :ifc_facts_mod)
 
     # A Task no station of the Group hosts.
     assert {:error, "unknown station-hosted Task"} =
@@ -477,7 +465,14 @@ defmodule SalixWeb.StationHostedTasksTest do
     scope = %{tenant_id: context.view.tenant_id, group_id: context.view.group_id}
 
     assert {:ok, %{"name" => "shot.png", "size" => 4, "offset" => 2, "data" => "UE5HIQ=="}} =
-             SalixWeb.StationHostedTasks.read_file(scope, context.station_id, "7", 19, "shot.png", 2)
+             SalixWeb.StationHostedTasks.read_file(
+               scope,
+               context.station_id,
+               "7",
+               19,
+               "shot.png",
+               2
+             )
 
     assert_received {:asked, ^run_id, "task.read_file",
                      %{

@@ -26,6 +26,19 @@ defmodule CommaWeb.Application do
     )
 
     SystemsRuntime.put_env(:salix_agent, :task_request_adapter_mod, CommaWeb.TaskRequestTools)
+
+    unless SystemsRuntime.get_env(:comma_core, :cft_bridge_mod) do
+      SystemsRuntime.put_env(:comma_core, :cft_bridge_mod, Comma.Ports.CftBridge.Erpc)
+    end
+
+    unless SystemsRuntime.get_env(:salix_agent, :cft_bridge_adapter_mod) do
+      SystemsRuntime.put_env(:salix_agent, :cft_bridge_adapter_mod, CommaWeb.CftBridgeTools)
+    end
+
+    unless SystemsRuntime.get_env(:salix_voice, :metering_retry_mod) do
+      SystemsRuntime.put_env(:salix_voice, :metering_retry_mod, Comma.Workers.VoiceMeteringRetry)
+    end
+
     SystemsRuntime.put_env(:salix_agent, :channel_link_adapter_mod, CommaWeb.ChannelLinkTools)
     SystemsRuntime.put_env(:salix_agent, :plugin_install_adapter_mod, CommaWeb.PluginInstallTools)
     SystemsRuntime.put_env(:salix_im, :channel_links, CommaWeb.ChannelLinkTools)

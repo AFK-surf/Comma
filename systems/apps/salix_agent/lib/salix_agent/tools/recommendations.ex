@@ -35,7 +35,7 @@ defmodule SalixAgent.Tools.Recommendations do
 
   def read(args, ctx) do
     case adapter().read(args, ctx) do
-      {:ok, result} -> SalixAgent.IFC.ConnectorLabels.group_audience(Jason.encode!(result), ctx)
+      {:ok, result} -> Jason.encode!(result)
       {:error, reason} -> raise "recommendation read rejected: #{inspect(reason)}"
     end
   end

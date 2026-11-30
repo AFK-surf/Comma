@@ -230,7 +230,7 @@ defmodule SalixWeb.TaskStations do
   defp requester(%{requester_user_id: member}) when is_binary(member), do: {:ok, member}
 
   defp requester(scope) do
-    case SalixAgent.IFC.principal(scope[:trusted_origin]) do
+    case SalixAgent.Principal.from_origin(scope[:trusted_origin]) do
       {:comma_user, member} ->
         {:ok, member}
 

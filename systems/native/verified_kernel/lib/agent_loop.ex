@@ -19,7 +19,7 @@ defmodule SalixVerifiedKernel.AgentLoop do
     do: call(:terminal_reply_admission, {call, scope, flags})
 
   @doc """
-  `{:ok, target, params, ifc, reply_intent}` or `{:error, reason, target}` for
+  `{:ok, target, params, reply_intent}` or `{:error, reason, target}` for
   the arguments of one `call` envelope.
   """
   def call_envelope(args), do: call(:call_envelope, args)

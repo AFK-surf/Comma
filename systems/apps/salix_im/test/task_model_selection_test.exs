@@ -23,7 +23,7 @@ defmodule SalixIM.TaskModelSelectionTest do
     api = Enum.find(manual["apis"], &(&1["name"] == "internal.task.create"))
     routed = TaskModelSelection.manual(api, dynamic([entry("edit")]))
 
-    assert "runs_on" in routed["required_params"]
+    assert routed["required_params"] == api["required_params"]
     assert routed["input_schema"] == api["input_schema"]
     assert Map.has_key?(routed["input_schema"]["properties"], "runs_on")
     assert TaskModelSelection.manual(api, dynamic([])) == api

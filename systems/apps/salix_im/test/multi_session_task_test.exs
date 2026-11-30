@@ -444,17 +444,9 @@ defmodule SalixIM.MultiSessionTaskTest do
     end
   end
 
-  describe "§4.2 task.add_session, legacy single-worker upgrade, lead alias, IFC & kickoff isolation" do
-    test "adds secondary session to legacy single-worker task, supports @lead alias, and registers IFC destination",
+  describe "§4.2 task.add_session, legacy single-worker upgrade, lead alias & kickoff isolation" do
+    test "adds secondary session to legacy single-worker task and supports @lead alias",
          f do
-      # IFC destination check
-      assert {:egress, %{"kind" => "conversation", "conversation_id" => "cnv1_test"}} =
-               SalixAgent.IFC.Destination.describe(
-                 "im_api.internal.task.add_session",
-                 %{"conversation_id" => "cnv1_test"},
-                 %{}
-               )
-
       # Create legacy single-worker task (no `sessions` param)
       assert {:ok, created} =
                call_router(f, "internal.task.create", %{
@@ -1230,108 +1222,6 @@ defmodule SalixIM.MultiSessionTaskTest do
       assert first["kickoff_message_id"] == second["kickoff_message_id"]
     end
 
-    test "TaskExecution grant applies to primary only and never to secondary or kickoff", f do
-      assert {:ok, created} = create_multi_session_task(f)
-      conv_id = created["conversation_id"]
-      parts = participants_by_role(f, conv_id)
-      [reviewer] = parts.secondaries
-
-      {:ok, [opening_msg | _]} =
-        Conversations.list_group_conversation_messages(f.group, conv_id, limit: 5)
-
-      {:ok, primary_source} =
-        SalixIM.ConversationSourceIdentity.encode(
-          conv_id,
-          opening_msg["message_id"],
-          parts.primary["participant_id"]
-        )
-
-      primary_ctx = %{
-        "agent_id" => f.worker,
-        "session_id" => get_in(parts.primary, ["payload", "session_id"]),
-        "source_message_id" => primary_source,
-        "source_message_ids" => [primary_source],
-        "trusted_origin" => %{
-          "provider" => "internal",
-          "conversation_kind" => "agent_task",
-          "agent_group_id" => f.group,
-          "conversation_id" => conv_id,
-          "participant_id" => parts.primary["participant_id"],
-          "message_id" => opening_msg["message_id"]
-        }
-      }
-
-      # Primary succeeds with agent principal via assigned_command -> participant_session
-      {:ok, expected_principal} = SalixIFC.Codec.encode_principal({:agent, f.worker})
-      send_args = %{"connect_id" => "internal", "conversation_id" => conv_id}
-
-      assert {:ok, ^primary_source, ^expected_principal} =
-               TaskExecution.ifc_request("im_api.internal.send_message", send_args, primary_ctx)
-
-      # Secondary rejected on opening message
-      {:ok, sec_source} =
-        SalixIM.ConversationSourceIdentity.encode(
-          conv_id,
-          opening_msg["message_id"],
-          reviewer["participant_id"]
-        )
-
-      sec_ctx = %{
-        "agent_id" => f.worker,
-        "session_id" => get_in(reviewer, ["payload", "session_id"]),
-        "source_message_id" => sec_source,
-        "source_message_ids" => [sec_source],
-        "trusted_origin" => %{
-          "provider" => "internal",
-          "conversation_kind" => "agent_task",
-          "agent_group_id" => f.group,
-          "conversation_id" => conv_id,
-          "participant_id" => reviewer["participant_id"],
-          "message_id" => opening_msg["message_id"]
-        }
-      }
-
-      assert :none = TaskExecution.ifc_request("im_api.internal.send_message", send_args, sec_ctx)
-
-      # Kickoff message for a newly added secondary also never inherits TaskExecution grant
-      assert {:ok, added} =
-               call_router(f, "internal.task.add_session", %{
-                 "conversation_id" => conv_id,
-                 "slot" => "auditor",
-                 "message" => "Audit kickoff"
-               })
-
-      auditor_parts = participants_by_role(f, conv_id)
-
-      auditor =
-        Enum.find(auditor_parts.secondaries, &(&1["participant_id"] == added["participant_id"]))
-
-      {:ok, kickoff_source} =
-        SalixIM.ConversationSourceIdentity.encode(
-          conv_id,
-          added["kickoff_message_id"],
-          auditor["participant_id"]
-        )
-
-      kickoff_ctx = %{
-        "agent_id" => f.worker,
-        "session_id" => get_in(auditor, ["payload", "session_id"]),
-        "source_message_id" => kickoff_source,
-        "source_message_ids" => [kickoff_source],
-        "trusted_origin" => %{
-          "provider" => "internal",
-          "conversation_kind" => "agent_task",
-          "agent_group_id" => f.group,
-          "conversation_id" => conv_id,
-          "participant_id" => auditor["participant_id"],
-          "message_id" => added["kickoff_message_id"]
-        }
-      }
-
-      assert :none =
-               TaskExecution.ifc_request("im_api.internal.send_message", send_args, kickoff_ctx)
-    end
-
     test "TaskCardProjection filters peer_handoff across initial/advance/refresh and secondary @router wakes task_card provider",
          f do
       assert {:ok, created} = create_multi_session_task(f)
@@ -2029,7 +1919,7 @@ defmodule SalixIM.MultiSessionTaskTest do
              )
     end
 
-    test "item 9: real TaskExecution requester grant applies to primary only (not secondary or kickoff) & TaskCardProjection 4-path consistency",
+    test "item 9: TaskCardProjection 4-path consistency",
          f do
       assert {:ok, created} = create_multi_session_task(f)
       conv_id = created["conversation_id"]
@@ -2038,136 +1928,6 @@ defmodule SalixIM.MultiSessionTaskTest do
 
       {:ok, [opening_msg | _]} =
         Conversations.list_group_conversation_messages(f.group, conv_id, limit: 5)
-
-      # Attach a real authorized requester grant (composio.execute) directly to the task's source_refs
-      expected_requester_principal = "provider_user|conn_1|U1"
-
-      grant = %{
-        "requester" => expected_requester_principal,
-        "worker_agent_id" => f.worker,
-        "requests" => [
-          %{
-            "provider" => "composio",
-            "params" => %{
-              "tool_slug" => "GMAIL_SEND",
-              "connected_account_id" => "acc_1",
-              "arguments" => %{}
-            }
-          }
-        ]
-      }
-
-      {:ok, conv_before} = Conversations.get_group_conversation(f.group, conv_id)
-
-      # Temporarily allow updating protected source_ref in test to attach the real grant
-      prev_contracts = SystemsRuntime.get_env(:salix_im, :protected_source_ref_contracts)
-      SystemsRuntime.put_env(:salix_im, :protected_source_ref_contracts, [])
-
-      on_exit(fn ->
-        restore_env(:salix_im, :protected_source_ref_contracts, prev_contracts)
-      end)
-
-      assert {:ok, _} =
-               ConversationServer.update_group_conversation(f.group, conv_id, %{
-                 "source_refs" =>
-                   Map.put(conv_before["source_refs"] || %{}, "task_execution", grant)
-               })
-
-      SystemsRuntime.put_env(:salix_im, :protected_source_ref_contracts, prev_contracts)
-
-      composio_args = %{
-        "tool_slug" => "GMAIL_SEND",
-        "connected_account_id" => "acc_1",
-        "arguments" => %{}
-      }
-
-      # 1. Primary hits requester grant positive path (returns comma_user|<owner>, NOT agent principal!)
-      {:ok, p_source} =
-        SalixIM.ConversationSourceIdentity.encode(
-          conv_id,
-          opening_msg["message_id"],
-          parts.primary["participant_id"]
-        )
-
-      p_ctx = %{
-        "agent_id" => f.worker,
-        "session_id" => get_in(parts.primary, ["payload", "session_id"]),
-        "source_message_id" => p_source,
-        "source_message_ids" => [p_source],
-        "trusted_origin" => %{
-          "provider" => "internal",
-          "conversation_kind" => "agent_task",
-          "agent_group_id" => f.group,
-          "conversation_id" => conv_id,
-          "participant_id" => parts.primary["participant_id"],
-          "message_id" => opening_msg["message_id"]
-        }
-      }
-
-      assert {:ok, ^p_source, ^expected_requester_principal} =
-               TaskExecution.ifc_request("composio.execute", composio_args, p_ctx)
-
-      # 2. Delegated secondary on the same opening message does NOT inherit requester grant
-      {:ok, s_source} =
-        SalixIM.ConversationSourceIdentity.encode(
-          conv_id,
-          opening_msg["message_id"],
-          reviewer["participant_id"]
-        )
-
-      s_ctx = %{
-        "agent_id" => f.worker,
-        "session_id" => get_in(reviewer, ["payload", "session_id"]),
-        "source_message_id" => s_source,
-        "source_message_ids" => [s_source],
-        "trusted_origin" => %{
-          "provider" => "internal",
-          "conversation_kind" => "agent_task",
-          "agent_group_id" => f.group,
-          "conversation_id" => conv_id,
-          "participant_id" => reviewer["participant_id"],
-          "message_id" => opening_msg["message_id"]
-        }
-      }
-
-      assert :none = TaskExecution.ifc_request("composio.execute", composio_args, s_ctx)
-
-      # 3. Kickoff message for a newly added secondary does NOT inherit requester grant
-      assert {:ok, added} =
-               call_router(f, "internal.task.add_session", %{
-                 "conversation_id" => conv_id,
-                 "slot" => "sec_grant_test",
-                 "message" => "Kickoff without grant"
-               })
-
-      parts_after = participants_by_role(f, conv_id)
-
-      sec_new =
-        Enum.find(parts_after.secondaries, &(&1["participant_id"] == added["participant_id"]))
-
-      {:ok, k_source} =
-        SalixIM.ConversationSourceIdentity.encode(
-          conv_id,
-          added["kickoff_message_id"],
-          sec_new["participant_id"]
-        )
-
-      k_ctx = %{
-        "agent_id" => f.worker,
-        "session_id" => get_in(sec_new, ["payload", "session_id"]),
-        "source_message_id" => k_source,
-        "source_message_ids" => [k_source],
-        "trusted_origin" => %{
-          "provider" => "internal",
-          "conversation_kind" => "agent_task",
-          "agent_group_id" => f.group,
-          "conversation_id" => conv_id,
-          "participant_id" => sec_new["participant_id"],
-          "message_id" => added["kickoff_message_id"]
-        }
-      }
-
-      assert :none = TaskExecution.ifc_request("composio.execute", composio_args, k_ctx)
 
       # TaskCardProjection 4-path consistency: initial_payload, advance, refresh, output
       {:ok, conv_init} = Conversations.get_group_conversation(f.group, conv_id)

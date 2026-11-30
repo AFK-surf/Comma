@@ -9,6 +9,7 @@ import { createCoreSessionHostController } from "../../session/core-session-host
 import {
   beginCommaMessageSend,
   captureCommaChannelsOpened,
+  captureCommaImClaim,
   captureCommaPageView,
   captureCommaWidgetFailure,
   commaAnalyticsRoute,
@@ -644,6 +645,89 @@ describe("Comma client analytics", () => {
     );
     expect(details.at(-1)).toBeUndefined();
     expect(sdk.captureException).toHaveBeenCalledTimes(21);
+  });
+
+  it("normalizes IM claim routes without leaking claim tokens and allowlists IM claim events", () => {
+    const token = "cimc_secret_claim_token_999";
+    const route = commaAnalyticsRoute(`#/im-claim/${token}?utm_source=tg`);
+    expect(route).toBe("/im-claim/:token");
+
+    const pageview = sanitizeCommaAnalyticsEvent({
+      uuid: "pv-im-claim",
+      event: "$pageview",
+      properties: {
+        route,
+        $current_url: `https://app.comma.surf/im-claim/${token}`,
+        $pathname: `/im-claim/${token}`,
+      },
+    });
+    expect(pageview?.properties).toMatchObject({
+      route: "/im-claim/:token",
+      $current_url: "comma://client/im-claim/:token",
+      $pathname: "/im-claim/:token",
+    });
+    expect(JSON.stringify(pageview)).not.toContain("cimc_");
+
+    const claimEvent = sanitizeCommaAnalyticsEvent({
+      uuid: "claim-1",
+      event: "comma_im_claim_succeeded",
+      properties: {
+        provider: "telegram",
+        claim_outcome: "connected",
+        peer_hint: "@alice",
+        claim_token: token,
+        $current_url: `https://app.comma.surf/im-claim/${token}`,
+      },
+    });
+    expect(claimEvent?.properties).toEqual({
+      provider: "telegram",
+      claim_outcome: "connected",
+    });
+    expect(JSON.stringify(claimEvent)).not.toContain("cimc_");
+    expect(JSON.stringify(claimEvent)).not.toContain("@alice");
+
+    const invalidProps = sanitizeCommaAnalyticsEvent({
+      uuid: "claim-2",
+      event: "comma_im_claim_failed",
+      properties: {
+        provider: "whatsapp",
+        claim_outcome: "arbitrary_error_text",
+      },
+    });
+    expect(invalidProps?.properties).toEqual({});
+
+    start("user-im");
+    captureCommaImClaim("comma_im_claim_viewed", {
+      provider: "telegram",
+      claim_outcome: "valid",
+    });
+    expect(sdk.capture).toHaveBeenCalledWith("comma_im_claim_viewed", {
+      provider: "telegram",
+      claim_outcome: "valid",
+    });
+  });
+
+  it("does not identify ephemeral guest sessions in PostHog", () => {
+    const guestSnapshot: SessionLifecycleSnapshot = {
+      authority: { authorityInstanceId: "test", kind: "web_cookie" },
+      contractVersion: 1,
+      generation: 1,
+      revision: 1,
+      cleanup: { revocation: "idle" },
+      phase: "signed_in",
+      principal: {
+        userId: "guest-user-1",
+        email: "g@guest.comma.invalid",
+        kind: "guest",
+      },
+      session: {
+        audience: "https://comma.test",
+        expiresAtEpochSeconds: 1_900_000_000,
+        sessionId: "guest-session-id",
+      },
+    };
+    start(undefined, guestSnapshot);
+    expect(sdk.identify).not.toHaveBeenCalled();
   });
 
   it("captures comma_channels_opened after session resolution and allows it through sanitization", () => {

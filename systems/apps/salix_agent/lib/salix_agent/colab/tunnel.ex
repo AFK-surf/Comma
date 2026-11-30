@@ -57,6 +57,7 @@ defmodule SalixAgent.Colab.Tunnel do
        ws: nil,
        http_status: nil,
        http_headers: [],
+       early_ws_data: [],
        local_socket: nil,
        ssh_conn: nil,
        ssh_mon: nil,
@@ -375,6 +376,17 @@ defmodule SalixAgent.Colab.Tunnel do
     %{state | http_headers: state.http_headers ++ headers}
   end
 
+  # Mint.HTTP1 treats 101 Switching Protocols as a `:single` body response and
+  # emits any WebSocket bytes arriving in the same TCP/TLS chunk as `{:data, ref, data}`
+  # BEFORE `{:done, ref}`. Buffer them until `Mint.WebSocket.new/4` completes so an
+  # immediate SSH server banner or control frame is never dropped.
+  defp handle_mint_response(
+         {:data, ref, data},
+         %{ref: ref, status: :upgrading, http_status: 101} = state
+       ) do
+    %{state | early_ws_data: [state.early_ws_data, data]}
+  end
+
   defp handle_mint_response({:done, ref}, %{ref: ref, status: :upgrading} = state) do
     cond do
       state.http_status == 429 ->
@@ -383,7 +395,18 @@ defmodule SalixAgent.Colab.Tunnel do
       true ->
         case Mint.WebSocket.new(state.conn, ref, state.http_status, state.http_headers) do
           {:ok, conn, ws} ->
-            start_ssh_handshake(%{state | conn: conn, ws: ws, http_headers: []})
+            early = IO.iodata_to_binary(state.early_ws_data)
+
+            state =
+              start_ssh_handshake(%{
+                state
+                | conn: conn,
+                  ws: ws,
+                  http_headers: [],
+                  early_ws_data: []
+              })
+
+            drain_trailing_ws_data(state, ref, early)
 
           {:error, conn, reason} ->
             throw(
@@ -412,6 +435,12 @@ defmodule SalixAgent.Colab.Tunnel do
   end
 
   defp handle_mint_response(_other, state), do: state
+
+  defp drain_trailing_ws_data(state, _ref, <<>>), do: state
+
+  defp drain_trailing_ws_data(state, ref, data) do
+    handle_mint_response({:data, ref, data}, state)
+  end
 
   defp handle_ws_frame({:binary, payload}, %{local_socket: socket} = state)
        when not is_nil(socket) do

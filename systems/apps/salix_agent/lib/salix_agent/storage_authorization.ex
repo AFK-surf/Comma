@@ -41,9 +41,7 @@ defmodule SalixAgent.StorageAuthorization do
           {:ok, map()} | {:error, term()}
   def prepare_write(agent_id, path, content, context_or_opts \\ %{}) do
     with :ok <- authorize_prepared_write(agent_id, path, context_or_opts) do
-      agent_id
-      |> AgentWorkspace.prepare_write(path, content)
-      |> record_ifc_label(agent_id, path, context_or_opts)
+      AgentWorkspace.prepare_write(agent_id, path, content)
     end
   end
 
@@ -57,79 +55,7 @@ defmodule SalixAgent.StorageAuthorization do
           {:ok, map()} | {:error, term()}
   def prepare_write_stream(agent_id, path, stream, context_or_opts \\ %{}, opts \\ []) do
     with :ok <- authorize_prepared_write(agent_id, path, context_or_opts) do
-      agent_id
-      |> AgentWorkspace.prepare_write_stream(path, stream, opts)
-      |> record_ifc_label(agent_id, path, context_or_opts)
-    end
-  end
-
-  @doc """
-  Marks a write as replacing the file's whole content, so it does not inherit
-  what was there (`docs/verification.md` §8).
-
-  The default is the other way round, because most writes are not
-  replacements: `fs.edit_file` and `memory.write` in append mode read the file,
-  keep what they did not touch, and write it back. The content they retained
-  keeps its own audience whether or not the call that caused the edit knows
-  about it — a request to change one `TODO` marker can honestly declare only
-  itself, while the confidential paragraph three lines below survives the
-  write untouched. So a write inherits the path's audience unless it says it
-  replaced everything, and a new caller that forgets gets the restrictive
-  reading rather than the leaky one.
-  """
-  @spec replacing_content(map()) :: map()
-  def replacing_content(ctx) when is_map(ctx), do: Map.put(ctx, :ifc_replaces_content, true)
-  def replacing_content(ctx), do: ctx
-
-  # What the effect that caused this write drew on, as `SalixAgent.IFC.Check`
-  # established it, joined with what the write kept, so a later read of the
-  # path is no weaker than reading either would have been (§8).
-  #
-  # Every visible write passes through here — `fs.write_file`, `fs.edit_file`
-  # and `memory.write` alike — so no tool needs to know about it. Absent
-  # whenever the Group is `off`, or when audit mode let a would-be denial
-  # through: the file then records nothing rather than recording something
-  # nobody established.
-  defp record_ifc_label({:ok, %{"type" => "vfs_write"} = event}, agent_id, path, context_or_opts) do
-    case ifc_sources_label(context_or_opts) do
-      nil ->
-        {:ok, event}
-
-      label ->
-        {:ok, Map.put(event, "ifc_label", written_label(agent_id, path, label, context_or_opts))}
-    end
-  end
-
-  defp record_ifc_label(other, _agent_id, _path, _context_or_opts), do: other
-
-  # Four cases, and a write joins exactly what a read of the content it kept
-  # would have returned — otherwise a write and a read of one file disagree
-  # about who may see it, which is how an unlabelled file got relabelled by an
-  # edit that only touched a marker in it.
-  defp written_label(agent_id, path, sources_label, context_or_opts) do
-    if auth_value(context_or_opts, :ifc_replaces_content, false) == true do
-      sources_label
-    else
-      case AgentWorkspace.retained(agent_id, path) do
-        {:labelled, retained} ->
-          SalixAgent.IFC.FileLabels.join_encoded(sources_label, retained)
-
-        # Something survives this write and nobody recorded its audience, so it
-        # reads as agent-private and the write has to say so.
-        :unlabelled ->
-          SalixAgent.IFC.FileLabels.join_private(sources_label)
-
-        # Nothing survives, so there is nothing to inherit.
-        :absent ->
-          sources_label
-      end
-    end
-  end
-
-  defp ifc_sources_label(context_or_opts) do
-    case auth_value(context_or_opts, :ifc_evidence, nil) do
-      %{"sources_label" => label} when is_list(label) -> label
-      _absent -> nil
+      AgentWorkspace.prepare_write_stream(agent_id, path, stream, opts)
     end
   end
 

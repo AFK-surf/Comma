@@ -64,54 +64,6 @@ const wizardIntegrationsFixture: BftWizardIntegrations = {
 };
 
 describe("MembersPage billing error links", () => {
-  it("shows a direct link to Settings billing on 409 teams_seat_limit and closes dialog on click", async () => {
-    const invite = vi
-      .fn()
-      .mockRejectedValue(
-        new BftApiError(
-          409,
-          "Your organization has reached its licensed seat limit.",
-          "teams_seat_limit"
-        )
-      );
-    window.history.replaceState(null, "", "/orgs/acme%20co/members");
-    const user = userEvent.setup();
-    render(
-      <MembersPage
-        members={{ state: "ready", data: membersFixture }}
-        onRetry={vi.fn()}
-        org="acme co"
-        orgName="Acme Co"
-        writes={{
-          invite,
-          changeRole: vi.fn(),
-          remove: vi.fn(),
-        }}
-      />
-    );
-
-    await user.click(screen.getByRole("button", { name: "Invite member" }));
-    const dialog = screen.getByRole("dialog", { name: "Invite member" });
-    await user.type(
-      within(dialog).getByRole("textbox", { name: "Email" }),
-      "a@acme.test"
-    );
-    await user.click(within(dialog).getByRole("button", { name: "Invite" }));
-
-    expect(within(dialog).getByRole("alert")).toHaveTextContent(
-      "Your organization has reached its licensed seat limit."
-    );
-    const link = within(dialog).getByRole("link", {
-      name: "Manage seats in Settings",
-    });
-    expect(link).toHaveAttribute("href", "/orgs/acme%20co/settings#teams-billing");
-
-    await user.click(link);
-    expect(window.location.pathname).toBe("/orgs/acme%20co/settings");
-    expect(window.location.hash).toBe("#teams-billing");
-    expect(screen.queryByRole("dialog", { name: "Invite member" })).toBeNull();
-  });
-
   it("shows a renewal link on 402 teams_subscription_required", async () => {
     const invite = vi
       .fn()
@@ -426,7 +378,7 @@ describe("OrgSwitcher and RootRedirect create-organization links", () => {
       capabilities: {
         operations: true,
         triage: true,
-        information_flow: true,
+        data_policy: true,
         meetings: true,
         settings: true,
       },

@@ -59,6 +59,57 @@ defmodule Comma.Stations.Revocations do
     do: Store.revoke(member_groups(repo, user_id), "sub", user_id)
 
   @doc """
+  Revokes one member's station credentials for a single Salix Group only
+  (used when a Team Comma Workspace is suspended, without affecting the
+  employee's personal workspace devices).
+
+  Accepts optional `opts` with `:revoked_before` (unix seconds or `%DateTime{}`)
+  so delayed offboarding jobs only revoke credentials issued up to the suspension
+  event timestamp and never revoke credentials minted after reactivation.
+  """
+  def revoke_group_member(salix_group_id, user_id)
+      when is_binary(salix_group_id) and is_binary(user_id) do
+    revoke_group_member(salix_group_id, user_id, [])
+  end
+
+  def revoke_group_member(salix_group_id, user_id, opts)
+      when is_binary(salix_group_id) and is_binary(user_id) and is_list(opts) do
+    case Repo.one(
+           from(w in Workspace,
+             where: w.salix_group_id == ^salix_group_id,
+             select: {w.salix_tenant_id, w.salix_group_id},
+             limit: 1
+           )
+         ) do
+      {tenant_id, group_id} ->
+        revoke_group_member(tenant_id, group_id, user_id, opts)
+
+      nil ->
+        []
+    end
+  end
+
+  def revoke_group_member(salix_tenant_id, salix_group_id, user_id)
+      when is_binary(salix_tenant_id) and is_binary(salix_group_id) and is_binary(user_id) do
+    revoke_group_member(salix_tenant_id, salix_group_id, user_id, [])
+  end
+
+  def revoke_group_member(salix_tenant_id, salix_group_id, user_id, opts)
+      when is_binary(salix_tenant_id) and is_binary(salix_group_id) and is_binary(user_id) and
+             is_list(opts) do
+    at =
+      case opts[:revoked_before] do
+        %DateTime{} = dt -> DateTime.to_unix(dt)
+        unix when is_integer(unix) -> unix
+        _ -> SystemsClock.system_time(:second)
+      end
+
+    revocations = Store.revoke_at([{salix_tenant_id, salix_group_id}], "sub", user_id, at)
+    publish(revocations)
+    revocations
+  end
+
+  @doc """
   Tells connected stations committed revocations (`revoke` frames); those
   connected to a server of the release before too, while one runs
   (`Comma.Stations.Window`).

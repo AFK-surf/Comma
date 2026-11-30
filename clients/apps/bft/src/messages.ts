@@ -278,6 +278,56 @@ const en = {
     emailRequired: "Enter an email address.",
     seatLimitAction: "Manage seats in Settings",
     subscriptionRequiredAction: "Renew subscription in Settings",
+    columnTeamWorkspace: "Team workspace",
+    columnWorkspaceCredits: "Workspace credits",
+    columnPeriodUsage: "Period usage",
+    columnPersonalCap: "Personal cap",
+    poolTitle: "Team workspace credit pool",
+    poolFormula: (perSeat: string, seats: number, total: string) =>
+      `${total} (${perSeat} × ${seats} seats)`,
+    poolSeatsSummary: (seats: number, perSeat: string) =>
+      `${seats} purchased seats (${perSeat} / seat)`,
+    poolUsedRemaining: (used: string, remaining: string) =>
+      `${used} used · ${remaining} remaining`,
+    poolResets: (date: string) => `Resets ${date}`,
+    poolNote:
+      "Used for team workspaces only; CFT group chat usage is billed separately.",
+    poolOverSeatsNote: (members: number, seats: number) =>
+      `${members} directory members across ${seats} purchased seats — pool size follows purchased seats.`,
+    bindingStatuses: {
+      active: "Active",
+      pending_acceptance: "Pending acceptance",
+      pending_signup: "Pending signup",
+      provisioning: "Provisioning",
+      suspended: "Suspended",
+      unbound: "Not bound",
+    } as Record<string, string>,
+    bindAction: "Bind",
+    rebindAction: "Rebind",
+    unbindAction: "Unbind",
+    adjustCapAction: "Adjust",
+    capDefaultTag: "Default",
+    capCustomTag: "Custom",
+    bindDialogTitle: "Bind Comma workspace",
+    bindDialogBody: (name: string) =>
+      `Enter the Comma email address for ${name}. They will receive an invitation to activate their team workspace.`,
+    rebindActiveWarning:
+      "Rebinding an active member will immediately revoke their previous Comma account's access to this team workspace.",
+    bindEmailLabel: "Comma email",
+    bindEmailPlaceholder: "name@company.com",
+    bindConfirm: "Send binding invite",
+    unbindTitle: "Unbind team workspace",
+    unbindBody: (name: string) =>
+      `${name} will immediately lose access to their team workspace. Existing files and history remain with the organization.`,
+    unbindConfirm: "Unbind",
+    capDialogTitle: "Adjust personal credit cap",
+    capDialogBody: (name: string, used: string) =>
+      `Set the monthly team workspace allowance for ${name}. Current period usage: ${used}. Lowering the cap takes effect immediately for future requests without clawing back past usage.`,
+    capLabel: "Monthly cap (USD)",
+    capPlaceholder: "80",
+    capInvalid: "Enter a non-negative dollar amount.",
+    capResetDefault: (amount: string) => `Reset to default (${amount})`,
+    capConfirm: "Save cap",
   },
   runners: {
     title: "Runners",
@@ -962,7 +1012,6 @@ const en = {
     includedByAllDepartments: "Auto-included",
     selfDepartmentLabel: "This department",
     selfDepartmentHint: "Agent Swarms in this department can search each other",
-    ifcTargetHint: "IFC is on: only an Agent Swarm with IFC on can search it",
     searchScopeLabel: "Searchable conversations",
     searchFilterHint: "Filter departments or Agent Swarms",
     searchNoMatches: "No matching department or Agent Swarm.",
@@ -1370,7 +1419,7 @@ const en = {
     swarmRuntimeId: "Agent Swarm runtime id",
     crossSearchTitle: "Department & Cross-Swarm search",
     crossSearchNote:
-      "Assign a department to inherit its search scope, or grant extra departments and Agent Swarms this Agent Swarm can search. Only this Agent Swarm's supervisors, set on the Data policy page, can have the assistant search. 1:1 direct messages and sealed scopes are always excluded.",
+      "Assign a department to inherit its search scope, or grant extra departments and Agent Swarms this Agent Swarm can search. Only this Agent Swarm's supervisors, set on the Data policy page, can have the assistant search. 1:1 direct messages are always excluded.",
     departmentLabel: "Department",
     unassigned: "Unassigned",
     inheritedNone:
@@ -2557,70 +2606,11 @@ const en = {
   dataPolicy: {
     title: "Data policy",
     description:
-      "Decide what the assistant may carry between conversations, and who may read it.",
+      "Decide who may make the assistant change its memory, and who may have it search other Agent Swarms.",
     noSwarms: "Data policy is set per Agent Swarm. Create one to configure it.",
-    checking: "Checking",
-    modeLabel: "When the assistant would carry something across",
-    modes: {
-      off: "Off: nothing is checked",
-      audit: "Audit: decide and record, never block",
-      easy: "Easy: check IM access",
-      hard: "Hard: full IFC policy",
-    } as Record<string, string>,
-    modeNotes: {
-      off: "IFC checks are off. Shared memory writers and SSH host restrictions still apply. Audit records Hard decisions without blocking.",
-      audit:
-        "Decisions are being recorded and nothing is being refused. Move to Hard when the recorded refusals look right.",
-      easy: "Share accessible IM content. Channel sharing also requires the bot to be a member. Keep supervisor access and memory writers.",
-      hard: "The assistant is refusing to carry information to people who could not already see it, and telling the person why.",
-    } as Record<string, string>,
-    languageLabel: "Language the assistant explains a refusal in",
-    languages: { zh: "Chinese", en: "English" } as Record<string, string>,
-    languageNote:
-      "The assistant writes its own refusals, source notes and confirmation requests in this language, not in the language of whoever asked.",
     noConnects:
-      "No chat workspace connected. Connect Slack, Feishu or Lark to this Agent Swarm and its conversations appear here.",
-    connectUnavailable:
-      "This workspace's settings could not be read just now. Nothing has changed.",
-    truncated: "Showing the first 200 entries of each list.",
-    conversations: "Conversations",
-    noConversations:
-      "Nothing observed yet. A conversation appears here the first time the assistant sees a message in it.",
-    kinds: {
-      public: "Public channel",
-      room: "Private channel",
-      direct: "Direct message",
-      shared: "Shared channel",
-    } as Record<string, string>,
-    kindUnknown: "Kind unknown",
-    defaults: "Default",
-    notSeen: "Classified but not seen yet",
-    sealed: "Sealed",
-    audiences: {
-      space: "Everyone in the workspace",
-      members: "Only this conversation's members",
-    } as Record<string, string>,
-    classifyTitle: (name: string) => `Classify ${name}`,
-    classifyBody:
-      "Tags limit who may read what the assistant carries out of this conversation.",
-    tags: "Tags",
-    tagsHint: "Comma separated. A tag is read only by people cleared for it.",
-    audience: "Audience",
-    sealedLabel: "Leaving this conversation",
-    sealedOptions: {
-      false: "Can be carried out with confirmation",
-      true: "Sealed: never leaves, even confirmed",
-    } as Record<string, string>,
-    reset: "Reset to defaults",
-    supervisors: "Supervisors",
-    supervisorsHint:
-      "A supervisor may ask the assistant about anything in this Agent Swarm: every private channel, direct message, channel shared with another organization, tag and task, sealed ones included. Tell your members who is on this list.",
-    noSupervisors: "No supervisors.",
-    addSupervisor: "Add supervisor",
-    addSupervisorBody:
-      "This person may read everything in this Agent Swarm, from any conversation they ask in.",
+      "No chat workspace connected. Connect Slack, Feishu or Lark to this Agent Swarm to add its people here.",
     workspace: "Chat workspace",
-    removeSupervisor: (user: string) => `Remove supervisor ${user}`,
     memoryWriters: "Who may change memory",
     memoryWritersHint:
       "The assistant remembers what people ask it to, and uses it later for everyone in this Agent Swarm. Turn this on to let only the people below make it remember or change something. It tells anyone else that it cannot. While this is on, requests from the Comma App cannot change memory. This includes scheduled tasks made there.",
@@ -2630,14 +2620,15 @@ const en = {
     addMemoryWriterBody:
       "This person may make the assistant remember or change something from the chat workspace you choose. Add them again for each other chat workspace they use.",
     removeMemoryWriter: (user: string) => `Remove ${user}`,
-    clearances: "Who is cleared for a tag",
-    clearancesHint:
-      "A clearance only widens what someone may read. It never changes what they may write.",
-    noClearances: "No clearances yet.",
-    grant: "Grant clearance",
-    grantBody: "Clear one provider user to read one tag.",
-    tag: "Tag",
-    user: "Provider user id",
+    supervisors: "Supervisors",
+    supervisorsHint:
+      "Only supervisors may have the assistant search the other Agent Swarms this one can search. It tells anyone else that the search is for supervisors only.",
+    noSupervisors:
+      "No supervisors, so nobody can have the assistant search other Agent Swarms.",
+    addSupervisor: "Add supervisor",
+    addSupervisorBody:
+      "This person may have the assistant search other Agent Swarms from the chat workspace you choose.",
+    removeSupervisor: (user: string) => `Remove supervisor ${user}`,
     personSearch: "Search",
     personSearchLabel: "Find a person",
     personSearchPlaceholder: "Name, email or user id",
@@ -2649,34 +2640,6 @@ const en = {
     personChoosePlaceholder: "Choose a person",
     personChosen: (person: string) => `Chosen: ${person}`,
     personRequired: "Search for a person and choose one.",
-    withdraw: (user: string, tag: string) => `Withdraw ${user} from ${tag}`,
-    sshHosts: "SSH hosts",
-    sshHostsHint:
-      "Hosts the assistant has connected to. Restrict a host to a tag: the assistant then uses it only for people cleared for that tag and supervisors, and what it reads there reaches only them.",
-    sshHostsUnavailable: "SSH hosts could not be read just now.",
-    noSshHosts: "The assistant has not connected to any host yet.",
-    sshAnyone: "Anyone in this Agent Swarm",
-    sshRestricted: (tag: string) => `Only people cleared for ${tag}`,
-    restrict: "Restrict",
-    restrictTitle: (host: string) => `Restrict ${host}`,
-    restrictBody:
-      "Enter the tag whose cleared people may have the assistant use this host. Leave it empty to let anyone in this Agent Swarm use it.",
-    placements: "Inside or outside the company",
-    placementsHint:
-      "Guests may only be answered in the conversation they asked in. Override this when the provider has someone wrong.",
-    noPrincipals: "Nobody observed yet.",
-    providerSays: (placement: string) => `Provider says: ${placement}`,
-    placementWords: { internal: "inside", external: "outside" } as Record<
-      string,
-      string
-    >,
-    unknown: "not known",
-    placementOptions: {
-      provider: "Use the provider's answer",
-      internal: "Inside the company",
-      external: "Outside the company",
-    } as Record<string, string>,
-    placementFor: (user: string) => `Placement of ${user}`,
   },
   triage: {
     overviewTitle: "Slack triage",
@@ -3799,6 +3762,55 @@ const zhHans: Messages = {
     emailRequired: "请输入邮箱地址。",
     seatLimitAction: "前往设置查看席位与扩容",
     subscriptionRequiredAction: "前往设置续费订阅",
+    columnTeamWorkspace: "公司工作空间",
+    columnWorkspaceCredits: "空间额度",
+    columnPeriodUsage: "当期用量",
+    columnPersonalCap: "个人限额",
+    poolTitle: "公司工作空间共享额度池",
+    poolFormula: (perSeat: string, seats: number, total: string) =>
+      `${total}（${perSeat} × ${seats} 席位）`,
+    poolSeatsSummary: (seats: number, perSeat: string) =>
+      `已购 ${seats} 席位（每席 ${perSeat}）`,
+    poolUsedRemaining: (used: string, remaining: string) =>
+      `已用 ${used} · 剩余 ${remaining}`,
+    poolResets: (date: string) => `${date} 重置`,
+    poolNote: "仅用于公司工作空间，CFT 群聊消耗另算。",
+    poolOverSeatsNote: (members: number, seats: number) =>
+      `当前目录成员 ${members} 人，已购 ${seats} 席位——额度池总额严格按已购席位计算。`,
+    bindingStatuses: {
+      active: "已激活",
+      pending_acceptance: "待接受",
+      pending_signup: "待注册",
+      provisioning: "开通中",
+      suspended: "已停用",
+      unbound: "未绑定",
+    } as Record<string, string>,
+    bindAction: "绑定",
+    rebindAction: "改绑",
+    unbindAction: "解绑",
+    adjustCapAction: "调额",
+    capDefaultTag: "默认",
+    capCustomTag: "自定义",
+    bindDialogTitle: "绑定公司工作空间",
+    bindDialogBody: (name: string) =>
+      `填写 ${name} 的 Comma 账号邮箱。对方将在 Comma 中收到公司工作空间邀请并确认启用。`,
+    rebindActiveWarning:
+      "改绑已激活成员将立即撤销其原 Comma 账号对该公司工作空间的访问权限。",
+    bindEmailLabel: "Comma 邮箱",
+    bindEmailPlaceholder: "name@company.com",
+    bindConfirm: "发送绑定邀请",
+    unbindTitle: "解绑公司工作空间",
+    unbindBody: (name: string) =>
+      `${name} 将立即失去该公司工作空间的访问权限，既有档案与会话保留在公司域内。`,
+    unbindConfirm: "确认解绑",
+    capDialogTitle: "调整个人月限额",
+    capDialogBody: (name: string, used: string) =>
+      `设置 ${name} 在公司工作空间的当月个人限额（当前已用 ${used}）。调低限额不追溯已消耗部分，立即对后续请求生效。`,
+    capLabel: "月限额（USD）",
+    capPlaceholder: "80",
+    capInvalid: "请输入大于等于 0 的美元金额。",
+    capResetDefault: (amount: string) => `重置为默认（${amount}）`,
+    capConfirm: "保存限额",
   },
   runners: {
     title: "Runner",
@@ -4443,7 +4455,6 @@ const zhHans: Messages = {
     includedByAllDepartments: "已自动包含",
     selfDepartmentLabel: "本部门",
     selfDepartmentHint: "本部门下的 Agent Swarm 互相可搜索",
-    ifcTargetHint: "已开启 IFC：只有同样开启 IFC 的 Agent Swarm 才能搜到",
     searchScopeLabel: "可搜索范围",
     searchFilterHint: "筛选部门或 Agent Swarm",
     searchNoMatches: "没有匹配的部门或 Agent Swarm。",
@@ -4833,7 +4844,7 @@ const zhHans: Messages = {
     swarmRuntimeId: "Agent Swarm 运行时 ID",
     crossSearchTitle: "部门与跨 Swarm 搜索",
     crossSearchNote:
-      "设置所属部门以继承该部门的搜索范围，或额外勾选此 Agent Swarm 可搜索的其他部门与 Agent Swarm（自动排除 1v1 私聊与受限封存会话）。只有此 Agent Swarm 的审阅人（在“数据策略”页设置）可以让助手搜索。",
+      "设置所属部门以继承该部门的搜索范围，或额外勾选此 Agent Swarm 可搜索的其他部门与 Agent Swarm（自动排除 1v1 私聊）。只有此 Agent Swarm 的审阅人（在“数据策略”页设置）可以让助手搜索。",
     departmentLabel: "所属部门",
     unassigned: "未分配",
     inheritedNone: "未分配部门的 Agent Swarm 默认与其他部门隔离。",
@@ -5925,67 +5936,11 @@ const zhHans: Messages = {
   },
   dataPolicy: {
     title: "数据策略",
-    description: "决定助手可以在会话之间传递哪些信息，以及谁可以读取。",
+    description: "决定谁可以让助手修改它的记忆，以及谁可以让它搜索其他 Agent Swarm。",
     noSwarms: "数据策略按 Agent Swarm 设置。请先创建一个 Agent Swarm。",
-    checking: "检查",
-    modeLabel: "助手需要跨会话传递信息时",
-    modes: {
-      off: "关闭：不做任何检查",
-      audit: "审计：判断并记录，从不拦截",
-      easy: "Easy：检查 IM 访问范围",
-      hard: "Hard：完整 IFC 策略",
-    } as Record<string, string>,
-    modeNotes: {
-      off: "IFC 检查已关闭；共享记忆写入白名单和 SSH 主机限制仍生效。审计模式记录 Hard 的判断，但不拦截。",
-      audit:
-        "正在记录判断结果，不会拒绝任何内容。记录的拒绝结果符合预期后，再切换到 Hard。",
-      easy: "可分享发起用户有权访问的 IM 消息；频道还要求 bot 在群。保留 supervisor 权限和共享记忆写入白名单。",
-      hard: "助手会拒绝把信息传给原本看不到它的人，并告诉对方原因。",
-    } as Record<string, string>,
-    languageLabel: "助手解释拒绝原因时使用的语言",
-    languages: { zh: "中文", en: "英文" } as Record<string, string>,
-    languageNote:
-      "助手自己撰写的拒绝说明、来源说明和确认请求都使用此语言，而不是提问者的语言。",
     noConnects:
-      "尚未连接聊天工作区。为此 Agent Swarm 连接 Slack、飞书或 Lark 后，其会话会显示在这里。",
-    connectUnavailable: "暂时无法读取该工作区的设置，未做任何更改。",
-    truncated: "每个列表仅显示前 200 条。",
-    conversations: "会话",
-    noConversations:
-      "尚未观察到会话。助手第一次在某个会话中看到消息后，它会显示在这里。",
-    kinds: {
-      public: "公开频道",
-      room: "私密频道",
-      direct: "私信",
-      shared: "共享频道",
-    } as Record<string, string>,
-    kindUnknown: "类型未知",
-    defaults: "默认",
-    notSeen: "已分类，尚未观察到",
-    sealed: "封存",
-    audiences: {
-      space: "工作区中的所有人",
-      members: "仅此会话的成员",
-    } as Record<string, string>,
-    classifyTitle: (name: string) => `为 ${name} 分类`,
-    classifyBody: "标签限制谁可以读取助手从此会话中带出的内容。",
-    tags: "标签",
-    tagsHint: "用逗号分隔。只有获得标签授权的人可以读取。",
-    audience: "受众",
-    sealedLabel: "离开此会话",
-    sealedOptions: {
-      false: "确认后可以带出",
-      true: "封存：即使确认也不会带出",
-    } as Record<string, string>,
-    reset: "恢复默认",
-    supervisors: "审阅人",
-    supervisorsHint:
-      "审阅人可以向助手查询这个 Agent Swarm 里的所有内容：每个私有频道、私聊、与其他组织共享的频道、标签和任务，包括已封存的。请告知成员这份名单。",
-    noSupervisors: "暂无审阅人。",
-    addSupervisor: "添加审阅人",
-    addSupervisorBody: "此人可以在任意会话中读取这个 Agent Swarm 里的所有内容。",
+      "尚未连接聊天工作区。为此 Agent Swarm 连接 Slack、飞书或 Lark 后，才能在这里添加其中的人。",
     workspace: "聊天工作区",
-    removeSupervisor: (user: string) => `移除审阅人 ${user}`,
     memoryWriters: "谁可以修改记忆",
     memoryWritersHint:
       "助手会记住别人让它记的内容，之后对这个 Agent Swarm 的所有人使用。打开后，只有下面这些人能让它记住或修改内容，其他人让它记，它会告诉对方不能记。打开期间，从 Comma App 发起的请求（包括在那里创建的定时任务）也不能修改记忆。",
@@ -5995,13 +5950,13 @@ const zhHans: Messages = {
     addMemoryWriterBody:
       "此人只能在所选的聊天工作区里让助手记住或修改内容。此人在其他聊天工作区的账号需要另外添加。",
     removeMemoryWriter: (user: string) => `移除 ${user}`,
-    clearances: "标签授权",
-    clearancesHint: "授权只会扩大某人可读取的范围，不会改变其可写入的范围。",
-    noClearances: "暂无授权。",
-    grant: "授予授权",
-    grantBody: "授权一位服务商用户读取一个标签。",
-    tag: "标签",
-    user: "服务商用户 ID",
+    supervisors: "审阅人",
+    supervisorsHint:
+      "只有审阅人可以让助手搜索这个 Agent Swarm 能搜索的其他 Agent Swarm。其他人让它搜，它会告诉对方只有审阅人可以用。",
+    noSupervisors: "暂无审阅人，现在谁都不能让助手搜索其他 Agent Swarm。",
+    addSupervisor: "添加审阅人",
+    addSupervisorBody: "此人可以在所选的聊天工作区里让助手搜索其他 Agent Swarm。",
+    removeSupervisor: (user: string) => `移除审阅人 ${user}`,
     personSearch: "搜索",
     personSearchLabel: "查找人员",
     personSearchPlaceholder: "名字、邮箱或用户 ID",
@@ -6013,30 +5968,6 @@ const zhHans: Messages = {
     personChoosePlaceholder: "选择一个人",
     personChosen: (person: string) => `已选：${person}`,
     personRequired: "请先搜索并选择一个人。",
-    withdraw: (user: string, tag: string) => `撤销 ${user} 的 ${tag} 授权`,
-    sshHosts: "SSH 主机",
-    sshHostsHint:
-      "助手连接过的主机。给主机设一个标签后，助手只为被授权读取该标签的人和审阅人使用它，从中读到的内容也只会发给这些人。",
-    sshHostsUnavailable: "暂时无法读取 SSH 主机。",
-    noSshHosts: "助手还没有连接过任何主机。",
-    sshAnyone: "本 Agent Swarm 中的任何人",
-    sshRestricted: (tag: string) => `仅限 ${tag} 的授权人`,
-    restrict: "限定",
-    restrictTitle: (host: string) => `限定 ${host}`,
-    restrictBody:
-      "输入一个标签，只有被授权读取该标签的人才能让助手使用这台主机。留空则本 Agent Swarm 中的任何人都可以使用。",
-    placements: "公司内部或外部",
-    placementsHint: "访客只能在其提问的会话中得到回复。服务商判断有误时，可在此覆盖。",
-    noPrincipals: "尚未观察到任何人。",
-    providerSays: (placement: string) => `服务商判断：${placement}`,
-    placementWords: { internal: "内部", external: "外部" } as Record<string, string>,
-    unknown: "未知",
-    placementOptions: {
-      provider: "使用服务商的判断",
-      internal: "公司内部",
-      external: "公司外部",
-    } as Record<string, string>,
-    placementFor: (user: string) => `${user} 的位置`,
   },
   triage: {
     overviewTitle: "Slack 分诊",

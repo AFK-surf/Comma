@@ -56,7 +56,7 @@ defmodule BeamTestShard do
   @auth_chain_inputs ~r{^(?:clients/packages/core/src/(?:session/|testing/|(?:host|session|core|contract|record|index)\.ts$|hosts/(?:mobile|node|utility-protocol)\.ts$)|clients/packages/(?:core-kernel|session-contract)/|clients/packages/test-utils/src/setup-network\.ts$|scripts/test-network-guard\.mjs$|clients/apps/electron/src/main/modules/session/|clients/apps/electron/src/main/(?:secure-store|clock)\.ts$|clients/apps/electron/src/test-support/in-process-core\.ts$|clients/apps/electron/e2e/auth-abuse-chain|clients/scripts/local-auth-abuse-chain\.mjs$|(?:clients/|clients/apps/electron/|clients/packages/core/|clients/packages/i18n/)?package\.json$|pnpm-(?:lock\.yaml|workspace\.yaml)$|\.npmrc$|patches/)}
 
   @groups [
-    {"salix-runtime-a", ~w(salix_ifc salix_store salix_agent salix_cluster)},
+    {"salix-runtime-a", ~w(salix_store salix_agent salix_cluster)},
     {"salix-runtime-b", ~w(salix_calendar salix_env salix_media salix_im salix_analytics salix_llm
         salix_meet salix_meet_native salix_voice salix_signal_proto salix_signal salix_mcp)},
     {"salix-web", ~w(salix_web)},

@@ -227,6 +227,30 @@ describe("the plugin catalog", () => {
     expect(fallback()).toMatchObject({ status: "ready", workspace: WS });
   });
 
+  it("without a preference shows the active workspace's catalog, and follows a switch", async () => {
+    const t = setup();
+    t.api.on("GET", "/v1/comma/workspaces", {
+      data: [workspace, { ...workspace, id: "ws-team", kind: "team", org_id: "org" }],
+    });
+    t.api.on("GET", "/v1/comma/workspaces/*", { data: [] });
+    t.core.observeSession(signedIn());
+    const list = t.watch({ topic: "workspaces" });
+    await t.time.pass(100);
+    expect(list()).toMatchObject({ status: "ready" });
+    await t.client.call("workspace.select", { workspace: "ws-team" });
+    const shown = t.watch<PluginsValue>({ topic: "plugins" });
+    await t.time.pass(100);
+    // The active Team workspace's catalog, not the first (Personal) one's.
+    expect(shown()).toMatchObject({ status: "ready", workspace: "ws-team" });
+    expect(t.api.seen("GET", catalogPath)).toHaveLength(0);
+
+    await t.client.call("workspace.select", { workspace: WS });
+    await t.time.pass(100);
+    expect(shown()).toMatchObject({ status: "ready", workspace: WS });
+    expect(t.api.seen("GET", catalogPath)).toHaveLength(1);
+    expect(t.api.seen("GET", "/v1/comma/workspaces/ws-team/plugins")).toHaveLength(1);
+  });
+
   it("keeps nothing of an account that signed out, and shows another account none of it", async () => {
     const t = setup();
     t.api.on("GET", catalogPath, { data: [plugin("github", { installed: true })] });

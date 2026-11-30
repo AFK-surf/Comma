@@ -130,15 +130,6 @@ defmodule SalixAgent.SkillProjection do
     end
   end
 
-  @doc "Render only runtime-selected built-in packages, excluding custom overrides."
-  def builtin_prompt_section(%{skills: skills}) do
-    skills
-    |> Enum.filter(&(&1[:builtin_package?] == true))
-    |> render_prompt_section()
-  end
-
-  def builtin_prompt_section(_projection), do: ""
-
   @doc false
   @spec render_prompt_section([map()], keyword()) :: String.t()
   def render_prompt_section(skills, opts \\ [])
@@ -236,17 +227,6 @@ defmodule SalixAgent.SkillProjection do
         _ ->
           {:error, :not_found}
       end
-    end
-  end
-
-  @doc "Whether this exact path selects a runtime-owned builtin package file."
-  def builtin_file?(ctx, path) when is_binary(path) do
-    with true <- matches?(path),
-         {:ok, projection} <- materialize(ctx),
-         %{"kind" => "file", :builtin_package? => true} <- Map.get(projection.paths, path) do
-      true
-    else
-      _ -> false
     end
   end
 

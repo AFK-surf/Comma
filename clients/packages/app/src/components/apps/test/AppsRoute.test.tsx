@@ -53,7 +53,11 @@ const unpublished = (app: Partial<MiniApp>): MiniApp => ({
 });
 
 /** The Apps page of Workspace `wsp`, listing `app`, on Mac (so it offers Open in window), with these windows open. */
-function render(app: MiniApp, windows: SurfaceList["windows"] = []) {
+function render(
+  app: MiniApp,
+  windows: SurfaceList["windows"] = [],
+  props: Parameters<typeof AppsRoute>[0] = {}
+) {
   const bridge = installNativeBridgeMock({ platform: "electron", os: "macos" });
   const shown = bridge.surfaces.state;
   bridge.surfaces.state = createNativeStateBridgeMock(async () => ({
@@ -62,7 +66,11 @@ function render(app: MiniApp, windows: SurfaceList["windows"] = []) {
   }));
   const core = createScriptedCore({
     values: (topic) => {
-      if (topic.topic === "workspace") return resolvedWorkspace("wsp");
+      // The account has `wsp` (active) and `ws_team`.
+      if (topic.topic === "workspace")
+        return topic.prefer === "ws_team"
+          ? { ...resolvedWorkspace("ws_team"), selected: undefined }
+          : resolvedWorkspace("wsp");
       if (topic.topic === "miniApps")
         return { status: "ready", apps: [app], error: null };
       return undefined;
@@ -72,7 +80,7 @@ function render(app: MiniApp, windows: SurfaceList["windows"] = []) {
     routeTree: createRootRoute({
       component: () => (
         <ChatSidebarProvider>
-          <AppsRoute />
+          <AppsRoute {...props} />
         </ChatSidebarProvider>
       ),
     }),
@@ -81,7 +89,7 @@ function render(app: MiniApp, windows: SurfaceList["windows"] = []) {
   baseRender(<RouterProvider router={router} />, {
     wrapper: ({ children }: { children: ReactNode }) => core.wrap(children),
   });
-  return bridge;
+  return Object.assign(bridge, { core });
 }
 
 async function openActions() {
@@ -143,5 +151,24 @@ describe("an app in a window of its own", () => {
       expect(bridge.windows.focus).toHaveBeenCalledWith({ windowId: "win_dynamic_1" })
     );
     expect(bridge.windows.create).not.toHaveBeenCalled();
+  });
+});
+
+describe("an app's address", () => {
+  it("of the account's other workspace makes that workspace the active one", async () => {
+    const { core } = render(unpublished({}), [], {
+      settingsFor: { workspaceId: "ws_team", appId: "a1" },
+    });
+    await waitFor(() =>
+      expect(core.sentTo("workspace.select")).toEqual([{ workspace: "ws_team" }])
+    );
+  });
+
+  it("of the active workspace selects nothing", async () => {
+    const { core } = render(unpublished({}), [], {
+      settingsFor: { workspaceId: "wsp", appId: "a1" },
+    });
+    expect(await screen.findByTestId("apps-card")).toBeTruthy();
+    expect(core.sentTo("workspace.select")).toEqual([]);
   });
 });

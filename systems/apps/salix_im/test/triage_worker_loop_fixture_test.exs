@@ -24,10 +24,10 @@ defmodule SalixIM.TriageWorkerLoopFixtureTest do
     max_complete_errors
   )
 
-  test "triage_worker_loop.json defines 10 well-formed regression scenarios" do
+  test "triage_worker_loop.json defines 11 well-formed regression scenarios" do
     cases = @fixture_path |> File.read!() |> Jason.decode!()
-    assert length(cases) == 10
-    assert Enum.uniq(Enum.map(cases, & &1["name"])) |> length() == 10
+    assert length(cases) == 11
+    assert Enum.uniq(Enum.map(cases, & &1["name"])) |> length() == 11
 
     for sample <- cases do
       for key <- @required_keys do

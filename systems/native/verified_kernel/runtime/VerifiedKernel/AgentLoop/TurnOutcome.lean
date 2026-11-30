@@ -16,17 +16,14 @@ private def trimmed : Term → Term
   | .binary raw => .binary (trim raw)
   | _ => b ""
 
-/-- The optional reply carried by `end_turn`: a target tool, its params, and an
-optional IFC declaration. -/
+/-- The optional reply carried by `end_turn`: a target tool and its params. -/
 private def reply (raw : Term) : Option Term :=
   if raw == nil then some nil else
   if !raw.isMap then none else
   let tool := value raw "tool"
   let params := value raw "params"
-  let ifc := if raw.has (b "ifc") then raw.get (b "ifc") else raw.get (a "ifc")
-  if !(tool.isBinary && tool != b "" && params.isMap && (ifc == nil || ifc.isMap)) then none else
-  let base := Term.map [(b "tool", tool), (b "params", params)]
-  some (if ifc == nil then base else base.put (b "ifc") ifc)
+  if !(tool.isBinary && tool != b "" && params.isMap) then none else
+  some (Term.map [(b "tool", tool), (b "params", params)])
 
 /-- The settlement decision for valid `end_turn` arguments. -/
 def decision (args : Term) : Option Term := do

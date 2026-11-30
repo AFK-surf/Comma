@@ -18,7 +18,7 @@ defmodule SalixAgent.Tools do
   result.
   """
 
-  alias SalixAgent.{DependencyJob, FileBackend, StorageAuthorization, Waits}
+  alias SalixAgent.{DependencyJob, FileBackend, Waits}
   alias SalixAgent.Tools.{AsyncPolicy, Schemas}
 
   @normal_auto_wait_seconds AsyncPolicy.normal_tool_auto_wait_seconds()
@@ -28,7 +28,7 @@ defmodule SalixAgent.Tools do
   # churn.
   @registry [
     {"help",
-     "Return tool manuals, schemas, and examples. Discover tool names on demand with tool=mcp_manager, plugin, calendar, inbound_api, ssh, tailnet, colab, browser, or im_api.internal.label; then request help for a returned name. Discover MCP server operations with mcp.list. Use tool=ifc for information-flow rules.",
+     "Return tool manuals, schemas, and examples. Discover tool names on demand with tool=mcp_manager, plugin, calendar, inbound_api, ssh, tailnet, colab, browser, or im_api.internal.label; then request help for a returned name. Discover MCP server operations with mcp.list.",
      &__MODULE__.help/2, @normal_auto_wait_seconds},
     {"fs.write_file",
      "Create a visible file, or replace one whole. To change an existing file use fs.edit_file instead: rewriting a file you already read sends the whole file back through the model, which is slow, spends output tokens and trips rate limits.",
@@ -249,10 +249,10 @@ defmodule SalixAgent.Tools do
       SalixAgent.Tools.Proactive.defs() ++
       SalixAgent.Tools.Recommendations.defs() ++
       SalixAgent.Tools.TaskRequests.defs() ++
+      SalixAgent.Tools.CftBridge.defs() ++
       SalixAgent.Tools.ChannelLink.defs() ++
       SalixAgent.Tools.PluginInstall.defs() ++
       SalixAgent.Tools.Meeting.defs() ++
-      SalixAgent.Tools.IFC.defs() ++
       SalixAgent.Tools.History.entries() ++
       SalixAgent.Tools.Drive.defs() ++
       SalixAgent.Tools.RemoteShell.defs() ++
@@ -310,8 +310,7 @@ defmodule SalixAgent.Tools do
           "params" => %{
             "type" => "object",
             "description" => "JSON object containing the target tool parameters."
-          },
-          "ifc" => SalixAgent.IFC.Declaration.schema()
+          }
         },
         "required" => ["tool", "params"]
       },
@@ -626,7 +625,6 @@ defmodule SalixAgent.Tools do
           call
           |> run_one_with_timeout(ctx)
           |> SalixAgent.ToolCallProvenance.stamp_result(ctx)
-          |> SalixAgent.IFC.Check.stamp_result(call, ctx, ctx[:ifc_round_label])
         end
       )
     end)
@@ -997,18 +995,7 @@ defmodule SalixAgent.Tools do
 
           fun ->
             # Willow's tc.ToolCallID (e.g. publish_html_preview's site-name fallback).
-            # The information-flow evidence rides alongside it so a tool that
-            # creates a durable resource can record the provenance the
-            # dispatcher established (docs/verification.md).
-            declaration = SalixAgent.IFC.Declaration.from_call(call)
-
-            ctx =
-              ctx
-              |> SalixAgent.IFC.Context.with_request(declaration.request)
-              |> Map.put(:tool_call_id, to_string(id || ""))
-              |> Map.put(:ifc_declaration, declaration)
-              |> put_present(:ifc_evidence, call[:ifc_evidence] || call["ifc_evidence"])
-              |> put_present(:ifc_requester, call[:ifc_requester] || call["ifc_requester"])
+            ctx = Map.put(ctx, :tool_call_id, to_string(id || ""))
 
             try do
               SalixAgent.MeetingSummaryScope.authorize_tool!(name, ctx)
@@ -1060,30 +1047,6 @@ defmodule SalixAgent.Tools do
                   |> tool_result(name, content, events)
                   |> Map.put(:tool_observations, observations)
 
-                # A read that knows what audience it returned says so here, and
-                # the dispatcher's stamping step keeps that label rather than
-                # the round's (docs/verification.md).
-                {:tool_ifc,
-                 {:tool_failure, diagnostic, error_class, visibility, public_summary, events},
-                 %{} = ifc}
-                when is_binary(diagnostic) and is_binary(error_class) and
-                       is_binary(visibility) and is_list(events) ->
-                  id
-                  |> tool_failure_result(
-                    name,
-                    diagnostic,
-                    error_class,
-                    visibility,
-                    public_summary,
-                    events
-                  )
-                  |> Map.put(:ifc, ifc)
-
-                {:tool_ifc, content, events, %{} = ifc} when is_list(events) ->
-                  id
-                  |> tool_result(name, content, events)
-                  |> Map.put(:ifc, ifc)
-
                 content ->
                   tool_result(id, name, content, [])
               end
@@ -1107,8 +1070,6 @@ defmodule SalixAgent.Tools do
   defp outcome_events({:tool_failure, _, _, _, _, events, _}), do: events
   defp outcome_events({:tool_status, _, _, events}), do: events
   defp outcome_events({:tool_observations, _, events, _}), do: events
-  defp outcome_events({:tool_ifc, {:tool_failure, _, _, _, _, events}, _}), do: events
-  defp outcome_events({:tool_ifc, _, events, _}), do: events
   defp outcome_events({_content, events}) when is_list(events), do: events
   defp outcome_events(_content), do: []
 
@@ -1381,34 +1342,19 @@ defmodule SalixAgent.Tools do
       events: []
     }
 
-  defp put_present(map, _key, nil), do: map
-  defp put_present(map, key, value), do: Map.put(map, key, value)
-
-  # A file read says what audience it returned, the same way a Slack read does
-  # (docs/verification.md, §8).
-  defp labelled(result, paths, ctx), do: SalixAgent.IFC.FileLabels.join(result, paths, ctx)
-
   defp normalize_calls(calls), do: Enum.map(calls, &normalize_call/1)
 
   defp normalize_call(call) when is_map(call) do
     call
     |> Map.drop([:reply_intent, "reply_intent", :terminal_reply, "terminal_reply"])
-    |> Map.drop([
-      :ifc_local_diagnostic,
-      "ifc_local_diagnostic",
-      :ifc_declaration_present,
-      "ifc_declaration_present"
-    ])
-    |> Map.put(:ifc_declaration_present, SalixAgent.IFC.Declaration.present?(call))
     |> Map.put(:id, tool_call_id(call))
   end
 
   defp prepare_calls(calls, ctx) do
     calls
     |> normalize_calls()
-    |> call_envelopes(ctx[:llm_tool_envelope] == true, ctx)
+    |> call_envelopes(ctx[:llm_tool_envelope] == true)
     |> Enum.map(&normalize_tool_input/1)
-    |> Enum.map(&enforce_declaration(&1, ctx))
     |> Enum.map(&enforce_disclosed_tool(&1, ctx))
     |> Enum.map(&enforce_queue_yield(&1, ctx))
   end
@@ -1453,7 +1399,6 @@ defmodule SalixAgent.Tools do
         |> Map.delete(:status_hint)
         |> Map.put(:status, "guidance")
         |> Map.put(:call_index, call[:call_index] || call["call_index"])
-        |> SalixAgent.IFC.LocalDiagnostic.project(call[:ifc_local_diagnostic])
 
       {:ok, result}
     else
@@ -1494,23 +1439,14 @@ defmodule SalixAgent.Tools do
   # The kernel applies the call envelope (`LoopHost.callEnvelopes`): a direct
   # capability call from an enveloped runtime, or a `call` targeting
   # `wait_for`, becomes guidance, and a `call` becomes its target with the
-  # target's arguments, reply intent, and IFC declaration.
-  defp call_envelopes(calls, envelope?, ctx \\ %{}) do
-    prepared =
+  # target's arguments and reply intent.
+  defp call_envelopes(calls, envelope?),
+    do:
       SalixVerifiedKernel.Session.query(
         SalixVerifiedKernel.Session.open(%{__struct__: SalixAgent.InternalSession.State}),
         :call_envelopes,
         {calls, envelope?}
       )
-
-    Enum.zip_with(calls, prepared, fn original, call ->
-      # Only guidance newly generated by the kernel gets the local marker.
-      if not guidance_call?(original) and guidance_call?(call) and
-           guidance_reason(call) == "envelope_misuse",
-         do: local_diagnostic(call, :envelope_misuse, ctx),
-         else: call
-    end)
-  end
 
   # `env.exec.description` is presentation metadata, not operational input.
   # Canonicalize it before disclosed-schema validation so a verbose label does
@@ -1530,48 +1466,6 @@ defmodule SalixAgent.Tools do
     end
   end
 
-  # The declaration is tool input, not an IFC verdict. Validate it before
-  # dispatch can resolve facts or archive a permission decision. wait_for is
-  # a session control, not a capability call with a declaration envelope. A
-  # tool the session cannot call gets `not_callable` first, so the model does
-  # not add a declaration only to learn the tool is unavailable.
-  defp enforce_declaration(call, ctx) do
-    name = to_string(call[:name] || call["name"] || "")
-
-    if guidance_call?(call) or name == "wait_for" or
-         SalixAgent.IFC.mode(ctx[:ifc_mode]) == :off or
-         (disclosure_available?(ctx) and not SalixAgent.ToolDisclosure.callable?(ctx, name)) do
-      call
-    else
-      call =
-        if call[:ifc_declaration_present] == false and
-             SalixAgent.IFC.LocalMetadata.exempt?(name, call[:args] || call["args"], ctx),
-           do: Map.put(call, :ifc, %{"sources" => []}),
-           else: call
-
-      case SalixAgent.IFC.Declaration.validate_sources(call) do
-        :ok ->
-          call
-
-        {:error, _} ->
-          guidance_call(
-            call,
-            "Provide ifc.sources as an array of complete src: references. Use [] when no source content is carried. Missing declarations and context are not valid tool parameters.",
-            name,
-            ctx,
-            "invalid_params"
-          )
-          |> Map.put(:ifc_local_diagnostic, :invalid_params)
-      end
-    end
-  end
-
-  defp local_diagnostic(call, reason, ctx) do
-    if SalixAgent.IFC.mode(ctx[:ifc_mode]) == :off,
-      do: call,
-      else: Map.put(call, :ifc_local_diagnostic, reason)
-  end
-
   defp enforce_disclosed_tool(call, ctx) do
     if guidance_call?(call) or disclosure_available?(ctx) do
       name = to_string(call[:name] || call["name"] || "")
@@ -1583,7 +1477,6 @@ defmodule SalixAgent.Tools do
 
         not SalixAgent.ToolDisclosure.callable?(ctx, name) ->
           guidance_call(call, "tool is not callable in this session", name, ctx, "not_callable")
-          |> local_diagnostic(:not_callable, ctx)
 
         true ->
           case validate_disclosed_params(name, args, ctx) do
@@ -1592,7 +1485,6 @@ defmodule SalixAgent.Tools do
 
             {:error, reason} ->
               guidance_call(call, reason, name, ctx, "invalid_params")
-              |> local_diagnostic(:invalid_params, ctx)
           end
       end
     else
@@ -2121,7 +2013,6 @@ defmodule SalixAgent.Tools do
   @doc false
   def help(args, ctx) do
     tool = args |> arg("tool") |> String.trim()
-    help_target = if tool == "ifc", do: "help", else: tool
 
     cond do
       tool == "" ->
@@ -2140,7 +2031,7 @@ defmodule SalixAgent.Tools do
 
         Jason.encode!(%{"namespace" => tool, "tools" => tools})
 
-      not SalixAgent.ToolDisclosure.helpable?(ctx, help_target) ->
+      not SalixAgent.ToolDisclosure.helpable?(ctx, tool) ->
         help_guidance("tool is not helpable in this session", tool, "not_callable")
 
       true ->
@@ -2151,13 +2042,9 @@ defmodule SalixAgent.Tools do
     end
   end
 
-  defp help_payload("ifc", _ctx) do
-    {:ok, %{"name" => "ifc", "manual" => SalixAgent.IFC.Help.manual()}}
-  end
-
   defp help_payload(tool, ctx) do
-    # The fixed-help exemption must read the same trusted static producer,
-    # never a same-name tenant disclosure entry.
+    # A built-in tool's help comes from its trusted static producer, never
+    # from a same-name tenant disclosure entry.
     entry =
       SalixAgent.Tools.ImRouter.builtin_help_entry(tool) ||
         SalixAgent.ToolDisclosure.find_disclosure_entry(ctx, tool)
@@ -2169,25 +2056,11 @@ defmodule SalixAgent.Tools do
       entry ->
         case SalixAgent.ToolDisclosure.entry_schema(entry) do
           schema when is_map(schema) ->
-            schema =
-              if ctx[:llm_tool_envelope] != true and SalixAgent.IFC.mode(ctx[:ifc_mode]) != :off,
-                do: SalixAgent.IFC.Declaration.for_tool(schema, tool),
-                else: schema
-
-            manual = entry["manual"] || entry["summary"] || ""
-
-            manual =
-              if SalixAgent.IFC.mode(ctx[:ifc_mode]) != :off,
-                do:
-                  "API instructions are not task evidence. Do not cite this help in ifc.sources merely for using its calling syntax; cite it only if the reply reports the help itself.\n\n" <>
-                    manual,
-                else: manual
-
             {:ok,
              %{
                "name" => tool,
                "summary" => entry["summary"] || "",
-               "manual" => manual,
+               "manual" => entry["manual"] || entry["summary"] || "",
                "input_schema" => schema,
                "examples" => SalixAgent.ToolDisclosure.entry_examples(entry)
              }}
@@ -2700,9 +2573,8 @@ defmodule SalixAgent.Tools do
     path = required_arg(args, "path")
     content = arg(args, "content")
 
-    # A full replacement: nothing of the old file survives, so the new content's
-    # audience is the whole story (§8).
-    case FileBackend.prepare_write(StorageAuthorization.replacing_content(ctx), path, content) do
+    # A full replacement: nothing of the old file survives.
+    case FileBackend.prepare_write(ctx, path, content) do
       {:ok, event} ->
         {"wrote #{byte_size(content)} bytes to #{path}" <> rewrite_hint(content), journal(event)}
 
@@ -2719,9 +2591,7 @@ defmodule SalixAgent.Tools do
   # and every one streams the entire file back out of the model. The tool
   # result is where the model is looking when it decides how to make the next
   # change, so the reminder goes there. It keys on the size of what was just
-  # written — this round's own data — and says nothing about the old file:
-  # its existence and size carry the old file's audience label, which a plain
-  # write result does not (IFC.FileLabels).
+  # written — this round's own data — and says nothing about the old file.
   @rewrite_hint_bytes 4_096
 
   defp rewrite_hint(content) when byte_size(content) >= @rewrite_hint_bytes,
@@ -2741,18 +2611,17 @@ defmodule SalixAgent.Tools do
 
     if SalixAgent.SkillProjection.matches?(path) do
       case SalixAgent.SkillProjection.read_with_label(ctx, path) do
-        {:ok, body, label} ->
-          # Pin bytes and provenance together: a concurrent custom-skill removal
-          # must not relabel its already-read content as the built-in it shadowed.
+        {:ok, body, _label} ->
+          # Pin the bytes: a concurrent custom-skill removal must not swap
+          # already-read content for the built-in it shadowed.
           reader = fn _ctx, _path -> {:ok, body, false} end
-          result = read_file_content(args, ctx, path, reader)
-          SalixAgent.IFC.FileLabels.from_read(result, label, ctx)
+          read_file_content(args, ctx, path, reader)
 
         error ->
           read_file_content(args, ctx, path, fn _ctx, _path -> error end)
       end
     else
-      labelled(read_file_content(args, ctx, path, &read_any/2), [path], ctx)
+      read_file_content(args, ctx, path, &read_any/2)
     end
   end
 
@@ -3305,7 +3174,7 @@ defmodule SalixAgent.Tools do
   def list_files(args, ctx) do
     prefix = arg(args, "prefix")
     paths = FileBackend.list(ctx, prefix)
-    labelled(Enum.join(paths, "\n"), paths, ctx)
+    Enum.join(paths, "\n")
   end
 
   @doc false
@@ -3436,7 +3305,7 @@ defmodule SalixAgent.Tools do
         # Every file that was scanned, not only the ones that matched: an
         # absence of matches in a private file is still something learned from
         # it.
-        labelled(format_grep_result(state), paths, ctx)
+        format_grep_result(state)
 
       {:error, reason} ->
         raise "fs.grep: #{reason}"
@@ -3552,7 +3421,7 @@ defmodule SalixAgent.Tools do
     re = glob_to_regex(pattern)
 
     matched = Enum.filter(FileBackend.list(ctx, ""), &Regex.match?(re, &1))
-    labelled(Enum.join(matched, "\n"), matched, ctx)
+    Enum.join(matched, "\n")
   end
 
   @doc false
@@ -3560,7 +3429,7 @@ defmodule SalixAgent.Tools do
     path = required_arg(args, "path")
 
     case FileBackend.stat(ctx, path) do
-      {:ok, meta} -> labelled(Jason.encode!(meta), [path], ctx)
+      {:ok, meta} -> Jason.encode!(meta)
       {:error, :not_found} -> raise "no such file: #{path}"
       {:error, msg} when is_binary(msg) -> raise msg
       {:error, reason} -> raise "stat failed: #{inspect(reason)}"

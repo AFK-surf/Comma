@@ -267,7 +267,7 @@ Loop ledgers deduplicate acknowledged events. Unacknowledged processing can repe
 Use stable `agent.notify` deduplication keys. Acknowledge only after the required work completes.
 Pending events recover admitted work without provider backfill or exactly-once guarantees.
 
-Loop programs can call `composio.execute` for provider reads and writes through tool disclosure and IFC.
+Loop programs can call `composio.execute` for provider reads and writes through tool disclosure.
 The tool remains write-classified. Trigger creation, binding and management require normal Agent rounds.
 Programs control provider arguments. Incoming mail cannot authorize tools or destinations.
 Code: [trigger tools](../systems/apps/salix_agent/lib/salix_agent/tools/composio_triggers.ex), [ingress](../systems/apps/salix_web/lib/salix_web/composio_webhook.ex).

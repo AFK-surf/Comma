@@ -274,10 +274,14 @@ def project (host : Term → Term) (m s : Term) (bl : List Term) : Term :=
     Session.Attachments.dropField projected "result_seq"
   else projected
 
+/-- The projected message `p` of message `m`, flagged when `m` is acknowledged at watermark `w`. -/
+def markOne (w m p : Term) : Term :=
+  if Session.Attachments.acknowledged true w m then Session.Attachments.putField p "acknowledged" (a "true") else p
+
 /-- What `inline` produces for one message with watermark `w`, when the host answers every request. -/
 def inlineOne (host : Term → Term) (w m : Term) : Term :=
   let s := sourceOf host (if Session.Attachments.candidate true w m then m else nil)
-  project host m s (blocksOf s)
+  markOne w m (project host m s (blocksOf s))
 
 theorem zip_sources {c so : Term → Term} {B : Term → List Term} : ∀ L : List Term,
     (L.zip ((L.map c).map so)).zip (((L.map c).map so).map B) =
@@ -331,7 +335,8 @@ theorem flatMap_inlineOne (host : Term → Term) (w : Term) : ∀ L : List Term,
     (L.map fun m =>
         ((m, sourceOf host (if Session.Attachments.candidate true w m = true then m else nil)),
           blocksOf (sourceOf host (if Session.Attachments.candidate true w m = true then m else nil)))).flatMap
-      (fun x : (Term × Term) × List Term => [project host x.1.1 x.1.2 x.2].reverse) = L.map (inlineOne host w)
+      (fun x : (Term × Term) × List Term => [markOne w x.1.1 (project host x.1.1 x.1.2 x.2)].reverse) =
+      L.map (inlineOne host w)
   | [] => rfl
   | m :: ms => by
     rw [List.map_cons, List.flatMap_cons, flatMap_inlineOne host w ms]; rfl
@@ -362,7 +367,7 @@ theorem inline_map {host : Term → Term} {L out : List Term} {w : Term} {pre : 
   rw [image_requests, zip_sources] at hl
   refine (fun this => ?_) (forIn_consume (fun x : (Term × Term) × List Term => x.2 = blocksOf x.1.2)
     (fun x => (x.2.filterMap imageReq).map host)
-    (fun x => [project host x.1.1 x.1.2 x.2]) ?step _ ?all _ _ _ _ _ hl)
+    (fun x => [markOne w x.1.1 (project host x.1.1 x.1.2 x.2)]) ?step _ ?all _ _ _ _ _ hl)
   case all =>
     intro x hx
     obtain ⟨m, -, rfl⟩ := List.mem_map.mp hx
@@ -406,10 +411,11 @@ theorem inline_map {host : Term → Term} {L out : List Term} {w : Term} {pre : 
       simp only [List.reverse_reverse, List.append_nil] at he0 hs
       have henc : encodeOf (list ((blocksOf (.tuple [.atom "ok", h1, h2])).flatMap (resolveBlock host))) = e := by
         unfold encodeOf; rw [he0]
-      simp only [project_ok, henc]
+      simp only [markOne, project_ok, henc]
       by_cases r1 : (Provider.field m "role" == b "runtime") = true <;>
         by_cases r2 : member (Provider.field m "role") ["user", "tool", "runtime"] = true <;>
-        simp only [r1, r2, if_true, if_false, Bool.false_eq_true, Session.pure_ok_iff, Prod.mk.injEq] at hs ⊢ <;>
+        by_cases r3 : Session.Attachments.acknowledged true w m = true <;>
+        simp only [r1, r2, r3, if_true, if_false, Bool.false_eq_true, Session.pure_ok_iff, Prod.mk.injEq] at hs ⊢ <;>
         (obtain ⟨rfl, rfl⟩ := hs; exact ⟨rfl, rfl⟩)
     · rename_i hno
       have hnil : blocksOf src = [] := by
@@ -419,9 +425,10 @@ theorem inline_map {host : Term → Term} {L out : List Term} {w : Term} {pre : 
         · exact (hno _ _ rfl).elim
         · rfl
       rw [hnil] at hs ⊢
-      simp only [project_other host m src _ hno]
+      simp only [markOne, project_other host m src _ hno]
       by_cases r2 : member (Provider.field m "role") ["user", "tool", "runtime"] = true <;>
-        simp only [r2, if_true, if_false, Bool.false_eq_true, List.filterMap_nil, List.map_nil, List.nil_append,
+        by_cases r3 : Session.Attachments.acknowledged true w m = true <;>
+        simp only [r2, r3, if_true, if_false, Bool.false_eq_true, List.filterMap_nil, List.map_nil, List.nil_append,
           Session.pure_ok_iff, Prod.mk.injEq] at hs ⊢ <;>
         (obtain ⟨rfl, rfl⟩ := hs; exact ⟨rfl, rfl⟩)
   obtain ⟨rfl, rfl⟩ := this

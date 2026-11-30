@@ -26,6 +26,8 @@ defmodule Comma.Billing.FreeMonthlyCredits do
   end
 
   @doc "Issue this month's grant when `workspace` is the default Workspace of a free User."
+  def ensure(%{"kind" => "team"}), do: :ok
+
   def ensure(workspace) do
     if SystemsRuntime.get_env(:comma_core, :selfhost, false) do
       :ok
@@ -75,7 +77,7 @@ defmodule Comma.Billing.FreeMonthlyCredits do
 
     workspaces =
       from(w in Workspace,
-        where: w.owner_user_id in ^owners and w.status != "deleted",
+        where: w.owner_user_id in ^owners and w.kind == "standard" and w.status != "deleted",
         order_by: [asc: w.inserted_at, asc: w.id]
       )
       |> Repo.all()

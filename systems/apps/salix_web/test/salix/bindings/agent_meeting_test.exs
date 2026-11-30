@@ -78,9 +78,6 @@ defmodule Salix.Bindings.AgentMeetingTest do
     :ok = SalixStore.MeetingGroupProjections.mark_ready(%{"mode" => "test"})
     :ok = SalixStore.MeetingGroupProjectionReadiness.refresh()
 
-    assert {:ok, _group} =
-             Control.update_group(group_id, %{"ifc" => %{"mode" => "enforce"}}, tenant_id)
-
     assert {:ok, %{"group_id" => other_group}} =
              Control.create_group(%{"name" => "Another group"}, tenant_id)
 
@@ -108,7 +105,6 @@ defmodule Salix.Bindings.AgentMeetingTest do
     ctx =
       %{agent_id: worker_id, group_id: group_id, role: "worker", runtime_kind: :internal}
       |> SalixAgent.TestSupport.with_plugin_projection()
-      |> Map.put(:ifc, %{"items" => []})
 
     ctx =
       Map.put(
@@ -119,7 +115,7 @@ defmodule Salix.Bindings.AgentMeetingTest do
 
     call = fn id -> %{id: "t-#{id}", name: "meeting.get", args: %{"meeting_id" => id}} end
 
-    assert [%{error: false, content: content, ifc: %{"label" => [_ | _]}}] =
+    assert [%{error: false, content: content}] =
              SalixAgent.Tools.execute([call.(own)], ctx)
 
     assert Jason.decode!(content)["meeting_id"] == own

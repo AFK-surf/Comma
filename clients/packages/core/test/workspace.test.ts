@@ -120,14 +120,32 @@ describe("the workspace the app works in", () => {
     expect(again().workspace?.id).toBe("a");
   });
 
-  it("falls back to the first when the selected one is gone", async () => {
+  it("falls back to the first when the selected one is revoked", async () => {
     const t = setup();
     t.api.on("GET", LIST, { data: [ws("a"), ws("b")] });
     const active = t.watch({ topic: "workspace" });
     await t.time.pass(100);
-    await t.client.call("workspace.select", { workspace: "deleted" });
+    await t.client.call("workspace.select", { workspace: "b" });
+    await t.time.pass(100);
+    expect(active().workspace?.id).toBe("b");
+
+    t.api.on("GET", LIST, { data: [ws("a")] });
+    // Opening another workspace view triggers a UI-driven refresh (replay-safe).
+    t.watch({ topic: "workspace", prefer: "a" });
     await t.time.pass(100);
     expect(active().workspace?.id).toBe("a");
+  });
+
+  it("refuses selecting a workspace absent from the active list", async () => {
+    const t = setup();
+    t.api.on("GET", LIST, { data: [ws("a"), ws("b")] });
+    t.watch({ topic: "workspace" });
+    await t.time.pass(100);
+    await expect(
+      t.client.call("workspace.select", { workspace: "missing" })
+    ).rejects.toMatchObject({
+      code: "invalid_params",
+    });
   });
 
   it("refuses a selection without a workspace", async () => {

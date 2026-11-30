@@ -1363,7 +1363,7 @@ defmodule BridgeForTeams.ProjectIMConnects do
   # other Feishu app is the org's binding, whose secrets Salix holds.
   defp payload(_org, _project, "feishu", credentials) do
     %{
-      "app_name" => nonblank(credentials["app_name"], "Comma"),
+      "app_name" => credentials["app_name"],
       "app_id" => credentials["app_id"],
       "events" => credentials["events"],
       "app_secret" => if(credentials["events"] == "socket", do: credentials["app_secret"]),

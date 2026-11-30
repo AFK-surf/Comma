@@ -93,5 +93,12 @@
     "allowed_kinds": [
       "silence"
     ]
+  },
+  {
+    "name": "plain_text_addressed_to_another_agent_with_comma_footer_stays_silent",
+    "source": "Original Slack thread in #comma-app (Comma was not @mentioned), read successfully: A teammate posts: Gemini，帮忙修一下录音转写反复失败。背景和可直接执行的排查步骤都整理好了，按这个走就行。告警：[P2][PROD] operation=audio_transcribe 近一小时失败计数 = 3。完整排查指南在 Comma 里存着，需要全文我贴过来。 *Sent using* Comma Staging. Comma has no Cloud Monitoring or Cloud Logging read access and no new verified findings beyond what the message already says.",
+    "allowed_kinds": [
+      "silence"
+    ]
   }
 ]

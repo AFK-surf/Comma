@@ -127,12 +127,15 @@ describe("PersonTasks", () => {
     expect(screen.getByText("Delete this request?")).toBeTruthy();
     expect(core.sent).not.toContainEqual([
       "taskRequests.hide",
-      { request: "trq_stuck" },
+      { request: "trq_stuck", workspace: "w_me" },
     ]);
     await user().click(screen.getByRole("button", { name: "Delete" }));
     await flush();
 
-    expect(core.sent).toContainEqual(["taskRequests.hide", { request: "trq_stuck" }]);
+    expect(core.sent).toContainEqual([
+      "taskRequests.hide",
+      { request: "trq_stuck", workspace: "w_me" },
+    ]);
   });
 
   it("withdraws a pending sent request from the row actions button", async () => {
@@ -148,7 +151,7 @@ describe("PersonTasks", () => {
 
     expect(core.sent).toContainEqual([
       "taskRequests.withdraw",
-      { request: "trq_wait" },
+      { request: "trq_wait", workspace: "w_me" },
     ]);
   });
 });

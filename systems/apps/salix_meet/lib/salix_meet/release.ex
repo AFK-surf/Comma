@@ -41,25 +41,35 @@ defmodule SalixMeet.Release do
     end
   end
 
-  @doc "Read-only bounded audit page used by the periodic drift detector."
+  @doc """
+  Read-only bounded audit page used by the periodic drift detector.
+
+  Pages are read minutes apart while writers stay live. Each page therefore
+  compares its own S3 key range with the projection rows in that same range,
+  counted right after the LIST. A meeting created later in an already audited
+  range is not drift. `after_meeting_id` is the last meeting id that the
+  previous page returned; omit it on the first page.
+  """
   @spec audit_group_projection_page(keyword()) ::
-          {:ok, %{continuation_token: String.t() | nil, projected_count: non_neg_integer()}}
+          {:ok, %{continuation_token: String.t() | nil, after_meeting_id: String.t() | nil}}
           | {:error, term()}
   def audit_group_projection_page(opts \\ [])
 
   def audit_group_projection_page(opts) when is_list(opts) do
     if Keyword.keyword?(opts) do
-      projected_count = Keyword.get(opts, :projected_count, 0)
+      after_id = Keyword.get(opts, :after_meeting_id)
       list_opts = Keyword.take(opts, [:page_size, :continuation_token])
 
-      with true <- is_integer(projected_count) and projected_count >= 0,
-           true <- Keyword.keys(opts) -- [:page_size, :continuation_token, :projected_count] == [],
+      with true <- is_nil(after_id) or (is_binary(after_id) and after_id != ""),
+           true <-
+             Keyword.keys(opts) -- [:page_size, :continuation_token, :after_meeting_id] == [],
            :ok <- require_sealed_marker(),
            {:ok, page} <- Store.list_page(list_opts),
+           last_id = List.last(page.meeting_ids) || after_id,
+           {:ok, row_count} <- page_range_row_count(page, after_id, last_id),
            {:ok, page_count} <- verify_all(page.meeting_ids),
-           total = projected_count + page_count,
-           :ok <- maybe_verify_projection_count(page.continuation_token, total) do
-        {:ok, %{continuation_token: page.continuation_token, projected_count: total}}
+           :ok <- compare_projection_count(page_count, row_count) do
+        {:ok, %{continuation_token: page.continuation_token, after_meeting_id: last_id}}
       else
         false -> {:error, :invalid}
         {:error, _reason} = error -> error
@@ -143,10 +153,27 @@ defmodule SalixMeet.Release do
     end)
   end
 
-  defp maybe_verify_projection_count(nil, expected_count),
-    do: verify_projection_count(expected_count)
+  # The last page owns every key after the previous page. A middle page with
+  # no meeting state key owns no range of its own. The rows are counted before
+  # the state reads so a meeting created meanwhile cannot enter the range.
+  defp page_range_row_count(%{continuation_token: nil}, after_id, _last_id),
+    do: range_row_count(after_id, nil)
 
-  defp maybe_verify_projection_count(_continuation_token, _expected_count), do: :ok
+  defp page_range_row_count(%{meeting_ids: []}, _after_id, _last_id), do: {:ok, 0}
+
+  defp page_range_row_count(_page, after_id, last_id), do: range_row_count(after_id, last_id)
+
+  defp range_row_count(after_id, through_id) do
+    case MeetingGroupProjections.count_state_key_range(after_id, through_id) do
+      {:ok, count} -> {:ok, count}
+      {:error, reason} -> {:error, {:projection_count_unavailable, reason}}
+    end
+  end
+
+  defp compare_projection_count(expected_count, expected_count), do: :ok
+
+  defp compare_projection_count(expected_count, actual_count),
+    do: {:error, {:projection_count_mismatch, expected_count, actual_count}}
 
   defp verify_projection_count(expected_count) do
     case MeetingGroupProjections.count() do

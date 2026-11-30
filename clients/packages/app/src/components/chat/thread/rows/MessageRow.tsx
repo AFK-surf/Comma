@@ -299,6 +299,7 @@ export const MessageRow = memo(function MessageRow({
           message={message}
           onDiscard={onDiscard}
           onRetry={onRetry}
+          workspaceId={workspaceId}
         />
       ) : null}
     </article>

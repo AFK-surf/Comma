@@ -132,8 +132,9 @@ export class Telegram {
       Effect.andThen(this.#account()),
       Effect.flatMap((account) => {
         const list = this.#workspaces.list(account) ?? [];
-        return list.length === 1
-          ? Effect.succeed(list[0]!.id)
+        const standards = list.filter((w) => (w.kind ?? "standard") === "standard");
+        return standards.length === 1
+          ? Effect.succeed(standards[0]!.id)
           : Effect.fail(
               new CoreError(
                 "workspace_unavailable",
@@ -168,6 +169,11 @@ export class Telegram {
     environment: string
   ): Effect.Effect<{ authorizationUrl: string }, CoreError> {
     return Effect.suspend(() => {
+      if (this.#workspaces.resolve("").workspace?.kind === "team") {
+        return Effect.fail(
+          new CoreError("forbidden", "Telegram is unavailable in team workspaces.")
+        );
+      }
       const workspace = this.#value.workspace;
       if (this.#value.busy)
         return Effect.fail(new CoreError("busy", "Another change is under way."));
@@ -260,6 +266,11 @@ export class Telegram {
 
   #disconnect(): Effect.Effect<null, CoreError> {
     return Effect.suspend(() => {
+      if (this.#workspaces.resolve("").workspace?.kind === "team") {
+        return Effect.fail(
+          new CoreError("forbidden", "Telegram is unavailable in team workspaces.")
+        );
+      }
       const workspace = this.#value.workspace;
       if (this.#value.busy)
         return Effect.fail(new CoreError("busy", "Another change is under way."));

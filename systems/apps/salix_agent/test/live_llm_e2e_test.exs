@@ -265,7 +265,6 @@ defmodule SalixAgent.LiveLlmE2eTest do
   setup %{llm: llm} do
     # The real protocol dispatcher (test env defaults to the scriptable mock).
     prev = SystemsRuntime.get_env(:salix_agent, :llm)
-    prev_summarizer = SystemsRuntime.get_env(:salix_agent, :summarizer)
     prev_oauth = SystemsRuntime.get_env(:salix_agent, :oauth_store_mod)
     prev_task = SystemsRuntime.get_env(:salix_im, :task_create_mod)
     prev_im_provider = SystemsRuntime.get_env(:salix_agent, :im_provider_mod)
@@ -276,7 +275,6 @@ defmodule SalixAgent.LiveLlmE2eTest do
     prev_observability = SystemsRuntime.get_env(:salix_agent, :agent_observability_mod)
 
     SystemsRuntime.put_env(:salix_agent, :llm, SalixLlm.Provider)
-    SystemsRuntime.delete_env(:salix_agent, :summarizer)
     SystemsRuntime.put_env(:salix_agent, :oauth_store_mod, OAuthStubStore)
     SystemsRuntime.put_env(:salix_im, :task_create_mod, TaskCreateStub)
     SystemsRuntime.put_env(:salix_agent, :im_provider_mod, SalixIM.Provider)
@@ -292,7 +290,6 @@ defmodule SalixAgent.LiveLlmE2eTest do
 
     on_exit(fn ->
       SystemsRuntime.put_env(:salix_agent, :llm, prev)
-      restore_env(:summarizer, prev_summarizer)
       restore_env(:oauth_store_mod, prev_oauth)
       restore_im_env(:task_create_mod, prev_task)
       restore_env(:im_provider_mod, prev_im_provider)
@@ -790,93 +787,6 @@ defmodule SalixAgent.LiveLlmE2eTest do
 
     SalixAgent.TestSupport.stop_all_agents()
     assert {:ok, ^marker} = SalixAgent.AgentWorkspace.read(a, path)
-  end
-
-  test "compaction: real model writes tagged summary using the agent protocol", %{llm: llm} do
-    a = SalixAgent.TestSupport.new_agent_id()
-    session_id = SalixStore.Ids.new_session_id()
-
-    create_control_agent!(a, llm, %{})
-    marker = "SALIX-COMPACT-SMOKE-#{unique_suffix()}"
-    path = "/live-llm/compaction-#{unique_suffix()}.txt"
-
-    {:ok, _created} =
-      SalixAgent.InternalSessionStore.prepare_create(a, session_id, %{"status" => "idle"})
-
-    {:ok, _seeded} =
-      SalixAgent.InternalSessionStore.prepare_commit(
-        a,
-        session_id,
-        [
-          %{"type" => "session_created", "session_id" => session_id},
-          %{
-            "type" => "delivery",
-            "from_queue" => true,
-            "session_id" => session_id,
-            "message_id" => 1,
-            "content" =>
-              "Remember the exact smoke marker #{marker}. The user prefers concise status updates."
-          },
-          %{
-            "type" => "delivery",
-            "from_queue" => true,
-            "session_id" => session_id,
-            "message_id" => 2,
-            "content" => "The user prefers concise status updates."
-          },
-          %{
-            "type" => "delivery",
-            "from_queue" => true,
-            "session_id" => session_id,
-            "message_id" => 3,
-            "content" => "Retain the exact smoke marker for the next command."
-          }
-        ],
-        hwm: 3
-      )
-
-    context = %{agent_id: a, session_id: session_id, state: %SalixAgent.State{agent_id: a}}
-
-    assert {:ok, ^context, %{"status" => "compacted"}} =
-             SalixAgent.Compaction.compact(context, session_id)
-
-    {:ok, session} = SalixAgent.InternalSessionStore.read(a, session_id)
-
-    assert session.compacted_through == 3
-    assert session.summary_sequence == 1
-    assert session.summary =~ "<compacted-context>"
-    assert session.summary =~ marker
-    assert [%{role: "summary", content: summary}] = SalixAgent.Compaction.context(session)
-    assert summary == session.summary
-
-    {_, _} = SalixAgent.Server.info(a)
-    flush_live_capture!()
-
-    {:ok, _} =
-      SalixAgent.deliver(
-        a,
-        %{
-          content: """
-          Read the exact smoke marker from compacted context. Call fs.write_file exactly once with
-          path #{path} and content equal to that marker. Do not call any other tool.
-          """,
-          session_id: session_id
-        },
-        source_message_id: "live-e2e-4:#{a}"
-      )
-
-    continued_run = await_settled_run!(a, session_id)
-    assert_metered_run!(continued_run, llm.model, 2)
-
-    assert Enum.any?(
-             continued_run.tool_facts,
-             &(&1.tool_name == "fs.write_file" and &1.status == "completed")
-           )
-
-    assert {:ok, ^marker} = SalixAgent.AgentWorkspace.read(a, path)
-
-    {:ok, continued} = SalixAgent.InternalSessionStore.read(a, session_id)
-    assert continued.summary =~ marker
   end
 
   test "tool loop: the model computes through a spinfoam script", %{llm: llm} do

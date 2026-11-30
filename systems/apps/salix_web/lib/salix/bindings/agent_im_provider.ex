@@ -25,10 +25,6 @@ defmodule Salix.Bindings.AgentIMProvider do
     do: SalixIM.Provider.provider_manual(platform, agent_id, context)
 
   @impl true
-  def task_execution_request(name, args, context),
-    do: SalixIM.Provider.task_execution_request(name, args, context)
-
-  @impl true
   def call_api(agent_id, platform, api, args),
     do: SalixIM.Provider.call_api(agent_id, platform, api, args)
 end

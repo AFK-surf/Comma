@@ -7,6 +7,10 @@ defmodule CommaWeb.TaskRequestTest do
 
   alias SalixAgent.LLM.Mock
 
+  defmodule NonCftBridge do
+    def resolve_member_binding(_params), do: {:error, :not_cft_org}
+  end
+
   @admin_token "test-token"
 
   setup do
@@ -26,6 +30,7 @@ defmodule CommaWeb.TaskRequestTest do
             {:salix_agent, :im_provider_mod},
             {:salix_agent, :llm},
             {:comma_core, :salix_client},
+            {:comma_core, :cft_bridge_mod},
             {:comma_web, :api_token}
           ],
           do: {app, key, SystemsRuntime.get_env(app, key)}
@@ -33,6 +38,7 @@ defmodule CommaWeb.TaskRequestTest do
     SystemsRuntime.put_env(:salix_store, :s3_backend, SalixStore.S3.Fake)
     SystemsRuntime.put_env(:comma_web, :api_token, @admin_token)
     SystemsRuntime.put_env(:comma_core, :salix_client, CommaWeb.SalixClient)
+    SystemsRuntime.put_env(:comma_core, :cft_bridge_mod, NonCftBridge)
     SystemsRuntime.put_env(:salix_agent, :im_provider_mod, Salix.Bindings.AgentIMProvider)
     start_supervised!(Mock)
     SystemsRuntime.put_env(:salix_agent, :llm, Mock)

@@ -102,10 +102,18 @@ defmodule CommaWeb.TaskRequestEndpoints do
       )
 
   def recipient_avatar(conn, request_id, avatar_id),
-    do: avatar(conn, &TaskRequests.recipient_avatar(&1, &2, request_id, avatar_id))
+    do:
+      avatar(
+        conn,
+        &TaskRequests.recipient_avatar(&1, &2, request_id, avatar_id, workspace_opts(conn))
+      )
 
   def target_avatar(conn, grant_id, avatar_id),
-    do: avatar(conn, &TaskRequests.target_avatar(&1, &2, grant_id, avatar_id))
+    do:
+      avatar(
+        conn,
+        &TaskRequests.target_avatar(&1, &2, grant_id, avatar_id, workspace_opts(conn))
+      )
 
   def grant_avatar(conn, workspace_id, grant_id, avatar_id),
     do: avatar(conn, &TaskRequests.grant_avatar(&1, &2, workspace_id, grant_id, avatar_id))
@@ -137,17 +145,22 @@ defmodule CommaWeb.TaskRequestEndpoints do
 
   def targets(conn) do
     run(conn, 200, fn user, session ->
-      with {:ok, targets} <- TaskRequests.list_targets(user, session),
+      with {:ok, targets} <- TaskRequests.list_targets(user, session, workspace_opts(conn)),
            do: {:ok, %{"data" => targets}}
     end)
   end
 
   def send_request(conn, grant_id),
-    do: run(conn, 201, &TaskRequests.send_request(&1, &2, grant_id, body(conn)))
+    do:
+      run(
+        conn,
+        201,
+        &TaskRequests.send_request(&1, &2, grant_id, body(conn), workspace_opts(conn))
+      )
 
   def sent(conn) do
     run(conn, 200, fn user, session ->
-      with {:ok, requests} <- TaskRequests.list_sent(user, session) do
+      with {:ok, requests} <- TaskRequests.list_sent(user, session, workspace_opts(conn)) do
         _ = CommaWeb.TaskRequestReceipts.backfill_missing(requests)
         {:ok, %{"data" => requests}}
       end
@@ -156,18 +169,20 @@ defmodule CommaWeb.TaskRequestEndpoints do
 
   def get_sent(conn, request_id) do
     run(conn, 200, fn user, session ->
-      with {:ok, request} <- TaskRequests.get_sent(user, session, request_id) do
+      with {:ok, request} <-
+             TaskRequests.get_sent(user, session, request_id, workspace_opts(conn)) do
         _ = CommaWeb.TaskRequestReceipts.backfill_missing([request])
         {:ok, request}
       end
     end)
   end
 
-  def withdraw(conn, request_id), do: run(conn, 200, &TaskRequests.withdraw(&1, &2, request_id))
+  def withdraw(conn, request_id),
+    do: run(conn, 200, &TaskRequests.withdraw(&1, &2, request_id, workspace_opts(conn)))
 
   def hide_sent(conn, request_id) do
     run(conn, 200, fn user, session ->
-      with :ok <- TaskRequests.hide_sent(user, session, request_id),
+      with :ok <- TaskRequests.hide_sent(user, session, request_id, workspace_opts(conn)),
            do: {:ok, %{"hidden" => true}}
     end)
   end
@@ -196,6 +211,13 @@ defmodule CommaWeb.TaskRequestEndpoints do
   def invite_url(token) do
     String.trim_trailing(SystemsRuntime.fetch_env!(:comma_web, :web_cookie_origin), "/") <>
       @invite_path <> token
+  end
+
+  defp workspace_opts(conn) do
+    case conn.query_params["workspace_id"] do
+      ws_id when is_binary(ws_id) and ws_id != "" -> [workspace_id: ws_id]
+      _ -> []
+    end
   end
 
   defp grant_json(grant) do

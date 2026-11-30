@@ -310,6 +310,14 @@ defmodule SalixWeb.RuntimeTaskPlacementTest do
     # Sandboxes set up, the Cloud VM not retired: automatic placement still ends at the Cloud VM.
     assert {:error, :cloud_vm_disabled} = SalixWeb.TaskStations.resolve(request, runtime)
 
+    previous_retired = SystemsRuntime.get_env(:salix_agent, :cloud_vm_retired)
+
+    on_exit(fn ->
+      if is_nil(previous_retired),
+        do: SystemsRuntime.delete_env(:salix_agent, :cloud_vm_retired),
+        else: SystemsRuntime.put_env(:salix_agent, :cloud_vm_retired, previous_retired)
+    end)
+
     SystemsRuntime.put_env(:salix_agent, :cloud_vm_retired, true)
 
     # No VMM Station, no personal Station of the requester: a sandbox, which
@@ -334,8 +342,71 @@ defmodule SalixWeb.RuntimeTaskPlacementTest do
              TaskPlacement.resolve(request, scope.agent_id, %{"model" => runtime}, false)
 
     # A Loop Task takes no default: it runs inside Salix.
-    assert {:ok, %{runs_on: nil}} =
+    assert {:ok, %{runs_on: nil, source: :salix}} =
              TaskPlacement.resolve(request, scope.agent_id, %{}, true)
+  end
+
+  test "a Loop Task may run on a sandbox (explicit or bound) with a runtime model, while refusing non-sandbox stations and Cloud VM",
+       %{scope: scope} do
+    sandboxes_on!()
+    lend(scope, "codex-team", "codex")
+    codex = %{"kind" => "runtime", "provider" => "codex"}
+
+    # Explicit runs_on: sandbox with a runtime model succeeds for a Loop Task.
+    assert {:ok, %{runs_on: %{"kind" => "sandbox"}, session_model: ^codex, source: :requested}} =
+             TaskPlacement.resolve(
+               scope,
+               scope.agent_id,
+               %{"runs_on" => %{"kind" => "sandbox"}, "model" => codex},
+               true
+             )
+
+    # A Worker bound to a sandbox may run a Loop Task there.
+    bound =
+      SalixAgent.TestSupport.create_control_agent_in_group!(
+        scope.tenant_id,
+        scope.group_id,
+        %{
+          "name" => "Sandbox Loop Worker",
+          "role" => "worker",
+          "station_binding" => %{
+            "runs_on" => %{"kind" => "sandbox"},
+            "model" => codex
+          }
+        }
+      )
+
+    assert {:ok, %{runs_on: %{"kind" => "sandbox"}, session_model: ^codex, source: :binding}} =
+             TaskPlacement.resolve(scope, bound["agent_id"], %{}, true)
+
+    # Explicit non-sandbox station and Cloud VM (even when retired) are still refused for Loop Tasks.
+    {alice, _} = physical(scope, "alice-loop-station", "alice")
+
+    assert {:error, {:runs_on, :station_for_loop, :requested}} =
+             TaskPlacement.resolve(
+               scope,
+               scope.agent_id,
+               %{"runs_on" => %{"kind" => "station", "device_id" => alice}, "model" => codex},
+               true
+             )
+
+    previous_retired = SystemsRuntime.get_env(:salix_agent, :cloud_vm_retired)
+
+    on_exit(fn ->
+      if is_nil(previous_retired),
+        do: SystemsRuntime.delete_env(:salix_agent, :cloud_vm_retired),
+        else: SystemsRuntime.put_env(:salix_agent, :cloud_vm_retired, previous_retired)
+    end)
+
+    SystemsRuntime.put_env(:salix_agent, :cloud_vm_retired, true)
+
+    assert {:error, {:runs_on, :station_for_loop, :requested}} =
+             TaskPlacement.resolve(
+               scope,
+               scope.agent_id,
+               %{"runs_on" => %{"kind" => "cloud_vm"}},
+               true
+             )
   end
 
   test "a sandbox Task's runtime needs an account the workspace lends a sandbox", %{scope: scope} do

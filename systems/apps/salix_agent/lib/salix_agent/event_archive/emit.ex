@@ -229,29 +229,6 @@ defmodule SalixAgent.EventArchive.Emit do
   end
 
   @doc """
-  Boundary 4, information-flow arm — one `SalixIFC.decide/4` verdict.
-
-  Every decision is archived, audit-mode ones included: audit mode exists to
-  be read, and a Group cannot compare "what enforce would have done" against
-  "what happened" unless both are recorded. The payload carries labels,
-  clause names and membership revisions — never the content the effect was
-  carrying, and never an atom's display name.
-  """
-  def ifc_decision(ctx, decision) do
-    safe(fn ->
-      if not is_map(decision) or decision == %{} do
-        :ok
-      else
-        record(
-          :tool_call,
-          %{"ifc" => decision},
-          from_context(ctx, ctx[:session_id])
-        )
-      end
-    end)
-  end
-
-  @doc """
   Boundary 5, async arm — a tool result that settled after its dispatch window.
 
   Async tools return `async_running` synchronously and land their terminal

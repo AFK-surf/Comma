@@ -1,6 +1,7 @@
 import { useCall, useTopic } from "@comma/core-client";
-import type { ResolvedWorkspace } from "@comma/core/contract";
+import type { ResolvedWorkspace, WorkspacesValue } from "@comma/core/contract";
 import { useCallback, useEffect } from "react";
+import { useOptionalCommaClientSettings } from "./commaClientSettings";
 
 /**
  * The workspace the app works in, as the core keeps it for the signed-in
@@ -9,6 +10,68 @@ import { useCallback, useEffect } from "react";
  */
 export function useActiveWorkspace(enabled = true): ResolvedWorkspace | undefined {
   return useTopic(enabled ? { topic: "workspace" } : null).value;
+}
+
+/** All workspaces the signed-in account belongs to, plus the active workspace id. */
+export function useWorkspaces(enabled = true): WorkspacesValue | undefined {
+  return useTopic(enabled ? { topic: "workspaces" } : null).value;
+}
+
+/** Whether the active workspace is an organization-managed team workspace. */
+export function useIsTeamWorkspace(enabled = true): boolean {
+  return useActiveWorkspace(enabled)?.workspace?.kind === "team";
+}
+
+/**
+ * Whether a thing lives in a team workspace: the workspace `workspaceId`, else
+ * the one whose Group is `groupId`, else the active one. Things of a team
+ * workspace stay inside its organization, so they have no public link.
+ * Undefined while neither the list nor the active workspace is known: a
+ * surface then neither reads nor offers a public link.
+ */
+export function useIsTeamScope(
+  scope: { workspaceId?: string | undefined; groupId?: string | undefined } = {}
+): boolean | undefined {
+  const list = useWorkspaces();
+  const active = useActiveWorkspace();
+  const { workspaceId, groupId } = scope;
+  const listed =
+    list?.status === "ready"
+      ? ((workspaceId
+          ? list.workspaces.find((w) => w.id === workspaceId)
+          : undefined) ??
+        (groupId ? list.workspaces.find((w) => w.groupId === groupId) : undefined))
+      : undefined;
+  if (listed) return listed.kind === "team";
+  if (active?.status === "ready") return active.workspace?.kind === "team";
+  return list?.status === "ready" ? false : undefined;
+}
+
+/**
+ * People is always enabled in a team workspace (`kind === "team"`), or when the
+ * user explicitly turned it on in client settings for personal workspaces.
+ */
+export function usePeopleEnabled(enabled = true): boolean {
+  const settingEnabled = useOptionalCommaClientSettings()?.peopleEnabled ?? false;
+  const isTeam = useIsTeamWorkspace(enabled);
+  return settingEnabled || isTeam;
+}
+
+/**
+ * Same as `usePeopleEnabled`, plus `loading: true` while the active workspace
+ * has not finished resolving so `/people` does not bounce to `/` on cold load.
+ */
+export function usePeopleEnabledState(enabled = true): {
+  enabled: boolean;
+  loading: boolean;
+} {
+  const settingEnabled = useOptionalCommaClientSettings()?.peopleEnabled ?? false;
+  const resolved = useActiveWorkspace(enabled);
+  if (settingEnabled) return { enabled: true, loading: false };
+  if (!resolved || resolved.status === "loading") {
+    return { enabled: false, loading: true };
+  }
+  return { enabled: resolved.workspace?.kind === "team", loading: false };
 }
 
 /** The id of the workspace the app works in; undefined while the list is read. */
@@ -37,6 +100,33 @@ export function useSelectWorkspace(): (workspaceId: string) => void {
     },
     [call]
   );
+}
+
+/**
+ * A surface opened at an address that names a workspace (a Task link, a
+ * notification, an app's link) works in that workspace: when the account has
+ * it and it is not the active one, it becomes the active one, so the sidebar,
+ * Home and Drive follow the content instead of staying in the one before. A
+ * workspace the account does not have changes nothing.
+ */
+export function useFollowWorkspace(workspaceId: string | undefined): void {
+  const activeWorkspaceId = useActiveWorkspaceId();
+  const needsSync = Boolean(
+    workspaceId && activeWorkspaceId && activeWorkspaceId !== workspaceId
+  );
+  const preferred = useTopic(
+    needsSync && workspaceId ? { prefer: workspaceId, topic: "workspace" } : null
+  ).value;
+  const select = useSelectWorkspace();
+  useEffect(() => {
+    if (
+      needsSync &&
+      workspaceId &&
+      preferred?.status === "ready" &&
+      preferred.workspace?.id === workspaceId
+    )
+      select(workspaceId);
+  }, [needsSync, preferred, select, workspaceId]);
 }
 
 const LEGACY_STORAGE_KEY = "comma.activeWorkspaceId";

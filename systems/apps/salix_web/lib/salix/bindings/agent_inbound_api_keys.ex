@@ -9,7 +9,7 @@ defmodule Salix.Bindings.AgentInboundApiKeys do
   workspace's keys.
 
   A key minted here records `agent:<agent_id>` as its creator, which
-  `GroupApiKeys.principal/1` reads as the `system` information-flow creator.
+  `GroupApiKeys.principal/1` reads as the `system` creator.
   """
 
   @behaviour SalixAgent.InboundApiKeyStore

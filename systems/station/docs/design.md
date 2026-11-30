@@ -76,7 +76,7 @@ Comma 直接提供 HTTP MCP，不为每个会话另起进程。工具的名字�
 - turn 结束时没有声明：提醒 agent 补上，最多 `maxNudges` 次。超过后在 thread 里说明"停下来了但没有明确结果"。
 - 声明了 `waiting` 的，到预计时间还没有东西唤醒它（任务结束、有人回复），就再问它一次。
 - 失败的 turn：
-  - Claude 认证失败：重开进程一次，用续写提示接着做，不重放原请求。
+  - Claude 或 Codex 认证失败：重开进程一次，用续写提示接着做，不重放原请求。Codex 借来的登录被拒（`unauthorized (401)`）时，等这个 app-server 上的 turn 都结束后重启它，并带上 `rejected` 重新借（`station-share.md`）。
   - 限流：station 管账号时换到另一个 profile 接着做。没有可换的就在 thread 里说明，等设置变化。
   - 其他失败：分类后在 thread 里说明，不自动重试。
 

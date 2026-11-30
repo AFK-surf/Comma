@@ -2,7 +2,7 @@ defmodule SalixAgent.TranscriptSeedTest do
   use SystemsClock.Case, async: false
 
   use SalixAgent.TestSupport.Settle
-  alias SalixAgent.{Compaction, InternalSessionStore, Runtime}
+  alias SalixAgent.{InternalSessionStore, Runtime}
 
   @seeded_session "ses1_0000000000000000201"
   @compact_session "ses1_0000000000000000202"
@@ -32,13 +32,11 @@ defmodule SalixAgent.TranscriptSeedTest do
     prev_backend = SystemsRuntime.get_env(:salix_store, :s3_backend)
     prev_llm = SystemsRuntime.get_env(:salix_agent, :llm)
     prev_group_context = SystemsRuntime.get_env(:salix_agent, :group_context_mod)
-    prev_summarizer = SystemsRuntime.get_env(:salix_agent, :summarizer)
     prev_test_pid = SystemsRuntime.get_env(:salix_agent, :transcript_seed_test_pid)
 
     SystemsRuntime.put_env(:salix_store, :s3_backend, SalixStore.S3.Fake)
     start_supervised!(SalixStore.S3.Fake)
     SystemsRuntime.put_env(:salix_agent, :llm, RecordingLLM)
-    SystemsRuntime.put_env(:salix_agent, :summarizer, {Compaction, :deterministic_summary})
     SystemsRuntime.put_env(:salix_agent, :transcript_seed_test_pid, SystemsRuntime.Proc.self())
 
     on_exit(fn ->
@@ -46,7 +44,6 @@ defmodule SalixAgent.TranscriptSeedTest do
       restore(:salix_store, :s3_backend, prev_backend)
       restore(:salix_agent, :llm, prev_llm)
       restore(:salix_agent, :group_context_mod, prev_group_context)
-      restore(:salix_agent, :summarizer, prev_summarizer)
       restore(:salix_agent, :transcript_seed_test_pid, prev_test_pid)
     end)
 

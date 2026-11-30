@@ -5,7 +5,7 @@ defmodule SalixAgent.InternalSessionActor do
   Runtime owner for one internal agent session.
 
   The identity is `{agent_id, session_id}`. This process owns the internal
-  runtime lifecycle for that single session: repair, compaction, LLM turns, and
+  runtime lifecycle for that single session: repair, handover, LLM turns, and
   async tool completions. The kernel's session driver (`session_step`,
   `VerifiedKernel.Session.Drive`) decides every step of that lifecycle; this
   process performs the effects the driver names. Durable persistence is
@@ -15,8 +15,9 @@ defmodule SalixAgent.InternalSessionActor do
   can be retired without authoring a Conversation Message. Their historical
   semantic retry disposition is modeled in
   `tla/salix/VisibleReplyObligation.tla`.
-  Manual compaction's durable continuation and coalesced control wake are
-  modeled in `tla/salix/CompactionContinuation.tla`.
+  A manual handover runs as a control entry and its result binds to the
+  control's source id (`Handover.commit_noop_result/4`). A handover makes no
+  model call: it commits synchronously inside the driver step.
   Durable wake invalidation and the actor-owned level trigger are modeled in
   `tla/salix/SessionWakeNotification.tla`.
   """
@@ -26,8 +27,8 @@ defmodule SalixAgent.InternalSessionActor do
   require Logger
 
   alias SalixAgent.{
-    Compaction,
     DependencyJob,
+    Handover,
     InternalAgentRuntime,
     InternalSession,
     InternalSessionStore,
@@ -56,7 +57,6 @@ defmodule SalixAgent.InternalSessionActor do
     source_waiters: %{},
     direct_round_waiter: nil,
     pending_llm: nil,
-    pending_compaction: nil,
     pending_async_tools: %{},
     pending_async_tool_commits: %{},
     session_checkpoint: nil,
@@ -225,7 +225,7 @@ defmodule SalixAgent.InternalSessionActor do
   end
 
   def compact_session(pid, mode, context, opts, timeout \\ :infinity)
-      when SystemsRuntime.Proc.is_process(pid) and mode in [:compact, :maybe_compact] and
+      when SystemsRuntime.Proc.is_process(pid) and mode in [:handover, :clear, :maybe_compact] and
              is_map(context) and
              is_list(opts) do
     SalixAgent.SessionResidency.call(pid, {:compact_session, mode, context, opts}, timeout)
@@ -626,26 +626,11 @@ defmodule SalixAgent.InternalSessionActor do
           # the committed baseline retained by this owner.
           baseline = InternalSessionStore.revision_baseline(revision)
 
-          # A running compaction is the one private phase status shows: the
-          # baseline can still say idle while the summary runs.
           {:ok,
            SalixAgent.InternalAgentRuntime.project_session_activity(
              data.agent_id,
-             baseline.state,
-             compacting: is_map(data.pending_compaction)
+             baseline.state
            )}
-
-        # An overlapping compact control forgets the retained revision while
-        # the summary still runs; status reads the stored baseline instead.
-        _ when is_map(data.pending_compaction) ->
-          InternalSessionStore.with_session(data.agent_id, data.session_id, fn session ->
-            {:ok,
-             SalixAgent.InternalAgentRuntime.project_session_activity(
-               data.agent_id,
-               session,
-               compacting: true
-             )}
-          end)
 
         _ ->
           :not_resident
@@ -705,14 +690,6 @@ defmodule SalixAgent.InternalSessionActor do
   def handle_call(
         {:run_round, _observability_context, _context, _opts},
         _from,
-        %{pending_compaction: %{} = _pending} = data
-      ) do
-    reply({:error, :session_compacting}, data)
-  end
-
-  def handle_call(
-        {:run_round, _observability_context, _context, _opts},
-        _from,
         %{pending_async_tools: pending} = data
       )
       when map_size(pending) > 0 do
@@ -756,20 +733,12 @@ defmodule SalixAgent.InternalSessionActor do
     end
   end
 
-  def handle_call(
-        {:compact_session, _mode, _context, _opts},
-        _from,
-        %{pending_compaction: %{} = _pending} = data
-      ) do
-    reply({:error, :session_compacting}, data)
-  end
-
   def handle_call({:compact_session, mode, context, opts}, from, data) do
     case ensure_context_target(data, context) do
       :ok ->
         context = with_owned_revision(context, data)
 
-        noreply(start_compaction(data, mode, context, opts, {:reply, from}))
+        noreply(start_handover(data, mode, context, opts, {:reply, from}))
 
       {:error, _} = error ->
         reply(error, data)
@@ -968,29 +937,12 @@ defmodule SalixAgent.InternalSessionActor do
     noreply(data)
   end
 
-  def handle_info({:run_session_compact, entry}, %{pending_compaction: %{}} = data) do
-    case inbound_source_message_id(entry) do
-      source when is_binary(source) and source != "" ->
-        _ =
-          Compaction.commit_compact_noop_result(
-            data.agent_id,
-            data.session_id,
-            source,
-            :session_compacting
-          )
-
-        noreply(forget(data))
-
-      _missing_source ->
-        noreply(data)
-    end
-  end
-
   def handle_info({:run_session_compact, entry}, data) do
     context = runtime_context(data)
     opts = [result_source_message_id: inbound_source_message_id(entry)]
+    mode = if control_mode(entry) == "clear", do: :clear, else: :handover
 
-    noreply(start_compaction(data, :compact, context, opts, {:control, entry}))
+    noreply(start_handover(data, mode, context, opts, {:control, entry}))
   end
 
   def handle_info(:residency_evict, data) do
@@ -1086,15 +1038,7 @@ defmodule SalixAgent.InternalSessionActor do
     SalixAgent.SessionResidency.unregister(SystemsRuntime.Proc.self())
     SalixAgent.RoundConfigCache.stop(data.round_config_cache)
     _ = PromptCacheKeepalive.cancel(data.prompt_cache_keepalive)
-    if is_map(data.pending_compaction), do: SessionActivity.notify(data.agent_id, data.session_id)
     :ok
-  end
-
-  # The summary that status showed ended. A follow-up compaction armed by the
-  # same step notified again when it parked.
-  defp notify_compaction_ended(data) do
-    SessionActivity.notify(data.agent_id, data.session_id)
-    data
   end
 
   # The pure kernel admits the exact live owner. Payload validation and job
@@ -1115,25 +1059,6 @@ defmodule SalixAgent.InternalSessionActor do
           failure ->
             noreply(fail_pending_llm(data, pending, dependency_failure(:llm, failure, result)))
         end
-
-      {:compaction, pending} ->
-        log_compaction_job(
-          pending.plan,
-          "compaction_job_#{event}",
-          pending.dependency_job.timeout_ms
-        )
-
-        :ok = finish_dependency_job(pending.dependency_job, event)
-        data = %{data | pending_compaction: nil}
-
-        data =
-          if event == :result do
-            finish_compaction(data, pending, result)
-          else
-            fail_compaction(data, pending, dependency_failure(:compaction, event, result))
-          end
-
-        noreply(notify_compaction_ended(data))
 
       {:tool, pending} ->
         :ok = finish_dependency_job(pending.dependency_job, event)
@@ -1168,9 +1093,6 @@ defmodule SalixAgent.InternalSessionActor do
       (event != :result or valid_llm_result?(result)) and
           dependency_matches?(data.pending_llm, token, event) ->
         {:llm, data.pending_llm}
-
-      dependency_matches?(data.pending_compaction, token, event) ->
-        {:compaction, data.pending_compaction}
 
       SystemsRuntime.Proc.is_ref(token) and (event != :result or is_map(result)) and
           dependency_matches?(tool, token, event) ->
@@ -1236,12 +1158,13 @@ defmodule SalixAgent.InternalSessionActor do
     end
   end
 
-  # A queued wake cannot bypass an actor-owned LLM, compaction, or reply
-  # backoff. Background tools remain independently wakeable as before.
+  # A queued wake cannot bypass an actor-owned LLM or reply backoff.
+  # Background tools remain independently wakeable as before. A handover runs
+  # inside a driver step, so no handover is ever pending between steps.
   defp maybe_process_session(data) do
     case SalixVerifiedKernel.AgentLoop.activation(
            is_map(data.pending_llm),
-           is_map(data.pending_compaction),
+           false,
            not is_nil(data.session_retry_timer) or not is_nil(data.admission_retry_timer)
          ) do
       :pause ->
@@ -1443,7 +1366,7 @@ defmodule SalixAgent.InternalSessionActor do
 
   defp effect(%{chost: chost} = ctx, _state, driver, {:commit, _, _, _} = effect)
        when is_map(chost),
-       do: compaction_effect(ctx, driver, effect)
+       do: handover_effect(ctx, driver, effect)
 
   # A model call that never started records its failure over the session as
   # stored now: the round that failed may have restored its status already.
@@ -1510,7 +1433,7 @@ defmodule SalixAgent.InternalSessionActor do
     case resolve_round_config(ctx.data, ctx.rev.state, nil) do
       {:ok, config, data} ->
         case write_miniskills(%{ctx | data: data, config: config}, config) do
-          {:ok, ctx} -> answer(ctx, driver, {:ok, config_facts(config)})
+          {:ok, ctx} -> answer(ctx, driver, {:ok, config_facts(ctx, config)})
           {:error, reason, _ctx} -> answer(ctx, driver, {:error, reason})
         end
 
@@ -1522,7 +1445,7 @@ defmodule SalixAgent.InternalSessionActor do
   defp effect(ctx, _state, driver, {:speculate, args}), do: speculate(ctx, driver, args)
   defp effect(ctx, _state, driver, :await_fence), do: await_fence(ctx, driver)
 
-  # A round after a lost compaction race reads the winner's durable view; it
+  # A round after a lost commit race reads the winner's durable view; it
   # never reuses the losing projection.
   defp effect(ctx, _state, driver, :refresh) do
     %{agent_id: agent_id, session_id: session_id} = ctx.data
@@ -1595,9 +1518,8 @@ defmodule SalixAgent.InternalSessionActor do
   end
 
   defp effect(ctx, _state, driver, effect)
-       when effect == :compaction_config or
-              elem(effect, 0) in [:summarize, :compacted, :compaction_facts, :compaction_prompt],
-       do: compaction_effect(ctx, driver, effect)
+       when elem(effect, 0) in [:compacted, :compaction_facts],
+       do: handover_effect(ctx, driver, effect)
 
   # The effects of a round's loop: its record, tools, results, notices, and
   # commits.
@@ -1641,10 +1563,22 @@ defmodule SalixAgent.InternalSessionActor do
   defp round_context(ctx),
     do: Map.put(ctx.ccontext || runtime_context(ctx.data), :revision, ctx.rev)
 
-  defp config_facts(config) do
+  # The activation's prompt and the cache facts of its handover check: the
+  # Session's own choice and size, the model configuration, and the newest
+  # confirmed keepalive touch.
+  defp config_facts(ctx, config) do
+    touch =
+      case keepalive_touch(ctx.data) do
+        {at_ms, generation} ->
+          %{"cache_touch_ms" => at_ms, "cache_touch_generation" => generation}
+
+        nil ->
+          %{}
+      end
+
     %{
       "prompt" => config.session_config.system_prompt,
-      "compaction" => Compaction.required_facts(config.llm_opts)
+      "compaction" => Handover.facts(ctx.rev.state, config.llm_opts, touch)
     }
   end
 
@@ -1914,13 +1848,25 @@ defmodule SalixAgent.InternalSessionActor do
         )
 
       {:error, {:billing_unavailable, decision}} ->
-        error = {:error, SalixAgent.BillingAvailability.error(decision)}
+        error =
+          {:error, SalixAgent.BillingAvailability.error(decision, guest?: guest_round?(ctx))}
+
         answer(%{ctx | prep: nil, result: error}, driver, error)
 
       {:error, _} = error ->
         answer(%{ctx | prep: nil}, driver, error)
     end
   end
+
+  defp guest_round?(%{config: %{runtime_config: %{purpose: purpose}}}),
+    do: SalixAgent.GuestPolicy.guest_purpose?(purpose)
+
+  defp guest_round?(%{
+         data: %{round_config_cache: %{current: %{runtime_config: %{purpose: purpose}}}}
+       }),
+       do: SalixAgent.GuestPolicy.guest_purpose?(purpose)
+
+  defp guest_round?(_ctx), do: false
 
   # A round's outcome, before the driver decides what follows it.
   defp round_outcome(ctx, driver, outcome) do
@@ -1934,7 +1880,6 @@ defmodule SalixAgent.InternalSessionActor do
         do: ctx.data |> reset_session_retry() |> reply_direct_round_waiter(result),
         else: ctx.data
 
-    round_llm_opts = if is_map(ctx.host), do: Map.get(ctx.host, :llm_opts), else: nil
     ctx = %{ctx | data: data, host: nil, result: result}
 
     case result do
@@ -1943,8 +1888,8 @@ defmodule SalixAgent.InternalSessionActor do
           ctx.data
           |> retain(context)
           |> reset_session_retry()
-          |> settle_round(context, outcome, round_llm_opts)
           |> maybe_arm_prompt_cache_keepalive(ctx.llm, outcome)
+          |> settle_round(context, outcome)
 
         answer(
           %{
@@ -1961,31 +1906,29 @@ defmodule SalixAgent.InternalSessionActor do
     end
   end
 
-  defp settle_round(data, context, {:async_tools_started, pending} = outcome, round_llm_opts) do
+  defp settle_round(data, context, {:async_tools_started, pending} = outcome) do
     pending_async_tools =
       Enum.reduce(pending, data.pending_async_tools, fn item, acc ->
         Map.put(acc, item.ref, item)
       end)
 
     notify_session_updated(data)
-    _ = SalixAgent.LivingHandoff.maybe_update_async(context, data.session_id, round_llm_opts)
 
     %{data | pending_async_tools: pending_async_tools}
     |> stop_cancelled_pending_async_tools(context)
     |> reply_direct_round_waiter({:ok, context, outcome})
   end
 
-  # Compaction follows an overflow. A candidate that cannot reserve a
+  # A handover follows an overflow. A candidate that cannot reserve a
   # disposition must not immediately redispatch; send refusals already
   # reserve and settle their source.
-  defp settle_round(data, _context, outcome, _round_llm_opts)
+  defp settle_round(data, _context, outcome)
        when outcome in [:context_overflow, :guard_failure_parked],
        do: data
 
-  defp settle_round(data, context, outcome, round_llm_opts) do
+  defp settle_round(data, context, outcome) do
     notify_session_updated(data)
     _ = SalixAgent.Titles.maybe_generate_async(context, data.session_id)
-    _ = SalixAgent.LivingHandoff.maybe_update_async(context, data.session_id, round_llm_opts)
     _ = TrajectoryEval.Runner.maybe_eval_async(context, data.session_id, outcome)
 
     data
@@ -2035,10 +1978,6 @@ defmodule SalixAgent.InternalSessionActor do
     do: drop_unfenced_llm(data, pending)
 
   defp complete_llm_response(data, pending, response, duration_ms, meter_meta) do
-    # Translate before the driver consumes the response, not only in its later
-    # metering host. The kernel owns persistence and dispatch of these calls.
-    response = SalixAgent.IFC.ContextProjection.response(response, pending[:ifc_projection])
-
     SalixStore.ReadScope.run(fn ->
       {revision, data} = resident_revision(data)
 
@@ -2165,11 +2104,12 @@ defmodule SalixAgent.InternalSessionActor do
     end
   end
 
-  # ---- compaction ----
+  # ---- handover ----
 
-  defp start_compaction(data, mode, context, opts, continuation) do
+  defp start_handover(data, mode, context, opts, continuation) do
+    opts = Keyword.put_new(opts, :cache_touch, keepalive_touch(data))
     data = cancel_prompt_cache_keepalive(data)
-    event = Compaction.event(mode, opts, elem(continuation, 0))
+    event = Handover.event(mode, opts, elem(continuation, 0))
 
     data
     |> driven(data.revision, :compaction, %{
@@ -2181,23 +2121,32 @@ defmodule SalixAgent.InternalSessionActor do
     |> conclude()
   end
 
-  # A compaction that maybe runs before a round, or recovers an overflow. A
-  # session that was never stored compacts its new state.
-  defp compaction_host(%{chost: nil} = ctx, state) do
+  # A handover check before a round, or an overflow recovery. A session that
+  # was never stored hands over its new state. The round's model
+  # configuration and the keepalive's confirmed touch are its facts.
+  defp handover_host(%{chost: nil} = ctx, state) do
     context = Map.put(ctx.ccontext || runtime_context(ctx.data), :revision, ctx.rev)
-    Compaction.host(context, state, ctx.copts)
+    opts = Keyword.put_new(ctx.copts, :cache_touch, keepalive_touch(ctx.data))
+
+    opts =
+      case ctx.config do
+        %{llm_opts: llm_opts} -> Keyword.put_new(opts, :llm_opts, llm_opts)
+        _ -> opts
+      end
+
+    Handover.host(context, state, opts)
   end
 
-  defp compaction_host(%{chost: chost, rev: %Revision{} = revision}, _state) do
+  defp handover_host(%{chost: chost, rev: %Revision{} = revision}, _state) do
     %{chost | context: Map.put(chost.context, :revision, revision), state: revision.state}
   end
 
-  defp compaction_host(%{chost: chost}, _state), do: chost
+  defp handover_host(%{chost: chost}, _state), do: chost
 
-  defp compaction_effect(ctx, driver, effect) do
+  defp handover_effect(ctx, driver, effect) do
     {ctx, state} = working_state(ctx)
 
-    case Compaction.perform(compaction_host(ctx, state), driver, effect) do
+    case Handover.perform(handover_host(ctx, state), driver, effect) do
       {:answer, value, chost, driver} ->
         answer(with_chost(ctx, chost), driver, value)
 
@@ -2206,11 +2155,8 @@ defmodule SalixAgent.InternalSessionActor do
         {ctx, state} = working_state(ctx)
         perform(ctx, state, driver, effect)
 
-      {:summarize, plan} ->
-        summarize(%{ctx | chost: plan}, driver, plan)
-
       {:result, result} ->
-        compacted(%{ctx | chost: nil}, driver, result)
+        handed_over(%{ctx | chost: nil}, driver, result)
     end
   end
 
@@ -2218,82 +2164,41 @@ defmodule SalixAgent.InternalSessionActor do
   # next step reads the archived state once.
   defp with_chost(ctx, chost), do: %{ctx | chost: chost, rev: chost.context[:revision]}
 
-  defp summarize(ctx, driver, plan) do
-    job_plan = Compaction.job_plan(plan)
-    dependency = fn -> Compaction.execute_prepared(job_plan) end
+  # The newest keepalive that the provider confirmed, with the generation it
+  # touched: `{at_ms, generation}` or `nil`.
+  defp keepalive_touch(data), do: PromptCacheKeepalive.touch(data.prompt_cache_keepalive)
 
-    case DependencyJob.start(:compaction, plan.tenant_id, dependency) do
-      {:ok, job} ->
-        log_compaction_job(plan, "compaction_job_pending", job.timeout_ms)
-
-        # Keep the actor-observable identity from #806 while fencing all
-        # protocol messages on DependencyJob's exact token.
-        pending = %{ref: job.ref, dependency_job: job, plan: plan}
-        answer(%{ctx | data: %{ctx.data | pending_compaction: pending}}, driver, :started)
-
-      # Admission failure is a typed dependency terminal too. The activation
-      # continues only after its failure result is durable.
-      {:error, :dependency_saturated} ->
-        answer(
-          ctx,
-          driver,
-          Compaction.summarized(plan, {:error, {:dependency_saturated, :compaction}})
-        )
-
-      {:error, reason} ->
-        reason = {:dependency_start_failed, :compaction, reason}
-        answer(ctx, driver, Compaction.summarized(plan, {:error, reason}))
-    end
-  end
-
-  # The summary answered, or its dependency failed. A crash or timeout is a
-  # user-dependency outcome, not an actor failure: the caller or activation
-  # continues only after that exact failure has landed.
-  defp finish_compaction(data, pending, outcome) do
-    {revision, data} = resident_revision(data)
-    ctx = Map.merge(pending.ctx, %{data: data, rev: revision, chost: pending.plan})
-
-    ctx
-    |> run(pending.driver, {:done, Compaction.summarized(pending.plan, outcome)})
-    |> conclude()
-  end
-
-  defp fail_compaction(data, pending, reason) do
-    Logger.warning(
-      "internal session #{data.agent_id}/#{data.session_id} compaction dependency failed: #{inspect(reason)}"
-    )
-
-    finish_compaction(data, pending, {:error, reason})
-  end
-
-  # The compaction's result reaches its continuation before the driver
-  # decides what follows it.
-  defp compacted(ctx, driver, result) do
+  # The handover's result reaches its continuation before the driver decides
+  # what follows it. A new generation ends the keepalive of the old one.
+  defp handed_over(ctx, driver, result) do
     data = retain_round_result(ctx.data, result)
 
+    data =
+      case result do
+        {:ok, _context, %{"status" => "handed_over"}} -> cancel_prompt_cache_keepalive(data)
+        _ -> data
+      end
+
     case {ctx.continuation, result} do
-      # Explicit synchronous callers preserve Compaction's public return shape:
-      # a durably committed dependency failure is an ordinary failed_* result;
-      # only a failed owner/store commit is returned as {:error, reason}.
+      # Explicit synchronous callers get the handover's result; only a failed
+      # owner/store commit is returned as {:error, reason}.
       {{:reply, from}, _result} ->
         SystemsRuntime.Server.reply(from, result)
 
       {{:control, _entry}, {:ok, _context, _result}} ->
         notify_session_updated(data)
 
-      # This control was already acknowledged. Bind a terminal to its source
-      # if possible; unlike the overlapping-control branch, this is a real
-      # commit failure rather than a semantic noop.
+      # This control was already acknowledged. Bind a terminal to its source.
       {{:control, entry}, {:error, reason}} ->
         _ = commit_session_compact_hard_failure(data, entry, reason)
 
         Logger.warning(
-          "internal session #{data.agent_id}/#{data.session_id} compact control failed: #{inspect(reason)}"
+          "internal session #{data.agent_id}/#{data.session_id} handover control failed: #{inspect(reason)}"
         )
 
       {_round, {:error, reason}} ->
         Logger.info(
-          "internal session #{data.agent_id}/#{data.session_id} compaction did not commit: #{inspect(reason)}"
+          "internal session #{data.agent_id}/#{data.session_id} handover did not commit: #{inspect(reason)}"
         )
 
       {_round, _ok} ->
@@ -2317,21 +2222,11 @@ defmodule SalixAgent.InternalSessionActor do
       :reprocess ->
         data |> retain(ctx.rev) |> request_process()
 
-      # A model call or summary is running; the driver continues when it
-      # answers.
+      # A model call is running; the driver continues when it answers.
       :await ->
         data = retain(data, ctx.rev)
-
-        case driver["phase"] do
-          "model" ->
-            %{data | pending_llm: Map.put(data.pending_llm, :driver, driver)}
-
-          "compaction" ->
-            pending = Map.merge(data.pending_compaction, %{driver: driver, ctx: suspended(ctx)})
-            # Status shows the running summary (`activity_snapshot`).
-            SessionActivity.notify(data.agent_id, data.session_id)
-            %{data | pending_compaction: pending}
-        end
+        "model" = driver["phase"]
+        %{data | pending_llm: Map.put(data.pending_llm, :driver, driver)}
 
       {:apply_recovery, recovery} ->
         apply_recovery(ctx, recovery).data
@@ -2359,8 +2254,6 @@ defmodule SalixAgent.InternalSessionActor do
         round_failure(ctx, reason)
     end
   end
-
-  defp suspended(ctx), do: Map.drop(ctx, [:data, :rev, :chost])
 
   defp round_failure(%{llm: %{pending: pending}} = ctx, reason) do
     data = ctx.data
@@ -2638,14 +2531,6 @@ defmodule SalixAgent.InternalSessionActor do
     run_session_activation(data, revision, {[], 0, nil, false})
   end
 
-  defp log_compaction_job(prepared, event, timeout_ms) do
-    SalixAgent.SubscriptionLog.emit(event,
-      agent_id: prepared.agent_id,
-      session_id: prepared.session_id,
-      timeout_ms: timeout_ms
-    )
-  end
-
   defp maybe_put_prepared_activation(opts, nil), do: opts
 
   defp maybe_put_prepared_activation(opts, prepared),
@@ -2700,16 +2585,15 @@ defmodule SalixAgent.InternalSessionActor do
 
   defp process_blocked?(data) do
     is_map(data.pending_llm) or
-      is_map(data.pending_compaction) or
       not is_nil(data.session_retry_timer) or not is_nil(data.admission_retry_timer)
   end
 
   # An in-flight model owns a prompt snapshot, not the input queue. Admit
   # the bounded Conversation suffix while it runs so the next activation
-  # can materialize the accumulated reports. Compaction and an unresolved
-  # commit/recovery still defer admission to their existing retry path.
+  # can materialize the accumulated reports. An unresolved commit/recovery
+  # still defers admission to its existing retry path.
   defp source_admission_blocked?(data) do
-    is_map(data.pending_compaction) or not is_nil(data.session_retry_timer) or
+    not is_nil(data.session_retry_timer) or
       match?(%Revision{pending: pending} when not is_nil(pending), data.revision)
   end
 
@@ -2733,7 +2617,6 @@ defmodule SalixAgent.InternalSessionActor do
          wake_pending: false,
          process_scheduled: false,
          pending_llm: nil,
-         pending_compaction: nil,
          pending_async_tools: pending,
          pending_async_tool_commits: commits,
          ssh_sessions: ssh_sessions
@@ -2747,7 +2630,6 @@ defmodule SalixAgent.InternalSessionActor do
          wake_pending: false,
          process_scheduled: false,
          pending_llm: nil,
-         pending_compaction: nil,
          llm_retry_timer: nil,
          session_retry_timer: nil,
          admission_retry_timer: nil
@@ -2786,7 +2668,12 @@ defmodule SalixAgent.InternalSessionActor do
             data.prompt_cache_keepalive,
             pending,
             response,
-            %{agent_id: data.agent_id, session_id: data.session_id, scope: scope}
+            %{
+              agent_id: data.agent_id,
+              session_id: data.session_id,
+              scope: scope,
+              generation: generation_of(data)
+            }
           )
 
         %{data | prompt_cache_keepalive: keepalive}
@@ -2795,6 +2682,11 @@ defmodule SalixAgent.InternalSessionActor do
 
   defp maybe_arm_prompt_cache_keepalive(data, _llm, _outcome),
     do: cancel_prompt_cache_keepalive(data)
+
+  defp generation_of(%{revision: %Revision{state: state}}) when not is_nil(state),
+    do: InternalSession.get(state, :summary_sequence) || 0
+
+  defp generation_of(_data), do: nil
 
   defp keepalive_scope("router", :final), do: :idle
   defp keepalive_scope("router", {:async_tools_started, _}), do: :idle
@@ -2989,6 +2881,7 @@ defmodule SalixAgent.InternalSessionActor do
             "if_unnamed" => payload[:if_unnamed] || payload["if_unnamed"],
             "updated_at" => payload[:updated_at] || payload["updated_at"]
           }
+          |> put_handover_choice(payload)
 
         with {:ok, _session} <- InternalSessionStore.commit(agent_id, session_id, [update]) do
           {:ok, :committed}
@@ -3044,7 +2937,7 @@ defmodule SalixAgent.InternalSessionActor do
   defp commit_session_compact_hard_failure(data, entry, reason) do
     case inbound_source_message_id(entry) do
       source when is_binary(source) and source != "" ->
-        case Compaction.commit_compact_hard_failure_result(
+        case Handover.commit_hard_failure_result(
                data.agent_id,
                data.session_id,
                source,
@@ -3236,7 +3129,6 @@ defmodule SalixAgent.InternalSessionActor do
   defp observe_admission_blocked(data) do
     reason =
       cond do
-        is_map(data.pending_compaction) -> :compaction
         not is_nil(data.session_retry_timer) -> :session_retry
         true -> :pending_commit
       end
@@ -3254,7 +3146,6 @@ defmodule SalixAgent.InternalSessionActor do
     reason =
       cond do
         is_map(data.pending_llm) -> :llm
-        is_map(data.pending_compaction) -> :compaction
         not is_nil(data.session_retry_timer) -> :session_retry
         not is_nil(data.admission_retry_timer) -> :model_capacity
         true -> :ready
@@ -3783,13 +3674,12 @@ defmodule SalixAgent.InternalSessionActor do
   defp continue_after_async_settlement(
          %{
            pending_llm: pending_llm,
-           pending_compaction: pending_compaction,
            session_retry_timer: session_retry_timer,
            admission_retry_timer: admission_retry_timer
          } = data,
          _revision
        )
-       when is_map(pending_llm) or is_map(pending_compaction) or
+       when is_map(pending_llm) or
               not is_nil(session_retry_timer) or not is_nil(admission_retry_timer),
        do: request_process(data)
 
@@ -4164,6 +4054,26 @@ defmodule SalixAgent.InternalSessionActor do
   defp inbound_source_message_id(%{source_message_id: source}), do: source
   defp inbound_source_message_id(%{"source_message_id" => source}), do: source
   defp inbound_source_message_id(_entry), do: nil
+
+  # A Session update that names `handover_cold_cache` sets the Session's own
+  # cold-cache choice (`nil` clears it to the Group default).
+  defp put_handover_choice(update, payload) do
+    cond do
+      Map.has_key?(payload, :handover_cold_cache) ->
+        Map.put(update, "handover_cold_cache", payload[:handover_cold_cache])
+
+      Map.has_key?(payload, "handover_cold_cache") ->
+        Map.put(update, "handover_cold_cache", payload["handover_cold_cache"])
+
+      true ->
+        update
+    end
+  end
+
+  # A handover control names its mode: `"clear"` or the default `"afresh"`.
+  defp control_mode(%{payload: %{} = payload}), do: payload[:mode] || payload["mode"]
+  defp control_mode(%{"payload" => %{} = payload}), do: payload[:mode] || payload["mode"]
+  defp control_mode(_entry), do: nil
 
   defp stringify(map) when is_map(map),
     do: Map.new(map, fn {k, v} -> {to_string(k), stringify(v)} end)

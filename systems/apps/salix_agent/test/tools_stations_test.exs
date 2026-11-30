@@ -100,7 +100,10 @@ defmodule SalixAgent.ToolsStationsTest do
              "stillfail_note" => note
            } = Jason.decode!(Stations.list(%{}, @ctx))
 
-    # The note leads to the tools that reach them, not to the station ops.
+    # The note leads to the tools that reach them, not to the station ops, and
+    # identifies them as Monoid (still.fail) workspaces.
+    assert note =~ "Monoid"
+
     for tool <-
           ~w(im_api.internal.station_task.list im_api.internal.usage.query im_api.internal.task.create),
         do: assert(note =~ tool)

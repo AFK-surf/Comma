@@ -14,11 +14,11 @@ Resolve configuration with the canonical Agent tenant, not a request-supplied ow
 Do not persist a live process or connector-run ID as the stable Agent identity.
 
 Routers coordinate intent and delegate ordinary Worker Tasks.
-Role instructions do not replace server tool authorization. See [Tools](tools-integrations.md) and [IFC](verification.md).
+Role instructions do not replace server tool authorization. See [Tools](tools-integrations.md).
 
 ## Where a Task runs
 
-A Task names its place with `runs_on`, or leaves it to the Worker's station binding, the Group's default place (`default_task_place`: `salix`, `sandbox`, `station {device_id}`, or `cloud_vm` where it is not retired) and then automatic placement ([TaskPlacement](../systems/apps/salix_im/lib/salix_im/task_placement.ex)). Automatic placement of a runtime-model Task tries an authorized VMM Station, the requesting member's own connected Station, then a sandbox of the Task's own where the Cloud VM is retired, else the Group's Cloudflare Cloud VM. A Loop Task runs inside Salix and takes no default.
+A Task names its place with `runs_on`, or leaves it to the Worker's station binding, the Group's default place (`default_task_place`: `salix`, `sandbox`, `station {device_id}`, or `cloud_vm` where it is not retired) and then automatic placement ([TaskPlacement](../systems/apps/salix_im/lib/salix_im/task_placement.ex)). Automatic placement of a runtime-model Task tries an authorized VMM Station, the requesting member's own connected Station, then a sandbox of the Task's own where the Cloud VM is retired, else the Group's Cloudflare Cloud VM. A Loop Task runs in Salix or an explicit/bound sandbox (`{kind: sandbox}`), not a Group default.
 Where a Group's Cloud VM is retired (`SalixAgent.Sandboxes.cloud_vm_retired?/1`: `cloud_vm_retired` on the Group or `SALIX_CLOUD_VM_RETIRED`), `runs_on {kind: cloud_vm}`, a Worker binding and a Group default of it are refused (`cloud_vm_retired`, which tells the Router what to give instead). A Group VM on its Agent VMM Host is named as its station (`{kind: station, device_id}`, the VM's device id); for a Cloudflare VM that form is refused too. A retired Cloudflare VM is not woken or made again; machine work goes to a sandbox Task ([Cloud VM stations](architecture/DOMAIN_CONCEPTS.md#cloud-vm-stations)). Elsewhere the Cloud VM serves as before ([compute and devices](compute-devices.md#execution-environments)).
 
 ### Cloud VM cutover
@@ -38,14 +38,13 @@ After core rollout, `SalixWeb.Migrations.CloudVMCutover` runs once when `SALIX_C
 
 The agent in a [sandbox Task](compute-devices.md#coding-sandboxes) calls Salix registry tools as the Task's Worker, over the station's own connection: the station tools `salix_tools` and `salix_call {tool, args}`, and the `comma` command in the sandbox (`comma tools | describe <tool> | call <tool> [--json]`, JSON out), which calls those two tools through the station's MCP endpoint of the session that runs it. The requests are `task.tools` and `task.tool_call` ([station protocol](../systems/station/docs/tasks.md)). No Comma or Salix credential enters the sandbox.
 Salix (`SalixWeb.StationTasks.tool_call/2`) accepts a call only from a Session in the Task, from the device of its current sandbox, over that Workload generation's connection: any other device, Session or sandbox returns an error, as for `task.app_deploy`. Only a sandbox station offers the tools (`SALIX_CONNECTOR_JOIN=1`): a person's machine, Group Cloud VM or VMM Station offers none, and Salix refuses them.
-The call runs through `SalixAgent.SessionToolDispatch` as the Worker Agent, with the Worker's own tool disclosure ([SalixAgent.StationToolCalls](../systems/apps/salix_agent/lib/salix_agent/station_tool_calls.ex)): a sandbox calls what a Worker on the Group's Cloud VM or a Station calls in Salix, including `env.*` (with `credential_env`) and `preview.*`, and nothing else. The context is the one the Worker's own round builds (`SalixAgent.RoundConfig`): its tool disclosure, plugin projection and skills under `/.runtime/skills`. `fs.*` is the Worker's files (`/drive/...` is the Workspace's Drive); `im_api.internal.read_conversation` without a `conversation_id` reads this Task's conversation. `im_api.internal.task.create` makes one sandbox Task of the Worker's own ([above](#where-a-task-runs)); its answer names a Task made for this Task's owner and no record's content, so it goes back whatever the mode.
-The call acts for the person whose Task it is (its Comma owner, else the Slack or Feishu person in `ifc_requester`), never for the Worker (an agent's id commands no effect, IFC §3.1): its origin is the delegated-principal wrapper `{schedule, "station:<device>", person}` under the Task conversation's label (`SalixAgent.IFC.station_origin/3`, `provider: "schedule"`, the one form the kernel reads a sealed principal from with no Session behind it). Under audit or enforce the activation wire is a Session of one input, the call sealed with that origin; a Task with no person is refused before any dispatch (`no_requester`).
-Returning a result to the sandbox is an egress: the Group's one Task Worker holds every Task's files, and a read never filters inside Salix. A labelled result is for the sandbox only when the Task's owner is a reader of its label by the kernel's reading of the Group's facts (`SalixIFC.reader?/3`); a result for someone else, an agent-private one (a read that labelled nothing) or one whose readers are unknown is not (`label_not_this_task`), nor is one the dispatcher did not label at all (`label_unknown`), a tool's own failure text excepted, and so is the answer of `im_api.internal.task.create`, the new Task's id and title. The verdict is archived as an IFC decision and the Group's mode decides as for a round: under enforce the refusal stands and the prepared writes are dropped; under audit it is recorded and the result goes back. A Group with the check off labels nothing and is not affected.
-A call's `fs.*` writes commit to the Worker's workspace as a round's do (`SalixAgent.WorkspaceEvents`); `/drive/...` writes take effect as the tool runs; session events are dropped. Bounds: 4 calls in flight per station, arguments at most 1 MiB, a result at most 1 MiB (`truncated` when cut), and an answer within the tool's own timeout plus 5 s, at most 19 minutes (`StationToolCalls.deadline_ms/2`; the station and Codex wait 20 minutes), after which the station is told the call timed out; it may still have taken effect. A refused call answers `{error, message}` (`args_too_large`, `too_many_calls`, `no_requester`); a tool's own failure answers `error: true` with its text. Every call is archived as the Worker's tool call, logged (`station tool call`: Task, session, tool, outcome, duration, result bytes) and counted as `station_tool_call`.
+The call runs through `SalixAgent.SessionToolDispatch` as the Worker Agent, with the Worker's own tool disclosure ([SalixAgent.StationToolCalls](../systems/apps/salix_agent/lib/salix_agent/station_tool_calls.ex)): a sandbox calls what a Worker on the Group's Cloud VM or a Station calls in Salix, including `env.*` (with `credential_env`) and `preview.*`, and nothing else. The context is the one the Worker's own round builds (`SalixAgent.RoundConfig`): its tool disclosure, plugin projection and skills under `/.runtime/skills`. `fs.*` is the Worker's files (`/drive/...` is the Workspace's Drive); `im_api.internal.read_conversation` without a `conversation_id` reads this Task's conversation. `im_api.internal.task.create` makes one child Task of the Worker's own, in a sandbox or inside Salix ([above](#where-a-task-runs)); its answer names a Task made for this Task's owner and no record's content, so it goes back.
+The call acts for the person whose Task it is (its Comma owner, else the Slack or Feishu person in `source_refs.ifc_requester`), never for the Worker: its origin is the delegated-principal wrapper `{schedule, "station:<device>", person}` (`SalixAgent.Principal.station_origin/2`, `provider: "schedule"`). A Task with no person dispatches with no person's origin, so a tool that needs one refuses.
+A call's `fs.*` writes commit to the Worker's workspace as a round's do (`SalixAgent.WorkspaceEvents`); `/drive/...` writes take effect as the tool runs; session events are dropped. Bounds: 4 calls in flight per station, arguments at most 1 MiB, a result at most 1 MiB (`truncated` when cut), and an answer within the tool's own timeout plus 5 s, at most 19 minutes (`StationToolCalls.deadline_ms/2`; the station and Codex wait 20 minutes), after which the station is told the call timed out; it may still have taken effect. A refused call answers `{error, message}` (`args_too_large`, `too_many_calls`); a tool's own failure answers `error: true` with its text. Every call is archived as the Worker's tool call, logged (`station tool call`: Task, session, tool, outcome, duration, result bytes) and counted as `station_tool_call`.
 
 ## User dependency liveness
 
-LLMs, compaction, tools, runtimes, and Connectors need bounded lanes, owner identities, deadlines, cancellation, and stale-result fences, and never block core control or another tenant indefinitely.
+LLMs, tools, runtimes, and Connectors need bounded lanes, owner identities, deadlines, cancellation, and stale-result fences, and never block core control or another tenant indefinitely.
 
 Late results never revive a cancelled owner or obsolete activation.
 Core delivery staging uses a bounded RPC deadline and owner and Session fences.
@@ -57,19 +56,19 @@ Unconditional progress excludes S3 and database availability.
 Transient errors stay retryable; a storage outage is not poison input.
 A bounded dependency error is a valid terminal outcome; unbounded silent retry is not.
 
-## Input, compaction, and continuation
+## Input, handover, and continuation
 
-Accepted pending input must survive owner restart and compaction.
+Accepted pending input must survive owner restart and handover.
 Model calls and capacity backoff permit bounded input admission. Storage recovery still blocks it.
 Slot release notifies one eligible owner. Watches use the global dependency limit, one per owner. Timers cover missed wakes and full watch sets.
-Reports and one thread or DM's requests batch at activation and before a reply; `ifc.request` picks requester.
+Reports and one thread or DM's requests batch at activation and before a reply.
 Between activations a person precedes other bot, app, schedule, and Loop requests up to 5 min older.
-A late provider request or compactor must not drop fresh input.
+A late provider request or handover must not drop fresh input.
 Keep durable input identity separate from model context.
-A summary authorizes no additional disclosure or tool requests.
-Compaction preserves runtime label facts through the host transformation.
-Manual and automatic compaction share durable continuation boundaries.
-Compaction commits archive target, redacted summary fact; its worker publishes history, bounded cleanup ([Storage](storage-search.md), [Handoff](salix/README.md)).
+
+### Context handover
+
+A handover starts a new context generation of the same Session without a model call: one `handover` event advances `summary_sequence`, moves `compacted_through` to a tool-closed boundary before unfinished input, and freezes a metadata-only preamble. The transcript stays; the agent reads back with the `history` tools. Triggers, facts, the preamble, and projection: [Context handover](salix/README.md#context-handover).
 
 A canonical Router in a generic `wait_for` can yield to a queued human request.
 A running async tool does not own that slot; its call record and source provenance survive.
@@ -114,9 +113,10 @@ Chat and Responses send later runtime messages as `get_runtime_message` calls.
 Anthropic gets runtime state as `system` messages and external content as user text.
 Requests show a settled `end_turn` call and result the record omits.
 Only kernel-built messages change role; text and external tags cannot.
-Compaction, prompt changes, acknowledged attachments, archive advances, and extended tool-result groups can prevent cache reuse.
+Handovers, prompt changes, acknowledged attachments, archive advances, and extended tool-result groups can prevent cache reuse.
 Tests prove request structure, not live cache hits, cost, or rule-following.
-Claude thinking off Vertex AI sets `block_binding` to `drop_block`; `llm_input_transformations` warnings list drops.
+Claude thinking off Vertex AI sets `block_binding` to `drop_block`; `llm_input_transformations` lists drops.
+Vertex AI replays thinking only above the acknowledgement watermark.
 
 ### Working state and durable fences
 
@@ -131,7 +131,7 @@ The storage revision identifies the submission. It is not a content hash or a se
 Existing domain owners handle later work. Durable aliases and frontiers identify accepted inputs. Workspace effects retain their operation identity.
 The async terminal owner retains results within its existing retry budget. Recovery reads tool receipts or marks calls interrupted; it never reruns the tool.
 A synchronous result without an independent receipt can become interrupted after storage errors; it is not retained indefinitely.
-Failed compaction does not adopt its summary; a later attempt reloads and checks summary and cutoff. Control errors reload before later work.
+Control errors reload before later work.
 
 Input acknowledgments, including duplicates, and later effects wait for the fence.
 A working-state ledger hit cannot confirm durable acceptance.
@@ -145,7 +145,7 @@ The owner joins the fence before another mailbox entry can change the revision.
 
 Provider output stays gated until the fence succeeds.
 A completion queues without a wake while a batch sibling still runs. The last settlement wakes and materializes every queued result.
-Speculation needs no due sibling settlement, a quiet mailbox, and no LLM, compaction, or reply-backoff hold.
+Speculation needs no due sibling settlement, a quiet mailbox, and no LLM or reply-backoff hold.
 
 Terminal results without workspace or skill events use the Session checkpoint as their receipt.
 Mutations and callback setup keep workspace receipts. Recovery never repeats an interrupted effect automatically.
@@ -171,11 +171,11 @@ A failed speculative activation CAS cancels the request and reloads storage.
 ## Condensed Workspace
 
 With `condensed_workspace_enabled` on, internal Router and Worker Sessions keep the Group's [Condensed Workspace](architecture/DOMAIN_CONCEPTS.md) in context.
-Provider state is the seen revision and `compacted_through`. New, compacted, or stale Sessions get the full list next round.
+Provider state is the seen revision and `compacted_through`. New, handed-over, or stale Sessions get the full list next round.
 The latest writer gets its tool result instead. Delivery wakes no Session.
 Warm Sessions adopt a flag change after a background configuration refresh. Disabling sends one notice.
 
-After a response with tool calls, a parallel task asks `needs_update` and `off_track` about the list, the 16 newest conversation texts, and the tool calls. By owner decision, IFC does not filter it.
+After a response with tool calls, a parallel task asks `needs_update` and `off_track` about the list, the 16 newest conversation texts, and the tool calls.
 The next activation waits until 5 s after the start. A reminder asks to rethink on `off_track`, else to update on `needs_update`.
 Failure or a refused budget sends nothing. A kind repeats only after a revision change or three checks.
 Answers expire after 10 min or a restart.

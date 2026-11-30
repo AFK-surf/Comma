@@ -546,7 +546,7 @@ defmodule SalixAgent.PGImportTest do
 
   for {label, patch} <- [
         {"another Capability binding", %{"capability_request_id" => "other"}},
-        {"another request type", %{"tool_name" => "location.request"}}
+        {"another request type", %{"tool_name" => "channel.link"}}
       ] do
     test "running call rejects #{label}", %{agent: agent} do
       agent_source(agent)
@@ -1212,7 +1212,7 @@ defmodule SalixAgent.PGImportTest do
     %{
       "type" => "async_tool_call_started",
       "tool_call_id" => id,
-      "tool_name" => "ifc.request_declassification",
+      "tool_name" => "location.request",
       "completion_mode" => "external_callback"
     }
     |> then(&if(request, do: Map.put(&1, "capability_request_id", request), else: &1))
@@ -1321,7 +1321,7 @@ defmodule SalixAgent.PGImportTest do
           "group_id" => agent,
           "request_id" => id,
           "tenant_id" => "tenant",
-          "request_type" => "ifc_declassify",
+          "request_type" => "location",
           "status" => status,
           "expires_at" => 2_000_000_000,
           "source_agent_id" => agent,

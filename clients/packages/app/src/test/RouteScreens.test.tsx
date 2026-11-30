@@ -100,6 +100,18 @@ vi.mock("../components/AuthGate", () => ({
   useCommaAuth: () => ({ userEmail: "person@example.com" }),
 }));
 
+vi.mock("../components/activeWorkspace", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../components/activeWorkspace")>();
+  return {
+    ...actual,
+    useActiveWorkspace: () => ({
+      status: "ready" as const,
+      selected: false,
+      workspace: null,
+    }),
+  };
+});
+
 // The rail's data wiring is covered by its own tests; stub it so this suite
 // stays focused on the home layout.
 vi.mock("../components/home/HomeTasksRail", () => ({

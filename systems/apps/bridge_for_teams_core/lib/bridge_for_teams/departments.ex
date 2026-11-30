@@ -111,24 +111,14 @@ defmodule BridgeForTeams.Departments do
 
   @doc "All non-archived Projects in `org_id` ordered by name, for admin grant pickers."
   @spec list_org_project_catalog(Ecto.UUID.t()) :: [
-          %{
-            id: Ecto.UUID.t(),
-            name: String.t(),
-            department_id: Ecto.UUID.t() | nil,
-            salix_group_id: String.t() | nil
-          }
+          %{id: Ecto.UUID.t(), name: String.t(), department_id: Ecto.UUID.t() | nil}
         ]
   def list_org_project_catalog(org_id) do
     from(p in Project,
       where: p.org_id == ^org_id and is_nil(p.archived_at),
       order_by: [asc: p.name, asc: p.id],
       limit: ^@max_catalog_projects,
-      select: %{
-        id: p.id,
-        name: p.name,
-        department_id: p.department_id,
-        salix_group_id: p.salix_group_id
-      }
+      select: %{id: p.id, name: p.name, department_id: p.department_id}
     )
     |> Repo.all()
   end

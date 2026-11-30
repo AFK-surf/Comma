@@ -76,8 +76,7 @@ export class Search {
       if (group) return { account, scope: { groupId: group, workspaceId: prefer } };
       if (!this.#workspaces.list(account)?.length)
         yield* this.#workspaces.refresh(Priority.asked).pipe(Effect.ignore);
-      const list = this.#workspaces.list(account) ?? [];
-      const workspace = list.find((w) => w.id === prefer) ?? list[0];
+      const workspace = this.#workspaces.resolveForAccount(account, prefer) ?? null;
       return {
         account,
         scope: workspace

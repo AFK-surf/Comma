@@ -9,7 +9,9 @@ defmodule BridgeForTeams.ProjectKnowledge do
   `triage_context_entries` remains the lifecycle authority and is never copied
   into the append-only assertion table.
   Resolution fails closed: unknown, ambiguous, or incomplete alias scans never
-  expose an assertion to an Agent.
+  expose an assertion to an Agent. Retained Triage context follows the same
+  rule: the Agent provider adds it only to a `:resolved` alias result, never to
+  an `:unknown` one.
   """
 
   import Ecto.Query
@@ -188,9 +190,7 @@ defmodule BridgeForTeams.ProjectKnowledge do
             kind: :fact,
             content:
               "#{item.name}: #{item.content}\nRecorded context (#{item.source_kind}, #{item.confidence}), scope #{item.knowledge_scope || "unknown"}, updated at #{item.updated_at_ms}. " <>
-                "Source attribution: #{attribution}. " <>
-                "Personal statements are not team rules. Explicit team rules take precedence over conflicting personal preferences. " <>
-                "Source time is not a freshness guarantee. This record does not authorize an action.",
+                "Source attribution: #{attribution}.",
             source_refs: [item.source],
             about: [retained_subject(item, project)]
           }

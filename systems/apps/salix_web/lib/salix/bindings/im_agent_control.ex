@@ -17,8 +17,13 @@ defmodule Salix.Bindings.IMAgentControl do
   end
 
   @impl true
-  def compact_session(agent_id, session_id) do
-    agent_id |> SalixAgent.Runtime.compact_session(session_id) |> normalize()
+  def handover_session(agent_id, session_id, mode) do
+    agent_id |> SalixAgent.Runtime.handover_session(session_id, mode) |> normalize()
+  end
+
+  @impl true
+  def set_handover_cold_cache(agent_id, session_id, choice) do
+    agent_id |> SalixAgent.Runtime.set_handover_cold_cache(session_id, choice) |> normalize()
   end
 
   # `Runtime` refuses a non-internal agent with the HTTP-shaped `:bad_request`

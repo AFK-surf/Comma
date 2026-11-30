@@ -11,14 +11,10 @@ defmodule SalixWeb.GroupConversationSearchTest do
       configured;
     * `group.search_conversations` searches authorized peer Groups' `agent_task`
       conversations and Slack/Feishu/Lark mirrors in one call, while excluding
-      `user_chat`, 1:1 direct messages (`D*`, `p2p`, IFC `direct` scopes, Tasks
-      originated from DMs), `sealed` scopes and `tags`-classified scopes;
-    * `group.read_conversation` re-checks current authorization on read and
-      stamps returned results with the caller Group's `{:group, caller_group_id}`
-      IFC label;
+      `user_chat`, 1:1 direct messages (`D*`, `p2p`, Tasks originated from DMs);
+    * `group.read_conversation` re-checks current authorization on read;
     * a station Task's Worker (`SalixAgent.StationToolCalls.tools/1`) sees the
-      same authorized target Groups, and a round's `call` dispatch
-      (`SalixAgent.SessionToolDispatch`) returns the caller Group's label;
+      same authorized target Groups;
     * Groups sharing a Slack workspace or Feishu app share one mirror query and
       one hit per message; Feishu/Lark take the `-exclude` syntax; QQ 1:1
       chats (`c2c`, `private`) are neither searched nor read;
@@ -27,7 +23,6 @@ defmodule SalixWeb.GroupConversationSearchTest do
       a Slack `D*`/`G*` chat is neither searched nor read, while one from a
       public channel is;
     * a whole-chat Feishu read of a hit is the window around that hit;
-    * a target Group with IFC on is authorized only for a caller with IFC on;
     * a round snapshot's `group.*` disclosure follows `search_group_ids`;
     * every authorized Group keeps its newest Task matches in one search;
     * only a supervisor of the caller Group may have the agent search or read.
@@ -37,9 +32,8 @@ defmodule SalixWeb.GroupConversationSearchTest do
 
   alias SalixAgent.{SessionToolDispatch, StationToolCalls, ToolCallProvenance, ToolDisclosure}
   alias SalixAgent.Tools.GroupSearch
-  alias SalixIFC.Codec
   alias SalixIM.{ConversationSearchProjection, ConversationServer, GroupConversationSearch}
-  alias SalixStore.{CasRecord, ConversationSearch, IFC, Ids, Keys}
+  alias SalixStore.{CasRecord, ConversationSearch, Ids, Keys}
 
   @supervisor "provider_user|imc_exec|U_SUP"
 
@@ -448,7 +442,7 @@ defmodule SalixWeb.GroupConversationSearchTest do
     assert prompt =~ "Product (#{prod_group["group_id"]})"
   end
 
-  test "searches authorized peer Groups across Task conversations and Slack/Feishu/Lark mirrors, enforcing DM and IFC exclusions and stamping caller group IFC labels",
+  test "searches authorized peer Groups across Task conversations and Slack/Feishu/Lark mirrors, enforcing DM exclusions",
        %{
          tenant_id: tenant_id,
          exec_group: exec_group,
@@ -521,12 +515,6 @@ defmodule SalixWeb.GroupConversationSearchTest do
                "workspace_id" => "T_ENG"
              })
 
-    {:ok, _} =
-      IFC.put_scope_label(tenant_id, eng_id, slack_conn_id, "C_SEALED", %{sealed: true})
-
-    {:ok, _} =
-      IFC.put_scope_label(tenant_id, eng_id, slack_conn_id, "C_TAGGED", %{tags: ["board-only"]})
-
     # 3. Product Feishu + Lark connects with public, p2p and sealed rooms.
     feishu_conn_id = "imc_feishu_prod"
     lark_conn_id = "imc_lark_prod"
@@ -549,21 +537,11 @@ defmodule SalixWeb.GroupConversationSearchTest do
                "app_id" => "cli_lark_prod"
              })
 
-    {:ok, _} =
-      IFC.put_scope_label(tenant_id, prod_id, feishu_conn_id, "oc_sealed_room", %{sealed: true})
-
-    {:ok, _} =
-      IFC.put_scope_label(tenant_id, prod_id, lark_conn_id, "oc_sealed_room", %{sealed: true})
-
     # Execute through the Agent tool boundary (`SalixAgent.Tools.GroupSearch`).
     ctx = tool_ctx(exec_router, tenant_id, exec_id)
 
-    {:tool_ifc, search_json, [], search_ifc} =
+    search_json =
       GroupSearch.search_conversations(%{"query" => "paymentservice"}, ctx)
-
-    # Outbound IFC label carries caller group's own `{:group, exec_id}` audience!
-    assert {:ok, expected_atom} = Codec.encode_atom({:group, exec_id})
-    assert search_ifc == %{"label" => [expected_atom]}
 
     decoded = Jason.decode!(search_json)
     hits = decoded["hits"]
@@ -580,10 +558,11 @@ defmodule SalixWeb.GroupConversationSearchTest do
     refute joined =~ "DM-originated"
     refute joined =~ "compensation review"
     refute joined =~ "private salary"
-    refute joined =~ "sealed acquisition"
-    refute joined =~ "tagged board"
     refute joined =~ "p2p secret"
-    refute joined =~ "sealed roadmap"
+
+    # Only the conversation type excludes a room: sealed and tagged channels are searched.
+    assert joined =~ "sealed acquisition"
+    assert joined =~ "tagged board"
 
     # Requesting an unauthorized group_id explicitly is refused.
     assert_raise RuntimeError, ~r/not authorized/, fn ->
@@ -593,20 +572,19 @@ defmodule SalixWeb.GroupConversationSearchTest do
       )
     end
 
-    # Reading an admissible task hit and a Slack thread hit succeeds and stamps caller group IFC.
+    # Reading an admissible task hit and a Slack thread hit succeeds.
     task_hit = Enum.find(hits, &(&1["source"] == "task_conversation"))
-    slack_hit = Enum.find(hits, &(&1["source"] == "slack"))
+    slack_hit = Enum.find(hits, &(&1["source"] == "slack" and Jason.encode!(&1) =~ "deploying"))
 
-    {:tool_ifc, task_read_json, [], read_ifc} =
+    task_read_json =
       GroupSearch.read_conversation(%{"hit_id" => task_hit["hit_id"]}, ctx)
 
-    assert read_ifc == %{"label" => [expected_atom]}
     task_read = Jason.decode!(task_read_json)
     assert task_read["group_id"] == eng_id
     assert task_read["group_name"] == "Engineering"
     assert Enum.any?(task_read["messages"], &(&1["text"] =~ "02:00 UTC"))
 
-    {:tool_ifc, slack_read_json, [], ^read_ifc} =
+    slack_read_json =
       GroupSearch.read_conversation(%{"hit_id" => slack_hit["hit_id"]}, ctx)
 
     slack_read = Jason.decode!(slack_read_json)
@@ -657,64 +635,6 @@ defmodule SalixWeb.GroupConversationSearchTest do
     assert search["description"] =~ "Product (#{prod_id})"
   end
 
-  test "a round's dispatch of group.search_conversations through `call` returns the caller Group's label",
-       %{
-         tenant_id: tenant_id,
-         exec_group: exec_group,
-         eng_group: eng_group,
-         exec_router: exec_router
-       } do
-    exec_id = exec_group["group_id"]
-    eng_id = eng_group["group_id"]
-    {:ok, _} = Salix.Control.Groups.update(exec_id, %{"search_group_ids" => [eng_id]})
-    put_slack_connect!(tenant_id, eng_id, "imc_slack_eng")
-
-    {:ok, config} =
-      SalixAgent.RoundConfig.build_runtime_session_config(exec_router["agent_id"], "router", %{})
-
-    ctx =
-      config
-      |> Map.take([:tool_disclosure, :plugin_projection])
-      |> Map.merge(%{
-        agent_id: exec_router["agent_id"],
-        tenant_id: tenant_id,
-        group_id: exec_id,
-        session_id: "s_group_search",
-        round_id: "r_group_search",
-        role: "router",
-        runtime_kind: :internal,
-        visible_reply_guard: :clean,
-        visible_reply_phase: :clean,
-        llm_tool_envelope: true,
-        ifc: %{}
-      })
-      |> Map.merge(turn([{"msg_sup", origin("imc_exec", "U_SUP")}]))
-
-    [result] =
-      SessionToolDispatch.execute(
-        [
-          %{
-            "id" => "call_1",
-            "name" => "call",
-            "args" => %{
-              "tool" => "group.search_conversations",
-              "params" => %{"query" => "paymentservice"}
-            }
-          }
-        ],
-        ctx
-      )
-
-    assert result.error == false
-    assert {:ok, group_atom} = Codec.encode_atom({:group, exec_id})
-    assert result.ifc["label"] == [group_atom]
-
-    assert Enum.any?(
-             Jason.decode!(result.content)["hits"],
-             &(&1["source"] == "slack" and &1["group_id"] == eng_id)
-           )
-  end
-
   test "a round's dispatch refuses group.search_conversations unless every input of the turn is a supervisor's",
        %{
          tenant_id: tenant_id,
@@ -747,8 +667,7 @@ defmodule SalixWeb.GroupConversationSearchTest do
           runtime_kind: :internal,
           visible_reply_guard: :clean,
           visible_reply_phase: :clean,
-          llm_tool_envelope: true,
-          ifc: %{}
+          llm_tool_envelope: true
         })
         |> Map.merge(turn(inputs))
 
@@ -808,7 +727,7 @@ defmodule SalixWeb.GroupConversationSearchTest do
     put_app_connect!(tenant_id, eng_id, "imc_feishu_eng", "feishu", "cli_feishu_prod")
     put_app_connect!(tenant_id, prod_id, "imc_feishu_prod", "feishu", "cli_feishu_prod")
 
-    {:tool_ifc, json, [], _ifc} =
+    json =
       GroupSearch.search_conversations(
         %{"query" => "paymentservice"},
         tool_ctx(exec_router, tenant_id, exec_id)
@@ -845,7 +764,7 @@ defmodule SalixWeb.GroupConversationSearchTest do
     put_app_connect!(tenant_id, prod_id, "imc_qq_prod", "qq", "qq_app_prod")
     ctx = tool_ctx(exec_router, tenant_id, exec_id)
 
-    {:tool_ifc, json, [], _ifc} =
+    json =
       GroupSearch.search_conversations(%{"query" => "paymentservice -legacy"}, ctx)
 
     for app_id <- ["cli_feishu_prod", "cli_lark_prod"] do
@@ -867,7 +786,7 @@ defmodule SalixWeb.GroupConversationSearchTest do
     qq_hit = Enum.find(hits, &(&1["source"] == "qq"))
     assert qq_hit["chat_id"] == "qq_group_room"
 
-    {:tool_ifc, read_json, [], _ifc} =
+    read_json =
       GroupSearch.read_conversation(%{"hit_id" => qq_hit["hit_id"]}, ctx)
 
     assert [%{"text" => "paymentservice canary on qq group"}] =
@@ -1062,7 +981,7 @@ defmodule SalixWeb.GroupConversationSearchTest do
     drain_search_projection!()
     ctx = tool_ctx(exec_router, tenant_id, exec_id)
 
-    {:tool_ifc, json, [], _ifc} =
+    json =
       GroupSearch.search_conversations(%{"query" => "paymentservice report"}, ctx)
 
     found =
@@ -1074,7 +993,7 @@ defmodule SalixWeb.GroupConversationSearchTest do
 
     assert found == [public_task]
 
-    {:tool_ifc, read_json, [], _ifc} =
+    read_json =
       GroupSearch.read_conversation(%{"hit_id" => task_hit_id(eng_id, public_task)}, ctx)
 
     assert Jason.decode!(read_json)["conversation_id"] == public_task
@@ -1099,10 +1018,10 @@ defmodule SalixWeb.GroupConversationSearchTest do
     put_app_connect!(tenant_id, prod_id, "imc_feishu_window", "feishu", "cli_feishu_window")
     ctx = tool_ctx(exec_router, tenant_id, exec_id)
 
-    {:tool_ifc, json, [], _ifc} = GroupSearch.search_conversations(%{"query" => "needle"}, ctx)
+    json = GroupSearch.search_conversations(%{"query" => "needle"}, ctx)
     assert [hit] = Jason.decode!(json)["hits"]
 
-    {:tool_ifc, read_json, [], _ifc} =
+    read_json =
       GroupSearch.read_conversation(%{"hit_id" => hit["hit_id"], "limit" => 3}, ctx)
 
     assert Enum.map(Jason.decode!(read_json)["messages"], & &1["message_id"]) ==
@@ -1118,67 +1037,11 @@ defmodule SalixWeb.GroupConversationSearchTest do
         "th" => ""
       })
 
-    {:tool_ifc, legacy_json, [], _ifc} =
+    legacy_json =
       GroupSearch.read_conversation(%{"hit_id" => legacy, "limit" => 3}, ctx)
 
     assert Enum.map(Jason.decode!(legacy_json)["messages"], & &1["message_id"]) ==
              ["om_window_28", "om_window_29", "om_window_30"]
-  end
-
-  test "a target Group with IFC on is searchable only by a caller Group with IFC on",
-       %{
-         tenant_id: tenant_id,
-         exec_group: exec_group,
-         eng_group: eng_group,
-         exec_router: exec_router
-       } do
-    exec_id = exec_group["group_id"]
-    eng_id = eng_group["group_id"]
-    {:ok, _} = Salix.Control.Groups.update(exec_id, %{"search_group_ids" => [eng_id]})
-    {:ok, _} = Salix.Control.Groups.update(eng_id, %{"ifc" => %{"mode" => "enforce"}})
-
-    {:ok, task} =
-      ConversationServer.create_group_conversation(eng_id, %{
-        "title" => "Paymentservice capacity review",
-        "kind" => "agent_task",
-        "participants" => [user_participant()]
-      })
-
-    drain_search_projection!()
-    ctx = tool_ctx(exec_router, tenant_id, exec_id)
-    disclosure_ctx = %{tenant_id: tenant_id, group_id: exec_id, agent_id: exec_router["agent_id"]}
-    hit_id = task_hit_id(eng_id, task["conversation_id"])
-
-    assert {:ok, %{groups: []}} = GroupConversationSearch.authorized_groups(exec_id)
-
-    refute Enum.any?(
-             ToolDisclosure.materialize_static("router", :internal, disclosure_ctx)["tools"],
-             &String.starts_with?(&1["name"], "group.")
-           )
-
-    assert_raise RuntimeError, ~r/not available/, fn ->
-      GroupSearch.search_conversations(%{"query" => "paymentservice"}, ctx)
-    end
-
-    assert_raise RuntimeError, ~r/not available/, fn ->
-      GroupSearch.read_conversation(%{"hit_id" => hit_id}, ctx)
-    end
-
-    {:ok, _} = Salix.Control.Groups.update(exec_id, %{"ifc" => %{"mode" => "enforce"}})
-
-    {:tool_ifc, json, [], search_ifc} =
-      GroupSearch.search_conversations(%{"query" => "paymentservice"}, ctx)
-
-    assert {:ok, caller_atom} = Codec.encode_atom({:group, exec_id})
-    assert search_ifc == %{"label" => [caller_atom]}
-
-    assert [%{"conversation_id" => conversation_id}] = Jason.decode!(json)["hits"]
-    assert conversation_id == task["conversation_id"]
-
-    {:tool_ifc, _read_json, [], read_ifc} =
-      GroupSearch.read_conversation(%{"hit_id" => hit_id}, ctx)
-
-    assert read_ifc == %{"label" => [caller_atom]}
   end
 
   test "a round snapshot discloses group.* as soon as search_group_ids changes",
@@ -1238,7 +1101,7 @@ defmodule SalixWeb.GroupConversationSearchTest do
     drain_search_projection!()
 
     search = fn ->
-      {:tool_ifc, json, [], _ifc} =
+      json =
         GroupSearch.search_conversations(
           %{"query" => "crowdtoken", "limit" => 5},
           tool_ctx(exec_router, tenant_id, exec_id)
@@ -1277,7 +1140,7 @@ defmodule SalixWeb.GroupConversationSearchTest do
     {:ok, _} = Salix.Control.Groups.update(exec_id, %{"search_group_ids" => [eng_id]})
     put_slack_connect!(tenant_id, eng_id, "imc_slack_eng")
 
-    {:tool_ifc, json, [], _ifc} =
+    json =
       GroupSearch.search_conversations(
         %{"query" => "paymentservice"},
         tool_ctx(exec_router, tenant_id, exec_id)
@@ -1324,14 +1187,14 @@ defmodule SalixWeb.GroupConversationSearchTest do
       SalixAgent.RoundConfig.build_runtime_session_config(exec_router["agent_id"], "router", %{})
 
     # A fire as `SalixCluster.Schedules` delivers it: a user message under
-    # `schedule:<id>:<at>`, sealed with `SalixAgent.IFC.schedule_origin/3`.
+    # `schedule:<id>:<at>`, sealed with `SalixAgent.Principal.schedule_origin/2`.
     fire = fn schedule_id, creator ->
       id = "schedule:#{schedule_id}:1700000000000"
 
       message = %{
         "role" => "user",
         "source_message_id" => id,
-        "trusted_origin" => SalixAgent.IFC.schedule_origin(schedule_id, creator, nil)
+        "trusted_origin" => SalixAgent.Principal.schedule_origin(schedule_id, creator)
       }
 
       origins = ToolCallProvenance.message_origins(message, [id])
@@ -1361,7 +1224,6 @@ defmodule SalixWeb.GroupConversationSearchTest do
             visible_reply_guard: :clean,
             visible_reply_phase: :clean,
             llm_tool_envelope: true,
-            ifc: %{},
             source_message_ids: [id],
             trusted_origin: List.last(origins),
             trusted_origins: origins
@@ -1395,6 +1257,11 @@ defmodule SalixWeb.GroupConversationSearchTest do
     put_slack_connect!(tenant_id, eng_id, "imc_slack_eng")
 
     agent_id = exec_router["agent_id"]
+
+    # Exercise host calls directly without the runtime adopting the placeholder ELF.
+    :ok = :sys.suspend(SalixAgent.Loops.Reconciler, :infinity)
+    on_exit(:loop_reconciler_cleanup, fn -> :sys.resume(SalixAgent.Loops.Reconciler) end)
+
     elf = <<0x7F, ?E, ?L, ?F, 1, 2, 3>>
     {:ok, event} = SalixAgent.AgentWorkspace.prepare_write(agent_id, "/loops/main.elf", elf)
 
@@ -1410,28 +1277,32 @@ defmodule SalixWeb.GroupConversationSearchTest do
             agent_id: agent_id,
             session_id: SalixStore.Ids.new_session_id(),
             role: "router",
-            ifc_evidence: %{"requester" => creator, "sources_label" => ["public"]}
+            trusted_origin: person_origin(creator)
           },
           %{"path" => "/loops/main.elf"}
         )
 
-      {:ok, record} = SalixStore.Loops.get(loop["loop_id"])
+      try do
+        {:ok, record} = SalixStore.Loops.get(loop["loop_id"])
 
-      ref = %{
-        loop_id: record["id"],
-        incarnation: record["incarnation"],
-        agent_id: record["agent_id"],
-        session_id: record["session_id"],
-        tenant_id: record["tenant_id"],
-        group_id: record["group_id"],
-        task_conversation_id: record["task_conversation_id"],
-        name: record["name"],
-        ifc: record["ifc"]
-      }
+        ref = %{
+          loop_id: record["id"],
+          incarnation: record["incarnation"],
+          agent_id: record["agent_id"],
+          session_id: record["session_id"],
+          tenant_id: record["tenant_id"],
+          group_id: record["group_id"],
+          task_conversation_id: record["task_conversation_id"],
+          name: record["name"],
+          creator: SalixAgent.Loops.creator(record)
+        }
 
-      SalixAgent.Loops.Capabilities.call(ref, "group.search_conversations", %{
-        "query" => "paymentservice"
-      })
+        SalixAgent.Loops.Capabilities.call(ref, "group.search_conversations", %{
+          "query" => "paymentservice"
+        })
+      after
+        _ = SalixStore.Loops.delete_agent_owned(loop["loop_id"], agent_id)
+      end
     end
 
     assert {:ok, allowed} = search.(@supervisor)
@@ -1449,6 +1320,12 @@ defmodule SalixWeb.GroupConversationSearchTest do
 
   defp disclosed(snapshot), do: snapshot.session_config.tool_disclosure["tools"]
 
+  # A sealed provider-user origin for the encoded principal `creator`.
+  defp person_origin(creator) do
+    ["provider_user", connect_id, user_id] = String.split(creator, "|", parts: 3)
+    origin(connect_id, user_id)
+  end
+
   defp task_hit_id(group_id, conversation_id) do
     GroupConversationSearch.encode_hit_id(%{
       "k" => "conversation",
@@ -1462,7 +1339,6 @@ defmodule SalixWeb.GroupConversationSearchTest do
       agent_id: router["agent_id"],
       tenant_id: tenant_id,
       group_id: group_id,
-      ifc: %{},
       source_message_ids: ["msg_one"],
       trusted_origin: Map.put(origin, "source_message_id", "msg_one"),
       trusted_origins: [Map.put(origin, "source_message_id", "msg_one")]

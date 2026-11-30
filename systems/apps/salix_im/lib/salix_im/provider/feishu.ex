@@ -5,7 +5,6 @@ defmodule SalixIM.Provider.Feishu do
 
   import SalixIM.Provider.Util
 
-  alias SalixIM.IFC.{Projection, ReadLabels}
   alias SalixIM.MessageRenderer.Input
 
   alias SalixIM.Provider.Feishu.{
@@ -40,30 +39,9 @@ defmodule SalixIM.Provider.Feishu do
                    (@minutes_apis ++ @meeting_apis ++ @table_apis)
 
   @doc """
-  Post one runtime-owned interactive card into a person's own direct
-  conversation with the bot.
-
-  Not reachable from any model: it is not in the provider operation table, it
-  takes a rendered card rather than model text, and the destination is an open
-  id the runtime resolved. `SalixIM.IFC.FeishuConfirmation` is its only caller
-  — a declassification is a question the runtime asks a person, so it has to
-  arrive somewhere only that person can see and act on.
-  """
-  @spec post_direct_card(map(), String.t(), map()) :: {:ok, map()} | {:error, term()}
-  def post_direct_card(connect, open_id, card) when is_binary(open_id) and is_map(card) do
-    with :ok <- ensure_connected(connect) do
-      API.post(connect, "/im/v1/messages?receive_id_type=open_id", %{
-        "receive_id" => open_id,
-        "msg_type" => "interactive",
-        "content" => Jason.encode!(card)
-      })
-    end
-  end
-
-  @doc """
   Reply with one runtime-rendered interactive card under an exact message.
 
-  Like `post_direct_card/3`, this is not in the provider operation table. Its
+  This is not in the provider operation table. Its
   only caller is `SalixIM.FeishuTaskCard`, which derives `uuid` from the card
   identity so a replay inside Feishu's one-hour deduplication window cannot
   post a second card. A card reply does not record thread participation.
@@ -369,10 +347,10 @@ defmodule SalixIM.Provider.Feishu do
   end
 
   defp do_call(_agent_id, connect, "feishu.get_chat_history", params),
-    do: labelled_messages(connect, "chat", params["chat_id"], params)
+    do: read_messages(connect, "chat", params["chat_id"], params)
 
   defp do_call(_agent_id, connect, "feishu.get_thread_replies", params),
-    do: labelled_messages(connect, "thread", params["thread_id"], params)
+    do: read_messages(connect, "thread", params["thread_id"], params)
 
   defp do_call(_agent_id, connect, "feishu.search_messages", params) do
     with {:ok, signing_key} <- API.resource_ref_signing_key(connect) do
@@ -397,13 +375,10 @@ defmodule SalixIM.Provider.Feishu do
               |> Map.put("upper_message_id", str(upper))
 
       {:ok,
-       put_ifc(
-         maybe_put(
-           %{"message" => normalized},
-           "forwarded_messages",
-           if(forwarded != [], do: forwarded)
-         ),
-         ReadLabels.for_scope(connect, normalized["chat_id"])
+       maybe_put(
+         %{"message" => normalized},
+         "forwarded_messages",
+         if(forwarded != [], do: forwarded)
        )}
     end
   end
@@ -425,18 +400,12 @@ defmodule SalixIM.Provider.Feishu do
         end)
 
       {:ok,
-       put_ifc(
-         %{
-           "files" => files,
-           "messages_scanned" => length(messages),
-           "has_more" => page["has_more"],
-           "next_page_token" => page["next_page_token"]
-         },
-         # Every file here was attached to a message of the one chat that was
-         # scanned, and the list is of files rather than messages, so it carries
-         # that chat's audience whole rather than a per-item index.
-         ReadLabels.for_scope(connect, params["chat_id"])
-       )}
+       %{
+         "files" => files,
+         "messages_scanned" => length(messages),
+         "has_more" => page["has_more"],
+         "next_page_token" => page["next_page_token"]
+       }}
     end
   end
 
@@ -459,10 +428,7 @@ defmodule SalixIM.Provider.Feishu do
       {:ok,
        staged
        |> Map.merge(locator)
-       |> put_resource_ref(connect, signing_key, locator)
-       # The bytes belong to the chat the message was posted in, not to
-       # whoever asked for them.
-       |> put_ifc(ReadLabels.for_scope(connect, message["chat_id"]))}
+       |> put_resource_ref(connect, signing_key, locator)}
     end
   end
 
@@ -559,7 +525,7 @@ defmodule SalixIM.Provider.Feishu do
              params["query"],
              params["limit"]
            ) do
-      {:ok, put_ifc(%{"chats" => chats}, ReadLabels.for_messages(connect, chats, "chat_id"))}
+      {:ok, %{"chats" => chats}}
     end
   end
 
@@ -570,7 +536,7 @@ defmodule SalixIM.Provider.Feishu do
              params["query"],
              params["limit"]
            ) do
-      {:ok, put_ifc(%{"users" => users}, ReadLabels.for_space(connect))}
+      {:ok, %{"users" => users}}
     end
   end
 
@@ -594,8 +560,7 @@ defmodule SalixIM.Provider.Feishu do
        page
        |> Map.put("chats", chats)
        |> maybe_put("total", data["total"])
-       |> maybe_put("notice", data["notice"])
-       |> put_ifc(ReadLabels.for_messages(connect, chats, "chat_id"))}
+       |> maybe_put("notice", data["notice"])}
     end
   end
 
@@ -604,7 +569,6 @@ defmodule SalixIM.Provider.Feishu do
          {:ok, chat_id} <- chat_id(connect, params),
          {:ok, joined} <-
            API.patch(connect, "/im/v1/chats/#{segment(chat_id)}/members/me_join", %{}) do
-      Projection.refresh_for_connect(connect, chat_id)
       {:ok, joined}
     end
   end
@@ -617,14 +581,14 @@ defmodule SalixIM.Provider.Feishu do
              page_token: page_token
            }),
          {:ok, result} <- paged_result(data, "chats", page_token) do
-      {:ok, put_ifc(result, ReadLabels.for_messages(connect, result["chats"], "chat_id"))}
+      {:ok, result}
     end
   end
 
   defp do_call(_agent_id, connect, "feishu.get_chat", params) do
     with :ok <- require_param(params, "chat_id"),
          {:ok, chat} <- API.get(connect, "/im/v1/chats/#{segment(params["chat_id"])}") do
-      {:ok, put_ifc(chat, ReadLabels.for_scope(connect, params["chat_id"]))}
+      {:ok, chat}
     end
   end
 
@@ -660,7 +624,6 @@ defmodule SalixIM.Provider.Feishu do
                "/im/v1/chats/#{segment(chat_id)}/members?member_id_type=open_id&succeed_type=2",
                %{"id_list" => user_ids}
              ) do
-        Projection.refresh_for_connect(connect, chat_id)
         {:ok, added}
       end
     end
@@ -677,7 +640,7 @@ defmodule SalixIM.Provider.Feishu do
            }),
          {:ok, result} <- paged_result(data, "members", page_token) do
       # Who is in a chat is what its members see.
-      {:ok, put_ifc(result, ReadLabels.for_scope(connect, params["chat_id"]))}
+      {:ok, result}
     end
   end
 
@@ -688,7 +651,7 @@ defmodule SalixIM.Provider.Feishu do
              user_id_type: blank_default(params["user_id_type"], "open_id"),
              department_id_type: "open_department_id"
            }) do
-      {:ok, user |> hide_user_mobile() |> put_ifc(ReadLabels.for_space(connect))}
+      {:ok, hide_user_mobile(user)}
     end
   end
 
@@ -710,7 +673,7 @@ defmodule SalixIM.Provider.Feishu do
              }
            ),
          {:ok, result} <- paged_result(data, "departments", page_token) do
-      {:ok, put_ifc(result, ReadLabels.for_space(connect))}
+      {:ok, result}
     end
   end
 
@@ -729,8 +692,7 @@ defmodule SalixIM.Provider.Feishu do
          {:ok, result} <- paged_result(data, "users", page_token) do
       {:ok,
        result
-       |> Map.update("users", [], fn users -> Enum.map(users, &hide_mobile/1) end)
-       |> put_ifc(ReadLabels.for_space(connect))}
+       |> Map.update("users", [], fn users -> Enum.map(users, &hide_mobile/1) end)}
     end
   end
 
@@ -755,8 +717,7 @@ defmodule SalixIM.Provider.Feishu do
              "These are authorization roots, not a complete directory listing. Expand returned departments deliberately with feishu.list_departments and feishu.list_department_users."
          },
          pagination
-       )
-       |> put_ifc(ReadLabels.for_space(connect))}
+       )}
     end
   end
 
@@ -772,8 +733,7 @@ defmodule SalixIM.Provider.Feishu do
            ) do
       {:ok,
        connect
-       |> Directory.lookup(observed, params["query"], params["limit"])
-       |> put_ifc(ReadLabels.for_space(connect))}
+       |> Directory.lookup(observed, params["query"], params["limit"])}
     end
   end
 
@@ -781,7 +741,7 @@ defmodule SalixIM.Provider.Feishu do
   # budget, resumed from `continue_from` (`Directory`).
   defp do_call(_agent_id, connect, "feishu.list_directory_users", params) do
     with {:ok, result} <- Directory.list(connect, params["continue_from"]),
-         do: {:ok, put_ifc(result, ReadLabels.for_space(connect))}
+         do: {:ok, result}
   end
 
   defp do_call(_agent_id, _connect, _api, _params),
@@ -819,15 +779,6 @@ defmodule SalixIM.Provider.Feishu do
     end
   end
 
-  # A history page and a thread page both come back as messages that name their
-  # own chat, so the audience is read off the page rather than off the argument:
-  # a thread is addressed by thread id and never says which chat it is in.
-  defp labelled_messages(connect, container_type, container_id, params) do
-    with {:ok, page} <- read_messages(connect, container_type, container_id, params) do
-      {:ok, put_ifc(page, ReadLabels.for_messages(connect, page["messages"], "chat_id"))}
-    end
-  end
-
   # Feishu can refuse the history of an external chat while it still delivers
   # the chat's messages to the bot. Those are in the local index.
   defp read_messages(connect, container_type, container_id, params) do
@@ -859,8 +810,6 @@ defmodule SalixIM.Provider.Feishu do
     end
   end
 
-  # The block rides out under a reserved key that `SalixAgent.Tools.IMRouter`
-  # pops before the result is encoded, so it never reaches the model as content.
   # A person can hide their mobile number in the directory
   # (`mobile_visible: false`); a read does not return a hidden number.
   defp hide_user_mobile(%{"user" => user} = data), do: Map.put(data, "user", hide_mobile(user))
@@ -868,9 +817,6 @@ defmodule SalixIM.Provider.Feishu do
 
   defp hide_mobile(%{"mobile_visible" => false} = user), do: Map.delete(user, "mobile")
   defp hide_mobile(user), do: user
-
-  defp put_ifc(result, nil), do: result
-  defp put_ifc(result, ifc), do: Map.put(result, "__ifc__", ifc)
 
   defp raw_message(connect, message_id) do
     with {:ok, [message | _carried]} <- raw_message_items(connect, message_id),
@@ -1061,12 +1007,12 @@ defmodule SalixIM.Provider.Feishu do
   # A group the bot made is the bot's conversation: people of it answer the
   # bot without a mention (`SalixIM.ProviderHTTP`). The group is marked by
   # its own chat ID, a namespace (`oc_`) no thread (`omt_`) or message
-  # (`om_`) shares. The projection then knows the group before a send to it.
+  # (`om_`) shares.
   defp created_chat(_connect, ""), do: :ok
 
   defp created_chat(connect, chat_id) do
     record_feishu_participation(connect, chat_id, chat_id)
-    Projection.refresh_for_connect(connect, chat_id)
+    :ok
   end
 
   # A message the bot sends into a group, unasked, starts a conversation:

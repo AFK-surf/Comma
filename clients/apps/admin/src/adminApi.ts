@@ -88,6 +88,20 @@ export type GuestModeSettings = Pick<
   | "session_ttl_seconds"
   | "pow_difficulty"
   | "revision"
+  | "im_enabled"
+  | "imessage_guest_enabled"
+  | "telegram_guest_enabled"
+  | "im_pause_existing_when_disabled"
+  | "telegram_require_entry_token"
+  | "im_daily_creation_limit"
+  | "im_hourly_creation_limit"
+  | "im_trial_credits"
+  | "telegram_trial_credits"
+  | "telegram_verified_trial_credits"
+  | "telegram_premium_trial_credits"
+  | "imessage_daily_budget_credits"
+  | "telegram_daily_budget_credits"
+  | "telegram_verified_daily_budget_credits"
 >;
 export type AgentVmmAction =
   | "retry_agent_vmm_install"
@@ -628,6 +642,64 @@ export const AdminApiLive = Layer.effect(
             session_ttl_seconds: settings.session_ttl_seconds,
             pow_difficulty: settings.pow_difficulty,
             revision: settings.revision,
+            ...(settings.im_enabled !== undefined
+              ? { im_enabled: settings.im_enabled }
+              : {}),
+            ...(settings.imessage_guest_enabled !== undefined
+              ? { imessage_guest_enabled: settings.imessage_guest_enabled }
+              : {}),
+            ...(settings.telegram_guest_enabled !== undefined
+              ? { telegram_guest_enabled: settings.telegram_guest_enabled }
+              : {}),
+            ...(settings.im_pause_existing_when_disabled !== undefined
+              ? {
+                  im_pause_existing_when_disabled:
+                    settings.im_pause_existing_when_disabled,
+                }
+              : {}),
+            ...(settings.telegram_require_entry_token !== undefined
+              ? { telegram_require_entry_token: settings.telegram_require_entry_token }
+              : {}),
+            ...(settings.im_daily_creation_limit !== undefined
+              ? { im_daily_creation_limit: settings.im_daily_creation_limit }
+              : {}),
+            ...(settings.im_hourly_creation_limit !== undefined
+              ? { im_hourly_creation_limit: settings.im_hourly_creation_limit }
+              : {}),
+            ...(settings.im_trial_credits !== undefined
+              ? { im_trial_credits: settings.im_trial_credits }
+              : {}),
+            ...(settings.telegram_trial_credits !== undefined
+              ? { telegram_trial_credits: settings.telegram_trial_credits }
+              : {}),
+            ...(settings.telegram_verified_trial_credits !== undefined
+              ? {
+                  telegram_verified_trial_credits:
+                    settings.telegram_verified_trial_credits,
+                }
+              : {}),
+            ...(settings.telegram_premium_trial_credits !== undefined
+              ? {
+                  telegram_premium_trial_credits:
+                    settings.telegram_premium_trial_credits,
+                }
+              : {}),
+            ...(settings.imessage_daily_budget_credits !== undefined
+              ? {
+                  imessage_daily_budget_credits: settings.imessage_daily_budget_credits,
+                }
+              : {}),
+            ...(settings.telegram_daily_budget_credits !== undefined
+              ? {
+                  telegram_daily_budget_credits: settings.telegram_daily_budget_credits,
+                }
+              : {}),
+            ...(settings.telegram_verified_daily_budget_credits !== undefined
+              ? {
+                  telegram_verified_daily_budget_credits:
+                    settings.telegram_verified_daily_budget_credits,
+                }
+              : {}),
             ...commandBody(metadata),
           },
           method: "PUT",

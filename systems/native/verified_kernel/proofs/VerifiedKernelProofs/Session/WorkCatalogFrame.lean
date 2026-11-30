@@ -77,6 +77,16 @@ theorem historyCompaction_catalog_frame_step {state event next : Term} {provider
       Except.ok (next, rest) = historyCompaction state event provider journal ∧ CatalogFrame state next :=
   step_iff historyCompaction_catalog_frame
 
+theorem historyHandover_catalog_frame {state event next : Term} {journal rest : List Term}
+    (call : historyHandover state event journal = .ok (next, rest)) : CatalogFrame state next := by
+  unfold historyHandover at call
+  catalog_frame_walk call
+
+theorem historyHandover_catalog_frame_step {state event next : Term} {journal rest : List Term} :
+    historyHandover state event journal = .ok (next, rest) ↔
+      Except.ok (next, rest) = historyHandover state event journal ∧ CatalogFrame state next :=
+  step_iff historyHandover_catalog_frame
+
 catalog_rule compactResult (state event)
 catalog_rule storedResult (state event)
 catalog_rule transcriptToolResult (state event)

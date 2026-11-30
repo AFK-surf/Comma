@@ -73,12 +73,5 @@ defmodule SalixIM.TaskArchiveTest do
 
       assert reason =~ "im_api.internal.task.archive"
     end
-
-    assert :none ==
-             SalixIM.TaskContinuation.ifc_request(
-               "im_api.internal.task.archive",
-               %{"conversation_ids" => ["cnv1_1"]},
-               %{}
-             )
   end
 end

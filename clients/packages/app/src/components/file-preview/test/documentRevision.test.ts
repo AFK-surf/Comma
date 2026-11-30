@@ -71,6 +71,24 @@ describe("a document's new version, typed in", () => {
     expect(advanceDocumentPlayback(insert, 3, 2)).toBe(4);
   });
 
+  it("places the caret inside the last cell of a GFM table row so the parser keeps it", () => {
+    const next =
+      "| Symptom | Action |\n| --- | --- |\n| Queue lag | Restart worker |\n";
+    const span = documentRevisionSpan("", next);
+    expect(documentPlaybackFrame(span, next.length)).toBe(
+      `| Symptom | Action |\n| --- | --- |\n| Queue lag | Restart worker${documentCaretMark} |\n`
+    );
+    expect(plain(documentPlaybackFrame(span, next.length))).toBe(next);
+    // Delimiter rows stay unmarked.
+    const delimiterOnly = "| Symptom | Action |\n| --- | --- |";
+    expect(
+      documentPlaybackFrame(
+        documentRevisionSpan("", delimiterOnly),
+        delimiterOnly.length
+      )
+    ).toBe(delimiterOnly);
+  });
+
   it("types a long change in a bounded number of frames", () => {
     const { frames } = typed("", "word ".repeat(10_000));
     expect(frames.length).toBeLessThanOrEqual(82);

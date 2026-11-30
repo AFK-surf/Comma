@@ -36,6 +36,7 @@ import {
   CodingRecordSections,
   CodingSandboxRow,
   CodingSandboxRows,
+  CodingUsageSection,
   type CodingPanelTarget,
 } from "./CodingSession";
 import { TaskScreenRows } from "../../remote-screen/ScreenLink";
@@ -649,16 +650,24 @@ export function TaskDetailsPanel({
               />
             </CodingRecordSections>
           </>
-        ) : activity ? (
-          <TaskActivitySection
-            activity={activity}
-            onReadEarlier={onReadEarlierActivity}
-            onRevealStep={onRevealActivityStep}
-            working={
-              (bucket === "in_progress" || bucket === "loops") && activityWorking
-            }
-          />
-        ) : null}
+        ) : (
+          <>
+            {/* A sandbox Task with no coding record here (no repository, or no sandbox to read): the token use the server kept stands for it. */}
+            {run?.place.kind === "sandbox" && run.facts?.usage ? (
+              <CodingUsageSection usage={run.facts.usage} />
+            ) : null}
+            {activity ? (
+              <TaskActivitySection
+                activity={activity}
+                onReadEarlier={onReadEarlierActivity}
+                onRevealStep={onRevealActivityStep}
+                working={
+                  (bucket === "in_progress" || bucket === "loops") && activityWorking
+                }
+              />
+            ) : null}
+          </>
+        )}
       </div>
     </aside>
   );

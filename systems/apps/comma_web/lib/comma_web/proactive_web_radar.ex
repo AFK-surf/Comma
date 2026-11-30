@@ -74,7 +74,7 @@ defmodule CommaWeb.ProactiveWebRadar do
     with true <- enabled?(),
          %RecommendationProfile{} = profile <- Repo.get(RecommendationProfile, profile_id),
          {:ok, %{"status" => "active"} = user} <- Comma.Accounts.get_user(profile.user_id),
-         {:ok, workspace} <- Comma.Workspaces.authorize(user, %{}, profile.workspace_id),
+         {:ok, workspace} <- Comma.Workspaces.authorize_standard(user, %{}, profile.workspace_id),
          true <- workspace["owner_user_id"] == profile.user_id,
          true <- personal?(workspace, profile.user_id),
          {:ok, true} <- Proactive.automatic?(workspace["default_group_id"], profile.user_id),

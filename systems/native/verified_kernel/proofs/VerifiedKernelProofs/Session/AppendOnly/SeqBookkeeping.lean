@@ -261,6 +261,16 @@ theorem historyCompaction_sstep {s e t : Term} {provider : Bool} {j r : List Ter
     historyCompaction s e provider j = .ok (t, r) ↔ Except.ok (t, r) = historyCompaction s e provider j ∧ SeqStep s t :=
   step_iff historyCompaction_seq
 
+/-- A handover moves watermarks and clears the context prefix; it never rewrites the message list. -/
+theorem historyHandover_seq {s e t : Term} {j r : List Term}
+    (h : historyHandover s e j = .ok (t, r)) : SeqStep s t := by
+  unfold historyHandover at h
+  sorted_walk h
+
+theorem historyHandover_sstep {s e t : Term} {j r : List Term} :
+    historyHandover s e j = .ok (t, r) ↔ Except.ok (t, r) = historyHandover s e j ∧ SeqStep s t :=
+  step_iff historyHandover_seq
+
 theorem compactResult_seq {s e t : Term} {j r : List Term} (h : compactResult s e j = .ok (t, r)) :
     SeqStep s t := by
   unfold compactResult at h

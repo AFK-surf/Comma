@@ -178,19 +178,113 @@ defmodule CommaProduct.Telemetry do
         event_name: [:comma_product, :task_share, :rate_limit],
         tags: [:kind, :outcome],
         tag_values: &task_share_rate_limit_tags/1
+      ),
+      # Unbound IM guest preview funnel & anti-abuse metrics (low-cardinality closed enums,
+      # never user/peer IDs, tokens, or message text).
+      counter("comma.product.im_guest.entry.total",
+        event_name: [:comma_product, :im_guest, :entry],
+        tags: [:outcome],
+        tag_values: &im_guest_entry_tags/1
+      ),
+      counter("comma.product.im_guest.admissions.total",
+        event_name: [:comma_product, :im_guest, :admit],
+        tags: [:provider, :lane, :outcome],
+        tag_values: &im_guest_admit_tags/1,
+        reporter_options: [
+          zero_series: [
+            %{provider: "telegram", lane: "organic", outcome: "error"},
+            %{provider: "telegram", lane: "verified", outcome: "error"},
+            %{provider: "imessage", lane: "imessage", outcome: "error"}
+          ]
+        ]
+      ),
+      counter("comma.product.im_guest.inbound.total",
+        event_name: [:comma_product, :im_guest, :inbound],
+        tags: [:provider, :outcome],
+        tag_values: &im_guest_inbound_tags/1
+      ),
+      counter("comma.product.im_guest.claims.total",
+        event_name: [:comma_product, :im_guest, :claim],
+        tags: [:provider, :kind, :outcome],
+        tag_values: &im_guest_claim_tags/1,
+        reporter_options: [
+          zero_series: [
+            %{provider: "telegram", kind: "redeem", outcome: "error"},
+            %{provider: "imessage", kind: "redeem", outcome: "error"}
+          ]
+        ]
       )
     ]
   end
 
-  # Low-cardinality guards for the IdP counters: endpoints and outcomes
-  # collapse to closed enums. Issuance is deliberately label-free —
-  # per-client detail lives in the structured issuance log line, because
-  # an ID-valued label would mint a Prometheus series per registered
-  # client (forbidden by the observability GUIDE, and unbounded once
-  # self-serve registration opens).
+  # Low-cardinality guards for the IdP and IM guest counters: endpoints, lanes,
+  # and outcomes collapse to closed enums.
   @oauth_idp_endpoints ~w(discovery jwks authorize token userinfo)
   @oauth_idp_request_outcomes ~w(ok rejected login_redirect rate_limited unavailable not_found error)
   @oauth_idp_rate_limit_outcomes ~w(allow deny unavailable)
+  @im_guest_providers ~w(imessage telegram unknown)
+  @im_guest_lanes ~w(imessage organic verified)
+  @im_guest_entry_outcomes ~w(ok rate_limited captcha_rejected captcha_unavailable disabled telegram_unavailable error)
+  @im_guest_admit_outcomes ~w(created reused already_converted disabled entry_required hourly_limit daily_limit budget_exceeded busy error)
+  @im_guest_inbound_outcomes ~w(delivered rate_limited too_long credits_exhausted paused entry_required already_converted busy error)
+  @im_guest_claim_kinds ~w(preview redeem displaced)
+  @im_guest_claim_outcomes ~w(ok converted already_redeemed conflict provisioning busy invalid forbidden error)
+
+  def emit_im_guest_entry(outcome) do
+    SystemsRuntime.Telemetry.execute([:comma_product, :im_guest, :entry], %{count: 1}, %{
+      outcome: outcome
+    })
+  end
+
+  def emit_im_guest_admit(provider, lane, outcome) do
+    SystemsRuntime.Telemetry.execute([:comma_product, :im_guest, :admit], %{count: 1}, %{
+      provider: provider,
+      lane: lane,
+      outcome: outcome
+    })
+  end
+
+  def emit_im_guest_inbound(provider, outcome) do
+    SystemsRuntime.Telemetry.execute([:comma_product, :im_guest, :inbound], %{count: 1}, %{
+      provider: provider,
+      outcome: outcome
+    })
+  end
+
+  def emit_im_guest_claim(provider, kind, outcome) do
+    SystemsRuntime.Telemetry.execute([:comma_product, :im_guest, :claim], %{count: 1}, %{
+      provider: provider,
+      kind: kind,
+      outcome: outcome
+    })
+  end
+
+  defp im_guest_entry_tags(metadata) do
+    %{outcome: finite(metadata[:outcome], @im_guest_entry_outcomes)}
+  end
+
+  defp im_guest_admit_tags(metadata) do
+    %{
+      provider: finite(metadata[:provider], @im_guest_providers),
+      lane: finite(metadata[:lane], @im_guest_lanes),
+      outcome: finite(metadata[:outcome], @im_guest_admit_outcomes)
+    }
+  end
+
+  defp im_guest_inbound_tags(metadata) do
+    %{
+      provider: finite(metadata[:provider], @im_guest_providers),
+      outcome: finite(metadata[:outcome], @im_guest_inbound_outcomes)
+    }
+  end
+
+  defp im_guest_claim_tags(metadata) do
+    %{
+      provider: finite(metadata[:provider], @im_guest_providers),
+      kind: finite(metadata[:kind], @im_guest_claim_kinds),
+      outcome: finite(metadata[:outcome], @im_guest_claim_outcomes)
+    }
+  end
 
   defp task_share_rate_limit_tags(metadata) do
     %{

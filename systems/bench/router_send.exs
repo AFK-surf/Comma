@@ -152,7 +152,7 @@ defmodule RouterSendProbe do
           )
         end
 
-        history_tokens = SalixAgent.Compaction.context_tokens_used(revision.state)
+        history_tokens = SalixAgent.Handover.context_tokens_used(revision.state)
         drain([])
         :persistent_term.put({RouterSendProbe.Provider, :step}, 0)
         :persistent_term.put(__MODULE__, %{owner: self(), delay: delay})

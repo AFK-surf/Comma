@@ -1,7 +1,7 @@
 defmodule SalixIM.FeishuDocsTest do
   @moduledoc """
   Feishu cloud documents through the Group's Feishu connect: what the bot
-  sends to Feishu, how a read is labelled, and which agents may call the
+  sends to Feishu and which agents may call the
   operations. A local Plug stands in for the Feishu Open Platform.
   """
 
@@ -178,11 +178,6 @@ defmodule SalixIM.FeishuDocsTest do
   end
 
   setup do
-    for table <-
-          ~w(ifc_scope_labels ifc_tag_clearances ifc_principal_facts ifc_scope_facts ifc_scope_members ifc_receipts) do
-      SalixStore.Repo.query!("DELETE FROM #{table}")
-    end
-
     previous =
       for {app, key} <- [
             {:salix_store, :s3_backend},
@@ -256,31 +251,7 @@ defmodule SalixIM.FeishuDocsTest do
     {:ok, connect: connect, group_id: group_id, router_id: router_id, worker_id: worker_id}
   end
 
-  defp ifc_mode(group_id, mode) do
-    {:ok, _} =
-      SalixStore.CasRecord.update(
-        Keys.ctl_group(group_id),
-        &Map.put(&1, "ifc", %{"mode" => mode})
-      )
-
-    :ok
-  end
-
   defp ok(data), do: %{"code" => 0, "msg" => "success", "data" => data}
-
-  defp audience_routes(token, link, members) do
-    FakeFeishu.route(
-      "GET",
-      "/open-apis/drive/v2/permissions/#{token}/public",
-      ok(%{"permission_public" => %{"link_share_entity" => link}})
-    )
-
-    FakeFeishu.route(
-      "GET",
-      "/open-apis/drive/v1/permissions/#{token}/members",
-      ok(%{"items" => members})
-    )
-  end
 
   defp requests(method, path),
     do: Enum.filter(FakeFeishu.requests(), &(&1.method == method and &1.path == path))
@@ -313,9 +284,7 @@ defmodule SalixIM.FeishuDocsTest do
   end
 
   describe "reading a document" do
-    test "a wiki link is read as the bot and labelled by the chat it is shared with", ctx do
-      ifc_mode(ctx.group_id, "enforce")
-
+    test "a wiki link is read as the bot", ctx do
       FakeFeishu.route(
         "POST",
         "/open-apis/docs_ai/v1/documents/WikiNode0001/fetch",
@@ -340,10 +309,6 @@ defmodule SalixIM.FeishuDocsTest do
         })
       )
 
-      audience_routes("WikiNode0001", "closed", [
-        %{"member_type" => "openchat", "member_id" => "oc_team", "perm" => "edit"}
-      ])
-
       assert {:ok, result} =
                Feishu.call(ctx.router_id, ctx.connect, "feishu.fetch_doc", %{
                  "doc" => "https://acme.feishu.cn/wiki/WikiNode0001?from=im",
@@ -354,72 +319,23 @@ defmodule SalixIM.FeishuDocsTest do
 
       assert result["content"] == "# Plan\n\nShip it."
       assert result["revision_id"] == 7
-      assert result["__ifc__"] == %{"label" => ["scope|#{@connect_id}|oc_team"]}
 
       assert [fetch] = requests("POST", "/open-apis/docs_ai/v1/documents/WikiNode0001/fetch")
       assert fetch.body["format"] == "markdown"
       assert fetch.body["export_option"] == %{"export_block_id" => true}
       assert fetch.body["read_option"] == %{"read_mode" => "outline", "max_depth" => "2"}
 
-      # Wiki permissions belong to the node, not to the Docx object.
-      assert [members] = requests("GET", "/open-apis/drive/v1/permissions/WikiNode0001/members")
-      assert members.query["type"] == "wiki"
-
       # A bare node token names the same wiki page when doc_type says so.
-      assert {:ok, %{"__ifc__" => %{"label" => ["scope|#{@connect_id}|oc_team"]}}} =
+      assert {:ok, %{"content" => "# Plan\n\nShip it."}} =
                Feishu.call(ctx.router_id, ctx.connect, "feishu.fetch_doc", %{
                  "doc" => "WikiNode0001",
                  "doc_type" => "wiki"
                })
     end
-
-    test "a tenant link reads as the space; an audience Feishu will not disclose fails closed",
-         ctx do
-      ifc_mode(ctx.group_id, "enforce")
-
-      for token <- ~w(DocxOpen0001 DocxShut0001) do
-        FakeFeishu.route(
-          "POST",
-          "/open-apis/docs_ai/v1/documents/#{token}/fetch",
-          ok(%{"document" => %{"content" => "body"}})
-        )
-      end
-
-      audience_routes("DocxOpen0001", "tenant_readable", [])
-
-      FakeFeishu.route(
-        "GET",
-        "/open-apis/drive/v2/permissions/DocxShut0001/public",
-        ok(%{"permission_public" => %{"link_share_entity" => "closed"}})
-      )
-
-      FakeFeishu.route(
-        "GET",
-        "/open-apis/drive/v1/permissions/DocxShut0001/members",
-        403,
-        %{"code" => 1_063_002, "msg" => "permission denied"}
-      )
-
-      assert {:ok, open} =
-               Feishu.call(ctx.router_id, ctx.connect, "feishu.fetch_doc", %{
-                 "doc" => "DocxOpen0001"
-               })
-
-      assert open["__ifc__"] == %{"label" => ["space|#{@connect_id}"]}
-
-      assert {:ok, shut} =
-               Feishu.call(ctx.router_id, ctx.connect, "feishu.fetch_doc", %{
-                 "doc" => "DocxShut0001"
-               })
-
-      assert shut["__ifc__"] == %{"label" => ["agent_private"]}
-    end
   end
 
   describe "reading the directory and chats" do
-    test "the directory reads as the space and a chat's members as that chat", ctx do
-      ifc_mode(ctx.group_id, "enforce")
-
+    test "the directory and a chat's members are read", ctx do
       FakeFeishu.route(
         "GET",
         "/open-apis/contact/v3/users/ou_alice",
@@ -446,22 +362,12 @@ defmodule SalixIM.FeishuDocsTest do
                  "user_id" => "ou_alice"
                })
 
-      assert user["__ifc__"] == %{"label" => ["space|#{@connect_id}"]}
-
       assert {:ok, members} =
                Feishu.call(ctx.router_id, ctx.connect, "feishu.list_chat_members", %{
                  "chat_id" => "oc_team"
                })
 
-      assert members["__ifc__"] == %{"label" => ["scope|#{@connect_id}|oc_team"]}
-
       assert {:ok, chats} = Feishu.call(ctx.router_id, ctx.connect, "feishu.list_chats", %{})
-
-      assert %{"items" => [%{"index" => 0, "label" => team}, %{"index" => 1, "label" => ops}]} =
-               chats["__ifc__"]
-
-      assert team == ["scope|#{@connect_id}|oc_team"]
-      assert ops == ["scope|#{@connect_id}|oc_ops"]
     end
 
     test "a mobile number the person hid is not returned", ctx do
@@ -701,10 +607,8 @@ defmodule SalixIM.FeishuDocsTest do
   end
 
   describe "reading Minutes" do
-    test "a Minutes link returns the asked-for artifacts, labelled by the recording's chat",
+    test "a Minutes link returns the asked-for artifacts",
          ctx do
-      ifc_mode(ctx.group_id, "enforce")
-
       FakeFeishu.route(
         "GET",
         "/open-apis/minutes/v1/minutes/obcnminute001",
@@ -722,10 +626,6 @@ defmodule SalixIM.FeishuDocsTest do
         })
       )
 
-      audience_routes("obcnminute001", "closed", [
-        %{"member_type" => "openchat", "member_id" => "oc_team"}
-      ])
-
       assert {:ok, result} =
                Feishu.call(ctx.worker_id, ctx.connect, "feishu.get_minute", %{
                  "minute" => "https://acme.feishu.cn/minutes/obcnminute001?from=im",
@@ -739,11 +639,6 @@ defmodule SalixIM.FeishuDocsTest do
                "todos" => [%{"content" => "写发布说明"}],
                "transcript" => "说话人 1: 我们下周发布。"
              }
-
-      assert result["__ifc__"] == %{"label" => ["scope|#{@connect_id}|oc_team"]}
-
-      assert [members] = requests("GET", "/open-apis/drive/v1/permissions/obcnminute001/members")
-      assert members.query["type"] == "minutes"
     end
 
     test "search sends the filters Feishu expects and needs at least one", ctx do
@@ -794,10 +689,8 @@ defmodule SalixIM.FeishuDocsTest do
   end
 
   describe "reading a Base and a spreadsheet" do
-    test "a Base link is read as the bot, its table and view are the defaults, and the read is labelled",
+    test "a Base link is read as the bot, and its table and view are the defaults",
          ctx do
-      ifc_mode(ctx.group_id, "enforce")
-
       FakeFeishu.route(
         "GET",
         "/open-apis/bitable/v1/apps/BaseApp0001",
@@ -840,10 +733,6 @@ defmodule SalixIM.FeishuDocsTest do
         })
       )
 
-      audience_routes("BaseApp0001", "closed", [
-        %{"member_type" => "openchat", "member_id" => "oc_team", "perm" => "view"}
-      ])
-
       link = "https://acme.feishu.cn/base/BaseApp0001?table=tblOrders&view=vew2026"
 
       assert {:ok, base} =
@@ -853,11 +742,6 @@ defmodule SalixIM.FeishuDocsTest do
       assert base["default_table_id"] == "tblOrders"
       assert base["default_view_id"] == "vew2026"
       assert [%{"table_id" => "tblOrders"}] = base["tables"]
-      assert base["__ifc__"] == %{"label" => ["scope|#{@connect_id}|oc_team"]}
-
-      # A Base's permissions are a bitable's, not a document's.
-      assert [members] = requests("GET", "/open-apis/drive/v1/permissions/BaseApp0001/members")
-      assert members.query["type"] == "bitable"
 
       assert {:ok, fields} =
                Feishu.call(ctx.router_id, ctx.connect, "feishu.list_base_fields", %{
@@ -883,7 +767,6 @@ defmodule SalixIM.FeishuDocsTest do
       assert records["has_more"] == true
       assert records["next_page_token"] == "next1"
       assert records["total"] == 2
-      assert records["__ifc__"] == %{"label" => ["scope|#{@connect_id}|oc_team"]}
 
       assert [search] =
                requests(
@@ -939,12 +822,6 @@ defmodule SalixIM.FeishuDocsTest do
                Feishu.call(ctx.router_id, ctx.connect, "feishu.list_base_records", %{
                  "base" => "BaseApp0001"
                })
-
-      # Every table operation is a read in information flow control: its
-      # result is labelled, and it sends nothing anywhere.
-      for api <- SalixIM.Provider.OperationRegistry.feishu_table_api_names() do
-        assert {:read, _} = SalixAgent.IFC.Destination.describe("im_api." <> api, %{}, %{})
-      end
     end
 
     test "a page of records larger than one tool result is staged in the workspace", ctx do
@@ -989,9 +866,7 @@ defmodule SalixIM.FeishuDocsTest do
       assert search.query["page_size"] == "500"
     end
 
-    test "a spreadsheet link is read in bounded ranges and labelled by its link setting", ctx do
-      ifc_mode(ctx.group_id, "enforce")
-
+    test "a spreadsheet link is read in bounded ranges", ctx do
       FakeFeishu.route(
         "GET",
         "/open-apis/sheets/v3/spreadsheets/Sheet0000001",
@@ -1030,8 +905,6 @@ defmodule SalixIM.FeishuDocsTest do
         })
       )
 
-      audience_routes("Sheet0000001", "tenant_readable", [])
-
       link = "https://acme.feishu.cn/sheets/Sheet0000001?sheet=sh01"
 
       assert {:ok, sheet} =
@@ -1042,11 +915,6 @@ defmodule SalixIM.FeishuDocsTest do
 
       assert [%{"sheet_id" => "sh01", "grid_properties" => %{"row_count" => 1000}}] =
                sheet["sheets"]
-
-      assert sheet["__ifc__"] == %{"label" => ["space|#{@connect_id}"]}
-
-      assert [members] = requests("GET", "/open-apis/drive/v1/permissions/Sheet0000001/members")
-      assert members.query["type"] == "sheet"
 
       assert {:ok, range} =
                Feishu.call(ctx.worker_id, ctx.connect, "feishu.get_sheet_range", %{
@@ -1063,7 +931,6 @@ defmodule SalixIM.FeishuDocsTest do
       assert range["has_more"] == true
       assert range["next_range"] == "A4:C6"
       assert range["sheet_row_count"] == 1000
-      assert range["__ifc__"] == %{"label" => ["space|#{@connect_id}"]}
 
       assert [read] =
                requests("GET", "/open-apis/sheets/v2/spreadsheets/Sheet0000001/values/sh01!A1:C3")
@@ -1086,8 +953,6 @@ defmodule SalixIM.FeishuDocsTest do
 
     test "an advanced-permission Base is private to the agent, a share link names no Base, and views page",
          ctx do
-      ifc_mode(ctx.group_id, "enforce")
-
       FakeFeishu.route(
         "GET",
         "/open-apis/bitable/v1/apps/BaseAdv0001",
@@ -1121,14 +986,7 @@ defmodule SalixIM.FeishuDocsTest do
         })
       )
 
-      # The Base is shared with a chat, but advanced permissions give each
-      # collaborator its own rows: the chat is not the audience of what the
-      # app read.
-      audience_routes("BaseAdv0001", "closed", [
-        %{"member_type" => "openchat", "member_id" => "oc_team", "perm" => "view"}
-      ])
-
-      assert {:ok, %{"is_advanced" => true, "__ifc__" => %{"label" => ["agent_private"]}}} =
+      assert {:ok, %{"is_advanced" => true}} =
                Feishu.call(ctx.router_id, ctx.connect, "feishu.get_base", %{
                  "base" => "BaseAdv0001"
                })
@@ -1139,12 +997,11 @@ defmodule SalixIM.FeishuDocsTest do
                  "table_id" => "tblPay"
                })
 
-      assert fields["__ifc__"] == %{"label" => ["agent_private"]}
       assert [%{"view_id" => "vewAll"}] = fields["views"]
       assert fields["views_has_more"] == true
       assert fields["views_next_page_token"] == "v2"
 
-      assert {:ok, %{"__ifc__" => %{"label" => ["agent_private"]}}} =
+      assert {:ok, _} =
                Feishu.call(ctx.worker_id, ctx.connect, "feishu.list_base_records", %{
                  "base" => "BaseAdv0001",
                  "table_id" => "tblPay"
@@ -1367,37 +1224,6 @@ defmodule SalixIM.FeishuDocsTest do
 
       assert {:ok, connects} = SalixIM.Provider.list_connects(ctx.worker_id)
       assert Enum.any?(connects, &(&1["connect_id"] == @connect_id))
-    end
-  end
-
-  describe "a write's destination" do
-    test "is the space unless the document's link is open to anyone, and public when unknown",
-         ctx do
-      ifc_mode(ctx.group_id, "enforce")
-      audience_routes("DocxTenant01", "closed", [])
-      audience_routes("DocxPublic01", "anyone_readable", [])
-
-      resolve = fn document ->
-        {:ok, reply} =
-          SalixIM.IFC.Facts.resolve(%{
-            "tenant_id" => ctx.connect["tenant_id"],
-            "group_id" => ctx.group_id,
-            "destination" => %{
-              "kind" => "provider_document",
-              "connect_id" => @connect_id,
-              "document" => document,
-              "document_type" => ""
-            }
-          })
-
-        reply["destination"]
-      end
-
-      assert %{"label" => ["space|" <> @connect_id], "writers" => "any"} =
-               resolve.("DocxTenant01")
-
-      assert %{"label" => ["public"], "writers" => "any"} = resolve.("DocxPublic01")
-      assert %{"label" => ["public"], "writers" => "unknown"} = resolve.("DocxMissing1")
     end
   end
 
@@ -1879,57 +1705,6 @@ defmodule SalixIM.FeishuDocsTest do
                "Bearer u-feishu-ray"
     end
 
-    test "a search is labelled by the identities whose items it returns", ctx do
-      ifc_mode(ctx.group_id, "enforce")
-
-      hit = %{
-        "title_highlighted" => "Plan",
-        "result_meta" => %{
-          "url" => "https://x.feishu.cn/docx/DocxPlan00001",
-          "token" => "DocxPlan00001"
-        }
-      }
-
-      route = fn app_answer ->
-        FakeFeishu.route("POST", "/open-apis/search/v2/doc_wiki/search", fn
-          %{"__authorization" => "Bearer t-docs"} -> app_answer
-          %{"__authorization" => "Bearer u-feishu-ray"} -> ok(%{"res_units" => [hit]})
-          _ann -> ok(%{"res_units" => []})
-        end)
-      end
-
-      route.(ok(%{"res_units" => []}))
-
-      assert {:ok, %{"__ifc__" => ray_only}} =
-               worker_call(ctx, "feishu.search_docs", %{
-                 "query" => "Plan",
-                 "account" => "feishu-ray"
-               })
-
-      refute ray_only == %{"label" => ["agent_private"]}
-
-      # The app finds nothing, or fails: only Ray's items come back, labelled as Ray's.
-
-      assert {:ok, %{"documents" => [%{"account" => "feishu-ray"}], "__ifc__" => ^ray_only}} =
-               worker_call(ctx, "feishu.search_docs", %{"query" => "Plan"})
-
-      route.(%{"code" => 99_991_672, "msg" => "no permission"})
-
-      assert {:ok,
-              %{
-                "documents" => [_],
-                "failed_accounts" => [%{"account" => "app"}],
-                "__ifc__" => ^ray_only
-              }} =
-               worker_call(ctx, "feishu.search_docs", %{"query" => "Plan"})
-
-      # An item the app found has no audience this read can name.
-      route.(ok(%{"res_units" => [hit]}))
-
-      assert {:ok, %{"__ifc__" => %{"label" => ["agent_private"]}}} =
-               worker_call(ctx, "feishu.search_docs", %{"query" => "Plan"})
-    end
-
     test "a search reads as ten identities per call and continues with accounts_from", ctx do
       SystemsRuntime.put_env(:salix_im, :feishu_user_accounts_mod, ManyAccounts)
 
@@ -2089,9 +1864,7 @@ defmodule SalixIM.FeishuDocsTest do
       :ok
     end
 
-    test "a spreadsheet and a Base are read and labelled as the account", ctx do
-      ifc_mode(ctx.group_id, "enforce")
-
+    test "a spreadsheet and a Base are read as the account", ctx do
       FakeFeishu.route(
         "GET",
         "/open-apis/sheets/v3/spreadsheets/Sheet0000001",
@@ -2116,14 +1889,6 @@ defmodule SalixIM.FeishuDocsTest do
         ok(%{"items" => [%{"table_id" => "tblOrders"}], "has_more" => false})
       )
 
-      audience_routes("Sheet0000001", "closed", [
-        %{"member_type" => "openchat", "member_id" => "oc_team", "perm" => "view"}
-      ])
-
-      audience_routes("BaseApp0001", "closed", [
-        %{"member_type" => "openchat", "member_id" => "oc_team", "perm" => "view"}
-      ])
-
       assert {:ok, %{"sheets" => [%{"sheet_id" => "sh01"}]} = sheet} =
                worker_call(ctx, "feishu.get_sheet", %{
                  "sheet" => "https://acme.feishu.cn/sheets/Sheet0000001",
@@ -2136,21 +1901,10 @@ defmodule SalixIM.FeishuDocsTest do
                  "account" => "feishu-ann"
                })
 
-      # The audience the person may list labels the read, as for a document.
-      assert sheet["__ifc__"] == %{"label" => ["scope|#{@connect_id}|oc_team"]}
-      assert base["__ifc__"] == sheet["__ifc__"]
+      # Every table and wiki read runs as the person, never as the app.
+      refute Enum.any?(FakeFeishu.requests(), &(&1.authorization == "Bearer t-docs"))
 
-      # Every table, wiki and permission read runs as the person. The app
-      # only classifies the chat the label names, for the IFC projection
-      # (`SalixIM.IFC.Projection`), never a read of the table.
-      as_app =
-        for %{authorization: "Bearer t-docs"} = request <- FakeFeishu.requests(),
-            uniq: true,
-            do: {request.method, request.path}
-
-      assert as_app == [{"GET", "/open-apis/im/v1/chats/oc_team"}]
-
-      assert Enum.count(FakeFeishu.requests(), &(&1.authorization == "Bearer u-feishu-ann")) >= 6
+      assert Enum.count(FakeFeishu.requests(), &(&1.authorization == "Bearer u-feishu-ann")) == 4
     end
 
     test "a content write runs as the account, and sharing or deleting refuses one", ctx do

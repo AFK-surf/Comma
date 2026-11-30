@@ -29,12 +29,8 @@ defmodule SalixAgent.Tools.OAuth do
       through `SalixAgent.CapabilityRequestStore`, marks the tool call as
       async-running, and returns a generic `wait_set` session fact, from which
       an idle session derives the product `waiting` state.
-    * `oauth.request_authorization`'s result labels itself `{public}` in a
-      labelling session. `SalixAgent.IFC.Destination` gives the tool no effect,
-      so no `ifc.sources` is declared and the round's label would join the whole
-      context; one `agent_private` item then makes the link unsendable anywhere.
-      The result holds what the runtime just minted, so the model's `reason`
-      is not echoed in it.
+    * `oauth.request_authorization`'s result holds what the runtime just
+      minted, so the model's `reason` is not echoed in it.
     * `oauth.complete_authorization` is only a status polling tool. User/UI
       completion of the capability request resolves the async tool call through
       `SalixAgent.complete_async_tool_call/6`.
@@ -62,7 +58,6 @@ defmodule SalixAgent.Tools.OAuth do
 
   alias SalixAgent.{CapabilityRequestStore, OAuthCredentials, OAuthStore, Waits}
   alias SalixAgent.Tools.AsyncPolicy
-  alias SalixIFC.{Codec, Label}
   alias SalixStore.OAuth.AuthState
 
   # willow request_oauth_auth.go: default 10min, max 30min.
@@ -612,7 +607,6 @@ defmodule SalixAgent.Tools.OAuth do
            |> Map.merge(CapabilityRequestStore.execution_fields(request)),
            wait_set
          ]}
-        |> public_link(ctx)
       end
     end
   end
@@ -767,15 +761,6 @@ defmodule SalixAgent.Tools.OAuth do
 
   defp https_url("https://" <> _ = url), do: url
   defp https_url(_url), do: nil
-
-  # Silent for a session that is not labelling, as `SalixAgent.IFC.ConnectorLabels` is.
-  defp public_link({content, events} = result, ctx) do
-    if is_map(Map.get(ctx, :ifc)) do
-      {:tool_ifc, content, events, %{"label" => Codec.encode_label(Label.new([:public]))}}
-    else
-      result
-    end
-  end
 
   defp timeout_seconds(nil), do: @default_timeout_seconds
 
@@ -1059,7 +1044,6 @@ defmodule SalixAgent.Tools.OAuth do
   defp authorization_instructions(nil),
     do:
       "Post the authorization_url to the requester yourself through the current visible reply path; it is not delivered automatically. " <>
-        "The link carries nothing from the conversation, so send it with ifc sources []. " <>
         "Call the matching im_api.* operation directly when provider/connect/API are known; use IM discovery/help only when those facts are missing. " <>
         "Ask the user to complete the browser flow, then call oauth.complete_authorization with this state to verify the outcome."
 

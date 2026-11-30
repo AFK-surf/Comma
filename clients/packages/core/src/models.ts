@@ -626,8 +626,7 @@ export class Models {
     return Effect.gen({ self: this }, function* () {
       if (!this.#workspaces.list(account)?.some((w) => w.id === prefer))
         yield* this.#workspaces.refresh(Priority.shown).pipe(Effect.ignore);
-      const list = this.#workspaces.list(account) ?? [];
-      return (list.find((w) => w.id === prefer) ?? list[0])?.id ?? null;
+      return this.#workspaces.resolveForAccount(account, prefer)?.id ?? null;
     });
   }
 

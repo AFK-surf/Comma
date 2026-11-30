@@ -109,10 +109,10 @@ defmodule SalixWeb.Router do
           read_bounded_body(conn, opts, 2_048)
 
         SalixWeb.Auth.composio_webhook_path?(conn.request_path) ->
-          read_bounded_body(conn, opts, 16 * 1024)
+          read_bounded_body(conn, opts, 512 * 1024)
 
         SalixWeb.Auth.loop_webhook_path?(conn.request_path) ->
-          read_bounded_body(conn, opts, 16 * 1024)
+          read_bounded_body(conn, opts, 2 * 1024 * 1024)
 
         SalixWeb.TwilioWebhook.webhook_path?(conn.request_path) ->
           read_bounded_body(conn, opts, SalixWeb.TwilioWebhook.max_body_bytes())
@@ -135,7 +135,8 @@ defmodule SalixWeb.Router do
   # further, and an over-limit request reaches the handler as an empty body
   # flagged `:raw_body_too_large` (docs/product-features.md).
   defp read_bounded_body(conn, opts, limit) do
-    opts = opts |> Keyword.put(:length, limit) |> Keyword.put(:read_length, limit)
+    read_limit = limit + 1
+    opts = opts |> Keyword.put(:length, read_limit) |> Keyword.put(:read_length, read_limit)
 
     case Plug.Conn.read_body(conn, opts) do
       {:ok, body, conn} when byte_size(body) <= limit -> {:ok, body, conn}

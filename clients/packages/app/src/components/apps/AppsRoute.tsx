@@ -32,7 +32,7 @@ import {
   type ReactNode,
   type RefObject,
 } from "react";
-import { useActiveWorkspaceId } from "../activeWorkspace";
+import { useActiveWorkspaceId, useFollowWorkspace } from "../activeWorkspace";
 import {
   appsSidebarHost,
   useOptionalChatSidebar,
@@ -66,6 +66,8 @@ export function AppsRoute({
 }) {
   const messages = useCommaMessages();
   const workspace = useActiveWorkspaceId();
+  // An app's address names the workspace it was added to: the app moves there with it.
+  useFollowWorkspace(settingsFor?.workspaceId ?? openFor?.workspaceId);
   const call = useCall();
   const navigate = useNavigate();
   const newApp = useNewApp();

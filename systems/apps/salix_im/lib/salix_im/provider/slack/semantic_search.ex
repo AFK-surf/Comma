@@ -26,10 +26,6 @@ defmodule SalixIM.Provider.Slack.SemanticSearch do
          :ok <- authorize(connect, args.channel) do
       {:ok,
        %{
-         # Semantic search is bounded to one channel, so the whole result
-         # carries that channel's audience (§3.3). The reserved key is popped
-         # by `SalixAgent.Tools.IMRouter` before encoding.
-         "__ifc__" => SalixIM.IFC.ReadLabels.for_scope(connect, args.channel),
          "messages" => messages,
          "coverage" => %{
            "kind" => "messages_and_attachments",

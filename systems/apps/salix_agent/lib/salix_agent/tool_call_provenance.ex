@@ -161,7 +161,7 @@ defmodule SalixAgent.ToolCallProvenance do
     do: origins != [] and Enum.all?(origins, &proactive_handoff?/1)
 
   defp proactive_handoff?(origin),
-    do: origin["proactive_handoff"] == true and not SalixAgent.IFC.human_authored?(origin)
+    do: origin["proactive_handoff"] == true and not SalixAgent.Principal.human_authored?(origin)
 
   def origins(context) do
     case value(context, :trusted_origins) do
@@ -259,12 +259,7 @@ defmodule SalixAgent.ToolCallProvenance do
       Map.update!(result, key, fn events ->
         Enum.map(events, fn
           %{"type" => "async_tool_call_started"} = event ->
-            event = stamp(event, context)
-
-            case value(context, :ifc_view_label) do
-              label when is_list(label) -> Map.put(event, "ifc_view_label", label)
-              _ -> event
-            end
+            stamp(event, context)
 
           %{"type" => "wait_set", "wait" => wait} = event when is_map(wait) ->
             Map.put(event, "wait", stamp(wait, context))

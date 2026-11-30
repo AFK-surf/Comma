@@ -625,12 +625,6 @@ defmodule SalixAgent.InternalSessionStore.PG do
       Repo.query!("DELETE FROM #{table} WHERE agent_id = $1 AND session_id = $2", scope)
     end
 
-    try do
-      SalixAgent.LivingHandoff.delete_cache_entry(agent_id, session_id)
-    rescue
-      _ -> :ok
-    end
-
     :ok
   end
 

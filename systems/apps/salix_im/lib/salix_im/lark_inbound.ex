@@ -15,10 +15,9 @@ defmodule SalixIM.LarkInbound do
     * `im.message.recalled_v1`: a message was recalled. It is recorded and
       asks nothing of the Router.
     * `card.action.trigger`: a person pressed a button of a card. A press on
-      the declassification card (`SalixIM.IFC.LarkConfirmation`) settles its
-      request and never reaches the Router. A press on a question card
-      (`SalixIM.QuestionCard`) is the presser's message to the Router. Either
-      way the answer to the callback is the card that replaces the question.
+      a question card (`SalixIM.QuestionCard`) is the presser's message to the
+      Router. The answer to the callback is the card that replaces the
+      question.
     * `im.chat.member.bot.added_v1`: the bot was added to a group chat. The
       Router decides whether to introduce itself there
       (`SalixIM.LarkChatJoin`).
@@ -98,7 +97,6 @@ defmodule SalixIM.LarkInbound do
     QuestionCard
   }
 
-  alias SalixIM.IFC.LarkConfirmation
   alias SalixIM.Ports.LarkMeetingBot, as: LarkMeetingBotPort
   alias SalixIM.Provider.Lark.{Message, MeetingBot}
   alias SalixIM.Provider.LarkSuite.Addressee, as: LarkSuiteAddressee
@@ -347,15 +345,8 @@ defmodule SalixIM.LarkInbound do
       QuestionCard.feishu_action?(envelope) ->
         answer_question(connect, envelope, request_id)
 
-      not LarkConfirmation.action?(envelope) ->
-        {:ignored, :event_not_routed}
-
       true ->
-        case LarkConfirmation.apply_action(connect, envelope) do
-          {:ok, response} -> {:card, response}
-          {:error, {:ignored, _reason}} -> {:ignored, :card_action_ignored}
-          {:error, _reason} = error -> error
-        end
+        {:ignored, :event_not_routed}
     end
   end
 
@@ -383,16 +374,14 @@ defmodule SalixIM.LarkInbound do
          %{"header" => %{"event_type" => "im.chat.member.bot.added_v1"}} = envelope,
          _request_id
        ) do
-    SalixIM.IFC.Projection.observe_bot_event(connect, envelope)
     SalixIM.LarkChatJoin.enqueue("lark", connect, envelope)
   end
 
   defp dispatch(
-         connect,
-         %{"header" => %{"event_type" => "im.chat.member.bot.deleted_v1"}} = envelope,
+         _connect,
+         %{"header" => %{"event_type" => "im.chat.member.bot.deleted_v1"}},
          _request_id
        ) do
-    SalixIM.IFC.Projection.observe_bot_event(connect, envelope)
     {:ignored, :bot_left_chat}
   end
 
@@ -531,7 +520,7 @@ defmodule SalixIM.LarkInbound do
     end
   end
 
-  # The values of a card press this module and `LarkConfirmation` read. Lark
+  # The values of a card press this module reads. Lark
   # sends the `value` of a button as an object, or as its JSON string.
   defp card_action_shape?(envelope) do
     shape?(envelope, ["event", "operator"], :object) and

@@ -227,8 +227,10 @@ function applyFrame(s: CloudState, body: any) {
     });
   } else if (body?.type === "revoke" && isRevocation(body)) {
     s.update((st) => {
+      const existing = st.revocations.find((r) => r.kind === body.kind && r.id === body.id);
+      const at = existing ? Math.max(existing.at, body.at) : body.at;
       st.revocations = st.revocations.filter((r) => !(r.kind === body.kind && r.id === body.id));
-      st.revocations.push({ kind: body.kind, id: body.id, at: body.at });
+      st.revocations.push({ kind: body.kind, id: body.id, at });
     });
   }
 }

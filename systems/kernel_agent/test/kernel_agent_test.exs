@@ -382,8 +382,6 @@ defmodule KernelAgentTest do
     {:error, overflow}
   end
 
-  defp summary(text), do: {:final, "<compaction-summary>#{text}</compaction-summary>"}
-
   defp user_texts(request),
     do: for(%{role: "user", content: content} <- request, do: content)
 
@@ -395,15 +393,11 @@ defmodule KernelAgentTest do
     end
   end
 
-  # The kernel asks for compaction when the observed prompt passes 0.9 of the
-  # window. The summary replaces the earlier turn, and the new input stays
-  # verbatim.
-  test "a prompt near the context window compacts before the next round", ctx do
-    Script.push(ctx.llm, [
-      echo_with_usage(9_500),
-      summary("alice said hello and got a reply"),
-      echo()
-    ])
+  # The kernel hands over when the observed prompt passes 0.9 of the window.
+  # No model call summarizes: a fixed preamble replaces the earlier turn, and
+  # the new input stays verbatim.
+  test "a prompt near the context window hands over before the next round", ctx do
+    Script.push(ctx.llm, [echo_with_usage(9_500), echo()])
 
     agent = start(ctx, context_tokens: 10_000)
     assert :committed = KernelAgent.send(agent, "alice", "hello")
@@ -411,24 +405,23 @@ defmodule KernelAgentTest do
     assert :committed = KernelAgent.send(agent, "alice", "again")
     :ok = Session.await_idle(agent)
 
-    [_first, compaction, round] = Script.requests(ctx.llm)
-    assert List.last(user_texts(compaction)) =~ "<compaction-summary>"
-    assert field(agent, :summary) =~ "alice said hello and got a reply"
-    assert Enum.any?(round, &(&1[:role] == "summary"))
+    [_first, round] = Script.requests(ctx.llm)
+    assert field(agent, :summary_sequence) == 1
+    assert field(agent, :summary) == nil
+
+    assert [%{content: preamble}] =
+             Enum.filter(round, &(&1[:role] == "summary" and &1[:content] =~ "<context-handover"))
+
+    refute preamble =~ "hello"
+    refute preamble =~ "request in progress"
     assert user_texts(round) == ["[conversation alice] again"]
     assert [_, %{"text" => "hi alice"}] = KernelAgent.messages(ctx.root, "alice")
   end
 
-  # Each response records the compaction generation of its request, so usage
-  # after a summary triggers the next compaction.
-  test "automatic compaction runs again after the first summary", ctx do
-    Script.push(ctx.llm, [
-      echo_with_usage(9_500),
-      summary("first"),
-      echo_with_usage(9_500),
-      summary("second"),
-      echo_with_usage(9_500)
-    ])
+  # Each response records the generation of its request, so only a call of
+  # the new generation can trigger the next handover.
+  test "automatic handover runs again after a call of the new generation", ctx do
+    Script.push(ctx.llm, [echo_with_usage(9_500), echo_with_usage(9_500), echo_with_usage(9_500)])
 
     agent = start(ctx, context_tokens: 10_000)
 
@@ -437,16 +430,15 @@ defmodule KernelAgentTest do
       :ok = Session.await_idle(agent)
     end
 
-    assert length(Script.requests(ctx.llm)) == 5
+    assert length(Script.requests(ctx.llm)) == 3
     assert field(agent, :summary_sequence) == 2
-    assert field(agent, :summary) =~ "second"
     assert length(KernelAgent.messages(ctx.root, "alice")) == 3
   end
 
-  # After an overflow the kernel asks for one recovery. The session compacts
-  # the finished history, and the next request fits.
-  test "a context overflow compacts the session and the request runs again", ctx do
-    Script.push(ctx.llm, [echo(), overflow(), summary("an earlier greeting"), echo()])
+  # After an overflow the kernel hands over once. The new generation starts
+  # after the finished history, and the request runs again.
+  test "a context overflow hands over and the request runs again", ctx do
+    Script.push(ctx.llm, [echo(), overflow(), echo()])
 
     agent = start(ctx)
     assert :committed = KernelAgent.send(agent, "alice", "hello")
@@ -454,32 +446,16 @@ defmodule KernelAgentTest do
     assert :committed = KernelAgent.send(agent, "alice", "again")
     :ok = Session.await_idle(agent)
 
-    assert length(Script.requests(ctx.llm)) == 4
-    assert field(agent, :summary) =~ "an earlier greeting"
+    assert length(Script.requests(ctx.llm)) == 3
+    assert field(agent, :summary_sequence) == 1
+    assert field(agent, :handover)["reason"] == "context_overflow"
     assert [_, %{"text" => "hi alice"}] = KernelAgent.messages(ctx.root, "alice")
     assert status(agent) == :idle
   end
 
-  # A summary without its tags is an invalid answer. The kernel does not
-  # retry it: it writes the recovery summary, which points to the raw
-  # transcript, and the round runs.
-  test "a summary without tags is replaced by the recovery summary", ctx do
-    Script.push(ctx.llm, [echo_with_usage(9_500), {:final, "no tags here"}, echo()])
-
-    agent = start(ctx, context_tokens: 10_000)
-    assert :committed = KernelAgent.send(agent, "alice", "hello")
-    :ok = Session.await_idle(agent)
-    assert :committed = KernelAgent.send(agent, "alice", "again")
-    :ok = Session.await_idle(agent)
-
-    assert field(agent, :summary) =~ "System recovery summary"
-    assert field(agent, :summary) =~ "Failure category: invalid_compaction_summary."
-    assert [_, %{"text" => "hi alice"}] = KernelAgent.messages(ctx.root, "alice")
-  end
-
-  # Over HTTP the kernel encodes the compaction request for the provider:
-  # the same system prompt and tools as a round, and the instruction last.
-  test "compaction over the HTTP provider path", ctx do
+  # Over HTTP the request after a handover carries the preamble; no request
+  # asks the provider for a summary.
+  test "a handover over the HTTP provider path", ctx do
     turn = fn id, text, tokens ->
       %{
         "id" => id,
@@ -502,22 +478,9 @@ defmodule KernelAgentTest do
       }
     end
 
-    summary = %{
-      "id" => "msg_s",
-      "type" => "message",
-      "role" => "assistant",
-      "model" => "claude-test",
-      "stop_reason" => "end_turn",
-      "content" => [
-        %{"type" => "text", "text" => "<compaction-summary>a greeting</compaction-summary>"}
-      ],
-      "usage" => %{"input_tokens" => 20, "output_tokens" => 5}
-    }
-
     {port, _server} =
       KernelAgent.FakeProvider.start([
         {200, JSON.encode!(turn.("1", "first", 9_500))},
-        {200, JSON.encode!(summary)},
         {200, JSON.encode!(turn.("2", "second", 30))}
       ])
 
@@ -542,21 +505,17 @@ defmodule KernelAgentTest do
     :ok = Session.await_idle(agent)
 
     assert_received {:provider_request, _headers, _first}
-    assert_received {:provider_request, _headers, compaction}
-    compaction = JSON.decode!(compaction)
-    assert Enum.map(compaction["tools"], & &1["name"]) == ["call", "end_turn"]
-    assert compaction["system"] != nil
-    %{"role" => "user", "content" => content} = List.last(compaction["messages"])
-    assert inspect(content) =~ "<compaction-summary>"
-
-    assert field(agent, :summary) =~ "a greeting"
+    assert_received {:provider_request, _headers, second}
+    assert second =~ "context-handover"
+    refute second =~ "compaction-summary"
+    assert field(agent, :summary_sequence) == 1
     assert [_, %{"text" => "second"}] = KernelAgent.messages(ctx.root, "alice")
   end
 
-  # Fresh input is never summarized. When nothing else can be compacted, the
-  # recovery makes no progress, and the kernel ends the request with a
-  # model-failure notice instead of sending the same request again.
-  test "an overflow that compaction cannot reduce ends the request", ctx do
+  # Fresh input never leaves the context. When no earlier message can leave
+  # it, the handover makes no progress, and the kernel ends the request with
+  # a model-failure notice instead of sending the same request again.
+  test "an overflow that a handover cannot reduce ends the request", ctx do
     Script.push(ctx.llm, List.duplicate(overflow(), 10))
 
     agent = start(ctx)

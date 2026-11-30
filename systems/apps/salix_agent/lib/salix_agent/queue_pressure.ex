@@ -118,7 +118,7 @@ defmodule SalixAgent.QueuePressure do
         listed ++
         if(omitted > 0, do: ["- #{omitted} more"], else: []) ++
         [
-          "Finish the current request without further direct execution or investigation steps. Ending the turn does not continue this request later: nothing wakes you for it again unless its person writes. Before you end, give remaining work to a Task with task.create and wait_for that result, or tell the person what is done and what is blocked. If the current request is complete, call end_turn with outcome=done and reply matching its disclosed schema for its unsent final answer or status note. Include its IFC declaration in reply when needed. If the answer was already sent, omit reply. Queued requests have separate activations and do not prevent the current request from ending. Do not answer them here."
+          "Finish the current request without further direct execution or investigation steps. Ending the turn does not continue this request later: nothing wakes you for it again unless its person writes. Before you end, give remaining work to a Task with task.create and wait_for that result, or tell the person what is done and what is blocked. If the current request is complete, call end_turn with outcome=done and reply matching its disclosed schema for its unsent final answer or status note. If the answer was already sent, omit reply. Queued requests have separate activations and do not prevent the current request from ending. Do not answer them here."
         ]
 
     content = Enum.join(lines, "\n")

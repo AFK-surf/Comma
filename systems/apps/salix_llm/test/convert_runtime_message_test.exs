@@ -198,15 +198,6 @@ defmodule SalixLlm.ConvertRuntimeMessageTest do
            ] = messages
   end
 
-  test "an IFC source marker becomes the result's ref and JSON content stays structured" do
-    marked = Map.put(Enum.at(@messages, 1), :content, "[src:a-42]\n" <> @bounded_async_result)
-
-    [_, _, %{"content" => result}, _] =
-      ConvertOpenAI.to_chat(List.replace_at(@messages, 1, marked))
-
-    assert %{"ref" => "src:a-42", "content" => %{"tool_call_id" => "call-1"}} = payload(result)
-  end
-
   test "a runtime message inside a pending tool batch follows the batch results" do
     chat =
       ConvertOpenAI.to_chat([

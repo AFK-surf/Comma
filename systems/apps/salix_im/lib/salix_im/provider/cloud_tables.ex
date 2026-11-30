@@ -9,13 +9,8 @@ defmodule SalixIM.Provider.CloudTables do
   a table only when it is shared with a chat that includes the bot, shared
   with the app, or open by link inside the tenant. A read that names a
   signed-in account gets a connect that acts as that person, as a document
-  read does, and every request below, the wiki node lookup and the audience
-  read included, then runs as that person. Every read is read-only and
-  carries the audience label that `SalixIM.IFC.ReadLabels` derives from the
-  table's collaborators and link setting, with the same resolver as a
-  document. An audience the reading identity may not list is unknown, and a
-  Base with advanced permissions restricts rows and fields per collaborator,
-  so its audience is unknown too: both carry the fail-closed label.
+  read does, and every request below, the wiki node lookup included, then
+  runs as that person. Every read is read-only.
 
   Reads are bounded: one page of records at a time, at most 500 rows of a
   spreadsheet per call with one `next_range` cursor over the sheet, and a result
@@ -25,7 +20,6 @@ defmodule SalixIM.Provider.CloudTables do
 
   import SalixIM.Provider.Util, only: [str: 1, int_or: 2, maybe_put: 3]
 
-  alias SalixIM.IFC.ReadLabels
   alias SalixIM.Ports.AgentWorkspace
 
   @type binding :: %{
@@ -94,8 +88,7 @@ defmodule SalixIM.Provider.CloudTables do
          "default_view_id" => ref.view_id
        }
        |> Map.merge(page(tables, "tables"))
-       |> maybe_put("wiki_node", target.node)
-       |> labelled(binding, connect, Map.put(target, :advanced, app["is_advanced"] == true))}
+       |> maybe_put("wiki_node", target.node)}
     end
   end
 
@@ -136,7 +129,7 @@ defmodule SalixIM.Provider.CloudTables do
           )
         end
 
-      with {:ok, result} <- staged, do: {:ok, labelled(result, binding, connect, target)}
+      with {:ok, result} <- staged, do: {:ok, result}
     end
   end
 
@@ -223,7 +216,7 @@ defmodule SalixIM.Provider.CloudTables do
                ),
                "The page is larger than one tool result. The full records of this page are at vfs_path as a JSON array; read it with fs.read_file, or ask for fewer rows with page_size or field_names."
              ) do
-        {:ok, labelled(result, binding, connect, target)}
+        {:ok, result}
       end
     end
   end
@@ -272,8 +265,7 @@ defmodule SalixIM.Provider.CloudTables do
          "default_sheet_id" => ref.sheet_id,
          "sheets" => sheets
        }
-       |> maybe_put("wiki_node", target.node)
-       |> labelled(binding, connect, target)}
+       |> maybe_put("wiki_node", target.node)}
     end
   end
 
@@ -328,7 +320,7 @@ defmodule SalixIM.Provider.CloudTables do
                content_path(binding, "sheets", "#{target.obj_token}-#{sheet_id}", range.text),
                "The range is larger than one tool result. The full rows are at vfs_path as a JSON array of rows; read it with fs.read_file, or ask for a smaller range."
              ) do
-        {:ok, labelled(result, binding, connect, target)}
+        {:ok, result}
       end
     end
   end
@@ -579,46 +571,6 @@ defmodule SalixIM.Provider.CloudTables do
 
   defp column_index(letters),
     do: letters |> String.to_charlist() |> Enum.reduce(0, &(&2 * 26 + (&1 - ?A + 1)))
-
-  # ---------------------------------------------------------------------------
-  # Results
-  # ---------------------------------------------------------------------------
-
-  defp labelled(result, binding, connect, target) do
-    case ReadLabels.for_document(connect, fn -> audience(binding, connect, target) end) do
-      nil -> result
-      ifc -> Map.put(result, "__ifc__", ifc)
-    end
-  end
-
-  # A Base with advanced permissions gives each collaborator its own rows and
-  # fields, so what the app read may be more than a collaborator sees: its
-  # audience is unknown, and the label fails closed.
-  defp audience(binding, connect, %{kind: "bitable"} = target) do
-    advanced =
-      case Map.fetch(target, :advanced) do
-        {:ok, advanced} ->
-          {:ok, advanced}
-
-        :error ->
-          with {:ok, app} <- base_app(binding, connect, target),
-               do: {:ok, app["is_advanced"] == true}
-      end
-
-    case advanced do
-      {:ok, true} ->
-        {:error,
-         "the Base uses advanced permissions, which restrict rows and fields per collaborator; its audience is unknown"}
-
-      {:ok, false} ->
-        binding.docs.permission_audience(connect, target)
-
-      {:error, _reason} = error ->
-        error
-    end
-  end
-
-  defp audience(binding, connect, target), do: binding.docs.permission_audience(connect, target)
 
   defp stage(agent_id, result, key, items, path, guidance) do
     encoded = Jason.encode!(items)

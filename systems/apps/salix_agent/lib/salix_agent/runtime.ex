@@ -137,10 +137,21 @@ defmodule SalixAgent.Runtime do
     end
   end
 
-  def compact_session(agent_or_id, session_id) do
+  def compact_session(agent_or_id, session_id),
+    do: handover_session(agent_or_id, session_id, "afresh")
+
+  def handover_session(agent_or_id, session_id, mode) when mode in ["afresh", "clear"] do
     with :ok <- require_session_id(session_id) do
       route_internal(agent_or_id, fn agent ->
-        InternalAgentRuntime.compact_session(agent["agent_id"], session_id)
+        InternalAgentRuntime.handover_session(agent["agent_id"], session_id, mode)
+      end)
+    end
+  end
+
+  def set_handover_cold_cache(agent_or_id, session_id, choice) do
+    with :ok <- require_session_id(session_id) do
+      route_internal(agent_or_id, fn agent ->
+        InternalAgentRuntime.set_handover_cold_cache(agent["agent_id"], session_id, choice)
       end)
     end
   end

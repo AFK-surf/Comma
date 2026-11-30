@@ -1964,18 +1964,16 @@ defmodule SalixWeb.RouterTest do
     assert replay.body["appended_count"] == 0
     assert replay.body["message_count"] == 5
 
-    Mock.script([{:final, "<compaction-summary>seeded transcript</compaction-summary>"}])
-
     compact = treq(:post, "/v1/runtime/agents/#{agent_id}/sessions/#{session_id}/compact")
     assert compact.status == 200
-    assert compact.body["status"] == "compacted"
+    assert compact.body["status"] == "handed_over"
 
     detail = treq(:get, "/v1/runtime/agents/#{agent_id}/sessions/#{session_id}").body
     assert detail["message_count"] == 5
     assert detail["compacted_through"] == 5
     assert detail["summary_sequence"] == 1
 
-    # Transfer the committed compaction target before checking archived receipts.
+    # Transfer the committed handover target before checking archived receipts.
     assert {:ok, head} = SalixAgent.InternalSessionStore.PG.archive_head(agent_id, session_id)
     assert {:ok, :archived} = SalixAgent.InternalSessionStore.archive_captured(head)
 
@@ -2589,10 +2587,10 @@ defmodule SalixWeb.RouterTest do
     assert forked.body["name"] == "Forked"
 
     # The live Agent may still be active when the control request arrives.
-    # Whether it compacts or defers, the seeded user request stays searchable.
+    # Whether it hands over or defers, the seeded user request stays searchable.
     compact = treq(:post, "/v1/runtime/agents/#{agent_id}/sessions/#{session_id}/compact")
     assert compact.status == 200
-    assert compact.body["status"] in ["noop", "compacted"]
+    assert compact.body["status"] in ["noop", "handed_over"]
 
     if compact.body["status"] == "noop" do
       assert compact.body["reason"] in ["session_active", "no_new_live_messages"]

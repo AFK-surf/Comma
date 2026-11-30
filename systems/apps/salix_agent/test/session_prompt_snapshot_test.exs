@@ -3,11 +3,10 @@ defmodule SalixAgent.SessionPromptSnapshotTest do
 
   @moduledoc """
   Activation records the current configuration prompt without replacing history.
-  Compaction uses the old prompt before recording its refreshed prompt.
   """
   use SystemsClock.Case, async: false
 
-  alias SalixAgent.{Compaction, Fleet, InternalSessionStore}
+  alias SalixAgent.{Fleet, InternalSessionStore}
 
   @session_id "ses1_0000000000000000102"
 
@@ -49,7 +48,6 @@ defmodule SalixAgent.SessionPromptSnapshotTest do
     SalixAgent.TestSupport.stop_all_agents()
     prev_backend = SystemsRuntime.get_env(:salix_store, :s3_backend)
     prev_llm = SystemsRuntime.get_env(:salix_agent, :llm)
-    prev_summarizer = SystemsRuntime.get_env(:salix_agent, :summarizer)
     prev_group_context = SystemsRuntime.get_env(:salix_agent, :group_context_mod)
 
     SystemsRuntime.put_env(:salix_store, :s3_backend, SalixStore.S3.Fake)
@@ -57,7 +55,6 @@ defmodule SalixAgent.SessionPromptSnapshotTest do
     capture_llm = start_supervised!(CaptureLLM)
     SystemsRuntime.PersistentTerm.put({CaptureLLM, :agent_pid}, capture_llm)
     SystemsRuntime.put_env(:salix_agent, :llm, CaptureLLM)
-    SystemsRuntime.delete_env(:salix_agent, :summarizer)
     SystemsRuntime.PersistentTerm.put({CaptureLLM, :test_pid}, SystemsRuntime.Proc.self())
     CaptureLLM.script([])
 
@@ -74,7 +71,6 @@ defmodule SalixAgent.SessionPromptSnapshotTest do
       SystemsRuntime.PersistentTerm.erase({CaptureLLM, :test_pid})
       restore(:salix_store, :s3_backend, prev_backend)
       restore(:salix_agent, :llm, prev_llm)
-      restore(:salix_agent, :summarizer, prev_summarizer)
       restore(:salix_agent, :group_context_mod, prev_group_context)
     end)
 

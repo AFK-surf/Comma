@@ -18,7 +18,6 @@ defmodule SalixAgent.MiniskillSelectorTest do
     DecideFixture.put_env(:event_archive_mod, DecideFixture.Archive)
     DecideFixture.put_env(:decide_test_pid, SystemsRuntime.Proc.self())
     DecideFixture.put_env(:decide_test_deny, false)
-    DecideFixture.put_env(:ifc_facts_mod, nil)
     old = SystemsRuntime.get_env(:salix_store, :s3_backend)
     SystemsRuntime.put_env(:salix_store, :s3_backend, S3.Fake)
     start_supervised!(S3.Fake)
@@ -133,13 +132,6 @@ defmodule SalixAgent.MiniskillSelectorTest do
     assert stored[:content] =~ "/.runtime/skills/build-1/SKILL.md"
     refute stored[:content] =~ "Instruction "
 
-    wire = SalixAgent.IFC.Context.build(session)
-
-    assert Enum.any?(
-             wire["items"],
-             &(&1["ref"] == "src:a-2" and &1["label"] == ["agent_private"])
-           )
-
     assert Enum.count(request(session), &mentions?(&1, "Build diagnostic 1")) == 1
 
     assert {:ok, restored} = session |> InternalSession.persist() |> InternalSession.load()
@@ -222,57 +214,6 @@ defmodule SalixAgent.MiniskillSelectorTest do
 
     assert {:error, :catalog_over_budget} = MiniskillSelector.request(worst_case, bloated)
     assert SalixAgent.SkillCatalog.miniskill_status(bloated) == "catalog_over_budget"
-  end
-
-  defmodule RestrictedFacts do
-    def mode(_, _), do: "enforce"
-
-    def resolve(_),
-      do:
-        {:ok,
-         %{
-           "mode" => "enforce",
-           "destination" => %{"label" => [], "writers" => "any"},
-           "scopes" => %{},
-           "membership" => %{},
-           "placements" => %{},
-           "receipts" => [],
-           "policy" => %{},
-           "display_names" => %{},
-           "now" => 1
-         }}
-  end
-
-  test "decision provider receives private evidence even when IFC is enforced", %{ctx: ctx} do
-    DecideFixture.put_env(:ifc_facts_mod, RestrictedFacts)
-
-    wire = %{
-      "requester" => "comma_user|u",
-      "source_scope" => ["group|" <> ctx.group_id],
-      "request" => "src:q-1",
-      "consumed_refs" => [],
-      "input_refs" => %{"source-1" => "src:q-1"},
-      "items" => [
-        %{
-          "ref" => "src:q-1",
-          "label" => ["agent_private"],
-          "integrity" => "command",
-          "principal" => "comma_user|u"
-        }
-      ]
-    }
-
-    selected =
-      MiniskillSelector.select(
-        [input()],
-        %{skills: [skill(ctx, "restricted")]},
-        Map.put(ctx, :ifc, wire),
-        System.monotonic_time(:millisecond) + 1000
-      )
-
-    assert [%{"outcome" => "selected", "skills" => [_]}] = selected["inputs"]
-    assert_receive {:decision_request, _, _, request}
-    assert request["state"]["message"]["text"] == "Fix the build"
   end
 
   test "untrusted runtime and assistant inputs do not trigger selection", %{ctx: ctx} do

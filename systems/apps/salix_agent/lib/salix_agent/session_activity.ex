@@ -26,11 +26,6 @@ defmodule SalixAgent.SessionActivity do
 
   defp internal(session) do
     cond do
-      # A running compaction is the session's current work, whatever its
-      # committed baseline says. The baseline returns once it ends.
-      value(session, "compacting") == true ->
-        activity(session, "active", "is compacting context...")
-
       value(session, "status") == "failed" or
           value(session, "activity_status") == "failed" ->
         error(session, "runtime_failed")
@@ -70,7 +65,7 @@ defmodule SalixAgent.SessionActivity do
     issue = text(value(session, "issue"))
     issue = if issue == "", do: default_issue, else: issue
 
-    message = error_text(issue)
+    message = error_text(issue, session)
 
     session
     |> activity("error", "error: #{message}")
@@ -130,6 +125,24 @@ defmodule SalixAgent.SessionActivity do
     end
   end
 
+  defp issue_detail("insufficient_credits", session) do
+    funding = value(session, "funding")
+
+    scope =
+      (is_map(funding) && bounded_text(funding["exhaustion_scope"])) ||
+        bounded_text(value(session, "exhaustion_scope"))
+
+    workspace_id =
+      (is_map(funding) && bounded_text(funding["workspace_id"])) ||
+        bounded_text(value(session, "workspace_id"))
+
+    %{
+      "exhaustion_scope" => scope,
+      "workspace_id" => workspace_id
+    }
+    |> compact_detail()
+  end
+
   defp issue_detail(_issue, _session), do: nil
 
   defp bounded_text(value) when is_binary(value) and byte_size(value) <= 200 do
@@ -173,6 +186,27 @@ defmodule SalixAgent.SessionActivity do
 
   defp put_optional(map, _key, nil), do: map
   defp put_optional(map, key, value), do: Map.put(map, key, value)
+
+  defp error_text("insufficient_credits", session) do
+    funding = value(session, "funding")
+
+    scope =
+      (is_map(funding) && bounded_text(funding["exhaustion_scope"])) ||
+        bounded_text(value(session, "exhaustion_scope"))
+
+    case scope do
+      "team_member_cap" ->
+        "monthly team workspace credit limit reached; contact your organization admin"
+
+      scope when scope in ["team_pool", "team_pool_exhausted"] ->
+        "organization team workspace credit pool is exhausted; contact your organization admin"
+
+      _ ->
+        error_text("insufficient_credits")
+    end
+  end
+
+  defp error_text(issue, _session), do: error_text(issue)
 
   defp error_text("native_start_unconfirmed"), do: "native start was not confirmed"
   defp error_text("runtime_observation_lost"), do: "runtime observation was lost"

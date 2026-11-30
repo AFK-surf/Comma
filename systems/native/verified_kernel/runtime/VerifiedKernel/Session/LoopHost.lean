@@ -65,7 +65,7 @@ def toolResultEvent (sessionId trace result id : Term) : KernelM Term := do
     (b "turn_id", atomFirst trace "turn_id"), (b "round_id", atomFirst trace "round_id"),
     (b "request_id", atomFirst trace "request_id"), (b "trace_id", atomFirst trace "trace_id"),
     (b "execution_timing", timing), (b "started_at", stamp "started_at_ms"),
-    (b "completed_at", stamp "completed_at_ms"), (b "ifc", atomFirst result "ifc"),
+    (b "completed_at", stamp "completed_at_ms"),
     (b "created_at", ← seconds)]
 
 private def eventMessageId (event : Term) : Term :=
@@ -293,10 +293,10 @@ private def assistantEvent (state spec facts id calls providerMeta : Term) : Ker
   let phase ← Presentation.policy (.tuple [a "event_phase", RoundQuery.textKey spec "vphase"])
   let llmError := metaField traceMeta "llm_error"
   let base := compact [(b "type", b "assistant"), (b "session_id", ← field state "session_id"),
-    (b "message_id", id), (b "ifc_view_label", RoundQuery.textKey facts "ifc_view_label"),
-    (b "content", RoundQuery.textKey spec "content"),
+    (b "message_id", id), (b "content", RoundQuery.textKey spec "content"),
     (b "tool_calls", list ((wrap calls).map normalizeCall)),
     (b "model", orElse (metaField traceMeta "model") (RoundQuery.textKey facts "model")),
+    (b "profile_id", RoundQuery.textKey facts "profile_id"), (b "protocol", RoundQuery.textKey facts "protocol"),
     (b "input_tokens", usage.get (b "prompt_tokens")), (b "output_tokens", usage.get (b "completion_tokens")),
     (b "cache_read_input_tokens", usage.get (b "cache_read_input_tokens")),
     (b "cache_write_input_tokens", usage.get (b "cache_write_input_tokens")),
@@ -405,7 +405,7 @@ def roundScope (state facts aid count : Term) : KernelM Term := do
 
 /-- The record for a `build_record` spec. `facts` carries `leading` (the
 activation's runtime payloads), `trace`, `model`, `provider_states`,
-`ifc_label`, `role`, `canonical_router` and `source_ids`. A tool record comes
+`role`, `canonical_router` and `source_ids`. A tool record comes
 with its terminal-reply scope and no planned admission. -/
 def loopRecord (state args : Term) : KernelM Term := do
   let .tuple [spec, facts] := args | fail "function_clause"
@@ -427,8 +427,6 @@ def loopRecord (state args : Term) : KernelM Term := do
       (b "base", i first)])]
   let recorded := orElse (RoundQuery.textKey spec "record_calls") calls
   let assistant ← assistantEvent state spec facts aid recorded providerMeta
-  let label := RoundQuery.textKey facts "ifc_label"
-  let assistant := if label == nil then assistant else assistant.put (b "ifc") (.map [(b "label", label)])
   let activity := Term.map [(b "type", b "activity_status"), (b "session_id", ← field state "session_id"),
     (b "activity_status", ← activityPhase calls)]
   let scope ← roundScope state facts aid (i (wrap calls).length)
@@ -487,7 +485,7 @@ private def guide (call reason target : Term) (envelope : Bool) (kind : String) 
 /-- One call through the envelope: a direct call of a capability tool, a
 call of `get_runtime_message` (direct or enveloped), or a `call` that targets
 `wait_for`, becomes guidance; a `call` becomes its target
-with the target's arguments, reply intent and IFC declaration. -/
+with the target's arguments and reply intent. -/
 private def envelopeCall (envelope : Bool) (call : Term) : KernelM Term := do
   let name ← text (nameOf call)
   if name == runtimeMessageName then
@@ -501,15 +499,14 @@ private def envelopeCall (envelope : Bool) (call : Term) : KernelM Term := do
     else pure call
   if nameOf call != b "call" || guidanceCall call then return call
   match ← VerifiedKernel.AgentLoop.CallEnvelope.decode (argsOf call) with
-  | .tuple [.atom "ok", target, params, ifc, intent] =>
+  | .tuple [.atom "ok", target, params, intent] =>
     if target == runtimeMessageName then
       return ← guide call (b runtimeMessageGuidance) target envelope "envelope_misuse"
     if target == b "wait_for" then
       return ← guide call (b "wait_for is a direct internal session control; call wait_for directly instead of using the call envelope")
         (b "wait_for") envelope "envelope_misuse"
-    let call := call.put (a "reply_intent") intent |>.put (a "name") target |>.put (b "name") target
+    return call.put (a "reply_intent") intent |>.put (a "name") target |>.put (b "name") target
       |>.put (a "args") params |>.put (b "args") params
-    return if ifc.isMap then call.put (a "ifc") ifc else call
   | .tuple [.atom "error", reason, target] => guide call reason target envelope "envelope_misuse"
   | _ => fail "function_clause"
 
@@ -593,7 +590,7 @@ def roundRequest (state config : Term) : KernelM Term := do
   match ← roundView state with
   | .tuple [.atom "ok", view] =>
     let request ← Request.dispatch state (.tuple [key "delta", key "protocol", key "cfg",
-      orElse (key "tools") (list []), orElse (key "mode") (b "complete")]) prefetched (key "ifc_projection")
+      orElse (key "tools") (list []), orElse (key "mode") (b "complete")]) prefetched
     let phase := orElse (view.get (b "phase")) (a "clean")
     let facts := base (view.get (b "source_ids")) (view.get (b "id_snapshot"))
       (orElse (view.get (b "guard")) phase) phase

@@ -295,6 +295,7 @@ export function contactsOf(
         source: "target-avatar",
         grant: target.grant_id,
         revision: owner.avatar_id,
+        ...(workspace ? { workspace } : {}),
       };
   }
   for (const grant of grants) {
@@ -358,6 +359,8 @@ export class TaskRequests {
   readonly #live: Live;
   /** What each shown page (`prefer`) has. */
   readonly #shown = new Map<string, Shown>();
+  /** Monotonic per-prefer sequence so stale in-flight responses from a previous workspace never overwrite newer state. */
+  readonly #loadSeq = new Map<string, number>();
   #accountKey: string | null = null;
 
   constructor(ctx: Ctx, workspaces: Workspaces) {
@@ -387,13 +390,24 @@ export class TaskRequests {
       }
     });
 
-    // A new account's Workspace is made after sign-in: a page read before it was ready reads again once it is, so
-    // its invite links and grants are there without a reload.
+    // A new account's Workspace is made after sign-in, or the active workspace switches:
+    // reload unscoped taskRequests topics (clearing stale data from the previous workspace)
+    // and any topic that previously had no resolved workspace.
     workspaces.onChange(() => {
-      for (const topic of this.#topics())
-        if (!this.#shown.get(String(topic.prefer ?? ""))?.workspace)
+      const activeId = workspaces.resolve("").workspace?.id ?? null;
+      for (const topic of this.#topics()) {
+        const prefer = String(topic.prefer ?? "");
+        const shown = this.#shown.get(prefer);
+        if (!shown?.workspace || (!prefer && shown.workspace !== activeId)) {
+          if (!prefer && shown?.workspace && shown.workspace !== activeId) {
+            this.#bumpSeq(prefer);
+            this.#shown.delete(prefer);
+            kernel.store.invalidate(topic);
+          }
           // Read without asking for the list again: that asking is what tells this listener.
           this.#live.run(topic, this.#load(topic, false));
+        }
+      }
     });
 
     const change = <S extends z.ZodType>(
@@ -653,20 +667,24 @@ export class TaskRequests {
         doing: true,
         run: (p) => {
           const request = params.string(p, "request");
-          return change(
-            "POST",
-            route`/v1/comma/sent-task-requests/${request}/withdraw`,
-            sentSchema
-          ).pipe(Effect.as(null));
+          const workspace =
+            params.optional(p, "workspace", 256) ??
+            this.#workspaces.resolve("").workspace?.id;
+          const path = `${route`/v1/comma/sent-task-requests/${request}/withdraw`}${workspace ? `?workspace_id=${encodeURIComponent(workspace)}` : ""}`;
+          return change("POST", path, sentSchema).pipe(Effect.as(null));
         },
       },
       "taskRequests.hide": {
         doing: true,
         run: (p) => {
           const request = params.string(p, "request");
+          const workspace =
+            params.optional(p, "workspace", 256) ??
+            this.#workspaces.resolve("").workspace?.id;
+          const path = `${route`/v1/comma/sent-task-requests/${request}`}${workspace ? `?workspace_id=${encodeURIComponent(workspace)}` : ""}`;
           return change(
             "DELETE",
-            route`/v1/comma/sent-task-requests/${request}`,
+            path,
             z.object({ hidden: z.literal(true) }).strip()
           ).pipe(Effect.as(null));
         },
@@ -692,18 +710,37 @@ export class TaskRequests {
     );
   }
 
+  #bumpSeq(prefer: string): number {
+    const next = (this.#loadSeq.get(prefer) ?? 0) + 1;
+    this.#loadSeq.set(prefer, next);
+    return next;
+  }
+
   /** The workspace a page prefers (the one it is in), else the first; then both sides' lists. */
   #load(topic: Topic, askWorkspaces = true): Effect.Effect<void> {
     const prefer = String(topic.prefer ?? "");
+    const seq = this.#bumpSeq(prefer);
     return Effect.gen({ self: this }, function* () {
       const ctx = this.#ctx;
       const account = yield* ctx.session.account().pipe(Effect.option);
-      if (Option.isNone(account)) return;
+      if (Option.isNone(account) || this.#loadSeq.get(prefer) !== seq) return;
       const known = this.#workspaces.list(account.value);
       if (askWorkspaces && !known?.some((w) => w.id === prefer))
         yield* this.#workspaces.refresh(Priority.shown).pipe(Effect.ignore);
-      const list = this.#workspaces.list(account.value) ?? [];
-      const workspace = (list.find((w) => w.id === prefer) ?? list[0])?.id ?? null;
+      if (this.#loadSeq.get(prefer) !== seq) return;
+      const workspace =
+        this.#workspaces.resolveForAccount(
+          account.value,
+          prefer,
+          prefer ? { strict: true } : undefined
+        )?.id ?? null;
+      if (prefer && !workspace) {
+        if (this.#loadSeq.get(prefer) !== seq) return;
+        this.#shown.set(prefer, { ...empty, workspace: null });
+        this.#ctx.kernel.store.invalidate(topic);
+        return;
+      }
+      const wsQuery = workspace ? `?workspace_id=${encodeURIComponent(workspace)}` : "";
       const get = <S extends z.ZodType>(path: string, schema: S) =>
         ctx.api.request(account.value, "GET", path, schema).pipe(Effect.option);
       const [incoming, grants, targets, sent, links, own] = yield* Effect.all(
@@ -718,8 +755,8 @@ export class TaskRequests {
           workspace
             ? get(ownerPath(workspace, "/task-request-grants"), z.array(grantSchema))
             : Effect.succeedNone,
-          get("/v1/comma/task-request-targets", page(targetSchema)),
-          get("/v1/comma/sent-task-requests", page(sentSchema)),
+          get(`/v1/comma/task-request-targets${wsQuery}`, page(targetSchema)),
+          get(`/v1/comma/sent-task-requests${wsQuery}`, page(sentSchema)),
           get("/v1/comma/provider-links", page(linkSchema)),
           workspace
             ? get(ownerPath(workspace, "/task-request-own"), ownSchema)
@@ -727,6 +764,7 @@ export class TaskRequests {
         ],
         { concurrency: "unbounded" }
       );
+      if (this.#loadSeq.get(prefer) !== seq) return;
       const was = this.#shown.get(prefer) ?? empty;
       const shownReceived = value(
         Option.map(incoming, (p) => p.data as TaskRequestIncoming[]),

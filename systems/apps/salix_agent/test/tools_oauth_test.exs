@@ -11,7 +11,6 @@ defmodule SalixAgent.Tools.OAuthTest do
   use SystemsClock.Case, async: false
 
   use SalixAgent.TestSupport.Settle
-  alias SalixAgent.IFC
   alias SalixAgent.Tools.OAuth, as: OAuthTools
   alias SalixStore.OAuth.AuthState
 
@@ -316,7 +315,6 @@ defmodule SalixAgent.Tools.OAuthTest do
     # No person at all: an agent's own delivery uses nobody's credential.
     assert {:error, _} = Credentials.resolve_for_call(ctx, ctx.agent_id, [credential_ref()])
 
-    # A connect reading as a signed-in member labels what it reads.
     assert {:ok, %{"T" => "tok-ann-secret"}} =
              Credentials.resolve(ctx.agent_id, [credential_ref()])
   end
@@ -840,39 +838,6 @@ defmodule SalixAgent.Tools.OAuthTest do
       |> SalixAgent.InternalSession.apply_event(wait_set)
 
     assert SalixAgent.InternalSession.derived_state(session) == :waiting
-  end
-
-  test "request result is public in a labelling session, whatever the context holds",
-       %{ctx: ctx} do
-    put_stub(configured_stub())
-
-    args = %{
-      "provider" => "github",
-      "alias" => "work",
-      "reason" => "from a private chat",
-      "shared" => true
-    }
-
-    # Its one item is unlabelled, which reads as agent-private: no human reader.
-    labelling = Map.put(ctx, :ifc, %{"items" => [%{"ref" => "src:q-1"}]})
-    call = %{name: "oauth.request_authorization", args: args}
-
-    {:tool_ifc, content, [_started, _wait_set], %{"label" => ["public"]} = ifc} =
-      OAuthTools.request_oauth_authorization(args, labelling)
-
-    decoded = Jason.decode!(content)
-    assert is_binary(decoded["authorization_url"])
-    refute Map.has_key?(decoded, "reason")
-    assert decoded["instructions"] =~ "ifc sources []"
-
-    # The dispatcher keeps it. Unlabelled, the round's whole-context label wins.
-    assert ["agent_private"] = IFC.Check.round_label([call], labelling)
-
-    assert [%{ifc: ^ifc}] =
-             IFC.Check.stamp_results([%{id: "c", ifc: ifc}], [call], labelling)
-
-    assert [%{ifc: %{"label" => ["agent_private"]}}] =
-             IFC.Check.stamp_results([%{id: "c"}], [call], labelling)
   end
 
   # ---- complete_oauth_authorization ----

@@ -272,17 +272,9 @@ defmodule SalixIM.ConversationDeliveryAttachmentRefTest do
              "source_actor_type" => "user",
              "source_sent_at_ms" => 1,
              "agent_group_id" => delivery["agent_group_id"],
-             # The audience this message entered with, sealed beside the
-             # identity it entered with, exactly as a provider inbound gets one
-             # (docs/verification.md). A Conversation's
-             # audience is its own id and kind, so this costs no lookup and is
-             # sealed whatever the Group's mode is.
-             "ifc" => %{
-               # This record has no sealed principal. Its actor-type label
-               # alone must not grant command authority.
-               "integrity" => "data",
-               "label" => ["conversation|" <> delivery["conversation_id"]]
-             }
+             # This record has no sealed principal. Its actor-type label
+             # alone must not grant command authority.
+             "authority" => %{"integrity" => "data"}
            }
 
     assert String.contains?(opts[:source_message_id], payload.trusted_origin["message_id"])

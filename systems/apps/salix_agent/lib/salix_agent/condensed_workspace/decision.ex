@@ -13,8 +13,7 @@ defmodule SalixAgent.CondensedWorkspace.Decision do
   visible conversation comes from the kernel (`request_conversation_tail`):
   messages the Session received from people and other Agents, and the text of
   the message-sending tool calls it made. Raw assistant text is private and
-  is not evidence. By owner decision, IFC
-  labels do not filter it (the same decision as the voice profile).
+  is not evidence.
 
   `reminder/2` runs in the next round's activation. It waits for the answer
   until the deadline, which is 5 s after the start, and returns at most one

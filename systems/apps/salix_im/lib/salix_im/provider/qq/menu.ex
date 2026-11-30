@@ -37,7 +37,7 @@ defmodule SalixIM.Provider.QQ.Menu do
 
   @control [
     {"status", "查看会话状态"},
-    {"compact", "压缩会话上下文"},
+    {"compact", "开启新的上下文"},
     {"help", "查看指令和功能介绍"}
   ]
   # The panel of the first version of this integration.
@@ -195,7 +195,7 @@ defmodule SalixIM.Provider.QQ.Menu do
   def help_text(connect, chat_type) when is_map(connect) do
     commands = [
       "/status — 查看当前模型和上下文用量",
-      "/compact — 压缩会话上下文",
+      "/compact — 开启新的上下文代（同一会话，不写摘要；文字指令 handover 同效）",
       "/help — 查看本说明"
     ]
 

@@ -29,6 +29,19 @@ defmodule SalixStore.MeetingGroupProjectionsTest do
              MeetingGroupProjections.list_group("group-a", limit: 10)
   end
 
+  test "count_state_key_range follows meeting state key order" do
+    # "meet/mtg-x-2/state.json" sorts before "meet/mtg-x/state.json" in an S3
+    # LIST, although "mtg-x" sorts before "mtg-x-2" as an id.
+    assert :ok = MeetingGroupProjections.ensure("group-a", "mtg-x")
+    assert :ok = MeetingGroupProjections.ensure("group-a", "mtg-x-2")
+    assert :ok = MeetingGroupProjections.ensure("group-a", "mtg-y")
+
+    assert {:ok, 1} = MeetingGroupProjections.count_state_key_range(nil, "mtg-x-2")
+    assert {:ok, 1} = MeetingGroupProjections.count_state_key_range("mtg-x-2", "mtg-x")
+    assert {:ok, 1} = MeetingGroupProjections.count_state_key_range("mtg-x", nil)
+    assert {:ok, 3} = MeetingGroupProjections.count_state_key_range(nil, nil)
+  end
+
   test "list_recent_group returns newest projections first, supports keyset cursor, and reports truncation" do
     Repo.query!("""
     INSERT INTO meeting_group_projections (meeting_id, group_id, inserted_at)

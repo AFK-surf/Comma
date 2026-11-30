@@ -254,7 +254,7 @@ function context(slug: string) {
     capabilities: {
       operations: true,
       triage: slug !== "globex",
-      information_flow: true,
+      data_policy: true,
       meetings: slug !== "globex",
       daily_brief: slug !== "globex",
       settings: true,
@@ -634,6 +634,28 @@ const notFound = (code = "org_not_found", message = "Organization not found") =>
  * Writes mutate this in-memory state like the server does.
  */
 type MockRole = "owner" | "admin" | "member";
+type MockBindingStatus =
+  | "pending_signup"
+  | "pending_acceptance"
+  | "provisioning"
+  | "active"
+  | "suspended"
+  | "unbound";
+
+interface MockMemberTeamWorkspace {
+  binding_id: string | null;
+  binding_version: number | null;
+  status: MockBindingStatus | null;
+  team_workspace_id: string | null;
+  comma_email: string | null;
+  comma_user_id: string | null;
+  cap_credits: number | null;
+  cap_is_custom: boolean;
+  used_credits: number | null;
+  remaining_credits: number | null;
+  effective_remaining_credits: number | null;
+}
+
 interface MockMember {
   user_id: string;
   name: string | null;
@@ -643,7 +665,36 @@ interface MockMember {
   joined_at: string;
   sso: boolean;
   sso_provider: string | null;
+  team_workspace: MockMemberTeamWorkspace;
 }
+
+const MOCK_DEFAULT_CAP_CREDITS = 80_000_000;
+const MOCK_POOL_PERIOD_START = "2026-11-01T00:00:00Z";
+const MOCK_POOL_PERIOD_END = "2026-12-01T00:00:00Z";
+
+const teamWs = (
+  status: MockBindingStatus,
+  commaEmail: string | null,
+  usedCredits = 0,
+  capCredits = MOCK_DEFAULT_CAP_CREDITS,
+  capIsCustom = false
+): MockMemberTeamWorkspace => {
+  const isActive = status === "active";
+  const remaining = Math.max(0, capCredits - usedCredits);
+  return {
+    binding_id: status === "unbound" ? null : `bnd_${commaEmail ?? "member"}`,
+    binding_version: status === "unbound" ? null : 1,
+    status,
+    team_workspace_id: isActive ? `ws_team_${commaEmail ?? "member"}` : null,
+    comma_email: commaEmail,
+    comma_user_id: isActive ? `cu_${commaEmail ?? "member"}` : null,
+    cap_credits: isActive ? capCredits : null,
+    cap_is_custom: isActive ? capIsCustom : false,
+    used_credits: isActive ? usedCredits : null,
+    remaining_credits: isActive ? remaining : null,
+    effective_remaining_credits: isActive ? remaining : null,
+  };
+};
 
 const member = (
   id: string,
@@ -651,7 +702,8 @@ const member = (
   email: string | null,
   role: MockRole,
   days: number,
-  sso: { provider: string; mobile?: string } | null = null
+  sso: { provider: string; mobile?: string } | null = null,
+  workspace: MockMemberTeamWorkspace = teamWs("unbound", null)
 ): MockMember => ({
   user_id: id,
   name,
@@ -661,23 +713,89 @@ const member = (
   joined_at: minutesAgo(days * 24 * 60),
   sso: sso !== null,
   sso_provider: sso?.provider ?? null,
+  team_workspace: workspace,
 });
 
 const memberState: Record<string, MockMember[]> = {
   acme: [
-    member(user.id, user.name, user.email, "owner", 420),
-    member("usr_02", "Li Wei", "li.wei@acme-robotics.com", "admin", 300),
-    member("usr_03", "Jordan Park", "jordan@acme-robotics.com", "admin", 210, {
-      provider: "google",
-    }),
-    member("usr_04", "Feishu Phone User", null, "member", 40, {
-      provider: "feishu",
-      mobile: "+86 138 0000 0001",
-    }),
-    member("usr_05", "Priya Raman", "priya.raman@acme-robotics.com", "member", 33),
-    member("usr_06", null, "ops-bot@acme-robotics.com", "member", 12),
-    member("usr_07", "Tomás Alvarez", "tomas@acme-robotics.com", "member", 6),
-    member("usr_08", "Hannah Becker", "hannah.becker@acme-robotics.com", "member", 2),
+    member(
+      user.id,
+      user.name,
+      user.email,
+      "owner",
+      420,
+      null,
+      teamWs("active", "maya@acme-robotics.com", 62_500_000, 120_000_000, true)
+    ),
+    member(
+      "usr_02",
+      "Li Wei",
+      "li.wei@acme-robotics.com",
+      "admin",
+      300,
+      null,
+      teamWs("active", "li.wei@acme-robotics.com", 80_000_000, 80_000_000, false)
+    ),
+    member(
+      "usr_03",
+      "Jordan Park",
+      "jordan@acme-robotics.com",
+      "admin",
+      210,
+      { provider: "google" },
+      teamWs("active", "jordan@acme-robotics.com", 34_000_000, 80_000_000, false)
+    ),
+    member(
+      "usr_04",
+      "Feishu Phone User",
+      null,
+      "member",
+      40,
+      { provider: "feishu", mobile: "+86 138 0000 0001" },
+      teamWs("pending_signup", "feishu.user@acme-robotics.com", 0, 80_000_000, false)
+    ),
+    member(
+      "usr_05",
+      "Priya Raman",
+      "priya.raman@acme-robotics.com",
+      "member",
+      33,
+      null,
+      teamWs("active", "priya.raman@acme-robotics.com", 18_000_000, 80_000_000, false)
+    ),
+    member(
+      "usr_06",
+      null,
+      "ops-bot@acme-robotics.com",
+      "member",
+      12,
+      null,
+      teamWs("unbound", null)
+    ),
+    member(
+      "usr_07",
+      "Tomás Alvarez",
+      "tomas@acme-robotics.com",
+      "member",
+      6,
+      null,
+      teamWs("pending_acceptance", "tomas@acme-robotics.com", 0, 80_000_000, false)
+    ),
+    member(
+      "usr_08",
+      "Hannah Becker",
+      "hannah.becker@acme-robotics.com",
+      "member",
+      2,
+      null,
+      teamWs(
+        "suspended",
+        "hannah.becker@acme-robotics.com",
+        12_000_000,
+        80_000_000,
+        false
+      )
+    ),
   ],
   globex: Array.from({ length: 40 }, (_, index) =>
     member(
@@ -692,19 +810,69 @@ const memberState: Record<string, MockMember[]> = {
   ),
 };
 
+const purchasedSeatsByOrg: Record<string, number> = {
+  acme: 6,
+  globex: 50,
+};
+
 function membersPage(slug: string) {
   const members = memberState[slug];
   if (!members) return undefined;
-  const viewerId = slug === "globex" ? "gx_usr_2" : user.id;
+  const forceMemberView =
+    typeof window !== "undefined" &&
+    new URLSearchParams(window.location.search).get("role") === "member";
+  const viewerId = forceMemberView
+    ? (members.find((candidate) => candidate.role === "member")?.user_id ?? user.id)
+    : slug === "globex"
+      ? "gx_usr_2"
+      : user.id;
   const role = members.find((candidate) => candidate.user_id === viewerId)?.role;
+  const canManage = role === "owner" || role === "admin";
+  const purchasedSeats = purchasedSeatsByOrg[slug] ?? 6;
+  const poolTotal = purchasedSeats * MOCK_DEFAULT_CAP_CREDITS;
+  const poolUsed = members.reduce(
+    (sum, item) => sum + (item.team_workspace.used_credits ?? 0),
+    0
+  );
+  const poolRemaining = Math.max(0, poolTotal - poolUsed);
+  const visibleMembers = canManage
+    ? members
+    : members.map((item) =>
+        item.user_id === viewerId
+          ? item
+          : {
+              ...item,
+              team_workspace: null,
+            }
+      );
   return {
     viewer: {
       user_id: viewerId,
       role,
-      can_manage: role === "owner" || role === "admin",
+      can_manage: canManage,
       can_grant_owner: role === "owner",
     },
-    members,
+    members: visibleMembers,
+    team_workspace_pool: {
+      exists: true,
+      pool_billing_account_id: `ba_pool_${slug}`,
+      purchased_seats: purchasedSeats,
+      member_count: members.length,
+      over_purchased_seats: members.length > purchasedSeats,
+      cft_billed_separately: true,
+      default_member_cap_credits: MOCK_DEFAULT_CAP_CREDITS,
+      credits_per_seat: MOCK_DEFAULT_CAP_CREDITS,
+      window_id: "win_2026_11",
+      period_start: MOCK_POOL_PERIOD_START,
+      period_end: MOCK_POOL_PERIOD_END,
+      ...(canManage
+        ? {
+            granted_credits: poolTotal,
+            used_credits: poolUsed,
+            remaining_credits: poolRemaining,
+          }
+        : {}),
+    },
   };
 }
 
@@ -720,6 +888,9 @@ function memberWrite(
   const members = memberState[slug];
   const page = membersPage(slug);
   if (!members || !page) return notFound();
+  if (!page.viewer.can_manage) {
+    return failure(403, "forbidden", "Only admins can manage members.");
+  }
   if (method === "POST") {
     const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
     const role = (body.role ?? "member") as MockRole;
@@ -742,6 +913,77 @@ function memberWrite(
     }
     members.push(member(`usr_${Date.now()}`, null, email, role, 0));
   } else {
+    const bindingMatch = /^([^/]+)\/comma-binding$/.exec(target ?? "");
+    const capMatch = /^([^/]+)\/credit-cap$/.exec(target ?? "");
+    if (bindingMatch) {
+      const userId = decodeURIComponent(bindingMatch[1] ?? "");
+      const index = members.findIndex((candidate) => candidate.user_id === userId);
+      const current = members[index];
+      if (!current) return failure(404, "member_not_found", "Member not found.");
+      if (method === "PUT") {
+        const commaEmail =
+          typeof body.comma_email === "string"
+            ? body.comma_email.trim().toLowerCase()
+            : "";
+        if (!/^[^\s@]+@[^\s@]+$/.test(commaEmail)) {
+          return failure(422, "invalid_email", "Enter a valid Comma email address.");
+        }
+        members[index] = {
+          ...current,
+          team_workspace: {
+            ...current.team_workspace,
+            status: "pending_acceptance",
+            comma_email: commaEmail,
+            binding_id: `bnd_${userId}`,
+            binding_version: (current.team_workspace.binding_version ?? 0) + 1,
+          },
+        };
+      } else if (method === "DELETE") {
+        members[index] = {
+          ...current,
+          team_workspace: {
+            ...current.team_workspace,
+            status: "unbound",
+            comma_email: null,
+            team_workspace_id: null,
+            binding_version: (current.team_workspace.binding_version ?? 0) + 1,
+          },
+        };
+      }
+      return reply(200, { ok: true, data: membersPage(slug) });
+    }
+    if (capMatch && method === "PATCH") {
+      const userId = decodeURIComponent(capMatch[1] ?? "");
+      const index = members.findIndex((candidate) => candidate.user_id === userId);
+      const current = members[index];
+      if (!current) return failure(404, "member_not_found", "Member not found.");
+      const reset = body.reset_to_default === true;
+      const capCredits = reset
+        ? MOCK_DEFAULT_CAP_CREDITS
+        : typeof body.cap_credits === "number" &&
+            Number.isInteger(body.cap_credits) &&
+            body.cap_credits >= 0
+          ? body.cap_credits
+          : null;
+      if (capCredits === null) {
+        return failure(422, "invalid_cap", "Enter a non-negative credit cap.");
+      }
+      const remaining = Math.max(
+        0,
+        capCredits - (current.team_workspace.used_credits ?? 0)
+      );
+      members[index] = {
+        ...current,
+        team_workspace: {
+          ...current.team_workspace,
+          cap_credits: capCredits,
+          cap_is_custom: !reset,
+          remaining_credits: remaining,
+          effective_remaining_credits: remaining,
+        },
+      };
+      return reply(200, { ok: true, data: membersPage(slug) });
+    }
     const index = members.findIndex((candidate) => candidate.user_id === target);
     const current = members[index];
     if (!current) return failure(404, "member_not_found", "Member not found.");
@@ -1908,10 +2150,6 @@ function swarmRow(slug: string, project: { id: string; name: string }, index: nu
   };
 }
 
-// Swarms whose Group has information-flow control on; the others have it off.
-const mockIfcOnProjects = new Set(["prj_hr"]);
-const mockIfcOn = (projectId: string) => mockIfcOnProjects.has(projectId);
-
 function swarmList(slug: string) {
   const known = context(slug)?.projects;
   if (!known) return undefined;
@@ -1989,7 +2227,6 @@ function buildSwarmsPage(slug: string, url?: URL) {
       id: row.id,
       name: row.name,
       department_id: row.department_id,
-      ifc_on: mockIfcOn(row.id),
     })),
     projects: matching.slice(start, end),
     next_cursor: end < matching.length ? String(end) : null,
@@ -4207,73 +4444,14 @@ function meetingHistory(cursor: string | null) {
 }
 
 const dataPolicy = {
-  mode: "audit",
-  language: "en",
-  audience_modes: ["space", "members"],
-  supervisors: [{ connect_id: "slack-main", id: "U01CEO" }],
   memory_writers: {
     restricted: false,
     writers: [] as { connect_id: string; id: string }[],
   },
+  supervisors: [{ connect_id: "slack-main", id: "U01CEO" }],
   connects: [
-    {
-      connect_id: "slack-main",
-      provider: "slack",
-      name: "Acme Robotics",
-      available: true,
-      truncated: false,
-      scopes: [
-        ["C-GENERAL", "public", "general", [], "space", false, false],
-        ["C-LEGAL", "room", "legal", ["counsel"], "members", true, true],
-        ["C-SALES", "shared", "acme-x-globex", ["customer"], "members", false, true],
-        ["D-1", "direct", null, [], "members", false, false],
-      ].map(
-        ([scope_id, kind, display_name, tags, audience_mode, sealed, classified]) => ({
-          scope_id,
-          kind,
-          display_name,
-          observed_at: scope_id === "C-SALES" ? null : minutesAgo(30),
-          tags,
-          audience_mode,
-          sealed,
-          classified,
-        })
-      ),
-      clearances: [
-        { tag: "counsel", principals: ["provider_user|slack-main|U01MAYA"] },
-      ],
-      principals: [
-        { id: "U01MAYA", observed: "internal", override: null },
-        { id: "U07GUEST", observed: "external", override: "internal" },
-      ],
-    },
-    {
-      connect_id: "feishu-cn",
-      provider: "feishu",
-      name: "Acme China",
-      available: false,
-      truncated: false,
-      scopes: [],
-      clearances: [],
-      principals: [],
-    },
-  ],
-  ssh_hosts_available: true,
-  ssh_hosts: [
-    {
-      name: "db.acme.internal",
-      key_type: "ssh-ed25519",
-      fingerprint: "SHA256:q3Vt1xQm9kXhD2s4Rk2Vg7m0QhH8Q1sN3o5JbU0pZ8w",
-      first_seen_at: minutesAgo(600),
-      tag: "counsel" as string | null,
-    },
-    {
-      name: "[build.acme.internal]:2222",
-      key_type: "ssh-ed25519",
-      fingerprint: "SHA256:7cQm2Lx0Zt8pWv4Yb1Nf6Hs3Dk9Ra5Ue2Jo0Ti7Gy4c",
-      first_seen_at: minutesAgo(90),
-      tag: null as string | null,
-    },
+    { connect_id: "slack-main", provider: "slack", name: "Acme Robotics" },
+    { connect_id: "feishu-cn", provider: "feishu", name: "Acme China" },
   ],
 };
 
@@ -4563,8 +4741,6 @@ function dataPolicyReply(
   body: Record<string, unknown>,
   url?: URL
 ) {
-  const [, connectId, kind, key] = rest.split("/").map(decodeURIComponent);
-  const connect = dataPolicy.connects.find((item) => item.connect_id === connectId);
   if (method === "GET" && rest.endsWith("/people")) {
     const query = (url?.searchParams.get("query") ?? "").toLowerCase();
     const ids = (url?.searchParams.get("ids") ?? "").split(",").filter(Boolean);
@@ -4588,36 +4764,6 @@ function dataPolicyReply(
     });
   }
   if (method === "PATCH") Object.assign(dataPolicy, body);
-  if (rest === "/ssh-hosts" && method === "PUT") {
-    const host = dataPolicy.ssh_hosts.find(
-      (item) => item.fingerprint === body.fingerprint
-    );
-    if (host) host.tag = String(body.tag ?? "") || null;
-  }
-  if (connect && kind === "placements") {
-    const principal = connect.principals.find((item) => item.id === key);
-    if (principal) principal.override = (body.placement as string) || null;
-  }
-  if (connect && kind === "scopes") {
-    const scope = connect.scopes.find((item) => item.scope_id === key);
-    if (scope && method === "PUT") Object.assign(scope, body, { classified: true });
-    if (scope && method === "DELETE")
-      Object.assign(scope, {
-        tags: [],
-        audience_mode: "space",
-        sealed: false,
-        classified: false,
-      });
-  }
-  if (connect && kind === "clearances" && method === "POST") {
-    connect.clearances.push({
-      tag: String(body.tag),
-      principals: [`provider_user|${connectId}|${String(body.user)}`],
-    });
-  }
-  if (connect && kind === "clearances" && method === "DELETE") {
-    connect.clearances = connect.clearances.filter((item) => item.tag !== body.tag);
-  }
   return reply(200, { ok: true, data: dataPolicy });
 }
 
@@ -5623,7 +5769,6 @@ function swarmPageReply(
         departments: admin
           ? depts.map((item) => ({ id: item.id, name: item.name }))
           : [],
-        ifc_on: admin ? mockIfcOn(projectId) : null,
         catalog_swarms: admin
           ? allRows
               .filter((row) => row.id !== projectId)
@@ -5631,7 +5776,6 @@ function swarmPageReply(
                 id: row.id,
                 name: row.name,
                 department_id: row.department_id,
-                ifc_on: mockIfcOn(row.id),
               }))
           : [],
       },

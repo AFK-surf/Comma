@@ -46,9 +46,12 @@ import {
   documentWindowTarget,
 } from "./components/chat-sidebar/documentWindow";
 import { adoptMiniAppLinkLocation } from "./miniAppLink";
+import { adoptImClaimLinkLocation } from "./imClaimLink";
+import { ImClaimRoute } from "./components/im-claim/ImClaimRoute";
 
 export { CommaAnalyticsLifecycle } from "./analytics/CommaAnalyticsLifecycle";
 export { miniAppLinkTokenFromLocation } from "./miniAppLink";
+export { adoptImClaimLinkLocation, imClaimTokenFromLocation } from "./imClaimLink";
 export {
   startCommaAnalytics,
   reportCommaClientError,
@@ -439,6 +442,17 @@ const authedRouteTree = authedRoute.addChildren({
   shellRouteTree,
 });
 
+// IM guest Magic Link claim page: sibling of the authenticated tree so it previews
+// valid/invalid links before sign-in and renders a focused mobile-first flow.
+const imClaimRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "im-claim/$token",
+  component: function ImClaimRouteView() {
+    const { token } = imClaimRoute.useParams();
+    return <ImClaimRoute key={token} token={token} />;
+  },
+});
+
 const routeTree = (() => {
   if (import.meta.env.DEV) {
     const RuntimeWorkbenchRoute = lazy(() =>
@@ -463,12 +477,14 @@ const routeTree = (() => {
 
     return rootRoute.addChildren({
       authedRouteTree,
+      imClaimRoute,
       runtimeWorkbenchRoute,
     });
   }
 
   return rootRoute.addChildren({
     authedRouteTree,
+    imClaimRoute,
   });
 })();
 
@@ -496,14 +512,12 @@ export function CommaApp() {
     []
   );
   const [router] = useState(() => {
-    // A page opened at an app link continues at its hash route.
+    // A page opened at an app link or IM guest claim link continues at its hash route.
     adoptMiniAppLinkLocation(window.location, window.history);
-    // Apply the saved view once, only for an ordinary launch. Explicit routes
-    // and Home links with workspace search parameters keep their destination.
-    const launchView =
-      settings.defaultHomeView === "people" && !settings.peopleEnabled
-        ? "home"
-        : settings.defaultHomeView;
+    adoptImClaimLinkLocation(window.location, window.history);
+    // Apply the saved view once, only for an ordinary launch. Do not downgrade "people"
+    // before workspaces finish loading, because People is always enabled in team workspaces.
+    const launchView = settings.defaultHomeView;
     if (["", "#", "#/"].includes(window.location.hash) && launchView !== "home") {
       window.history.replaceState(
         window.history.state,

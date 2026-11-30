@@ -60,8 +60,8 @@ defmodule SalixAgent.Tools.MeetingPreparation do
   Eligible attendees still receive a basic reminder when research fails or review records no advice.
   Typical length is 300-500 Chinese characters or 160-260 English words excluding links. The body must stay below 4000 UTF-8 bytes.
 
-  Before the first save, the server reviews the draft with this Worker's configured model and the original tool results in ifc.sources.
-  Explicit src: references are required even with IFC off. read_recipient and read_shared_source results must cover identity, assignments,
+  Before the first save, the server reviews the draft with this Worker's configured model and the original tool results named in sources.
+  Each source is the tool call id of a read_recipient or read_shared_source result, with `#<index>` for one message of a page. They must cover identity, assignments,
   dates, progress, and links. Self-authored summaries and partial previews cannot substitute for original evidence.
   Missing evidence or failed review leaves the recipient unprepared. A running submission remains pending rather than needing another submission.
 
@@ -98,10 +98,10 @@ defmodule SalixAgent.Tools.MeetingPreparation do
        "Read status for this assigned Task's final checkpoint.\n\nReturns shared_report_saved, personal_research_complete (all roster pages resolved and every recipient has a saved review, with or without advice), and personal_reports_pending (discovered recipients awaiting reminders). Prepared completion requires the first two to be true. A read failure or a basic reminder without review does not complete research. This does not prove delivery. Cite this result for a new status-only Task final; do not copy identities or private report content into that final.",
        &__MODULE__.read_status/2, @auto_wait_seconds, @research_roles},
       {"meeting.preparation.publish_personal_report",
-       "Submit private preparation for one fixed recipient, subject to evidence review before saving. Explicit original-source refs in ifc.sources are required even with IFC off. An empty draft can record no supported advice. Review does not widen source audiences or extend the deadline. Saving is not delivery. Never copy this body into shared reports, Calendar, or Task checkpoints. Help defines the review and report contract.",
+       "Submit private preparation for one fixed recipient, subject to evidence review before saving. Name the original read_recipient and read_shared_source results in sources by their tool call ids. An empty draft can record no supported advice. Review does not widen source audiences or extend the deadline. Saving is not delivery. Never copy this body into shared reports, Calendar, or Task checkpoints. Help defines the review and report contract.",
        &__MODULE__.publish_personal_report/2, @auto_wait_seconds, @research_roles},
       {"meeting.preparation.read_shared_source",
-       "Read one bounded page of original messages, recent completed meeting pointers, or a text file from a public, non-shared Slack channel in this meeting's workspace, or on Feishu/Lark from the notice chat or a public internal group (channel is its chat_id; operations recent_meetings, history, and replies with thread_id).\n\nOn Slack specify channel and operation: recent_meetings, history, replies (also ts), search (also query), or file (also file_id) for a text attachment shared in that channel. Files are bounded to 256 KB. The server fixes the connection, limits pages to 30 messages, and checks public visibility before and after reading. Private channels, DMs and workspace memory are unavailable. Follow cursor for complete originals. Declare this result's src: reference in ifc.sources when saving personal advice.",
+       "Read one bounded page of original messages, recent completed meeting pointers, or a text file from a public, non-shared Slack channel in this meeting's workspace, or on Feishu/Lark from the notice chat or a public internal group (channel is its chat_id; operations recent_meetings, history, and replies with thread_id).\n\nOn Slack specify channel and operation: recent_meetings, history, replies (also ts), search (also query), or file (also file_id) for a text attachment shared in that channel. Files are bounded to 256 KB. The server fixes the connection, limits pages to 30 messages, and checks public visibility before and after reading. Private channels, DMs and workspace memory are unavailable. Follow cursor for complete originals. Name this call's id in publish_personal_report sources when saving personal advice.",
        &__MODULE__.read_shared_source/2, @auto_wait_seconds, @research_roles},
       {"meeting.preparation.set_personal_reminders",
        "Enable or disable personal preparation reminders for the current Slack, Feishu or Lark requester only. Use for their explicit preference request. This does not enroll new meetings or affect shared reminders. The requester identity comes from the signed current input, never a name in text.",
@@ -173,9 +173,10 @@ defmodule SalixAgent.Tools.MeetingPreparation do
            function,
            values ++ [ctx.agent_id, ctx[:session_id]]
          ) do
+      # `source_label` says whose content this is; the personal review reads
+      # it back from the stored result.
       {:ok, result} ->
-        {:tool_ifc, Jason.encode!(Map.delete(result, "source_label")), [],
-         %{"label" => result["source_label"]}}
+        Jason.encode!(result)
 
       {:error, reason} ->
         raise "meeting.preparation.#{function} failed: #{inspect(reason)}"
@@ -194,10 +195,10 @@ defmodule SalixAgent.Tools.MeetingPreparation do
           "report must be a string; use an empty draft to review whether preparation is supported"
         )
 
-    refs = get_in(ctx, [:ifc_declaration, :sources])
+    refs = value(args, "sources")
 
     if not is_list(refs) or refs == [] do
-      raise "Declare read_recipient and full read_shared_source src: references in the call envelope's ifc.sources, even with IFC off. Do not use tool call IDs or context."
+      raise "Name the read_recipient and full read_shared_source results in sources by their tool call ids."
     end
 
     with {:ok, recipient} <-

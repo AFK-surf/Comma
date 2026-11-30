@@ -192,15 +192,22 @@ defmodule SalixIM.LarkProviderTest do
 
     # An app without the Bot capability has no bot to name.
     defp answer("GET", ["bot", "v3", "info"], _body) do
-      if SystemsRuntime.get_env(:salix_im, :lark_test_no_bot, false),
-        do: {200, %{"code" => 0, "msg" => "ok", "bot" => %{}}},
-        else:
+      cond do
+        SystemsRuntime.get_env(:salix_im, :lark_test_no_bot, false) ->
+          {200, %{"code" => 0, "msg" => "ok", "bot" => %{}}}
+
+        SystemsRuntime.get_env(:salix_im, :lark_test_blank_app_name, false) ->
+          {200,
+           %{"code" => 0, "msg" => "ok", "bot" => %{"open_id" => "ou_bot", "app_name" => ""}}}
+
+        true ->
           {200,
            %{
              "code" => 0,
              "msg" => "ok",
              "bot" => %{"open_id" => "ou_bot", "app_name" => "Bridge"}
            }}
+      end
     end
 
     # A message to a chat is of that chat. A message to a person is of the
@@ -767,6 +774,21 @@ defmodule SalixIM.LarkProviderTest do
                ProviderConnects.create_lark_im_connect(ctx.tenant, other_group, attrs(ctx.app_id))
 
       assert message =~ "already used by another connect"
+
+      SystemsRuntime.put_env(:salix_im, :lark_test_blank_app_name, true)
+
+      try do
+        assert {:ok, blank_named} =
+                 ProviderConnects.create_lark_im_connect(
+                   ctx.tenant,
+                   other_group,
+                   attrs("cli_blank_name")
+                 )
+
+        assert blank_named["app_name"] == "Comma"
+      after
+        SystemsRuntime.delete_env(:salix_im, :lark_test_blank_app_name)
+      end
 
       assert {:error, {:bad_request, "Lark credential check failed" <> _}} =
                ProviderConnects.create_lark_im_connect(
@@ -1629,7 +1651,6 @@ defmodule SalixIM.LarkProviderTest do
 
       assert [input] = router_inputs(ctx.socket_ctx, "channel_joined:oc_new_team:evt_add")
       origin = input["agent_input"][:trusted_origin]
-      assert SalixAgent.IFC.ChannelOnboarding.origin?(origin)
 
       assert %{"chat_id" => "oc_new_team", "event_type" => "im.chat.member.bot.added_v1"} =
                origin["provider_context"]
@@ -3124,122 +3145,6 @@ defmodule SalixIM.LarkProviderTest do
     end
   end
 
-  describe "a confirmation card" do
-    setup ctx do
-      request = %{
-        "request_id" => "req_1",
-        "group_id" => ctx.group_id,
-        "tenant_id" => ctx.tenant,
-        "request_type" => "ifc_declassify",
-        "status" => "pending",
-        "request_payload" => %{
-          "ifc_declassify" => %{
-            "capability" => "ifc_declassify",
-            "requester" => "provider_user|#{ctx.connect["connect_id"]}|#{@user}",
-            "source_names" => ["私聊"],
-            "destination_names" => ["项目群"],
-            "summary" => "把你私聊里的交接清单发到项目群"
-          }
-        }
-      }
-
-      SalixIM.Test.IFCCapabilityRequestsStub.install(request)
-      on_exit(&SalixIM.Test.IFCCapabilityRequestsStub.uninstall/0)
-      %{request: request}
-    end
-
-    defp card_press(choice, open_id, opts \\ []) do
-      %{
-        "schema" => "2.0",
-        "header" => %{
-          "event_id" => "evt_card",
-          "event_type" => "card.action.trigger",
-          "token" => Keyword.get(opts, :token, @token),
-          "tenant_key" => "tenant_key_1"
-        },
-        "event" => %{
-          "operator" => %{"open_id" => open_id},
-          "action" => %{
-            "tag" => "button",
-            "value" =>
-              Keyword.get(opts, :value, %{"ifc_declassify" => choice, "request_id" => "req_1"})
-          }
-        }
-      }
-    end
-
-    defp router_messages(ctx) do
-      {:ok, conversation} = SalixIM.RouterConversationInput.ensure(ctx.group_id)
-
-      {:ok, messages} =
-        SalixIM.Conversations.list_group_conversation_messages(
-          ctx.group_id,
-          conversation["conversation_id"],
-          limit: 50
-        )
-
-      messages
-    end
-
-    test "the requester gets the card in private, and the press decides", ctx do
-      capture_diagnostics()
-      assert :ok = SalixIM.IFC.Confirmation.post(ctx.request)
-
-      # The question goes to the person, not to a chat other people read.
-      assert_received {:lark_api, "POST", ["im", "v1", "messages"],
-                       %{"receive_id" => @user, "msg_type" => "interactive", "content" => card},
-                       %{"receive_id_type" => "open_id"}}
-
-      # Each button names the request it answers.
-      assert card =~ ~s("request_id":"req_1")
-      assert card =~ "项目群"
-
-      assert {:ok, %{"card" => %{"type" => "raw", "data" => settled}, "toast" => %{}}} =
-               deliver(ctx, card_press("approve", @user))
-
-      group_id = ctx.group_id
-      tenant = ctx.tenant
-      assert_received {:ifc_stub_decided, ^group_id, "req_1", %{"approved" => true}, ^tenant}
-      # The answer to the callback is the card that replaces the question.
-      assert Jason.encode!(settled) =~ "已确认转发"
-      # A press is no message: the Router gets nothing.
-      assert router_messages(ctx) == []
-
-      assert [%{event_type: "lark.callback.card_action", status: "decided"}] = diagnostics()
-
-      assert {:ok, %{"card" => _settled}} = deliver(ctx, card_press("deny", @user))
-      assert_received {:ifc_stub_decided, ^group_id, "req_1", %{"approved" => false}, ^tenant}
-    end
-
-    test "a press decides nothing unless the requester made it on a verified callback", ctx do
-      # Another person of the chat pressed: acknowledged, and the card stays.
-      assert {:ok, %{"ok" => true} = ack} = deliver(ctx, card_press("approve", "ou_bob"))
-      refute Map.has_key?(ack, "card")
-
-      # A button that is not of the confirmation card asks nothing.
-      assert {:ok, %{"ok" => true}} =
-               deliver(ctx, card_press("approve", @user, value: %{"other" => "button"}))
-
-      # A callback Lark did not sign for this app is refused like any other.
-      assert {:error, :invalid_token} =
-               deliver(ctx, card_press("approve", @user, token: "another"))
-
-      press = card_press("approve", @user)
-
-      for malformed <- [
-            put_in(press, ["event", "operator"], @user),
-            put_in(press, ["event", "operator", "open_id"], %{"id" => @user}),
-            put_in(press, ["event", "action"], "approve"),
-            put_in(press, ["event", "action", "value"], ["approve", "req_1"])
-          ] do
-        assert {:error, :invalid_envelope} = deliver(ctx, malformed)
-      end
-
-      refute_received {:ifc_stub_decided, _group, _request, _attrs, _tenant}
-      assert router_messages(ctx) == []
-    end
-  end
-
   describe "a message the runtime sends by itself" do
     defp lark_uuid(api, target, operation_ref) do
       digest =
@@ -3348,6 +3253,19 @@ defmodule SalixIM.LarkProviderTest do
       refute_received {:lark_api, "POST", _path, _body, _params}
     end
 
+    defp router_messages(ctx) do
+      {:ok, conversation} = SalixIM.RouterConversationInput.ensure(ctx.group_id)
+
+      {:ok, messages} =
+        SalixIM.Conversations.list_group_conversation_messages(
+          ctx.group_id,
+          conversation["conversation_id"],
+          limit: 50
+        )
+
+      messages
+    end
+
     test "a send of the Router shows in the Home conversation", ctx do
       assert {:ok, _sent} =
                call(
@@ -3367,110 +3285,6 @@ defmodule SalixIM.LarkProviderTest do
                  "content" => [%{"type" => "text", "text" => "The report is ready."}]
                }
              ] = wait_for(platform)
-    end
-  end
-
-  describe "information flow facts" do
-    alias SalixIM.IFC.Projection
-
-    defp ifc_scope(ctx) do
-      %{tenant_id: ctx.tenant, group_id: ctx.group_id, connect_id: ctx.connect["connect_id"]}
-    end
-
-    test "a Lark chat is what Lark says it is, with the members Lark lists", ctx do
-      scope = ifc_scope(ctx)
-
-      SystemsRuntime.put_env(:salix_im, :lark_test_chats, %{
-        "oc_room" => %{
-          "chat_mode" => "group",
-          "chat_type" => "private",
-          "name" => "Launch",
-          "members" => ["ou_bob", "ou_alice"]
-        },
-        "oc_public" => %{"chat_mode" => "group", "chat_type" => "public", "members" => []},
-        "oc_shared" => %{
-          "chat_mode" => "group",
-          "chat_type" => "private",
-          "external" => true,
-          "members" => ["ou_alice"]
-        },
-        "oc_large" => %{
-          "chat_mode" => "group",
-          "members" => ["ou_alice"],
-          "more_members" => true
-        },
-        "oc_person" => %{"chat_mode" => "p2p"}
-      })
-
-      # The background listing ingress asks for, run in place.
-      for chat <- ~w(oc_room oc_public oc_shared oc_large oc_person oc_hidden),
-          do: Projection.refresh(scope, chat)
-
-      assert {"oc_room", room} = Projection.facts(scope, "oc_room")
-      assert %{kind: "room", display_name: "Launch", members: ["ou_alice", "ou_bob"]} = room
-      refute Projection.space_audience?(room)
-
-      # A public group is open to the whole tenant: its audience is the space.
-      assert {"oc_public", %{kind: "public"} = public} = Projection.facts(scope, "oc_public")
-      assert Projection.space_audience?(public)
-
-      assert {"oc_shared", %{kind: "shared", members: ["ou_alice"]}} =
-               Projection.facts(scope, "oc_shared")
-
-      # A page that is not the last is not the member set.
-      assert {"oc_large", %{kind: "room", members: :unknown}} =
-               Projection.facts(scope, "oc_large")
-
-      # A private chat does not name its person, and has no member list to ask.
-      drain()
-
-      assert {"oc_person", %{kind: "direct", members: :unknown}} =
-               Projection.facts(scope, "oc_person")
-
-      refute_received {:lark_api, "GET", ["im", "v1", "chats", "oc_person", "members"], _, _}
-
-      # A chat Lark does not show the bot stays unknown.
-      assert {"oc_hidden", %{kind: nil, members: :unknown}} = Projection.facts(scope, "oc_hidden")
-    end
-
-    test "a Task card's audience is the chat of the message it answers", ctx do
-      scope = ifc_scope(ctx)
-      connect_id = ctx.connect["connect_id"]
-
-      SystemsRuntime.put_env(:salix_im, :lark_test_chats, %{
-        "oc_other" => %{"chat_mode" => "group", "chat_type" => "private", "members" => [@user]}
-      })
-
-      # The Group checks information flow, so the resolver answers with facts.
-      {:ok, _} =
-        CasRecord.update(
-          Keys.ctl_group(ctx.group_id),
-          &Map.put(&1, "ifc", %{"mode" => "enforce"})
-        )
-
-      assert Projection.message_scope_id(scope, "om_elsewhere") == "oc_other"
-      Projection.refresh(scope, "oc_other")
-
-      {:egress, destination} =
-        SalixAgent.IFC.Destination.describe(
-          "im_api.lark.post_task_card",
-          %{"connect_id" => connect_id, "conversation_id" => "c", "message_id" => "om_elsewhere"},
-          %{}
-        )
-
-      assert {:ok, reply} =
-               SalixIM.IFC.Facts.resolve(%{
-                 "tenant_id" => ctx.tenant,
-                 "group_id" => ctx.group_id,
-                 "atoms" => [],
-                 "destination" => destination
-               })
-
-      # The members of that chat are the people who may write there.
-      assert reply["destination"] == %{
-               "label" => ["scope|#{connect_id}|oc_other"],
-               "writers" => ["provider_user|#{connect_id}|#{@user}"]
-             }
     end
   end
 
@@ -3647,159 +3461,5 @@ defmodule SalixIM.LarkProviderTest do
       assert {:error, @refused} = meeting_call(ctx, "lark.send_message", reply, orphan)
       refute_received {:lark_api, "POST", ["im", "v1", "messages" | _rest], _body, _params}
     end
-  end
-
-  test "each operation has its place in information flow control" do
-    describe = fn api, args ->
-      SalixAgent.IFC.Destination.describe("im_api." <> api, args, %{})
-    end
-
-    for api <- ~w(lark.send_message lark.update_message lark.forward_message) do
-      assert {:egress, %{"kind" => "provider_scope", "provider" => "lark", "scope_id" => @group}} =
-               describe.(api, %{"connect_id" => "c", "chat_id" => @group})
-    end
-
-    # A send that names a person goes to that person, not to a chat.
-    assert {:egress,
-            %{
-              "kind" => "provider_direct",
-              "provider" => "lark",
-              "connect_id" => "c",
-              "user_id" => @user
-            }} = describe.("lark.send_message", %{"connect_id" => "c", "user_id" => @user})
-
-    assert {:egress, %{"kind" => "provider_direct", "user_id" => @user}} =
-             describe.("lark.forward_message", %{"connect_id" => "c", "user_id" => @user})
-
-    for api <- ~w(lark.get_chat_history lark.search_messages lark.list_chats
-                  lark.fetch_message_resource lark.list_observed_chats
-                  lark.list_observed_users lark.lookup_users lark.list_contact_scopes
-                  lark.list_departments lark.list_department_users) do
-      assert {:read, _descriptor} = describe.(api, %{})
-    end
-
-    for api <- ~w(lark.add_reaction lark.pin_message lark.delete_message) do
-      assert {:none, _descriptor} = describe.(api, %{})
-    end
-
-    # Cloud documents and Minutes. A read is labelled at its result.
-    for api <- ~w(lark.fetch_doc lark.list_doc_comments lark.list_doc_members
-                  lark.fetch_doc_media lark.list_wiki_spaces lark.list_wiki_nodes
-                  lark.get_base lark.list_base_fields lark.list_base_records
-                  lark.get_sheet lark.get_sheet_range
-                  lark.get_minute lark.list_minutes lark.fetch_minute_media) do
-      assert {:read, _descriptor} = describe.(api, %{})
-    end
-
-    # New content in a document reaches the readers of that document.
-    for api <- ~w(lark.update_doc lark.insert_doc_media lark.add_doc_comment
-                  lark.reply_doc_comment) do
-      assert {:egress,
-              %{
-                "kind" => "provider_document",
-                "provider" => "lark",
-                "connect_id" => "c",
-                "document" => "DocxTok00001",
-                "document_type" => "wiki"
-              }} =
-               describe.(api, %{
-                 "connect_id" => "c",
-                 "doc" => "DocxTok00001",
-                 "doc_type" => "wiki",
-                 "command" => "append"
-               })
-    end
-
-    # A command that only moves or deletes the document's own blocks, and a
-    # write with no content, carry nothing.
-    assert {:none, _descriptor} =
-             describe.("lark.update_doc", %{"doc" => "DocxTok00001", "command" => "block_delete"})
-
-    for api <- ~w(lark.resolve_doc_comment lark.remove_doc_member lark.delete_doc
-                  lark.request_minute_access) do
-      assert {:none, _descriptor} = describe.(api, %{})
-    end
-
-    # A new document is private until it is shared. Its share target, or its
-    # parent, is where its content goes.
-    assert {:persist, %{"kind" => "agent_private"}} =
-             describe.("lark.create_doc", %{"connect_id" => "c", "title" => "Plan"})
-
-    assert [{:egress, %{"kind" => "provider_scope", "provider" => "lark", "scope_id" => @group}}] =
-             SalixAgent.IFC.Destination.additional_destinations(
-               "im_api.lark.create_doc",
-               %{"connect_id" => "c", "share_chat_id" => @group},
-               %{}
-             )
-
-    assert [{:egress, %{"kind" => "provider_direct", "provider" => "lark", "user_id" => @user}}] =
-             SalixAgent.IFC.Destination.additional_destinations(
-               "im_api.lark.create_doc",
-               %{"connect_id" => "c", "share_user_id" => @user},
-               %{}
-             )
-
-    assert {:egress,
-            %{"kind" => "provider_document", "provider" => "lark", "document_type" => "wiki"}} =
-             describe.("lark.create_doc", %{
-               "connect_id" => "c",
-               "parent" => "https://acme.larksuite.com/wiki/WikiNode0001"
-             })
-
-    # Sharing opens the document to the chat, the person, or the whole space.
-    assert {:egress, %{"kind" => "provider_scope", "provider" => "lark", "scope_id" => @group}} =
-             describe.("lark.share_doc", %{
-               "connect_id" => "c",
-               "member_type" => "chat",
-               "member_id" => @group
-             })
-
-    assert {:egress, %{"kind" => "provider_direct", "provider" => "lark", "user_id" => @user}} =
-             describe.("lark.share_doc", %{
-               "connect_id" => "c",
-               "member_type" => "user",
-               "member_id" => @user
-             })
-
-    assert {:egress, %{"kind" => "provider_space", "provider" => "lark", "connect_id" => "c"}} =
-             describe.("lark.share_doc", %{
-               "connect_id" => "c",
-               "member_type" => "department",
-               "member_id" => "od_1"
-             })
-
-    assert {:egress, %{"kind" => "provider_space", "provider" => "lark", "connect_id" => "c"}} =
-             describe.("lark.update_doc_link_share", %{
-               "connect_id" => "c",
-               "link_share_entity" => "tenant_readable"
-             })
-
-    assert {:none, _descriptor} =
-             describe.("lark.update_doc_link_share", %{"link_share_entity" => "closed"})
-
-    # A Task card answers a message: the message is the address, and the chat
-    # the Router names is a hint for it.
-    assert {:egress,
-            %{
-              "kind" => "provider_message",
-              "provider" => "lark",
-              "connect_id" => "c",
-              "message_id" => "om_source",
-              "scope_id" => @group
-            }} =
-             describe.("lark.post_task_card", %{
-               "connect_id" => "c",
-               "conversation_id" => "cnv",
-               "chat_id" => @group,
-               "message_id" => "om_source"
-             })
-
-    # What a send carries from another audience is named at the end of its text.
-    assert %{"text" => "Done.\n\nfrom: #launch"} =
-             SalixAgent.IFC.Provenance.apply(
-               "im_api.lark.send_message",
-               %{"chat_id" => @group, "text" => "Done."},
-               "from: #launch"
-             )
   end
 end

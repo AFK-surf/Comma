@@ -5,14 +5,14 @@ defmodule SalixAgent.SessionToolExecution do
   # of the durable running-call protocol, not only process-local poll state.
   @direct_poll_owner "direct_poll"
   @reader_tool "tool_call.get_result"
-  @capability_tools ~w(permission.request location.request oauth.request_authorization runtime.auth ifc.request_declassification)
+  @capability_tools ~w(permission.request location.request oauth.request_authorization runtime.auth)
   @tool_result_projection_key "_tool_result_projection"
   @tool_result_envelope_max_bytes SalixAgent.ToolResultProjection.model_envelope_max_bytes()
 
   alias SalixAgent.{
     AgentActor,
     AsyncToolResults,
-    Compaction,
+    Handover,
     InternalSessionStore,
     ProviderReplyObligation,
     SessionToolDispatch,
@@ -45,16 +45,7 @@ defmodule SalixAgent.SessionToolExecution do
         end
 
       trusted_origin = trusted_origin(context, source_message_ids)
-      {args, ifc} = SalixAgent.IFC.Declaration.lift(attrs || %{})
-
-      tool_call =
-        %{id: "http-tool:" <> random_id(), name: tool_name, args: args}
-        |> then(
-          &if(SalixAgent.IFC.Declaration.present?(%{args: attrs}),
-            do: Map.put(&1, :ifc, ifc),
-            else: &1
-          )
-        )
+      tool_call = %{id: "http-tool:" <> random_id(), name: tool_name, args: attrs || %{}}
 
       ctx =
         tool_context(
@@ -66,8 +57,6 @@ defmodule SalixAgent.SessionToolExecution do
           config,
           context
         )
-
-      ctx = SessionToolDispatch.decide_ifc_once([tool_call], ctx)
 
       with {:ok, admission} <- admit_direct_capability(tool_call, ctx, runtime_kind) do
         {[result], pending_async} =
@@ -626,7 +615,7 @@ defmodule SalixAgent.SessionToolExecution do
     runtime_message =
       projected
       |> InternalSession.apply_events(drop_trailing_acks(materialize_events))
-      |> Compaction.context_where({:runtime_message_id, target_runtime_message_id})
+      |> Handover.context_where({:runtime_message_id, target_runtime_message_id})
       |> List.first()
 
     case runtime_message do
@@ -763,32 +752,19 @@ defmodule SalixAgent.SessionToolExecution do
          config,
          context
        ) do
-    # A direct tool call crosses the same authorization boundary as a round,
-    # so it carries the same labelled activation (docs/verification.md).
-    ifc_mode = SalixAgent.IFC.mode_for(config.tenant_id, config.group_id)
-
     %{
       agent_id: agent_id,
       session_id: session_id,
       source_message_id: List.last(source_message_ids),
       source_message_ids: source_message_ids,
       trusted_origins: trusted_origins(context, source_message_ids),
-      ifc_mode: ifc_mode,
       triage_scopes:
-        SalixAgent.IFC.Context.organization_scopes(
+        SalixAgent.OrganizationScopes.of(
           context,
           source_message_ids,
           "triage_investigation"
         ),
-      organization_scopes:
-        SalixAgent.IFC.Context.organization_scopes(context, source_message_ids),
-      ifc:
-        ifc_mode != :off &&
-          SalixAgent.IFC.Context.build(context,
-            source_message_id: List.last(source_message_ids),
-            source_message_ids: source_message_ids,
-            trusted_origin: trusted_origin
-          ),
+      organization_scopes: SalixAgent.OrganizationScopes.of(context, source_message_ids),
       tenant_id: config.tenant_id,
       group_id: config.group_id,
       skill_projection_revision: config.skill_projection_revision,

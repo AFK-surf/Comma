@@ -233,15 +233,13 @@ function TeamsBilling({
   const detected = countries.find(({ code }) => code === billing.detected_country);
   const [showLocal, setShowLocal] = useState(false);
   const [channel, setChannel] = useState("stripe");
-  const memberCount = billing.member_count ?? 0;
-  const stripeMin = Math.max(stripeMinimum, memberCount);
+  const stripeMin = stripeMinimum;
   const [seats, setSeats] = useState(String(stripeMin));
   const stripeSeatsOverMax =
     /^\d+$/.test(seats) && BigInt(seats) > BigInt(stripeMaximum);
   const stripeSeatsInvalid = seatCount(seats, stripeMin, stripeMaximum) === undefined;
   const localMin = Math.max(
     m2squareMinimum,
-    memberCount,
     canRenewEarly ? billing.licensed_seats : 0
   );
   const showChannels =

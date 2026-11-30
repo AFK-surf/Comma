@@ -43,66 +43,6 @@ defmodule SalixAgent.BuiltinSkillsTest do
     %{root: root, body: body, ctx: ctx}
   end
 
-  test "projected prompt exposes only selected built-in catalogs", %{ctx: ctx} do
-    persist(ctx, :group, "private-skill", "builtin", "PRIVATE_SKILL_BODY")
-    {:ok, projection} = SkillProjection.materialize(ctx)
-    disclosure = SalixAgent.ToolDisclosure.materialize_static("router", :internal, ctx)
-
-    private_tool = %{
-      "name" => "tenant.private_operation",
-      "summary" => "PRIVATE_PLUGIN",
-      "prompt_visibility" => "manual",
-      "manual" => "PRIVATE_CONNECTION"
-    }
-
-    disclosure =
-      Map.update!(disclosure, "tools", fn entries ->
-        [
-          private_tool
-          | Enum.map(entries, fn entry ->
-              if entry["name"] == "fs.read_file",
-                do: Map.put(entry, "manual", "PRIVATE_ANNOTATION"),
-                else: entry
-            end)
-        ]
-      end)
-
-    prompt =
-      SalixAgent.ToolPolicy.compose_session_prompt(
-        "router",
-        %{},
-        ctx.agent_id,
-        :internal,
-        disclosure,
-        projection,
-        true
-      )
-
-    assert prompt =~ "fs.read_file"
-    assert prompt =~ "A local skill."
-    refute prompt =~ "private-skill"
-    refute prompt =~ "PRIVATE_PLUGIN"
-    refute prompt =~ "PRIVATE_CONNECTION"
-    refute prompt =~ "PRIVATE_ANNOTATION"
-
-    persist(ctx, :group, "proof-skill", "builtin", "PRIVATE_OVERRIDE")
-    {:ok, overridden} = SkillProjection.materialize(ctx)
-
-    prompt =
-      SalixAgent.ToolPolicy.compose_session_prompt(
-        "router",
-        %{},
-        ctx.agent_id,
-        :internal,
-        disclosure,
-        overridden,
-        true
-      )
-
-    refute prompt =~ "A local skill."
-    refute prompt =~ "PRIVATE_OVERRIDE"
-  end
-
   test "local built-ins support runtime reads, streams and stat without catalog writes", %{
     ctx: ctx,
     body: body

@@ -153,9 +153,42 @@ internal class UsagePage(ctx: SettingsContext) : WorkspacePage(ctx, R.string.ds_
             else -> null
         }
         creditsNote.isVisible = !creditsNote.text.isNullOrEmpty()
-        val rows = mutableListOf<View>(activity.infoRow(activity.getString(R.string.ds_usage_plan_name),
-            model.planName?.ifEmpty { activity.getString(R.string.ds_usage_subscription) } ?: activity.getString(R.string.ds_usage_no_subscription)))
-        model.subscription?.let { rows += activity.infoRow(activity.getString(R.string.ds_status), subscriptionStatus(it.string("status"))) }
+        val planLabel = if (model.managedByOrg) {
+            activity.getString(
+                R.string.ds_usage_managed_by,
+                model.orgName ?: activity.getString(R.string.ds_usage_org_fallback)
+            )
+        } else {
+            model.planName?.ifEmpty { activity.getString(R.string.ds_usage_subscription) }
+                ?: activity.getString(R.string.ds_usage_no_subscription)
+        }
+        val rows = mutableListOf<View>(activity.infoRow(activity.getString(R.string.ds_usage_plan_name), planLabel))
+        if (model.managedByOrg) {
+            model.summary?.optJSONObject("team_pool")?.let { pool ->
+                val cap = pool.optLong("member_cap_credits", 0L)
+                if (cap > 0L) {
+                    val used = pool.optLong("member_used_credits", 0L)
+                    val pct = ((used.toDouble() / cap.toDouble()) * 100.0).toInt().coerceIn(0, 100)
+                    rows += LinearLayout(activity).apply {
+                        orientation = LinearLayout.VERTICAL
+                        setPadding(activity.dp(14), activity.dp(12), activity.dp(14), activity.dp(12))
+                        addView(LinearLayout(activity).apply {
+                            addView(activity.text(Level.REGULAR, R.color.token_text_primary).apply { text = activity.getString(R.string.ds_usage_cycle) },
+                                LinearLayout.LayoutParams(0, -2, 1f))
+                            addView(activity.text(Level.REGULAR, R.color.token_text_tertiary).apply { text = activity.getString(R.string.ds_usage_used, pct) })
+                        })
+                        addView(ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal).apply {
+                            max = 100
+                            progress = pct
+                            progressTintList = android.content.res.ColorStateList.valueOf(activity.getColor(R.color.token_bg_brand_solid))
+                            contentDescription = activity.getString(R.string.ds_usage_cycle)
+                        }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = activity.dp(8) })
+                    }
+                }
+            }
+        } else {
+            model.subscription?.let { rows += activity.infoRow(activity.getString(R.string.ds_status), subscriptionStatus(it.string("status"))) }
+        }
         model.usage?.let { usage ->
             usage.int("usedPercent")?.let { used ->
                 rows += LinearLayout(activity).apply {
@@ -178,7 +211,7 @@ internal class UsagePage(ctx: SettingsContext) : WorkspacePage(ctx, R.string.ds_
                 rows += activity.infoRow(activity.getString(if (usage.optBoolean("ends")) R.string.ds_usage_expire else R.string.ds_usage_reset),
                     DateUtils.formatDateTime(activity, date.toEpochMilli(), DateUtils.FORMAT_SHOW_DATE or DateUtils.FORMAT_SHOW_YEAR))
             }
-            usage.int("otherCredits")?.takeIf { it > 0 }?.let {
+            usage.optLong("otherCredits", 0L).takeIf { it > 0L }?.let {
                 rows += activity.infoRow(activity.getString(R.string.ds_usage_other), NumberFormat.getIntegerInstance().format(it))
             }
         }
@@ -189,7 +222,7 @@ internal class UsagePage(ctx: SettingsContext) : WorkspacePage(ctx, R.string.ds_
                     DateUtils.FORMAT_SHOW_DATE or DateUtils.FORMAT_ABBREV_MONTH or DateUtils.FORMAT_SHOW_YEAR))
             }
             SettingsRow(activity, null, grantTitle(grant.string("source_type"))).detail(expiry)
-                .value(NumberFormat.getIntegerInstance().format(grant.int("remaining_credits") ?: 0))
+                .value(NumberFormat.getIntegerInstance().format(grant.optLong("remaining_credits", 0L)))
         })
     }
 

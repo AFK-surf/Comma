@@ -128,9 +128,29 @@ defmodule Comma.Workers.GuestImport do
       workspace ->
         session = %{"restricted" => false}
 
-        with {:ok, chat} <- AssistantChats.ensure_chat(guest, session, workspace.salix_group_id) do
-          collect(guest, session, workspace.salix_group_id, chat["id"], [], nil)
+        with {:ok, chat} <- AssistantChats.ensure_chat(guest, session, workspace.salix_group_id),
+             {:ok, messages} <-
+               collect(guest, session, workspace.salix_group_id, chat["id"], [], nil) do
+          if messages == [] do
+            im_session_messages(workspace)
+          else
+            {:ok, messages}
+          end
         end
+    end
+  end
+
+  defp im_session_messages(%Workspace{} = workspace) do
+    salix = Comma.Salix.Client.impl()
+
+    if Code.ensure_loaded?(salix) and
+         function_exported?(salix, :list_router_session_transcript, 2) do
+      case Comma.Workspaces.get(workspace.id) do
+        {:ok, ws} -> salix.list_router_session_transcript(ws, limit: @max_messages)
+        {:error, :not_found} -> {:ok, []}
+      end
+    else
+      {:ok, []}
     end
   end
 

@@ -225,7 +225,6 @@ defmodule SalixCluster.LoopTasksTest do
       agent_id: ctx.worker,
       session_id: worker["payload"]["session_id"],
       role: "worker",
-      ifc_evidence: %{"requester" => "comma_user|u1", "sources_label" => ["public"]},
       trusted_origin: %{
         "provider" => "internal",
         "conversation_kind" => "agent_task",

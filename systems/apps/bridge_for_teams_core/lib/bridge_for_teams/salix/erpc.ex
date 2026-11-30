@@ -88,8 +88,8 @@ defmodule BridgeForTeams.Salix.Erpc do
   @lark_daily_brief_surface SalixIM.LarkDailyBriefSurface
   @lark_suite_triage_admin SalixIM.LarkSuiteTriage.Admin
   @triage_read_model SalixIM.Triage.ReadModel
-  @ifc_admin SalixIM.IFC.Admin
-  @ssh_known_hosts SalixAgent.SSH.KnownHosts
+  @conversation_audience SalixIM.ConversationAudience
+  @memory_writers SalixIM.MemoryWriters
   @meet SalixMeet
   @provider_http SalixIM.ProviderHTTP
   @feishu_checks SalixIM.FeishuChecks
@@ -205,14 +205,6 @@ defmodule BridgeForTeams.Salix.Erpc do
 
   @impl true
   def get_group(group_id), do: call(@groups, :get, [group_id], hint: group_id)
-
-  @impl true
-  def ifc_on_group_ids(tenant_id) do
-    case call(@groups, :ifc_on_group_ids, [tenant_id], hint: tenant_id) do
-      {:error, _reason} = error -> error
-      ids when is_list(ids) -> {:ok, ids}
-    end
-  end
 
   @impl true
   def create_group_conversation(group_id, attrs),
@@ -500,7 +492,7 @@ defmodule BridgeForTeams.Salix.Erpc do
         hint: group_id
       )
 
-  # As `ifc_people/4`: a Feishu or Lark name may walk the Contacts data range.
+  # As `data_policy_people/4`: a Feishu or Lark name may walk the Contacts data range.
   @impl true
   def search_im_connect_people(tenant_id, group_id, connect_id, query),
     do:
@@ -904,80 +896,41 @@ defmodule BridgeForTeams.Salix.Erpc do
       )
 
   @impl true
-  def ifc_overview(tenant_id, group_id),
+  def memory_writers_overview(tenant_id, group_id),
     do:
-      call(@ifc_admin, :overview, [tenant_id, group_id],
+      call(@memory_writers, :overview, [tenant_id, group_id],
         hint: group_id,
         timeout: @triage_read_timeout
       )
 
   @impl true
-  def ifc_put_scope_label(tenant_id, group_id, connect_id, scope_id, attrs),
-    do:
-      call(@ifc_admin, :put_scope_label, [tenant_id, group_id, connect_id, scope_id, attrs],
-        hint: group_id
-      )
+  def verify_conversation_audience(tenant_id, group_id, connect_id, scope_id) do
+    scope = %{tenant_id: tenant_id, group_id: group_id, connect_id: connect_id}
 
-  @impl true
-  def ifc_delete_scope_label(tenant_id, group_id, connect_id, scope_id),
-    do:
-      call(@ifc_admin, :delete_scope_label, [tenant_id, group_id, connect_id, scope_id],
-        hint: group_id
-      )
+    call(@conversation_audience, :verify_conversation_audience, [scope, scope_id],
+      hint: group_id,
+      timeout: @triage_read_timeout
+    )
+  end
 
-  @impl true
-  def ifc_put_tag_clearance(tenant_id, group_id, connect_id, tag, user_id),
-    do:
-      call(@ifc_admin, :put_tag_clearance, [tenant_id, group_id, connect_id, tag, user_id],
-        hint: group_id
-      )
-
-  @impl true
-  def ifc_delete_tag_clearance(tenant_id, group_id, connect_id, tag, principal_key),
-    do:
-      call(
-        @ifc_admin,
-        :delete_tag_clearance,
-        [tenant_id, group_id, connect_id, tag, principal_key],
-        hint: group_id
-      )
-
-  # A provider directory read for each of a few people: longer than a page read.
   @impl true
   # A Feishu or Lark name walks the Contacts data range: at most 120
   # sequential directory requests (`SalixIM.Provider.Feishu.Directory`).
-  def ifc_people(tenant_id, group_id, connect_id, query),
+  def data_policy_people(tenant_id, group_id, connect_id, query),
     do:
-      call(@ifc_admin, :people, [tenant_id, group_id, connect_id, query],
+      call(@memory_writers, :people, [tenant_id, group_id, connect_id, query],
         hint: group_id,
         timeout: 60_000
       )
 
+  # A provider directory read for each of a few people: longer than a page read.
   @impl true
-  def ifc_describe_people(tenant_id, group_id, connect_id, ids),
+  def data_policy_describe_people(tenant_id, group_id, connect_id, ids),
     do:
-      call(@ifc_admin, :describe_people, [tenant_id, group_id, connect_id, ids],
+      call(@memory_writers, :describe_people, [tenant_id, group_id, connect_id, ids],
         hint: group_id,
         timeout: 15_000
       )
-
-  @impl true
-  def ifc_put_placement_override(tenant_id, group_id, connect_id, user_id, placement),
-    do:
-      call(
-        @ifc_admin,
-        :put_placement_override,
-        [tenant_id, group_id, connect_id, user_id, placement],
-        hint: group_id
-      )
-
-  @impl true
-  def ssh_known_hosts(_tenant_id, group_id),
-    do: call(@ssh_known_hosts, :list, [group_id], hint: group_id)
-
-  @impl true
-  def ssh_restrict_host(_tenant_id, group_id, fingerprint, tag),
-    do: call(@ssh_known_hosts, :restrict, [group_id, fingerprint, tag], hint: group_id)
 
   @impl true
   def slack_history_source_authority(request),

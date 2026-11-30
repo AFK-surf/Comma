@@ -3400,7 +3400,7 @@ defmodule CommaWeb.RouterTest do
     assert "salix_gk_" <> _ = created["key"]
     assert created["name"] == "Zendesk"
     assert created["status"] == "active"
-    # The key acts as this user under information-flow checking, and the
+    # The key acts as this user, and the
     # Salix ids never reach the client.
     assert created["created_by"] == "comma_user:" <> user["id"]
     refute Map.has_key?(created, "key_hash")

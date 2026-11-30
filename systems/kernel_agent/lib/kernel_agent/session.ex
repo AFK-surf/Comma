@@ -114,12 +114,6 @@ defmodule KernelAgent.Session do
 
         {:model, other} ->
           {:model_lost, %{"detail" => inspect(other), "queue_snapshot" => ctx.queue_snapshot}}
-
-        {:summary, {:shutdown, {:response, response}}} ->
-          {:done, summary_outcome(response)}
-
-        {:summary, other} ->
-          {:done, {:error, inspect(other)}}
       end
 
     {:noreply, %{ctx | inflight: nil} |> step(event) |> release()}
@@ -210,8 +204,8 @@ defmodule KernelAgent.Session do
     answer(%{ctx | rev: rev}, result)
   end
 
-  # The activation's configuration: the prompt, and the compaction facts
-  # that decide whether the session compacts first.
+  # The activation's configuration: the prompt, and the cache facts that
+  # decide whether the session hands over first.
   defp perform(ctx, :round_config),
     do:
       answer(
@@ -306,34 +300,9 @@ defmodule KernelAgent.Session do
   defp perform(_ctx, {:commit_planned_results, _pending, _results}),
     do: raise("unexpected planned results: this runtime does not plan admission")
 
-  # Compaction: the host's compaction facts carry the model configuration,
-  # and the summary runs in its own process as a model call does.
-  defp perform(ctx, {:compaction_facts, _mode}), do: answer(ctx, ctx.host["compaction"])
-  defp perform(ctx, :compaction_config), do: answer(ctx, {:ok, ctx.host["compaction"]})
-
-  defp perform(ctx, {:compaction_prompt, _plan}) do
-    prompt = ctx.host["prompt"]
-    answer(ctx, {:ok, %{"prompt" => prompt, "refreshed" => prompt}})
-  end
-
-  defp perform(ctx, {:summarize, plan, prompt}) do
-    host = ctx.host
-    args = {plan, host["compaction"], prompt, host["protocol"], host["cfg"], host["tools"]}
-
-    case Driver.query(ctx.rev, :compaction_request, args) do
-      :skip ->
-        answer(ctx, :skip)
-
-      {:summary, request} ->
-        llm = ctx.llm
-        pid = spawn_link(fn -> exit({:shutdown, {:response, LLM.complete(llm, request)}}) end)
-        answer(%{ctx | inflight: {pid, :summary}}, :started)
-
-      {:provider, _messages} ->
-        answer(ctx, {:error, "provider_compaction_unsupported"})
-    end
-  end
-
+  # Handover: the host's cache facts. The kernel decides the handover and its
+  # events in the same step; no model call runs.
+  defp perform(ctx, {:compaction_facts, _mode}), do: answer(ctx, cache_facts(ctx.host))
   defp perform(ctx, {:compacted, _result, _continuation}), do: answer(ctx, :ok)
 
   defp perform(ctx, {:set_timer, :retry, at}) do
@@ -358,16 +327,11 @@ defmodule KernelAgent.Session do
 
   defp facts_config, do: %{"role" => "router", "canonical_router" => true, "guard_config" => true}
 
-  # The model answer as compaction reads it.
-  defp summary_outcome({:final, text}) when is_binary(text), do: {:summary_text, text}
-  defp summary_outcome({:final, text, _meta}) when is_binary(text), do: {:summary_text, text}
-  defp summary_outcome({:assistant, text, _calls}) when is_binary(text), do: {:summary_text, text}
-
-  defp summary_outcome({:assistant, text, _calls, _meta}) when is_binary(text),
-    do: {:summary_text, text}
-
-  defp summary_outcome({:error, meta}) when is_map(meta), do: {:error, meta}
-  defp summary_outcome(other), do: {:error, inspect(other)}
+  # This runtime keeps no prompt cache facts: only the window triggers a
+  # handover (`context_tokens`), with a context overflow and a person's
+  # request.
+  defp cache_facts(host),
+    do: Map.put(host["compaction"], "now_ms", System.system_time(:millisecond))
 
   # As in production, the kernel applies the call envelope, and then admits
   # each call against the round's reply scope. A runtime failure notice is
@@ -414,7 +378,6 @@ defmodule KernelAgent.Session do
           Map.merge(base, %{
             "name" => name,
             "args" => args,
-            "ifc" => call[:ifc],
             "binding" => binding
           })
 
@@ -454,7 +417,9 @@ defmodule KernelAgent.Session do
       "tools" => Tools.specs(),
       "compaction" => %{
         "protocol" => to_string(protocol),
-        "cfg" => Map.put(cfg, :context_tokens, Keyword.get(opts, :context_tokens))
+        "model" => cfg[:model],
+        "context_tokens" => Keyword.get(opts, :context_tokens),
+        "cold_enabled" => false
       },
       "role" => "router",
       "canonical_router" => true

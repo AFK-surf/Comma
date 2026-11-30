@@ -909,3 +909,141 @@ it("keeps the menu of blocks inside what is seen of the page: over the caret whe
   expect(slashMenu()!.querySelectorAll("[role='option']").length).toBeGreaterThan(10);
   await browserPage.viewport(1280, 720);
 });
+
+it("clears the stale writer caret when a shorter revision ends without a caret mark, keeping the page in view", async () => {
+  await browserPage.viewport(748, 906);
+  const head = `${sections(3)}\n## Verification\n\n\`\`\`bash\nkubectl logs deploy/worker --tail=200\n\`\`\`\n`;
+  const longer = `${head}\n${sections(24)}`;
+  const view = render(
+    <PageWithToolbar text={longer} writer={{ name: "Comma", active: true }} />
+  );
+  await untilPage(
+    () =>
+      words().includes("What section 24 says") && caret()?.dataset.typing === "false"
+  );
+  await untilPage(() => caret()?.dataset.placed === "true");
+  expect(viewport().scrollTop).toBeGreaterThan(800);
+
+  // Trimming the tail leaves the document ending in a code fence (no caret mark): the stale caret must not
+  // keep the scroll area inflated below the shorter page.
+  view.rerender(
+    <PageWithToolbar text={head} writer={{ name: "Comma", active: true }} />
+  );
+  await untilPage(() => !words().includes("What section 24 says"));
+  await untilPage(() => caret()?.dataset.placed === undefined);
+
+  expect(caret()?.style.transform).toBe("");
+  expect(notice().dataset.shown).toBe("false");
+  expect(viewport().scrollHeight).toBeLessThanOrEqual(
+    Math.ceil(page().getBoundingClientRect().height) + 8
+  );
+  const heading = Array.from(page().querySelectorAll("h2")).find(
+    (node) => node.textContent === "Verification"
+  )!;
+  expect(inView(heading)).toBe(true);
+  await browserPage.viewport(1280, 720);
+});
+
+it("keeps a shorter revision ending in a GFM table in view with the caret placed inside the last cell", async () => {
+  await browserPage.viewport(748, 906);
+  const head = `${sections(3)}\n## Escalation\n\n| Symptom | Action |\n| --- | --- |\n| Queue lag | Restart worker |\n`;
+  const longer = `${head}\n${sections(24)}`;
+  const view = render(
+    <PageWithToolbar text={longer} writer={{ name: "Comma", active: true }} />
+  );
+  await untilPage(
+    () =>
+      words().includes("What section 24 says") && caret()?.dataset.typing === "false"
+  );
+  await untilPage(() => caret()?.dataset.placed === "true");
+
+  view.rerender(
+    <PageWithToolbar text={head} writer={{ name: "Comma", active: true }} />
+  );
+  await untilPage(() => !words().includes("What section 24 says"));
+  const cell = () =>
+    Array.from(page().querySelectorAll("td")).find((node) =>
+      node.textContent?.includes("Restart worker")
+    );
+  await untilPage(() => {
+    const td = cell();
+    const bar = caret();
+    if (!td || !bar || bar.dataset.placed !== "true") return false;
+    const cellBox = td.getBoundingClientRect();
+    const caretBox = bar.getBoundingClientRect();
+    return caretBox.top >= cellBox.top - 2 && caretBox.bottom <= cellBox.bottom + 2;
+  });
+  expect(inView(cell()!)).toBe(true);
+  await browserPage.viewport(1280, 720);
+});
+
+it("does not resurrect the previous turn's writer caret or unmount the editor when the writer becomes active again without a new version", async () => {
+  const editing = { draft: undefined, resets: 0, onDraft: () => undefined };
+  const view = render(
+    <div style={{ display: "flex", height: 480, width: 520 }}>
+      <DocumentFilePreview
+        blob={markdown(first)}
+        editing={editing}
+        fileName="plan.md"
+        onOpenBrowser={() => undefined}
+        playFirst
+        writer={{ name: "Comma", active: true }}
+      />
+    </div>
+  );
+  await untilPage(
+    () =>
+      words() === "PlanThe plugin talks to the desktop.RisksNone yet." &&
+      caret()?.dataset.typing === "false"
+  );
+
+  // Writer stops: editor mounts.
+  view.rerender(
+    <div style={{ display: "flex", height: 480, width: 520 }}>
+      <DocumentFilePreview
+        blob={markdown(first)}
+        editing={editing}
+        fileName="plan.md"
+        onOpenBrowser={() => undefined}
+        playFirst
+        writer={{ name: "Comma", active: false }}
+      />
+    </div>
+  );
+  await untilPage(() => editorPage() !== null && caret()?.dataset.present === "false");
+
+  // Writer becomes active again on a follow-up turn without sending a new document version:
+  // the editor stays mounted and the previous turn's caret stays hidden.
+  view.rerender(
+    <div style={{ display: "flex", height: 480, width: 520 }}>
+      <DocumentFilePreview
+        blob={markdown(first)}
+        editing={editing}
+        fileName="plan.md"
+        onOpenBrowser={() => undefined}
+        playFirst
+        writer={{ name: "Comma", active: true }}
+      />
+    </div>
+  );
+  await expect.element(browserPage.elementLocator(editorPage()!)).toBeVisible();
+  expect(caret()?.dataset.present).toBe("false");
+
+  // Once a genuinely new version arrives in that turn, playback resumes under the writer's caret.
+  view.rerender(
+    <div style={{ display: "flex", height: 480, width: 520 }}>
+      <DocumentFilePreview
+        blob={markdown(second)}
+        editing={editing}
+        fileName="plan.md"
+        onOpenBrowser={() => undefined}
+        playFirst
+        writer={{ name: "Comma", active: true }}
+      />
+    </div>
+  );
+  await untilPage(
+    () => words().includes("server") && caret()?.dataset.placed === "true"
+  );
+  expect(caret()?.dataset.present).toBe("true");
+});

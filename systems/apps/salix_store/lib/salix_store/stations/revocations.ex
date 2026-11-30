@@ -52,7 +52,21 @@ defmodule SalixStore.Stations.Revocations do
   def revoke(_repo, [], _kind, _id), do: []
 
   def revoke(repo, groups, kind, id) when kind in ~w(sub sid) and is_binary(id) do
-    at = SystemsClock.system_time(:second)
+    revoke_at(repo, groups, kind, id, SystemsClock.system_time(:second))
+  end
+
+  @doc """
+  Revokes every credential of `kind` (`"sub"` or `"sid"`) and `id` issued at or
+  before `at` (unix seconds) in each `{tenant_id, group_id}`. Watermarks advance
+  monotonically (`GREATEST(existing.at, EXCLUDED.at)`) so a delayed older event
+  can never overwrite a newer revocation watermark.
+  """
+  def revoke_at(repo \\ Repo, groups, kind, id, at)
+
+  def revoke_at(_repo, [], _kind, _id, _at), do: []
+
+  def revoke_at(repo, groups, kind, id, at)
+      when kind in ~w(sub sid) and is_binary(id) and is_integer(at) do
     groups = Enum.uniq(groups)
 
     rows =
@@ -60,17 +74,101 @@ defmodule SalixStore.Stations.Revocations do
         %{tenant_id: tenant, group_id: group, kind: kind, subject_id: id, at: at}
       end)
 
-    repo.insert_all(__MODULE__, rows,
-      on_conflict: {:replace, [:at]},
-      conflict_target: [:group_id, :kind, :subject_id]
-    )
+    monotonic_update =
+      from(r in __MODULE__,
+        update: [set: [at: fragment("GREATEST(?, EXCLUDED.at)", r.at)]]
+      )
+
+    {_count, stored} =
+      repo.insert_all(__MODULE__, rows,
+        on_conflict: monotonic_update,
+        conflict_target: [:group_id, :kind, :subject_id],
+        returning: [:tenant_id, :group_id, :kind, :subject_id, :at]
+      )
 
     group_ids = Enum.map(groups, &elem(&1, 1))
-    cutoff = at - @window_seconds
+    cutoff = SystemsClock.system_time(:second) - @window_seconds
 
     repo.delete_all(from(r in __MODULE__, where: r.group_id in ^group_ids and r.at < ^cutoff))
 
-    Enum.map(groups, &{&1, %{"kind" => kind, "id" => id, "at" => at}})
+    Enum.map(stored, fn row ->
+      {{row.tenant_id, row.group_id},
+       %{"kind" => row.kind, "id" => row.subject_id, "at" => row.at}}
+    end)
+  end
+
+  @doc """
+  Acquires a per-group transaction-scoped PostgreSQL advisory lock serializing
+  station credential issuance (`SalixStore.Stations.issue_credential/5`) against
+  member suspension revocation writes.
+  """
+  def lock_group_lifecycle!(repo \\ Repo, group_id) when is_binary(group_id) do
+    Ecto.Adapters.SQL.query!(
+      repo,
+      "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+      ["station_cred_lifecycle:" <> group_id]
+    )
+
+    :ok
+  end
+
+  @doc """
+  Returns the persisted maximum revocation timestamp (unix seconds) for
+  `(group_id, kind, subject_id)`, or `nil` if none exists.
+  """
+  def max_revoked_at(repo \\ Repo, group_id, kind, subject_id)
+      when is_binary(group_id) and kind in ~w(sub sid) and is_binary(subject_id) do
+    from(r in __MODULE__,
+      where: r.group_id == ^group_id and r.kind == ^kind and r.subject_id == ^subject_id,
+      select: r.at,
+      limit: 1
+    )
+    |> repo.one()
+  end
+
+  @doc """
+  Computes the next strictly monotonic logical revocation watermark for
+  `(group_id, kind, subject_id)`: returns `now` when no prior watermark exists,
+  or `max(now, existing + 1)` when a prior watermark exists so a same-second
+  re-suspension always advances past any credential issued at `existing + 1`.
+  """
+  def next_revocation_at(
+        repo \\ Repo,
+        group_id,
+        kind,
+        subject_id,
+        now \\ SystemsClock.system_time(:second)
+      )
+      when is_binary(group_id) and kind in ~w(sub sid) and is_binary(subject_id) and
+             is_integer(now) do
+    case max_revoked_at(repo, group_id, kind, subject_id) do
+      existing when is_integer(existing) -> max(now, existing + 1)
+      nil -> now
+    end
+  end
+
+  @doc """
+  Atomically locks the group credential lifecycle, computes the next monotonic
+  revocation watermark (`next_revocation_at/5`), and persists the revocation row
+  in `SalixStore.Repo`. Returns `{suspend_at, revocations}`.
+  """
+  def revoke_member_monotonic!(
+        tenant_id,
+        group_id,
+        user_id,
+        now \\ SystemsClock.system_time(:second)
+      )
+      when is_binary(tenant_id) and is_binary(group_id) and is_binary(user_id) and
+             is_integer(now) do
+    {:ok, result} =
+      Repo.transaction(fn ->
+        lock_group_lifecycle!(Repo, group_id)
+        suspend_at = next_revocation_at(Repo, group_id, "sub", user_id, now)
+        revs = revoke_at(Repo, [{tenant_id, group_id}], "sub", user_id, suspend_at)
+        {suspend_at, revs}
+      end)
+
+    result
   end
 
   @doc """

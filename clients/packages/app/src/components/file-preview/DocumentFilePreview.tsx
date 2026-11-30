@@ -20,8 +20,10 @@ import { isReducedMotionEnabled } from "@comma/ui/tokens";
 import {
   lazy,
   Suspense,
+  useCallback,
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -70,6 +72,9 @@ export type DocumentWriter = {
 const shineMs = 1600;
 // The shine's fade (`--motion-duration-feedback-out`), after which the block is plain again.
 const shineEndMs = 180;
+// The caret's fade (`--motion-duration-tooltip-exit`), after which its transform is cleared so a hidden caret
+// never holds the scroll area taller than the page.
+const caretExitMs = 180;
 
 type Playback = { span: DocumentRevisionSpan; count: number };
 
@@ -98,7 +103,15 @@ function useDocumentPlayback(
     if (previous === text) return;
     const span = documentRevisionSpan(previous, text);
     const typed = !isReducedMotionEnabled() && text.length <= documentPlaybackLimit;
-    setPlayback({ span, count: typed ? 0 : span.insert.length });
+    const first =
+      typed && span.insert.length > 0
+        ? advanceDocumentPlayback(
+            span.insert,
+            0,
+            documentPlaybackStep(span.insert.length)
+          )
+        : span.insert.length;
+    setPlayback({ span, count: first });
   }, [text, writes]);
 
   const span = playback?.span;
@@ -120,6 +133,14 @@ function useDocumentPlayback(
       )
     );
   }, [span, typing]);
+
+  // Once a version has finished typing and the writer is no longer active, drop the playback so a later
+  // unrelated turn in the chat does not resurrect this version's caret or unmount the editor.
+  useEffect(() => {
+    if (playback !== undefined && !typing && writer?.active !== true) {
+      setPlayback(undefined);
+    }
+  }, [playback, typing, writer?.active]);
 
   // Between versions the caret stays where the writer stopped, while the writer is at work.
   const present = playback !== undefined && (typing || writer?.active === true);
@@ -187,11 +208,60 @@ function DocumentWriterCaret({
   const caretRef = useRef<HTMLDivElement>(null);
   const shiningRef = useRef(shining);
   shiningRef.current = shining;
+  const presentRef = useRef(present);
+  presentRef.current = present;
+  const [placed, setPlaced] = useState(false);
+  const placedBox = useRef<{ top: number; height: number } | null>(null);
+  const clearTimer = useRef<CancelUiTimer | undefined>(undefined);
+  const prevRevision = useRef<DocumentRevisionSpan | undefined>(revision);
+  const scheduleRef = useRef<(() => void) | undefined>(undefined);
+
+  const clearPlacement = useCallback((caret: HTMLDivElement | null) => {
+    clearTimer.current?.();
+    clearTimer.current = undefined;
+    if (caret) {
+      caret.style.transform = "";
+      caret.style.height = "";
+      delete caret.dataset.placed;
+    }
+    placedBox.current = null;
+    setPlaced(false);
+  }, []);
+
   // The reader who scrolls away reads on undisturbed until the next change.
   const follows = useRef(true);
-  useEffect(() => {
+  // A new version invalidates the previous version's caret coordinates before paint: a stale transform far down
+  // a shorter page would otherwise inflate the scroll area and strand the viewport below the document.
+  useLayoutEffect(() => {
+    const changed = revision !== prevRevision.current;
+    prevRevision.current = revision;
+    if (!changed) return;
     follows.current = true;
-  }, [revision]);
+    if (revision !== undefined) {
+      clearPlacement(caretRef.current);
+      scheduleRef.current?.();
+    }
+  }, [revision, clearPlacement]);
+
+  // Once the writer stops, clear the caret's transform after its fade-out so an invisible caret never keeps
+  // the scroll area taller than an edited or folded page.
+  useEffect(() => {
+    clearTimer.current?.();
+    clearTimer.current = undefined;
+    if (present) {
+      scheduleRef.current?.();
+      return undefined;
+    }
+    if (!placedBox.current) return undefined;
+    clearTimer.current = uiClock.after(caretExitMs, () => {
+      clearTimer.current = undefined;
+      if (!presentRef.current) clearPlacement(caretRef.current);
+    });
+    return () => {
+      clearTimer.current?.();
+      clearTimer.current = undefined;
+    };
+  }, [present, clearPlacement]);
 
   // Where the caret is when the reader cannot see it: the notice says the writer is at work there.
   const messages = useCommaMessages();
@@ -238,12 +308,22 @@ function DocumentWriterCaret({
       frame = undefined;
       const mark = findMark(page);
       const rect = mark && caretRect(mark.node, mark.offset);
-      if (!mark || !rect) return;
+      if (!mark || !rect) {
+        const box = placedBox.current;
+        if (box && (!presentRef.current || box.top + box.height > page.offsetHeight)) {
+          clearPlacement(caret);
+        }
+        return;
+      }
       const origin = page.getBoundingClientRect();
       const x = rect.x - origin.left;
-      caret.style.transform = `translate3d(${x}px, ${rect.top - origin.top}px, 0)`;
+      const top = rect.top - origin.top;
+      caret.style.transform = `translate3d(${x}px, ${top}px, 0)`;
       caret.style.height = `${rect.height}px`;
       caret.dataset.flag = x > origin.width * 0.7 ? "end" : "start";
+      caret.dataset.placed = "true";
+      placedBox.current = { top, height: rect.height };
+      setPlaced(true);
       if (shiningRef.current)
         shine(
           mark.node.parentElement?.closest(".markdown-renderer > .node-slot") ?? null
@@ -254,6 +334,7 @@ function DocumentWriterCaret({
     const schedule = () => {
       frame ??= uiClock.frame(place);
     };
+    scheduleRef.current = schedule;
     const mutations = new MutationObserver(schedule);
     mutations.observe(page, { characterData: true, childList: true, subtree: true });
     const sizes = new ResizeObserver(schedule);
@@ -265,13 +346,14 @@ function DocumentWriterCaret({
     page.addEventListener("touchmove", leave, { passive: true });
     schedule();
     return () => {
+      if (scheduleRef.current === schedule) scheduleRef.current = undefined;
       mutations.disconnect();
       sizes.disconnect();
       page.removeEventListener("wheel", leave);
       page.removeEventListener("touchmove", leave);
       frame?.();
     };
-  }, [pageRef]);
+  }, [pageRef, clearPlacement]);
 
   // The shine leaves by its fade, then the block is the renderer's alone again.
   useEffect(() => {
@@ -293,7 +375,7 @@ function DocumentWriterCaret({
     []
   );
 
-  const noticed = present && away !== undefined;
+  const noticed = present && placed && away !== undefined;
   return (
     <>
       <div

@@ -9,7 +9,9 @@ import type {
 import {
   openFundingSettings,
   openUsageBillingSettings,
+  resolveCreditsStopCopy,
   showOutOfCreditsToast,
+  type CreditsStopContext,
 } from "./outOfCredits";
 
 export const FUNDING_STOP_TOAST_ID = "provider-quota";
@@ -117,12 +119,18 @@ export type FundingStopAction = { label: string; run: () => void };
 export function fundingStopActions(
   kind: FundingStopKind,
   detail: ChatParticipantIssueDetail | undefined,
-  locale: CommaLocale
+  locale: CommaLocale,
+  creditsContext?: CreditsStopContext
 ): FundingStopAction[] {
   if (kind === "credits") {
+    const merged: CreditsStopContext = {
+      isTeamWorkspace: creditsContext?.isTeamWorkspace,
+      exhaustionScope: detail?.exhaustionScope ?? creditsContext?.exhaustionScope,
+    };
+    const copy = resolveCreditsStopCopy(locale, merged);
     return [
       {
-        label: messages.chat_add_credits(undefined, { locale }),
+        label: copy.actionLabel,
         run: () => openUsageBillingSettings("funding_stop"),
       },
     ];
@@ -174,7 +182,8 @@ export type StopNotice = {
  */
 export function stopNotice(
   status: ChatParticipantStatus,
-  locale: CommaLocale
+  locale: CommaLocale,
+  creditsContext?: CreditsStopContext
 ): StopNotice | undefined {
   if (status.state !== "error") return undefined;
   const detail = status.issueDetail;
@@ -192,11 +201,16 @@ export function stopNotice(
   }
   const kind = fundingStopKind(status.issue, detail);
   if (kind === undefined) return undefined;
-  const actions = fundingStopActions(kind, detail, locale);
+  const mergedCredits: CreditsStopContext = {
+    isTeamWorkspace: creditsContext?.isTeamWorkspace,
+    exhaustionScope: detail?.exhaustionScope ?? creditsContext?.exhaustionScope,
+  };
+  const actions = fundingStopActions(kind, detail, locale, mergedCredits);
   if (kind === "credits") {
+    const copy = resolveCreditsStopCopy(locale, mergedCredits);
     return {
-      title: messages.billing_out_of_credits_title(undefined, { locale }),
-      detail: messages.billing_out_of_credits_detail(undefined, { locale }),
+      title: copy.title,
+      detail: copy.detail,
       actions,
     };
   }
@@ -237,15 +251,20 @@ export function stopNotice(
 /** The toast for a participant that stopped for lack of funds. */
 export function showFundingStopToast(
   status: ChatParticipantStatus,
-  locale: CommaLocale
+  locale: CommaLocale,
+  creditsContext?: CreditsStopContext
 ) {
   const kind = fundingStopKind(status.issue, status.issueDetail);
   if (kind === undefined) return;
   if (kind === "credits") {
-    showOutOfCreditsToast(locale);
+    showOutOfCreditsToast(locale, undefined, {
+      isTeamWorkspace: creditsContext?.isTeamWorkspace,
+      exhaustionScope:
+        status.issueDetail?.exhaustionScope ?? creditsContext?.exhaustionScope,
+    });
     return;
   }
-  const notice = stopNotice(status, locale);
+  const notice = stopNotice(status, locale, creditsContext);
   if (!notice) return;
   const options = {
     actions: notice.actions.map((action, index) => ({

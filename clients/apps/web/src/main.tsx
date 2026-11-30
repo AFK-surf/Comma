@@ -1,6 +1,7 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import {
+  adoptImClaimLinkLocation,
   CommaApp,
   CommaClientSettingsI18nProvider,
   CommaSessionHostProvider,
@@ -33,6 +34,10 @@ globalThis.commaNative = {
   ...webNativeBridge,
   self: { role: "main-window", windowId },
 };
+
+// Move `/im-claim/<token>` into its hash route before analytics or auth boots so
+// initial pageviews sanitize as `/im-claim/:token` and sign-in preserves the flow.
+adoptImClaimLinkLocation(window.location, window.history);
 
 const apiBaseUrl = defaultApiBaseUrl();
 const { core, dispose: disposeCore } = connectWebCore(apiBaseUrl, {

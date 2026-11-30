@@ -34,31 +34,12 @@ main([AppDir]) ->
     0 = map_size(Empty),
     {Ignored, {1, ok, {done}}} = session(Completed, step, Event),
     {_, {1, ok, Settled}} = session(Ignored, export, nil),
-    ifc_smoke(),
     {1, ok, pause} = invoke({1, agent_loop, 1, activation, {true, false, false}}),
     Ref = term_to_binary(make_ref()),
     {1, ok, {{retained, Ref}, accept_result}} =
         invoke({1, agent_loop, 1, dependency_step, {{running, Ref}, {Ref, result}}}),
     {1, ok, ignore} = invoke({1, agent_loop, 1, retry_admission, {invalid, 0}}),
-    io:format("Static Lean NIF: 1600 calls, Session, IFC and AgentLoop passed without Lean.~n").
-
-ifc_smoke() ->
-    Label = #{'__struct__' => 'Elixir.SalixIFC.Label', atoms => set([public])},
-    Request = #{'__struct__' => 'Elixir.SalixIFC.Item', ref => <<"r">>,
-        label => Label, integrity => command, principal => system},
-    Effect = #{'__struct__' => 'Elixir.SalixIFC.Effect', destination => Label,
-        request => <<"r">>, writers => any, sources => context},
-    Activation = #{'__struct__' => 'Elixir.SalixIFC.Activation', requester => system,
-        source_scope => Label, consumed_refs => set([<<"r">>])},
-    Policy = #{'__struct__' => 'Elixir.SalixIFC.Policy', declassification => none,
-        external_principals => deny, public_egress => deny, sealed_atoms => set([])},
-    Facts = #{'__struct__' => 'Elixir.SalixIFC.Facts', policy => Policy,
-        scopes => #{}, membership => #{}, placements => #{}, receipts => set([]), now => 0},
-    {1, ok, {ok, {allow, _}}} = invoke({1, ifc, 1, decide, {Effect, Activation, [Request], Facts}}),
-    {1, ok, {ok, {deny, #{clause := request_not_command}}}} =
-        invoke({1, ifc, 1, decide, {Effect, Activation, [Request#{integrity := data}], Facts}}).
-
-set(Values) -> #{'__struct__' => 'Elixir.MapSet', map => maps:from_list([{V, []} || V <- Values])}.
+    io:format("Static Lean NIF: 1600 calls, Session and AgentLoop passed without Lean.~n").
 
 invoke(Request) ->
     Bytes = 'Elixir.SalixVerifiedKernel.Native':invoke_etf(term_to_binary(Request)),

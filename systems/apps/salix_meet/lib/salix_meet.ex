@@ -86,14 +86,9 @@ defmodule SalixMeet do
 
   @doc """
   Read one exact meeting through the sealed group projection without scanning.
-
-  `with_ifc: true` returns `{:ok, meeting, ifc}` for the agent read adapter.
-  The label is derived from the same authoritative state as the public record,
-  within the same deadline; it is not part of the meeting's business JSON.
   """
   @spec get_group_meeting_bounded(String.t(), String.t(), keyword()) ::
           {:ok, map()}
-          | {:ok, map(), map() | nil}
           | {:error, :invalid | :meeting_source_unsealed | :not_found | :unavailable | :timeout}
   def get_group_meeting_bounded(group_id, meeting_id, opts \\ [])
 
@@ -103,18 +98,13 @@ defmodule SalixMeet do
     deadline_ms = Keyword.get(opts, :deadline_ms, 500)
 
     if is_integer(deadline_ms) and deadline_ms >= 10 and deadline_ms <= 2_000 and
-         Keyword.keys(opts) -- [:deadline_ms, :with_ifc] == [] and
-         is_boolean(Keyword.get(opts, :with_ifc, false)) do
+         Keyword.keys(opts) -- [:deadline_ms] == [] do
       context = Context.capture()
 
       task =
         SystemsRuntime.TaskSupervisor.async_nolink(SalixMeet.TaskSupervisor, fn ->
           Context.run(context, fn ->
-            do_get_group_meeting_bounded(
-              group_id,
-              meeting_id,
-              Keyword.get(opts, :with_ifc, false)
-            )
+            do_get_group_meeting_bounded(group_id, meeting_id)
           end)
         end)
 
@@ -131,16 +121,12 @@ defmodule SalixMeet do
 
   def get_group_meeting_bounded(_group_id, _meeting_id, _opts), do: {:error, :invalid}
 
-  defp do_get_group_meeting_bounded(group_id, meeting_id, with_ifc) do
+  defp do_get_group_meeting_bounded(group_id, meeting_id) do
     if MeetingGroupProjectionReadiness.ready?() do
       with {:ok, ^group_id} <- MeetingGroupProjections.fetch_group(meeting_id),
            {:ok, doc, _etag} <- Store.get_indexed(meeting_id),
            [meeting] <- group_meeting_record(doc, group_id) do
-        if with_ifc do
-          {:ok, meeting, SalixMeet.IFC.ReadLabels.for_meeting(doc["state"], meeting)}
-        else
-          {:ok, meeting}
-        end
+        {:ok, meeting}
       else
         {:ok, _other_group} -> {:error, :not_found}
         {:error, :not_found} -> {:error, :not_found}

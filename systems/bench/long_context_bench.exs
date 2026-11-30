@@ -5,7 +5,7 @@
 # resident kernel session, then times the hot paths that scale with
 # conversation length.
 
-alias SalixAgent.Compaction
+alias SalixAgent.Handover
 alias SalixAgent.InternalSession
 alias SalixLlm.Convert
 alias SalixStore.Codec
@@ -130,8 +130,8 @@ IO.puts("OK legacy gzip + kernel snapshots both reload\n")
 
 IO.puts("== Hot paths ==")
 
-Bench.time("Compaction.should_compact?/2 (per cycle)", 200, fn ->
-  Compaction.should_compact?(session, context_tokens: 200_000)
+Bench.time("Handover.pending_reason/2 (per cycle)", 200, fn ->
+  Handover.pending_reason(session, Handover.facts(session, context_tokens: 200_000))
 end)
 
 Bench.time("messages (transcript for an LLM call)", 50, fn ->

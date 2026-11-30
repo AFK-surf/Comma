@@ -178,6 +178,20 @@ defmodule BillingCommerce.RedeemCodes do
 
   @spec apply_code(map() | Apply.t()) :: {:ok, map()} | {:error, term()}
   def apply_code(%Apply{} = command) do
+    if BillingCore.TeamWorkspacePools.team_managed_account?(command.billing_account_id) do
+      {:error, :team_workspace_billing_forbidden}
+    else
+      do_apply_code(command)
+    end
+  end
+
+  def apply_code(attrs) when is_map(attrs) do
+    with {:ok, command} <- RedeemCodeCommands.legacy_apply(attrs) do
+      apply_code(command)
+    end
+  end
+
+  defp do_apply_code(%Apply{} = command) do
     repo = repo(command)
     sql = sql(command)
 
@@ -213,12 +227,6 @@ defmodule BillingCommerce.RedeemCodes do
 
       {:error, reason} ->
         {:error, reason}
-    end
-  end
-
-  def apply_code(attrs) when is_map(attrs) do
-    with {:ok, command} <- RedeemCodeCommands.legacy_apply(attrs) do
-      apply_code(command)
     end
   end
 

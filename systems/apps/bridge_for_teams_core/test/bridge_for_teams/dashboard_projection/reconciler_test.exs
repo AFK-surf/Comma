@@ -47,6 +47,12 @@ defmodule BridgeForTeams.DashboardProjection.ReconcilerTest do
     end
   end
 
+  defmodule MissingGroupSalixClient do
+    use BridgeForTeams.TestSupport.CanonicalAgentClient
+
+    def list_group_conversations(_group_id, _opts), do: {:error, :not_found}
+  end
+
   setup do
     previous_client = SystemsRuntime.get_env(:bridge_for_teams_core, :salix_client)
 
@@ -124,6 +130,23 @@ defmodule BridgeForTeams.DashboardProjection.ReconcilerTest do
     settle_receive({:refreshing, ^second_id, second_worker})
     SystemsRuntime.Proc.send(second_worker, {:finish, {:error, :unavailable}})
     settle()
+  end
+
+  test "a failed refresh records which source failed and why" do
+    %{project: project} = fixture()
+    project_id = project.id
+    SystemsRuntime.put_env(:bridge_for_teams_core, :salix_client, MissingGroupSalixClient)
+    assert :ok = DashboardProjection.Reconciler.request_refresh(project_id)
+
+    assert {:error,
+            %{project_id: ^project_id, reason: {:refresh_failed, :conversations, :not_found}}} =
+             DashboardProjection.Reconciler.run_once(backstop_limit: 0)
+
+    assert %{rows: [["conversations:not_found"]]} =
+             Repo.query!(
+               "SELECT last_error FROM dashboard_projection_refreshes WHERE project_id = $1::text::uuid",
+               [project_id]
+             )
   end
 
   defp fixture do

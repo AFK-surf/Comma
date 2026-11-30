@@ -59,36 +59,6 @@ defmodule SalixAgent.ToolDisclosureGatingTest do
              Jason.decode!(result.content)
   end
 
-  test "IFC help guidance is conditional even when the model uses the outer envelope" do
-    entry = %{
-      "name" => "im_api.internal.label.list",
-      "summary" => "List labels",
-      "manual" => "Return labels available to this agent.",
-      "input_schema" => %{"type" => "object"}
-    }
-
-    ctx =
-      SalixAgent.TestSupport.with_plugin_projection(%{
-        runtime_kind: :internal,
-        llm_tool_envelope: true
-      })
-
-    disclosure = ToolDisclosure.materialize_prepared("router", :internal, ctx, [entry], [])
-    ctx = Map.put(ctx, :tool_disclosure, disclosure)
-
-    help = fn mode ->
-      SalixAgent.Tools.help(%{"tool" => entry["name"]}, Map.put(ctx, :ifc_mode, mode))
-      |> Jason.decode!()
-    end
-
-    off = help.(:off)
-    enabled = help.(:enforce)
-    assert off["manual"] == entry["manual"]
-    assert String.ends_with?(enabled["manual"], entry["manual"])
-    refute enabled["manual"] == off["manual"]
-    assert enabled["input_schema"] == off["input_schema"]
-  end
-
   test "management and label tools are discovered on demand without changing the prefix" do
     label = %{
       "name" => "im_api.internal.label.list",
@@ -228,6 +198,24 @@ defmodule SalixAgent.ToolDisclosureGatingTest do
 
     assert prompt_1 =~ "## Triage investigation protocol"
     assert prompt_1 == prompt_2
+    assert prompt_1 =~ "im_api.slack.message_search"
+
+    # Where the message index does not run, the operation is not disclosed and
+    # the protocol does not name it.
+    without_index =
+      ToolDisclosure.materialize_prepared(
+        "worker",
+        :internal,
+        triage_ctx_1,
+        Enum.reject(im_entries, &(&1["name"] == "im_api.slack.message_search")),
+        []
+      )
+
+    prompt_without_index =
+      SalixAgent.ToolPolicy.session_prompt("worker", %{}, nil, :internal, without_index, %{})
+
+    assert prompt_without_index =~ "## Triage investigation protocol"
+    refute prompt_without_index =~ "im_api.slack.message_search"
 
     # Ordinary worker without triage_investigation grant
     ordinary_worker =

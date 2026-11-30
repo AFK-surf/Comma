@@ -19,6 +19,23 @@ defmodule BridgeForTeams.DashboardProjection do
   @call_timeout_ms 5_000
   @billing_timeout_ms 1_000
 
+  defmodule RefreshFailed do
+    @moduledoc """
+    A refresh source failed. `source` and `reason` reach the durable refresh
+    owner, so its log and `last_error` name the failure instead of its text.
+    """
+    defexception [:source, :reason]
+
+    @impl true
+    def message(%{source: source, reason: :timeout}), do: "#{source} refresh timed out"
+
+    def message(%{source: source, reason: {:invalid_result, result}}),
+      do: "#{source} refresh returned invalid result: #{inspect(result)}"
+
+    def message(%{source: source, reason: reason}),
+      do: "#{source} refresh failed: #{inspect(reason)}"
+  end
+
   def enqueue_refresh(%Project{} = project), do: enqueue_refresh(project.id)
   def enqueue_refresh(nil), do: :ok
 
@@ -110,7 +127,7 @@ defmodule BridgeForTeams.DashboardProjection do
           refresh_error: nil
         })
 
-      {:ok, snapshot} =
+      snapshot =
         Repo.transaction(fn ->
           case Keyword.get(opts, :commit_guard, fn -> :ok end).() do
             :ok -> :ok
@@ -128,6 +145,10 @@ defmodule BridgeForTeams.DashboardProjection do
 
           snapshot
         end)
+        |> case do
+          {:ok, snapshot} -> snapshot
+          {:error, reason} -> raise RefreshFailed, source: :commit, reason: reason
+        end
 
       emit_refresh_stop(start_time, metadata, :ok)
       {:ok, snapshot}
@@ -140,7 +161,7 @@ defmodule BridgeForTeams.DashboardProjection do
         end
 
         emit_refresh_stop(start_time, metadata, :error)
-        {:error, reason}
+        {:error, refresh_failure(error)}
     catch
       kind, reason ->
         message = Exception.format_banner(kind, reason)
@@ -226,9 +247,9 @@ defmodule BridgeForTeams.DashboardProjection do
            Conversations.list_project_conversations(project, limit: @conversation_limit)
          end) do
       {:ok, conversations} when is_list(conversations) -> conversations
-      {:error, reason} -> raise "conversation refresh failed: #{inspect(reason)}"
-      nil -> raise "conversation refresh timed out"
-      other -> raise "conversation refresh returned invalid result: #{inspect(other)}"
+      {:error, reason} -> raise RefreshFailed, source: :conversations, reason: reason
+      nil -> raise RefreshFailed, source: :conversations, reason: :timeout
+      other -> raise RefreshFailed, source: :conversations, reason: {:invalid_result, other}
     end
   end
 
@@ -240,9 +261,9 @@ defmodule BridgeForTeams.DashboardProjection do
         {:ok, meetings} when is_list(meetings) -> Enum.filter(meetings, &is_map/1)
         meetings when is_list(meetings) -> Enum.filter(meetings, &is_map/1)
         {:error, {:exception, _message}} -> []
-        {:error, reason} -> raise "meeting refresh failed: #{inspect(reason)}"
-        nil -> raise "meeting refresh timed out"
-        other -> raise "meeting refresh returned invalid result: #{inspect(other)}"
+        {:error, reason} -> raise RefreshFailed, source: :meetings, reason: reason
+        nil -> raise RefreshFailed, source: :meetings, reason: :timeout
+        other -> raise RefreshFailed, source: :meetings, reason: {:invalid_result, other}
       end
     else
       []
@@ -266,13 +287,13 @@ defmodule BridgeForTeams.DashboardProjection do
           []
 
         {:error, reason} ->
-          raise "provider refresh failed: #{inspect(reason)}"
+          raise RefreshFailed, source: :providers, reason: reason
 
         nil ->
-          raise "provider refresh timed out"
+          raise RefreshFailed, source: :providers, reason: :timeout
 
         other ->
-          raise "provider refresh returned invalid result: #{inspect(other)}"
+          raise RefreshFailed, source: :providers, reason: {:invalid_result, other}
       end
     else
       []
@@ -298,9 +319,9 @@ defmodule BridgeForTeams.DashboardProjection do
          ) do
       {:ok, %{"data" => entries}} when is_list(entries) -> usage_from_entries(entries)
       {:ok, entries} when is_list(entries) -> usage_from_entries(entries)
-      {:error, reason} -> raise "billing refresh failed: #{inspect(reason)}"
+      {:error, reason} -> raise RefreshFailed, source: :billing, reason: reason
       nil -> empty_usage()
-      other -> raise "billing refresh returned invalid result: #{inspect(other)}"
+      other -> raise RefreshFailed, source: :billing, reason: {:invalid_result, other}
     end
   end
 
@@ -353,6 +374,13 @@ defmodule BridgeForTeams.DashboardProjection do
         nil
     end
   end
+
+  # A source failure keeps its source and reason; any other exception keeps its
+  # type. Neither collapses to the message text.
+  defp refresh_failure(%RefreshFailed{source: source, reason: reason}),
+    do: {:refresh_failed, source, reason}
+
+  defp refresh_failure(error), do: error
 
   defp emit_refresh_stop(start_time, metadata, status) do
     duration = SystemsClock.monotonic_time() - start_time

@@ -43,6 +43,7 @@ defmodule SalixIM.ProviderConnects do
   @slack_triage_recovery_cursor_prefix "v1."
   @slack_bot_identity_backfill_cursor_prefix "v1."
   @slack_generation_backfill_page_max 1_000
+  @legacy_app_name_max_bytes 256
   @slack_triage_expression_modes ~w(project social)
   # `approved_channel_name` is deliberately absent: it is a presentation field
   # like `bot_username`/`workspace_name`, never part of the authority pin, and a
@@ -1637,7 +1638,7 @@ defmodule SalixIM.ProviderConnects do
          {:ok, attrs, own_secret} <- feishu_connect_secrets(tenant_id, %{}, attrs),
          {:ok, token} <- validate_feishu_credentials(app_id, attrs["app_secret"]),
          :ok <- ProviderIdentity.ensure_available("feishu", app_id) do
-      bot_open_id = fetch_feishu_bot_open_id(token)
+      bot = fetch_feishu_bot_info(token)
 
       create_secret_connect(
         tenant_id,
@@ -1647,10 +1648,10 @@ defmodule SalixIM.ProviderConnects do
         ["app_id"],
         fn rec ->
           rec
-          |> Map.put("app_name", nonblank(attrs["app_name"], "Comma"))
+          |> Map.put("app_name", nonblank(attrs["app_name"], nonblank(bot.app_name, "Comma")))
           |> Map.put("app_id", app_id)
           |> put_own_feishu_secret(own_secret)
-          |> Map.put("bot_open_id", bot_open_id)
+          |> Map.put("bot_open_id", bot.open_id)
           |> put_feishu_events(attrs)
           |> Map.put("member_scope", Members.initial_scope(attrs))
           |> Map.put("status", "connected")
@@ -1671,7 +1672,21 @@ defmodule SalixIM.ProviderConnects do
          {:ok, attrs, own_secret} <- feishu_connect_secrets(tenant_id, current, attrs),
          {:ok, token} <- validate_feishu_credentials(app_id, attrs["app_secret"]),
          :ok <- ProviderIdentity.ensure_available("feishu", app_id, connect_id) do
-      bot_open_id = fetch_feishu_bot_open_id(token)
+      bot = fetch_feishu_bot_info(token)
+      same_app? = trim(current["app_id"]) == app_id
+
+      bot_open_id =
+        nonblank(bot.open_id, if(same_app?, do: trim(current["bot_open_id"]), else: ""))
+
+      # One-time compatibility guard for legacy "Bridge" connects backfilled in #5912;
+      # remove the != "Bridge" exclusion once that backfill completes.
+      preserved_app_name =
+        if same_app? and trim(current["app_name"]) != "Bridge",
+          do: current["app_name"],
+          else: ""
+
+      app_name =
+        nonblank(attrs["app_name"], nonblank(bot.app_name, nonblank(preserved_app_name, "Comma")))
 
       ProviderIdentity.update(
         "feishu",
@@ -1690,7 +1705,7 @@ defmodule SalixIM.ProviderConnects do
             ["app_id"],
             fn rec ->
               rec
-              |> Map.put("app_name", nonblank(attrs["app_name"], "Comma"))
+              |> Map.put("app_name", app_name)
               |> Map.put("app_id", app_id)
               |> put_own_feishu_secret(own_secret)
               |> Map.put("bot_open_id", bot_open_id)
@@ -2210,7 +2225,7 @@ defmodule SalixIM.ProviderConnects do
     |> Map.put("events", events)
     |> Map.put("owner_only", attrs["owner_only"] == true)
     |> Map.put("owner_open_id", trim(attrs["owner_open_id"]))
-    |> Map.put("app_name", trim(bot["app_name"]))
+    |> Map.put("app_name", nonblank(bot["app_name"], "Comma"))
     |> Map.put("bot_open_id", trim(bot["open_id"]))
     |> Map.put("webhook_url", webhook_url)
     |> Map.put("status", "connected")
@@ -3023,6 +3038,102 @@ defmodule SalixIM.ProviderConnects do
   defp record_slack_generation_backfill_error(summary, key, reason),
     do: Map.update!(summary, :errors, &[%{key: key, reason: reason} | &1])
 
+  @doc """
+  Replaces the legacy display name of one Feishu or Lark connect and changes
+  nothing else (#5912).
+
+  Operator-invoked owner operation for connects stored before #5738 with the
+  generic `"app_name" => "Bridge"`, which inbound messages carry as the bot's
+  own name. The caller resolves the new name. The write is one CAS on the
+  connect record that sets `app_name` and `updated_at` only: it validates no
+  credentials, changes no lifecycle, event, owner or member field, schedules no
+  directory sync, writes no socket index, and calls no provider API.
+
+  Inside the CAS the record must still be the undeleted Feishu or Lark connect
+  of `tenant_id` and `group_id` at its own key, and its trimmed `app_name` must
+  still equal `:expected`; any other name is left as it is and refused. A
+  record that already carries `app_name` is reported `:unchanged` without a
+  write, so a rerun is safe.
+
+  Options:
+
+    * `:dry_run` — defaults to `true`: classify the current record, write nothing.
+    * `:expected` — the name to replace, defaults to `"Bridge"`.
+
+  Returns `{:ok, %{result: :renamed | :would_rename | :unchanged, provider: provider}}`
+  or `{:error, reason}` with `:not_found`, `:deleted`, `:unsupported_provider`,
+  `:app_name_mismatch`, `:invalid_app_name`, `:invalid_options` or a store error.
+  """
+  def replace_legacy_app_name(tenant_id, group_id, connect_id, app_name, opts \\ [])
+      when is_list(opts) do
+    tenant_id = trim(tenant_id)
+    group_id = trim(group_id)
+    key = Keys.ctl_im_connect(group_id, trim(connect_id))
+    expected = trim(Keyword.get(opts, :expected, "Bridge"))
+    app_name = trim(app_name)
+
+    case Keyword.get(opts, :dry_run, true) do
+      dry_run? when not is_boolean(dry_run?) ->
+        {:error, :invalid_options}
+
+      _dry_run? when expected == "" ->
+        {:error, :invalid_options}
+
+      _dry_run?
+      when app_name == "" or app_name == expected or
+             byte_size(app_name) > @legacy_app_name_max_bytes ->
+        {:error, :invalid_app_name}
+
+      true ->
+        with {:ok, rec} <- CasRecord.get(key),
+             {:ok, change} <-
+               legacy_app_name_change(rec, key, tenant_id, group_id, expected, app_name) do
+          result = if change == :rename, do: :would_rename, else: :unchanged
+          {:ok, %{result: result, provider: rec["provider"]}}
+        end
+
+      false ->
+        CasRecord.update(
+          key,
+          fn rec ->
+            case legacy_app_name_change(rec, key, tenant_id, group_id, expected, app_name) do
+              {:ok, :rename} ->
+                rec
+                |> Map.put("app_name", app_name)
+                |> Map.put("updated_at", now())
+
+              # No PUT at all: `{:unchanged, value}` is the CAS primitive's
+              # abort, and its value is returned as is.
+              {:ok, :unchanged} ->
+                {:unchanged, {:unchanged, rec}}
+
+              {:error, _reason} = error ->
+                error
+            end
+          end,
+          create: false
+        )
+        |> case do
+          {:ok, {:unchanged, rec}} -> {:ok, %{result: :unchanged, provider: rec["provider"]}}
+          {:ok, rec} -> {:ok, %{result: :renamed, provider: rec["provider"]}}
+          {:error, _reason} = error -> error
+        end
+    end
+  end
+
+  defp legacy_app_name_change(rec, key, tenant_id, group_id, expected, app_name) do
+    current = trim(rec["app_name"])
+
+    cond do
+      not owned_connect?(rec, key, tenant_id, group_id) -> {:error, :not_found}
+      not is_nil(rec["deleted_at"]) -> {:error, :deleted}
+      rec["provider"] not in ["feishu", "lark"] -> {:error, :unsupported_provider}
+      current == app_name -> {:ok, :unchanged}
+      current == expected -> {:ok, :rename}
+      true -> {:error, :app_name_mismatch}
+    end
+  end
+
   def put_slack_bot_identity(connect, bot_id, bot_user_id, bot_username \\ "") do
     bot_id = trim(bot_id)
     bot_user_id = trim(bot_user_id)
@@ -3634,6 +3745,13 @@ defmodule SalixIM.ProviderConnects do
            SalixIM.QQTiming.measure("group_lookup", fn -> GroupDirectory.get_group(group_id) end),
          {:ok, router_agent} <-
            SalixIM.QQTiming.measure("router_lookup", fn -> resolve_group_router_agent(group) end),
+         {:ok, staged_attachments, failed_attachments} <-
+           SalixIM.QQTiming.measure("attachments", fn ->
+             ProviderAttachments.stage(
+               router_agent["agent_id"],
+               Keyword.get(opts, :attachments, [])
+             )
+           end),
          {:ok, delivery} <-
            SalixIM.QQTiming.measure("delivery_payload", fn ->
              SalixIM.AgentDeliveryPayload.provider_router_delivery(
@@ -3642,14 +3760,6 @@ defmodule SalixIM.ProviderConnects do
                content,
                metadata,
                Keyword.put(opts, :source_message_id, source_message_id)
-             )
-           end),
-         {:ok, staged_attachments, failed_attachments} <-
-           SalixIM.QQTiming.measure("attachments", fn ->
-             ProviderAttachments.stage(
-               router_agent["agent_id"],
-               Keyword.get(opts, :attachments, []),
-               get_in(delivery, ["trusted_origin", "ifc", "label"])
              )
            end) do
       agent_id = router_agent["agent_id"]
@@ -4957,26 +5067,26 @@ defmodule SalixIM.ProviderConnects do
     |> default_base("https://open.feishu.cn/open-apis")
   end
 
-  defp fetch_feishu_bot_open_id(token) do
+  defp fetch_feishu_bot_info(token) do
     token = trim(token)
 
     if token == "" do
-      ""
+      %{open_id: "", app_name: ""}
     else
       case Req.get("#{feishu_api_base()}/bot/v3/info",
              headers: [{"authorization", "Bearer #{token}"}],
              retry: false
            ) do
-        {:ok, %{status: status, body: %{"code" => 0, "bot" => %{"open_id" => open_id}}}}
+        {:ok, %{status: status, body: %{"code" => 0, "bot" => %{"open_id" => open_id} = bot}}}
         when status in 200..299 ->
-          trim(open_id)
+          %{open_id: trim(open_id), app_name: trim(bot["app_name"])}
 
         _ ->
-          ""
+          %{open_id: "", app_name: ""}
       end
     end
   rescue
-    _ -> ""
+    _ -> %{open_id: "", app_name: ""}
   end
 
   defp default_base("", fallback), do: fallback

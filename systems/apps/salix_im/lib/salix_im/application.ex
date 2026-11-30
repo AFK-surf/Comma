@@ -11,8 +11,7 @@ defmodule SalixIM.Application do
     # supervised work): occupancy can only vanish with the application
     # itself, never with any crashable worker (round-11 shape).
     SalixIM.ProviderIdentityScanLimiter.create_table!()
-    SalixIM.IFC.AudiencePlacement.create_table!()
-    SalixIM.IFC.MemberRefresh.create_table!()
+    SalixIM.ConversationAudience.create_table!()
     SalixIM.Triage.SourceSpeakerLabels.create_table!()
     # Same ownership shape: the Triage admission-config table lets ingress read
     # a Runtime's static mode/namespace without a call into its mailbox.
@@ -61,9 +60,6 @@ defmodule SalixIM.Application do
       {SystemsRuntime.TaskSupervisor, name: SalixIM.SlackMentionAckTasks, max_children: 64},
       # The same for a Feishu or Lark message for the bot (`OnIt`).
       {SystemsRuntime.TaskSupervisor, name: SalixIM.LarkMessageAckTasks, max_children: 64},
-      # Background member listings for IFC facts; a decision never waits on
-      # one. Over the cap a listing is asked for again by the next inbound.
-      {SystemsRuntime.TaskSupervisor, name: SalixIM.IFCMemberRefreshTasks, max_children: 8},
       # Feishu and Lark directory syncs (`DirectorySnapshot`); a lookup never
       # waits for one. Over the cap a sync is asked for again by the next
       # lookup.

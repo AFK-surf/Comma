@@ -85,12 +85,6 @@ defmodule Salix.App do
     )
 
     SystemsRuntime.put_env(:salix_agent, :im_provider_mod, Salix.Bindings.AgentIMProvider)
-    SystemsRuntime.put_env(:salix_agent, :ifc_facts_mod, SalixIM.IFC.Facts)
-
-    # A declassification card is answered in Slack, so the IM domain needs a
-    # way back to the durable request that raised it. Reading and deciding
-    # only; the receipt is written by the agent side that owns it.
-    SystemsRuntime.put_env(:salix_im, :capability_request_mod, SalixAgent.CapabilityRequests)
     SystemsRuntime.put_env(:salix_agent, :visible_reply_mod, Salix.Bindings.AgentVisibleReply)
     SystemsRuntime.put_env(:salix_agent, :mcp_provider_mod, SalixMCP.Provider)
     SystemsRuntime.put_env(:salix_mcp, :credential_resolver_mod, Salix.Bindings.MCPCredentials)

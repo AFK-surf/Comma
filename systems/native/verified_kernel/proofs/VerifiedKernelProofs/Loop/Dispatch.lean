@@ -268,6 +268,40 @@ theorem historyCompaction_nmi_step {s e t : Term} {provider : Bool} {j r : List 
   step_iff historyCompaction_nmi
 
 set_option backward.split false in
+theorem historyHandover_nmi {s e t : Term} {j r : List Term}
+    (h : historyHandover s e j = .ok (t, r)) : NmiStep s t := by
+  unfold historyHandover at h
+  repeat' first
+    | (execution_head_is h "VerifiedKernel.Session.recomputeContext"
+       exact recomputeContext_nmi h)
+    | (execution_head_is h "Pure.pure"
+       have same := pure_ok h
+       subst t
+       exact nmi_refl _)
+    | (execution_head_is h "Bind.bind"
+       have bound := bind_ok h
+       clear h
+       obtain ⟨value, _, prior, h⟩ := bound
+       first
+         | (execution_head_is prior "VerifiedKernel.Data.write"
+            refine nmi_trans (write_nmi_frame prior (by keys_absent)) ?_)
+         | (execution_head_is prior "VerifiedKernel.Session.pruneResultRefs"
+            refine nmi_trans (pruneResultRefs_nmi prior) ?_)
+         | (execution_head_is prior "VerifiedKernel.Session.pruneCompactResults"
+            refine nmi_trans (pruneCompactResults_nmi prior) ?_)
+         | (execution_head_is prior "Pure.pure"
+            have same := pure_ok prior
+            subst value)
+         | skip)
+    | dsimp only at h
+    | split at h
+
+theorem historyHandover_nmi_step {s e t : Term} {j r : List Term} :
+    historyHandover s e j = .ok (t, r) ↔
+      Except.ok (t, r) = historyHandover s e j ∧ NmiStep s t :=
+  step_iff historyHandover_nmi
+
+set_option backward.split false in
 theorem compactResult_nmi {s e t : Term} {j r : List Term} (h : compactResult s e j = .ok (t, r)) :
     NmiStep s t := by
   unfold compactResult at h

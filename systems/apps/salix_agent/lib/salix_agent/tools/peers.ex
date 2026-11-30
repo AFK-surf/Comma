@@ -62,7 +62,6 @@ defmodule SalixAgent.Tools.Peers do
     OAuthStore
   }
 
-  alias SalixAgent.IFC.ConnectorLabels
   alias SalixStore.{Blob, Ids}
 
   @normal_auto_wait_seconds SalixAgent.Tools.AsyncPolicy.normal_tool_auto_wait_seconds()
@@ -544,7 +543,7 @@ defmodule SalixAgent.Tools.Peers do
     opts = if cursor == "", do: [limit: limit], else: [limit: limit, cursor: cursor]
 
     case EnvDispatch.list_devices(ctx.agent_id, opts) do
-      {:ok, page} -> page |> Jason.encode!() |> ConnectorLabels.group_audience(ctx)
+      {:ok, page} -> Jason.encode!(page)
       {:error, reason} -> raise "device.list failed: #{inspect(reason)}"
     end
   end
@@ -555,7 +554,7 @@ defmodule SalixAgent.Tools.Peers do
 
     case EnvDispatch.get_device(ctx.agent_id, device_id) do
       {:ok, entry} ->
-        entry |> Jason.encode!() |> ConnectorLabels.group_audience(ctx)
+        Jason.encode!(entry)
 
       {:error, :not_found} ->
         device_lookup_failure(
@@ -1379,7 +1378,7 @@ defmodule SalixAgent.Tools.Peers do
 
     case lookup do
       {:ok, %{"device_kind" => "stillfail"}} ->
-        raise ~s|tool "#{tool}": device #{device_id} is a connected still.fail workspace, which runs no command and serves no file. | <>
+        raise ~s|tool "#{tool}": device #{device_id} is a connected still.fail workspace (Monoid), which runs no command and serves no file. | <>
                 SalixAgent.Tools.Stations.stillfail_note()
 
       {:ok, device} ->

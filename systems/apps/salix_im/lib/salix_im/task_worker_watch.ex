@@ -71,6 +71,12 @@ defmodule SalixIM.TaskWorkerWatch do
       running.
     * Only `status == "active"` Tasks are watched; a Task the Router has
       already moved on from is left alone.
+    * A Worker's child Task that reports to its parent Task
+      (`report_to: "parent_task"`, `SalixIM.ChildTaskReport`) has a silent
+      Router: a Worker result, once every Worker is idle, puts the Task in
+      review itself (`SalixIM.ConversationActor.child_result_ready/2`, fenced
+      by the Task's latest Message seq), and the Router notification goes to
+      the parent Task's Worker instead, keyed to the epoch.
     * A Worker result is the latest Worker-authored Message above the
       epoch. The status notification is keyed to its `seq`: at most one per
       result, idempotent across restarts. It waits for the Router session
@@ -124,6 +130,9 @@ defmodule SalixIM.TaskWorkerWatch do
             delegator_agent_id: nil,
             # The Router while the Task's Loop runs: its notes are no delegations.
             loop_router_agent_id: nil,
+            # A Worker's child Task that reports to its parent Task
+            # (`SalixIM.ChildTaskReport`): its silent Router is told nothing.
+            report_to_parent?: false,
             qq_card?: false,
             # The Router session, subscribed only while `review` is pending.
             router_ref: nil,
@@ -259,13 +268,19 @@ defmodule SalixIM.TaskWorkerWatch do
              }}
           end)
 
+        report_to_parent? = SalixIM.ChildTaskReport.reports_to_parent?(conversation)
+
         state =
           %{
             state
             | worker_agent_id: worker_agent_id,
-              # A Collaborative Task's Router is told nothing of it.
+              report_to_parent?: report_to_parent?,
+              # A Collaborative Task's Router, and the silent Router of a
+              # child Task that reports to its parent Task, are told nothing.
               delegator_agent_id:
-                if(match?(%{"collaboration" => %{}}, conversation["metadata"]),
+                if(
+                  match?(%{"collaboration" => %{}}, conversation["metadata"]) or
+                    report_to_parent?,
                   do: nil,
                   else: conversation["created_by_agent_id"]
                 )
@@ -498,6 +513,21 @@ defmodule SalixIM.TaskWorkerWatch do
         {:review, epoch, result_seq, result_at} ->
           if router_decides_status?(conversation) and not loop_runs? do
             case workers_idle_status(state) do
+              :idle when state.report_to_parent? ->
+                case child_result_ready(state, messages) do
+                  :ok ->
+                    worker = %{
+                      worker
+                      | stop: {:acted, version, kind, issue, nil, nil},
+                        attempts: 0
+                    }
+
+                    %{state | workers: Map.put(state.workers, ref, worker)}
+
+                  :error ->
+                    retry_later(state, ref, version, kind, issue)
+                end
+
               :idle ->
                 worker = %{worker | stop: {:acted, version, kind, issue, nil, nil}, attempts: 0}
                 state = %{state | workers: Map.put(state.workers, ref, worker)}
@@ -537,8 +567,13 @@ defmodule SalixIM.TaskWorkerWatch do
                         attempts: 0
                     }
 
-                    state = %{state | workers: Map.put(state.workers, ref, worker)}
-                    maybe_begin_deferred_primary_review(state, messages)
+                    acted = %{state | workers: Map.put(state.workers, ref, worker)}
+
+                    case maybe_begin_deferred_primary_review(acted, messages) do
+                      {:ok, state} -> state
+                      # The child Task did not go into review: this stop is checked again.
+                      :error -> retry_later(state, ref, version, kind, issue)
+                    end
 
                   :error ->
                     retry_later(state, ref, version, kind, issue)
@@ -570,6 +605,8 @@ defmodule SalixIM.TaskWorkerWatch do
     end
   end
 
+  # `{:ok, state}`, or `:error` when a child Task that reports to its parent
+  # Task did not go into review, so the stop is checked again.
   defp maybe_begin_deferred_primary_review(state, messages) do
     case Enum.find(state.workers, fn {_ref, w} -> w.primary? end) do
       {primary_ref, primary} ->
@@ -580,15 +617,18 @@ defmodule SalixIM.TaskWorkerWatch do
         }
 
         case decide(messages, ids, :stopped, nil, nil) do
+          {:review, _epoch, _result_seq, _result_at} when state.report_to_parent? ->
+            with :ok <- child_result_ready(state, messages), do: {:ok, state}
+
           {:review, epoch, result_seq, result_at} ->
-            begin_review(state, primary_ref, epoch, result_seq, result_at)
+            {:ok, begin_review(state, primary_ref, epoch, result_seq, result_at)}
 
           _ ->
-            state
+            {:ok, state}
         end
 
       nil ->
-        state
+        {:ok, state}
     end
   end
 
@@ -1003,6 +1043,38 @@ defmodule SalixIM.TaskWorkerWatch do
     end
   end
 
+  # The child Task's Worker published a result and every Worker is idle: the
+  # Task goes into review, unless a Message came after the ones read
+  # (`SalixIM.ConversationActor.child_result_ready/2`); then it is read again.
+  defp child_result_ready(state, messages) do
+    tail_seq =
+      Enum.reduce(messages, 0, &max(&2, if(is_integer(&1["seq"]), do: &1["seq"], else: 0)))
+
+    case put_child_in_review(state, tail_seq) do
+      {:ok, "ready_for_review"} ->
+        :ok
+
+      other ->
+        Logger.warning(
+          "task worker watch #{state.conversation_id}: child Task not put in review: #{inspect(other)}"
+        )
+
+        :error
+    end
+  end
+
+  # Test seam, as `append_system_message/3`'s: `true` refuses the next one.
+  defp put_child_in_review(state, tail_seq) do
+    case SystemsRuntime.get_env(:salix_im, :task_worker_watch_fail_next_review) do
+      true ->
+        SystemsRuntime.delete_env(:salix_im, :task_worker_watch_fail_next_review)
+        {:error, :injected_review_failure}
+
+      _none ->
+        ConversationActor.child_result_ready(state.owner, tail_seq)
+    end
+  end
+
   defp retry_review(%{review: review} = state, version) do
     attempts = review.attempts + 1
 
@@ -1061,6 +1133,26 @@ defmodule SalixIM.TaskWorkerWatch do
       },
       reply_to_message_id: reply_to_message_id
     )
+  end
+
+  # A child Task that reports to its parent Task: its parent's Worker is told
+  # instead of the silent Router.
+  defp act(
+         %{report_to_parent?: true} = state,
+         _ref,
+         _worker,
+         {:notify, epoch, reason},
+         _version,
+         _issue,
+         _activity,
+         _loop_result
+       ) do
+    with {:ok, conversation} <- ConversationActor.get_conversation(state.owner),
+         :ok <- SalixIM.ChildTaskReport.notify_parent_stopped(conversation, reason, epoch) do
+      :ok
+    else
+      _error -> :error
+    end
   end
 
   defp act(state, ref, worker, {:notify, epoch, reason}, version, issue, activity, loop_result) do

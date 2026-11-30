@@ -7,20 +7,14 @@ defmodule SalixWeb.StationTaskMemory do
   When Comma manages memory for a `still.fail` Task, Monoid suppresses its own
   local `MEMORY.md` / team skills and injects this snapshot as `<comma-memory>`.
 
-  Privacy / IFC boundaries:
+  Boundaries:
     * `/memory/scoped/*` is per-audience memory and is NEVER included.
-    * When IFC labelling is enabled on the Group (`SalixAgent.IFC.mode_for/2 != :off`),
-      unlabelled files are skipped fail-closed and only files whose recorded
-      `ifc_label` flows to `{:group, group_id}` are included.
-    * Even when IFC labelling is `:off`, any file carrying an explicit
-      `ifc_label` that does not flow to `{:group, group_id}` is skipped.
     * Fails open to `""` on any lookup/storage error so a Task launch is never
       blocked; `mode: "comma"` is still sent so Monoid does not leak its own
       workspace memory into the Comma Task.
   """
 
-  alias SalixAgent.{AgentWorkspace, IFC}
-  alias SalixIFC.{Codec, Label}
+  alias SalixAgent.AgentWorkspace
   alias SalixStore.Blob
 
   @max_bytes 16 * 1024
@@ -61,19 +55,16 @@ defmodule SalixWeb.StationTaskMemory do
 
   @doc false
   @spec snapshot_for_agent(String.t() | nil, String.t(), String.t()) :: String.t()
-  def snapshot_for_agent(tenant_id, group_id, router_agent_id)
+  def snapshot_for_agent(_tenant_id, group_id, router_agent_id)
       when is_binary(group_id) and is_binary(router_agent_id) and router_agent_id != "" do
     case AgentWorkspace.manifest(router_agent_id) do
       {:ok, vfs} when is_map(vfs) ->
-        ifc_active? = IFC.mode_for(tenant_id, group_id) != :off
-        group_label = Label.new([{:group, group_id}])
-
         vfs
         |> candidate_paths()
         |> Enum.reduce_while([], fn path, acc ->
           entry = Map.get(vfs, path)
 
-          if allowed_entry?(entry, ifc_active?, group_label) do
+          if allowed_entry?(entry) do
             case read_entry(router_agent_id, entry) do
               {:ok, body} ->
                 trimmed = String.trim(body)
@@ -139,21 +130,8 @@ defmodule SalixWeb.StationTaskMemory do
     |> Enum.reject(&String.starts_with?(&1, @scoped_prefix))
   end
 
-  defp allowed_entry?(%{"ref" => ref} = entry, ifc_active?, group_label) when is_map(ref) do
-    case Map.get(entry, "ifc_label") do
-      nil ->
-        not ifc_active?
-
-      raw_label when is_list(raw_label) ->
-        decoded = Codec.decode_label(raw_label, Label.new([:agent_private]))
-        Label.restricted_at_least?(group_label, decoded)
-
-      _invalid ->
-        false
-    end
-  end
-
-  defp allowed_entry?(_entry, _ifc_active?, _group_label), do: false
+  defp allowed_entry?(%{"ref" => ref}) when is_map(ref), do: true
+  defp allowed_entry?(_entry), do: false
 
   defp read_entry(agent_id, %{"ref" => ref}) do
     case Blob.get(agent_id, ref) do

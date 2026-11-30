@@ -6,6 +6,8 @@ defmodule BillingCore.Metering.PricingBackfill do
   the regular charge path, preserving idempotency and grant/balance semantics.
   """
 
+  require Logger
+
   alias BillingCore.{Charges, State, Time}
 
   # Exponential backoff (seconds) applied to a charge that stays unpriced or
@@ -13,6 +15,8 @@ defmodule BillingCore.Metering.PricingBackfill do
   # past the schedule are capped.
   @backoff_schedule [60, 300, 1800, 7200]
   @backoff_cap 21_600
+  # How long a claimed row stays out of other sweeps while one replays it.
+  @claim_lease_seconds 300
 
   @spec run(map()) :: {:ok, map(), State.t()} | {:error, atom()}
   def run(%{state: %State{} = state, now: %DateTime{} = now}) do
@@ -75,65 +79,35 @@ defmodule BillingCore.Metering.PricingBackfill do
            transaction(repo, fn ->
              %{
                expired_count: expire_pending(repo, sql, now, limit),
-               active: active_pending(repo, sql, now, limit)
+               active: claim_pending(repo, sql, now, limit)
              }
            end) do
-      {charged, still_pending, backed_off_count, failed_count, _ensured} =
-        Enum.reduce(active, {[], [], 0, 0, %{}}, fn pending,
-                                                    {charged, still_pending, backed_off, failed,
-                                                     ensured} ->
-          event =
-            pending.meter_snapshot
-            |> decode_snapshot()
-            |> atomize_known()
-            |> Map.merge(%{
-              repo: repo,
-              sql_runner: sql,
-              billing_account_id: pending.billing_account_id,
-              source_key: pending.source_key,
-              resource_kind: pending.resource_kind,
-              provider: pending.provider,
-              sku: canonical_sku(pending),
-              metered_at: pending.metered_at,
-              typed_sink: Map.get(attrs, :typed_sink, false),
-              # Account is ensured once per (account, surface) below, hoisted out
-              # of the per-charge transaction to avoid same-row contention.
-              ensure_account: false
-            })
+      acc = %{
+        charged: [],
+        still_pending: [],
+        backed_off: 0,
+        failed: 0,
+        ensured: %{},
+        unpriced: %{},
+        failed_reasons: %{}
+      }
 
-          {ensure_result, ensured} = ensure_account_once(repo, sql, event, ensured)
-
-          case ensure_result do
-            :ok ->
-              case BillingCore.RepoCharges.charge_meter_event(event) do
-                {:ok, charge} ->
-                  delete_pending(repo, sql, pending.id)
-                  {[charge | charged], still_pending, backed_off, failed, ensured}
-
-                {:pending, next_pending} ->
-                  schedule_retry(repo, sql, pending, now)
-                  {charged, [next_pending | still_pending], backed_off + 1, failed, ensured}
-
-                {:error, _reason} ->
-                  schedule_retry(repo, sql, pending, now)
-                  {charged, [pending | still_pending], backed_off, failed + 1, ensured}
-              end
-
-            {:error, _reason} ->
-              schedule_retry(repo, sql, pending, now)
-              {charged, [pending | still_pending], backed_off, failed + 1, ensured}
-          end
+      acc =
+        Enum.reduce(active, acc, fn pending, acc ->
+          replay_one(repo, sql, attrs, now, pending, acc)
         end)
 
       %{
-        charged_count: length(charged),
-        pending_count: length(still_pending),
+        charged_count: length(acc.charged),
+        pending_count: length(acc.still_pending),
         expired_count: expired_count,
         selected_count: length(active),
-        backed_off_count: backed_off_count,
-        failed_count: failed_count,
-        charged: Enum.reverse(charged),
-        pending: Enum.reverse(still_pending)
+        backed_off_count: acc.backed_off,
+        failed_count: acc.failed,
+        unpriced: acc.unpriced,
+        failed_reasons: acc.failed_reasons,
+        charged: Enum.reverse(acc.charged),
+        pending: Enum.reverse(acc.still_pending)
       }
     else
       {:error, reason} -> {:error, reason}
@@ -141,6 +115,95 @@ defmodule BillingCore.Metering.PricingBackfill do
   end
 
   def run(_attrs), do: {:error, :missing_state}
+
+  # One claimed row. A row that raises (an undecodable snapshot, a database
+  # error) is backed off like any other failure instead of aborting the sweep,
+  # so it cannot hold back every row claimed after it.
+  defp replay_one(repo, sql, attrs, now, pending, acc) do
+    event =
+      pending.meter_snapshot
+      |> decode_snapshot()
+      |> atomize_known()
+      |> Map.merge(%{
+        repo: repo,
+        sql_runner: sql,
+        billing_account_id: pending.billing_account_id,
+        source_key: pending.source_key,
+        resource_kind: pending.resource_kind,
+        provider: pending.provider,
+        sku: canonical_sku(pending),
+        metered_at: pending.metered_at,
+        typed_sink: Map.get(attrs, :typed_sink, false),
+        # Account is ensured once per (account, surface) below, hoisted out
+        # of the per-charge transaction to avoid same-row contention.
+        ensure_account: false
+      })
+
+    {ensure_result, ensured} = ensure_account_once(repo, sql, event, acc.ensured)
+    acc = %{acc | ensured: ensured}
+
+    case ensure_result do
+      :ok ->
+        case BillingCore.RepoCharges.charge_meter_event(event) do
+          {:ok, charge} ->
+            delete_pending(repo, sql, pending.id)
+            %{acc | charged: [charge | acc.charged]}
+
+          {:pending, next_pending} ->
+            schedule_retry(repo, sql, pending, now)
+
+            %{
+              acc
+              | still_pending: [next_pending | acc.still_pending],
+                backed_off: acc.backed_off + 1,
+                unpriced: tally(acc.unpriced, unpriced_key(pending))
+            }
+
+          {:error, reason}
+          when reason in [
+                 :team_workspace_member_cap_missing,
+                 :team_workspace_member_suspended
+               ] ->
+            Logger.warning(
+              "pricing backfill dropping terminal team workspace charge reason=#{inspect(reason)} source_key=#{inspect(pending.source_key)}"
+            )
+
+            delete_pending(repo, sql, pending.id)
+            acc
+
+          {:error, reason} ->
+            fail(repo, sql, now, pending, reason, acc)
+        end
+
+      {:error, reason} ->
+        fail(repo, sql, now, pending, reason, acc)
+    end
+  rescue
+    exception ->
+      fail(repo, sql, now, pending, {:exception, exception.__struct__}, acc)
+  end
+
+  defp fail(repo, sql, now, pending, reason, acc) do
+    schedule_retry(repo, sql, pending, now)
+
+    %{
+      acc
+      | still_pending: [pending | acc.still_pending],
+        failed: acc.failed + 1,
+        failed_reasons: tally(acc.failed_reasons, reason_key(reason))
+    }
+  end
+
+  defp tally(counts, key), do: Map.update(counts, key, 1, &(&1 + 1))
+
+  # Summary keys name what is missing (a catalog price or an error class),
+  # never an account or a source key.
+  defp unpriced_key(pending), do: "#{pending.provider}/#{canonical_sku(pending)}"
+
+  defp reason_key({:exception, module}), do: "exception:" <> inspect(module)
+  defp reason_key(reason) when is_atom(reason), do: Atom.to_string(reason)
+  defp reason_key({reason, _detail}) when is_atom(reason), do: Atom.to_string(reason)
+  defp reason_key(_reason), do: "other"
 
   defp expire_pending(repo, sql, now, limit) do
     result =
@@ -150,7 +213,14 @@ defmodule BillingCore.Metering.PricingBackfill do
         WITH expired AS (
           SELECT id
           FROM pending_meter_charges
-          WHERE status = 'pending' AND expires_at < $1
+          WHERE status = 'pending'
+            AND expires_at < $1
+            AND NOT (
+              (jsonb_typeof(meter_snapshot) = 'object'
+                AND COALESCE(meter_snapshot->>'pending_reason', '') = 'pool_window_grant_pending')
+              OR (jsonb_typeof(meter_snapshot) = 'string'
+                AND (meter_snapshot #>> '{}') LIKE '%"pending_reason":"pool_window_grant_pending"%')
+            )
           ORDER BY expires_at, id
           LIMIT $2
           FOR UPDATE SKIP LOCKED
@@ -167,22 +237,47 @@ defmodule BillingCore.Metering.PricingBackfill do
     result.num_rows || 0
   end
 
-  defp active_pending(repo, sql, now, limit) do
+  # Claims due rows by moving them past a lease in the same statement that
+  # locks them. Every replica runs this worker: the row locks end when the
+  # claim commits, before any row is charged, so without the lease the other
+  # replicas would select and replay the same rows. A row whose replay is
+  # interrupted becomes due again when its lease ends.
+  defp claim_pending(repo, sql, now, limit) do
     result =
       sql.query!(
         repo,
         """
+        WITH due AS (
+          SELECT id, next_attempt_at AS due_at
+          FROM pending_meter_charges
+          WHERE status = 'pending'
+            AND (
+              expires_at >= $1
+              OR (jsonb_typeof(meter_snapshot) = 'object'
+                  AND COALESCE(meter_snapshot->>'pending_reason', '') = 'pool_window_grant_pending')
+              OR (jsonb_typeof(meter_snapshot) = 'string'
+                  AND (meter_snapshot #>> '{}') LIKE '%"pending_reason":"pool_window_grant_pending"%')
+            )
+            AND (next_attempt_at IS NULL OR next_attempt_at <= $1)
+          ORDER BY next_attempt_at NULLS FIRST, expires_at, id
+          LIMIT $2
+          FOR UPDATE SKIP LOCKED
+        ),
+        claimed AS (
+          UPDATE pending_meter_charges p
+          SET next_attempt_at = $3
+          FROM due
+          WHERE p.id = due.id
+          RETURNING p.id, p.billing_account_id, p.source_key, p.resource_kind, p.provider,
+                    p.sku, p.meter_snapshot, p.metered_at, p.attempts, p.next_attempt_at,
+                    p.expires_at, due.due_at
+        )
         SELECT id, billing_account_id, source_key, resource_kind, provider, sku,
                meter_snapshot, metered_at, attempts, next_attempt_at
-        FROM pending_meter_charges
-        WHERE status = 'pending'
-          AND expires_at >= $1
-          AND (next_attempt_at IS NULL OR next_attempt_at <= $1)
-        ORDER BY next_attempt_at NULLS FIRST, expires_at, id
-        LIMIT $2
-        FOR UPDATE SKIP LOCKED
+        FROM claimed
+        ORDER BY due_at NULLS FIRST, expires_at, id
         """,
-        [now, limit],
+        [now, limit, DateTime.add(now, @claim_lease_seconds, :second)],
         log: false
       )
 
@@ -221,36 +316,46 @@ defmodule BillingCore.Metering.PricingBackfill do
   # sweep, memoising the result so a failure (e.g. surface mismatch) is not
   # re-attempted for every charge of the same account.
   defp ensure_account_once(repo, sql, event, ensured) do
-    key = {event.billing_account_id, event[:surface] || "unknown"}
+    if BillingCore.TeamWorkspacePools.team_workspace_account?(event.billing_account_id) do
+      {:ok, ensured}
+    else
+      key = {event.billing_account_id, event[:surface] || "unknown"}
 
-    case Map.fetch(ensured, key) do
-      {:ok, result} ->
-        {result, ensured}
+      case Map.fetch(ensured, key) do
+        {:ok, result} ->
+          {result, ensured}
 
-      :error ->
-        result =
-          BillingCore.Accounts.ensure_account(Map.merge(event, %{repo: repo, sql_runner: sql}))
+        :error ->
+          result =
+            BillingCore.Accounts.ensure_account(Map.merge(event, %{repo: repo, sql_runner: sql}))
 
-        {result, Map.put(ensured, key, result)}
+          {result, Map.put(ensured, key, result)}
+      end
     end
   end
 
+  # Counts the attempt and picks its backoff from the row itself, in one
+  # statement, so the count does not depend on what this sweep read when it
+  # claimed the row.
   defp schedule_retry(repo, sql, pending, now) do
-    next_attempts = (pending.attempts || 0) + 1
-    next_attempt_at = DateTime.add(now, backoff_seconds(next_attempts), :second)
-
     sql.query!(
       repo,
-      "UPDATE pending_meter_charges SET attempts = $2, next_attempt_at = $3 WHERE id = $1",
-      [pending.id, next_attempts, next_attempt_at],
+      """
+      UPDATE pending_meter_charges
+      SET attempts = COALESCE(attempts, 0) + 1,
+          next_attempt_at = $2::timestamptz + make_interval(
+            secs => COALESCE(
+              (ARRAY[#{Enum.join(@backoff_schedule, ",")}])[COALESCE(attempts, 0) + 1],
+              #{@backoff_cap}
+            )
+          )
+      WHERE id = $1
+      """,
+      [pending.id, now],
       log: false
     )
 
-    %{id: pending.id, attempts: next_attempts, next_attempt_at: next_attempt_at}
-  end
-
-  defp backoff_seconds(attempt) when attempt >= 1 do
-    Enum.at(@backoff_schedule, attempt - 1, @backoff_cap)
+    :ok
   end
 
   defp canonical_sku(%{sku: sku}), do: sku

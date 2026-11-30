@@ -12,9 +12,8 @@ defmodule SalixIM.PlatformMessage do
     wechat.reply_image wechat.reply_file wechat.reply_video feishu.send_image feishu.send_file
     feishu.reply_file imessage.send_image imessage.send_file)
 
-  # Home readers are every Group user, outside the IFC reader model. A Group
-  # that labels provider content keeps it agent-private instead, including rows
-  # written before it opted in. An unreadable Group record presents nothing.
+  # Home readers are every Group user. An unreadable Group record presents
+  # nothing.
   def project_all(group_id, messages) when is_list(messages) do
     if Enum.any?(messages, &candidate?/1) do
       visible? = presentable_group?(group_id)
@@ -30,7 +29,7 @@ defmodule SalixIM.PlatformMessage do
 
   defp presentable_group?(group_id) do
     case SalixIM.GroupDirectory.get_group(group_id) do
-      {:ok, group} -> not SalixIM.IFC.Ingress.enabled?(group)
+      {:ok, _group} -> true
       _ -> false
     end
   end
@@ -234,11 +233,9 @@ defmodule SalixIM.PlatformMessage do
   # Reuse the bounded display-projection pool (64 children per node). The
   # provider caller never waits for the history owner or repeats platform I/O.
   # Home presents only the Router's own sends; Task Workers report in their
-  # Task. Labelled Groups keep sends out of Home as they do inputs.
+  # Task.
   defp record(group_id, agent_id, message, key, reply_source, copy_of) do
-    with {:ok, %{"router_agent_id" => ^agent_id} = group} <-
-           SalixIM.GroupDirectory.get_group(group_id),
-         false <- SalixIM.IFC.Ingress.enabled?(group),
+    with {:ok, %{"router_agent_id" => ^agent_id}} <- SalixIM.GroupDirectory.get_group(group_id),
          {:ok, conversation} <- SalixIM.RouterConversationInput.ensure(group_id),
          false <- home_shows?(group_id, conversation["conversation_id"], agent_id, copy_of),
          {:ok, _} <-

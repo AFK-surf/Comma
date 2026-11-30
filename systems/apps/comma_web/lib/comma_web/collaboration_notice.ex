@@ -150,14 +150,39 @@ defmodule CommaWeb.CollaborationNotice do
     end
   end
 
-  defp home({:member, user_id}, _row) do
-    case Comma.Workspaces.list_for_user(user_id) do
-      {:ok, [%{"kind" => "standard", "default_group_id" => group} = workspace | _]}
-      when is_binary(group) ->
-        {:ok, group, Comma.Accounts.agent_context(user_id, workspace["id"])["locale"], false}
+  defp home({:member, user_id}, row) do
+    host_ws = Repo.get(Comma.Data.Workspace, row.workspace_id)
 
-      _ ->
-        :none
+    case host_ws do
+      %Comma.Data.Workspace{kind: "team", org_id: org_id} when is_binary(org_id) ->
+        case Repo.one(
+               from(w in Comma.Data.Workspace,
+                 join: m in Comma.Data.WorkspaceMembership,
+                 on:
+                   m.workspace_id == w.id and m.user_id == ^user_id and m.role == "owner" and
+                     m.status == "active",
+                 where:
+                   w.owner_user_id == ^user_id and w.kind == "team" and w.org_id == ^org_id and
+                     w.status == "active",
+                 limit: 1
+               )
+             ) do
+          %Comma.Data.Workspace{id: ws_id, salix_group_id: group} when is_binary(group) ->
+            {:ok, group, Comma.Accounts.agent_context(user_id, ws_id)["locale"], false}
+
+          _ ->
+            :none
+        end
+
+      _personal_or_nil ->
+        case Comma.Workspaces.list_for_user(user_id) do
+          {:ok, [%{"kind" => "standard", "default_group_id" => group} = workspace | _]}
+          when is_binary(group) ->
+            {:ok, group, Comma.Accounts.agent_context(user_id, workspace["id"])["locale"], false}
+
+          _ ->
+            :none
+        end
     end
   end
 

@@ -428,41 +428,12 @@ defmodule SalixAgent.Tools.AsyncOpsTest do
       assert cancel["cancel_reason"] == "no longer needed"
       assert clear == %{"type" => "wait_clear", "session_id" => "ses1_0000000000000000802"}
     end
-
-    @tag :ifc_result_reader
-    test "async result reader preserves the completed result audience" do
-      label = %{"label" => ["scope|cnx1|C_PRIVATE"]}
-
-      ctx =
-        seed_session([
-          %{"type" => "session_created", "session_id" => "ses1_0000000000000000802"},
-          %{
-            "type" => "async_tool_call_started",
-            "session_id" => "ses1_0000000000000000802",
-            "tool_call_id" => "source-read",
-            "tool_name" => "meeting.preparation.read_team_memory",
-            "status" => "running"
-          },
-          %{
-            "type" => "async_tool_call_completed",
-            "session_id" => "ses1_0000000000000000802",
-            "tool_call_id" => "source-read",
-            "result" => %{"content" => "private original", "ifc" => label}
-          }
-        ])
-
-      assert {:tool_ifc, content, [], ^label} =
-               AsyncOps.get_tool_call_result(%{"tool_call_id" => "source-read"}, ctx)
-
-      assert Jason.decode!(content)["result"]["content"] == "private original"
-    end
   end
 
   describe "model-visible async result boundary" do
     for {mode, options} <- [{"whole", %{}}, {"paged", %{"offset" => 0, "limit" => 10000}}] do
       @tag :async_result_dto
-      test "#{mode} legacy reader preserves content and audience without authorization metadata" do
-        label = %{"label" => ["scope|cnx1|C_OTHER"]}
+      test "#{mode} legacy reader preserves content without authorization metadata" do
         body = Jason.encode!(%{"rows" => [1, 2], "trusted_origins" => "application field"})
 
         result = %{
@@ -470,8 +441,6 @@ defmodule SalixAgent.Tools.AsyncOpsTest do
           "output" => body,
           "status" => "completed",
           "error" => false,
-          "ifc" => label,
-          "ifc_view_label" => ["agent_private"],
           "trusted_origins" => [%{"channel" => "C_OTHER"}],
           "tool_context" => %{"organization_scopes" => ["secret-org"]},
           "future_internal_metadata" => "server-only"
@@ -498,7 +467,7 @@ defmodule SalixAgent.Tools.AsyncOpsTest do
 
         params = Map.put(unquote(Macro.escape(options)), "tool_call_id", "dto-read")
 
-        assert {:tool_ifc, content, [], ^label} = AsyncOps.get_tool_call_result(params, ctx)
+        content = AsyncOps.get_tool_call_result(params, ctx)
         decoded = Jason.decode!(content)
 
         visible =
@@ -510,13 +479,12 @@ defmodule SalixAgent.Tools.AsyncOpsTest do
         assert visible["output"] == body
         assert visible["error"] == false
 
-        for secret <- ["C_OTHER", "agent_private", "secret-org", "server-only"],
+        for secret <- ["C_OTHER", "secret-org", "server-only"],
             do: refute(content =~ secret)
 
         assert {:ok, record} =
                  SalixAgent.Runtime.get_async_tool_call(ctx.agent_id, ctx.session_id, "dto-read")
 
-        assert record["result"]["ifc"] == label
         assert record["result"]["trusted_origins"] == result["trusted_origins"]
 
         cancelled = AsyncOps.cancel_tool_call(%{"tool_call_id" => "dto-read"}, ctx)
@@ -538,18 +506,17 @@ defmodule SalixAgent.Tools.AsyncOpsTest do
         output: "copied successfully",
         status: "completed",
         error: false,
-        ifc: %{"label" => ["agent_private"]},
         trusted_origins: [%{"channel" => "C_OTHER"}],
         trusted_origin_source_message_ids: ["private-origin-id"],
         future_internal_metadata: "server-only"
       }
 
       [completed, notification] = AsyncToolResults.internal_events(pending, result)
-      assert completed["result"]["ifc"] == result.ifc
+      assert completed["result"]["trusted_origins"] == result.trusted_origins
       content = notification["payload"]["content"]
       assert content =~ "copied successfully"
 
-      for secret <- ["C_OTHER", "agent_private", "private-origin-id", "server-only"],
+      for secret <- ["C_OTHER", "private-origin-id", "server-only"],
           do: refute(content =~ secret)
 
       page = AsyncToolResults.result_payload(result, 0, 10000, true)["result_page"]
@@ -645,21 +612,25 @@ defmodule SalixAgent.Tools.AsyncOpsTest do
     end
 
     test "names the person whose message the turn serves, so only their phone answers it" do
-      origin = %{"provider" => "internal", "conversation_id" => "cnv-1"}
-      ctx = Map.put(@ctx, :trusted_origin, origin)
+      origin = %{
+        "provider" => "internal",
+        "conversation_id" => "cnv-1",
+        "source_actor_type" => "user",
+        "participant_id" => "u1"
+      }
 
       AsyncOps.request_location(
         %{"reason" => "directions"},
-        Map.put(ctx, :ifc, %{"requester" => "comma_user|u1"})
+        Map.put(@ctx, :trusted_origin, origin)
       )
 
       settle_receive({:created_capability_request, by_person})
       assert by_person["surface_ref"]["requester"] == "comma_user|u1"
 
-      # A schedule or another Agent is not the person: their card asks.
+      # An Agent's message is not the person's: their card asks.
       AsyncOps.request_location(
         %{"reason" => "directions"},
-        Map.put(ctx, :ifc, %{"requester" => "schedule|s1|comma_user|u1"})
+        Map.put(@ctx, :trusted_origin, %{origin | "source_actor_type" => "agent"})
       )
 
       settle_receive({:created_capability_request, by_schedule})
@@ -859,110 +830,6 @@ defmodule SalixAgent.Tools.AsyncOpsTest do
       assert notification.runtime_message_id == "tool-call-result:" <> async_id
       assert notification.type == "tool_call_completed"
       assert Jason.decode!(notification.content)["result"]["content"] == result_content
-    end
-
-    @tag :ifc_result_reader
-    test "result_ref reads canonical JSON only from its owning session", %{agent: a} do
-      ensure_control_agent!(a)
-
-      owner_session_id = "ses1_0000000000000000802"
-      other_session_id = "ses1_0000000000000000803"
-      result_ref = "trf1_0000000000000000001"
-      result_json = Jason.encode!(String.duplicate("quoted:\" control:\n snow:雪 ", 12_000))
-
-      result_sha256 =
-        result_json |> then(&:crypto.hash(:sha256, &1)) |> Base.encode16(case: :lower)
-
-      source_ifc = %{"label" => ["scope|cnx1|C_PRIVATE"]}
-
-      assert {:ok, candidate} =
-               SalixAgent.ToolResultProjection.prepare(
-                 %{
-                   id: "sync-large-result",
-                   name: "composio.execute",
-                   content: Jason.decode!(result_json),
-                   ifc: source_ifc
-                 },
-                 result_ref
-               )
-
-      stored_event =
-        SalixAgent.ToolResultProjection.stored_event(candidate)
-        |> Map.put("session_id", owner_session_id)
-        |> Map.put("stored_at_ms", 1)
-
-      assert {:ok, _session} =
-               InternalSessionStore.prepare_commit(a, owner_session_id, [
-                 %{"type" => "session_created", "session_id" => owner_session_id},
-                 stored_event
-               ])
-
-      assert {:ok, _session} =
-               InternalSessionStore.prepare_commit(a, other_session_id, [
-                 %{"type" => "session_created", "session_id" => other_session_id}
-               ])
-
-      result =
-        execute_tool_sync!(a, owner_session_id, "tool_call.get_result", %{
-          "result_ref" => result_ref,
-          "offset" => 0,
-          "limit" => 10_000
-        })
-
-      assert result.ifc == source_ifc
-      {:ok, source_label} = SalixIFC.Codec.decode_label(result.ifc["label"])
-      {:ok, other_recipient} = SalixIFC.Codec.decode_label(["scope|cnx1|@U_B"])
-
-      facts =
-        SalixIFC.Codec.decode_facts(%{
-          "membership" => %{
-            "scope|cnx1|C_PRIVATE" => %{"members" => ["provider_user|cnx1|U_A"]},
-            "scope|cnx1|@U_B" => %{"members" => ["provider_user|cnx1|U_B"]}
-          }
-        })
-
-      refute SalixIFC.readers_subset?(other_recipient, source_label, facts)
-
-      assert {:error, :tool_result_ref_conflict} =
-               InternalSessionStore.prepare_commit(a, owner_session_id, [
-                 Map.put(stored_event, "ifc", %{"label" => ["public"]})
-               ])
-
-      page = Jason.decode!(result.content)["result_page"]
-      assert page["result_ref"] == result_ref
-      assert page["content"] == String.slice(result_json, 0, 10_000)
-      assert page["total_chars"] == String.length(result_json)
-      assert page["total_bytes"] == byte_size(result_json)
-      assert page["sha256"] == result_sha256
-
-      not_found =
-        execute_tool_sync!(a, other_session_id, "tool_call.get_result", %{
-          "result_ref" => result_ref
-        })
-
-      assert Jason.decode!(not_found.content) == %{
-               "status" => "not_found",
-               "result_ref" => result_ref
-             }
-
-      old_ref = "trf1_0000000000000000002"
-
-      assert {:ok, _} =
-               InternalSessionStore.prepare_commit(a, owner_session_id, [
-                 stored_event |> Map.put("result_ref", old_ref) |> Map.delete("ifc")
-               ])
-
-      old_result =
-        execute_tool_sync!(a, owner_session_id, "tool_call.get_result", %{"result_ref" => old_ref})
-
-      [labelled_old] =
-        SalixAgent.IFC.Check.stamp_results(
-          [old_result],
-          [%{name: "tool_call.get_result", args: %{"result_ref" => old_ref}}],
-          %{ifc: %{"source_scope" => ["public"], "items" => []}}
-        )
-
-      assert labelled_old.ifc["label"] == ["agent_private"]
     end
 
     test "surface async completion rejects direct input side effects", %{agent: a} do

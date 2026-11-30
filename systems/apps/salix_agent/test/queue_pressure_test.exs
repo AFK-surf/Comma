@@ -68,8 +68,8 @@ defmodule SalixAgent.QueuePressureTest do
   # A schedule or Loop run with its creator's authority queues behind the
   # activation like a person, but nobody waits on it: it alone sends nothing.
   test "a queued schedule or Loop run is no queue pressure, a queued person is" do
-    schedule = %{"provider" => "schedule", "schedule_id" => "sch_1", "ifc" => %{}}
-    loop = %{"provider" => "loop", "loop_id" => "lop_1", "ifc" => %{}}
+    schedule = %{"provider" => "schedule", "schedule_id" => "sch_1", "authority" => %{}}
+    loop = %{"provider" => "loop", "loop_id" => "lop_1", "authority" => %{}}
     runs = %{input_queue: [item(1, schedule), item(2, loop)]}
 
     assert {[], %{}} = QueuePressure.prepare(runs, @router, %{}, @now)

@@ -1,6 +1,6 @@
 defmodule SalixAgent.MeetingSummaryScopeTest do
   use SystemsClock.Case, async: true
-  alias SalixAgent.{MeetingSummaryScope, IFC.Destination}
+  alias SalixAgent.MeetingSummaryScope
 
   defp origin do
     %{
@@ -49,36 +49,5 @@ defmodule SalixAgent.MeetingSummaryScopeTest do
              MeetingSummaryScope.authorize_tool!("task.create", %{
                trusted_origin: %{"source_actor_type" => "provider_user"}
              })
-  end
-
-  test "IFC submission destination is the sealed original scope, not model arguments" do
-    assert {:egress, target} =
-             Destination.describe(
-               "meeting.submit_summary",
-               %{"meeting_id" => "meeting", "request_id" => "request", "channel" => "attacker"},
-               %{trusted_origin: origin()}
-             )
-
-    assert target["scope_id"] == "original-channel"
-    assert target["thread_id"] == "original-thread"
-    assert {:read, %{}} = Destination.describe("meeting.read_summary_materials", %{}, %{})
-  end
-
-  test "a Comma meeting's summary goes to the sealed Conversation it came from" do
-    comma =
-      origin()
-      |> Map.put("provider", "comma")
-      |> Map.update!("provider_context", fn context ->
-        context
-        |> Map.drop(~w(connect_id channel_id thread_ts))
-        |> Map.put("conversation_id", "original-conversation")
-      end)
-
-    assert {:egress, %{"kind" => "conversation", "conversation_id" => "original-conversation"}} =
-             Destination.describe(
-               "meeting.submit_summary",
-               %{"meeting_id" => "meeting", "request_id" => "request"},
-               %{trusted_origin: comma}
-             )
   end
 end

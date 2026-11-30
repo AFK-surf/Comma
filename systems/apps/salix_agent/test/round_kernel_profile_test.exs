@@ -11,7 +11,7 @@ defmodule SalixAgent.RoundKernelProfileTest do
   trace session records every call to the two kernel NIF entry points in
   every process. The report groups the calls by kernel operation.
 
-  Fake S3, IFC off, and an immediate model. Compaction is out of scope.
+  Fake S3 and an immediate model. Compaction is out of scope.
   Host speed affects timings. Compare results from the same host only.
 
   Run it with `--include activation_latency`. Use these settings:
@@ -80,8 +80,7 @@ defmodule SalixAgent.RoundKernelProfileTest do
       {:salix_store, :s3_backend, SalixStore.S3.Fake},
       {:salix_agent, :llm, ToolRoundLLM},
       {:salix_agent, :agent_observability_mod, Observer},
-      {:salix_agent, :round_kernel_profile_pid, SystemsRuntime.Proc.self()},
-      {:salix_agent, :ifc_facts_mod, nil}
+      {:salix_agent, :round_kernel_profile_pid, SystemsRuntime.Proc.self()}
     ]
 
     previous =

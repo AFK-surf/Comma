@@ -149,9 +149,9 @@ defmodule BridgeForTeamsWeb.DashboardSettings do
 
         min_m2_seats =
           if cov.active do
-            max(30, max(member_count, cov.licensed_seats))
+            max(30, cov.licensed_seats)
           else
-            max(30, member_count)
+            30
           end
 
         eligible_m2_org =
@@ -163,7 +163,6 @@ defmodule BridgeForTeamsWeb.DashboardSettings do
             org.id,
             eligible_stripe,
             eligible_m2_org,
-            member_count,
             min_m2_seats,
             opts
           )
@@ -205,11 +204,9 @@ defmodule BridgeForTeamsWeb.DashboardSettings do
     end
   end
 
-  defp billing_payment_window(org_id, stripe?, local?, member_count, min_m2_seats, opts) do
+  defp billing_payment_window(org_id, stripe?, local?, min_m2_seats, opts) do
     if Keyword.get(opts, :mint_quote, true) and (stripe? or local?) do
-      case QuoteToken.prepare_payment_window("renew:" <> org_id, max(100, member_count),
-             min_m2_seats: min_m2_seats
-           ) do
+      case QuoteToken.prepare_payment_window("renew:" <> org_id, 100, min_m2_seats: min_m2_seats) do
         {:ok, window} -> {window.countries, window}
         {:error, _} -> {[], nil}
       end

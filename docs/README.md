@@ -14,7 +14,7 @@ Update the relevant topic. Do not add a plan, review transcript, or completion r
 | [Identity and security](identity-security.md) | Users, tenants, admin, OAuth, signing keys |
 | [Guest mode](architecture/DOMAIN_CONCEPTS.md#guest-mode) | Guest sign-in, handoff, chat import |
 | [Conversations](salix/conversation-owner-actor.md) | Messages, participants, delivery, history |
-| [Agent runtime](agent-runtime.md) | Session execution, compaction, workspace |
+| [Agent runtime](agent-runtime.md) | Session execution, context handover, workspace |
 | [Tasks and background execution](salix/tasks-background-execution.md) | Task state, delegation, schedules, archive |
 | [Tools and integrations](tools-integrations.md) | Tool authority, plugins, provider I/O |
 | [Messaging and voice](messaging-voice.md) | Chat channels and voice calls |

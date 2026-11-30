@@ -14,6 +14,10 @@ defmodule SalixLlm.Transcribe do
   # (2026-11-12), so a longer meeting timed out. With 6, four hours (48
   # chunks) fit in the batch.
   @max_chunk_concurrency 6
+  # When a failed chunk is cut into one-minute parts, ask up to this many
+  # parts at once instead of serially so split recovery finishes inside the
+  # batch deadline without multiplying upstream concurrency excessively.
+  @max_part_concurrency 2
   # A chunk the model fails on is asked again as parts this long. On prod
   # (2026-11), a recording's failing 5-minute chunk failed again on every retry,
   # while the same audio cut into one-minute parts transcribed.
@@ -413,14 +417,17 @@ defmodule SalixLlm.Transcribe do
 
   defp run_chunk_transcriptions_bounded(cfg, chunks, prompt, opts) do
     with {:ok, timeout} <- remaining_batch_timeout(opts) do
+      opts =
+        opts
+        |> Keyword.put(:batch_remaining_ms, timeout)
+        |> Keyword.put_new(
+          :batch_deadline_ms,
+          SystemsClock.monotonic_time(:millisecond) + timeout
+        )
+
       task =
         SystemsRuntime.Task.async(fn ->
-          run_chunk_transcriptions(
-            cfg,
-            chunks,
-            prompt,
-            Keyword.put(opts, :batch_remaining_ms, timeout)
-          )
+          run_chunk_transcriptions(cfg, chunks, prompt, opts)
         end)
 
       case SystemsClock.yield(task, timeout) do
@@ -466,8 +473,8 @@ defmodule SalixLlm.Transcribe do
 
   defp transcribe_voiced_chunk(cfg, chunk, prompt, transcribe_fun, opts) do
     with {:ok, bytes} <- File.read(chunk.path) do
-      case asked_until_not_declined(cfg, fn cfg ->
-             checked_transcript(cfg, bytes, chunk, prompt, transcribe_fun)
+      case asked_until_not_declined(cfg, opts, fn cfg ->
+             checked_transcript(cfg, bytes, chunk, prompt, transcribe_fun, opts)
            end) do
         {:ok, text} ->
           {:ok, rebase_timestamps(text, chunk.offset_seconds)}
@@ -525,13 +532,15 @@ defmodule SalixLlm.Transcribe do
   # text}`: more words than its voiced time (`:asr_words_exceed_audio`), or
   # ending long before its speech does (`:asr_transcript_ends_early`). Chunks
   # without voice facts are taken as they come.
-  defp checked_transcript(cfg, bytes, chunk, prompt, transcribe_fun) do
+  defp checked_transcript(cfg, bytes, chunk, prompt, transcribe_fun, opts) do
     with {:ok, text} <- transcribe_bytes(cfg, bytes, chunk.format, prompt, transcribe_fun) do
+      budget_seconds = word_budget_voiced_seconds(chunk, opts)
+
       cond do
-        not is_number(chunk[:voiced_seconds]) ->
+        not is_number(budget_seconds) ->
           {:ok, text}
 
-        spoken_weight(text) > 10 + @max_weight_per_voiced_second * chunk.voiced_seconds ->
+        spoken_weight(text) > 10 + @max_weight_per_voiced_second * budget_seconds ->
           {:suspect, :asr_words_exceed_audio, text}
 
         ends_early?(text, chunk[:speech_end_seconds]) ->
@@ -540,6 +549,28 @@ defmodule SalixLlm.Transcribe do
         true ->
           {:ok, text}
       end
+    end
+  end
+
+  # Dictation sets `min_voiced_seconds` below `@min_voiced_seconds` and keeps
+  # the strict 180-amplitude word budget against room noise, typing and coughs.
+  # Recordings allow `adaptive_voiced_seconds` so quiet meetings are not
+  # misclassified as made-up words while silent chunks still stay skipped.
+  defp word_budget_voiced_seconds(chunk, opts) do
+    voiced = chunk[:voiced_seconds]
+
+    cond do
+      not is_number(voiced) ->
+        nil
+
+      is_number(opts[:min_voiced_seconds]) and opts[:min_voiced_seconds] < @min_voiced_seconds ->
+        voiced
+
+      is_number(chunk[:adaptive_voiced_seconds]) ->
+        max(voiced, chunk.adaptive_voiced_seconds)
+
+      true ->
+        voiced
     end
   end
 
@@ -602,115 +633,182 @@ defmodule SalixLlm.Transcribe do
     complete_transcript(text)
   end
 
-  # The failed chunk cut into `@split_seconds` parts, asked in turn. `:unsplit`
-  # when it cannot be cut or is a single part: the chunk's own failure stands.
+  # The failed chunk cut into `@split_seconds` parts, asked concurrently up to
+  # `@max_part_concurrency`. `:unsplit` when it cannot be cut, is a single
+  # part, or has no remaining batch budget: the chunk's own failure stands.
   defp transcribe_in_parts(cfg, bytes, prompt, transcribe_fun, opts) do
-    chunker = opts[:part_chunker] || AudioChunker
+    if not has_time_remaining?(opts) do
+      :unsplit
+    else
+      chunker = opts[:part_chunker] || AudioChunker
 
-    chunker_opts =
-      opts
-      |> Keyword.take([:timeout_ms, :deadline_ms, :ffmpeg, :ffprobe, :voice])
-      |> Keyword.put(:segment_seconds, opts[:split_seconds] || @split_seconds)
+      chunker_opts =
+        opts
+        |> Keyword.take([:timeout_ms, :deadline_ms, :ffmpeg, :ffprobe, :voice])
+        |> Keyword.put(:segment_seconds, opts[:split_seconds] || @split_seconds)
 
-    chunker.with_mp3_chunks(
-      bytes,
-      "chunk.mp3",
-      fn
-        [_single] ->
-          :unsplit
-
-        parts ->
-          parts
-          |> Enum.sort_by(& &1.index)
-          |> with_end_seconds()
-          |> Enum.reduce_while({:ok, []}, fn part, {:ok, texts} ->
-            case transcribe_part(cfg, part, prompt, transcribe_fun) do
-              {:ok, ""} ->
-                {:cont, {:ok, texts}}
-
-              :declined ->
-                Logger.warning("ASR part declined: index=#{part.index}")
-                {:cont, {:ok, [declined_line(part) | texts]}}
-
-              {:ok, text} ->
-                {:cont, {:ok, [rebase_timestamps(text, part.offset_seconds) | texts]}}
-
-              {:error, reason} ->
-                {:halt, {:error, {:asr_part_failed, part.index, reason}}}
-            end
-          end)
-          |> case do
-            {:ok, []} -> {:error, :asr_empty_transcript}
-            {:ok, texts} -> {:ok, texts |> Enum.reverse() |> Enum.join("\n")}
-            error -> error
-          end
-      end,
-      chunker_opts
-    )
-    |> case do
-      {:ok, _} = ok -> ok
-      :unsplit -> :unsplit
-      {:error, :asr_empty_transcript} = empty -> empty
-      {:error, {:asr_part_failed, _, _}} = error -> error
-      # The chunker could not cut it (or ran out of time): the chunk's own failure stands.
-      {:error, _} -> :unsplit
-    end
-  end
-
-  defp transcribe_part(_cfg, %{voiced_seconds: voiced}, _prompt, _fun)
-       when voiced < @min_voiced_seconds,
-       do: {:ok, ""}
-
-  defp transcribe_part(cfg, part, prompt, transcribe_fun) do
-    with {:ok, bytes} <- File.read(part.path) do
-      case asked_until_not_declined(cfg, fn cfg ->
-             checked_transcript(cfg, bytes, part, prompt, transcribe_fun)
-           end) do
-        {:ok, text} ->
-          {:ok, text}
-
-        {:error, :asr_empty_transcript} ->
-          {:ok, ""}
-
-        {:suspect, :asr_words_exceed_audio, _text} ->
-          Logger.warning("ASR part dropped as made up: index=#{part.index}")
-          {:ok, ""}
-
-        {:suspect, _reason, text} ->
-          {:ok, text}
-
-        {:error, _reason} = error ->
-          if declined?(error), do: :declined, else: error
+      chunker.with_mp3_chunks(
+        bytes,
+        "chunk.mp3",
+        fn
+          [_single] -> :unsplit
+          parts -> transcribe_parts(cfg, parts, prompt, transcribe_fun, opts)
+        end,
+        chunker_opts
+      )
+      |> case do
+        {:ok, _} = ok -> ok
+        :unsplit -> :unsplit
+        {:error, :asr_empty_transcript} = empty -> empty
+        {:error, {:asr_part_failed, _, _}} = error -> error
+        # The chunker could not cut it (or ran out of time): the chunk's own failure stands.
+        {:error, _} -> :unsplit
       end
     end
   end
 
+  defp transcribe_parts(cfg, parts, prompt, transcribe_fun, opts) do
+    ordered_parts =
+      parts
+      |> Enum.sort_by(& &1.index)
+      |> with_end_seconds()
+
+    part_concurrency =
+      opts
+      |> Keyword.get(:max_concurrency, @max_chunk_concurrency)
+      |> clamp(1, @max_part_concurrency)
+
+    task_timeout =
+      case time_remaining_ms(opts) do
+        :infinity -> opts[:task_timeout_ms] || opts[:batch_remaining_ms] || @batch_timeout
+        remaining -> max(remaining, 1)
+      end
+
+    part_stream =
+      SystemsClock.async_stream(
+        ordered_parts,
+        fn part -> transcribe_part(cfg, part, prompt, transcribe_fun, opts) end,
+        max_concurrency: part_concurrency,
+        ordered: true,
+        timeout: task_timeout,
+        on_timeout: :kill_task
+      )
+
+    ordered_parts
+    |> Stream.zip(part_stream)
+    |> Enum.reduce_while({:ok, []}, fn
+      {_part, {:ok, {:ok, ""}}}, {:ok, texts} ->
+        {:cont, {:ok, texts}}
+
+      {part, {:ok, :declined}}, {:ok, texts} ->
+        Logger.warning("ASR part declined: index=#{part.index}")
+        {:cont, {:ok, [declined_line(part) | texts]}}
+
+      {part, {:ok, {:ok, text}}}, {:ok, texts} ->
+        {:cont, {:ok, [rebase_timestamps(text, part.offset_seconds) | texts]}}
+
+      {part, {:ok, {:error, reason}}}, _acc ->
+        {:halt, {:error, {:asr_part_failed, part.index, reason}}}
+
+      {part, {:exit, reason}}, _acc ->
+        {:halt, {:error, {:asr_part_failed, part.index, reason}}}
+    end)
+    |> case do
+      {:ok, []} -> {:error, :asr_empty_transcript}
+      {:ok, texts} -> {:ok, texts |> Enum.reverse() |> Enum.join("\n")}
+      error -> error
+    end
+  end
+
+  defp transcribe_part(cfg, part, prompt, transcribe_fun, opts) do
+    floor = opts[:min_voiced_seconds] || @min_voiced_seconds
+
+    if is_number(part[:voiced_seconds]) and part.voiced_seconds < floor do
+      {:ok, ""}
+    else
+      with {:ok, bytes} <- File.read(part.path) do
+        case asked_until_not_declined(cfg, opts, fn cfg ->
+               checked_transcript(cfg, bytes, part, prompt, transcribe_fun, opts)
+             end) do
+          {:ok, text} ->
+            {:ok, text}
+
+          {:error, :asr_empty_transcript} ->
+            {:ok, ""}
+
+          {:suspect, :asr_words_exceed_audio, _text} ->
+            Logger.warning("ASR part dropped as made up: index=#{part.index}")
+            {:ok, ""}
+
+          {:suspect, _reason, text} ->
+            {:ok, text}
+
+          {:error, _reason} = error ->
+            if declined?(error), do: :declined, else: error
+        end
+      end
+    end
+  rescue
+    error -> {:error, {:asr_part_exception, Exception.message(error)}}
+  catch
+    kind, reason -> {:error, {:asr_part_exit, kind, reason}}
+  end
+
   # Declined audio goes at once to the tier's `fallback_model`, asked up to
   # `@declined_attempts` times; without one, the tier's model is asked again
-  # that many times in all.
-  defp asked_until_not_declined(cfg, ask) do
+  # that many times in all. Same-model retries stop when the remaining batch
+  # deadline is shorter than the declined attempt that just finished, so a
+  # short-budget request splits or reports the decline instead of timing out.
+  defp asked_until_not_declined(cfg, opts, ask) do
     case cfg["fallback_model"] do
       model when is_binary(model) and model != "" ->
         answer = ask.(cfg)
 
-        if declined?(answer) do
+        if declined?(answer) and has_time_remaining?(opts) do
           Logger.warning("ASR declined audio asked of the fallback model")
-          asked(cfg |> Map.put("model", model) |> Map.delete("fallback_model"), ask, 1)
+          asked(cfg |> Map.put("model", model) |> Map.delete("fallback_model"), opts, ask, 1)
         else
           answer
         end
 
       _none ->
-        asked(cfg, ask, 1)
+        asked(cfg, opts, ask, 1)
     end
   end
 
-  defp asked(cfg, ask, attempt) do
+  defp asked(cfg, opts, ask, attempt) do
+    started_ms = SystemsClock.monotonic_time(:millisecond)
     answer = ask.(cfg)
+    elapsed_ms = max(SystemsClock.monotonic_time(:millisecond) - started_ms, 0)
 
-    if declined?(answer) and attempt < @declined_attempts,
-      do: asked(cfg, ask, attempt + 1),
-      else: answer
+    if declined?(answer) and attempt < @declined_attempts and
+         has_time_for_retry?(opts, elapsed_ms),
+       do: asked(cfg, opts, ask, attempt + 1),
+       else: answer
+  end
+
+  defp has_time_remaining?(opts) do
+    case time_remaining_ms(opts) do
+      :infinity -> true
+      remaining -> remaining > 0
+    end
+  end
+
+  defp has_time_for_retry?(opts, elapsed_ms) do
+    case time_remaining_ms(opts) do
+      :infinity -> true
+      remaining -> remaining > elapsed_ms
+    end
+  end
+
+  defp time_remaining_ms(opts) do
+    case opts[:deadline_ms] || opts[:batch_deadline_ms] do
+      deadline_ms when is_integer(deadline_ms) ->
+        deadline_ms - SystemsClock.monotonic_time(:millisecond)
+
+      _ ->
+        :infinity
+    end
   end
 
   defp declined?({:error, {:asr_incomplete_transcript, reason}}) when is_binary(reason),

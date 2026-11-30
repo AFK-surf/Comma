@@ -6,8 +6,7 @@ defmodule SalixAgent.RouterDecision do
   The evidence is at most 12 user and assistant messages with text, newest
   last, each cut to 1,500 bytes, and only as many as fit the 12 KiB `decide`
   argument limit. Tool calls, tool results, summaries and runtime content are
-  never sent. By owner decision, message IFC labels and the Group IFC policy
-  do not filter the evidence.
+  never sent.
   """
 
   require Logger
@@ -88,22 +87,20 @@ defmodule SalixAgent.RouterDecision do
 
   @doc """
   The newest user and assistant messages with text of the Router's session,
-  newest first, at most `limit`, each cut like the `decide` evidence and each
-  with `"label"`: the message's IFC label as stored (the record's own `ifc`
-  block, else the one ingress sealed onto its origin), or nil when it has none.
+  newest first, at most `limit`, each cut like the `decide` evidence.
   Reads only the end of the session (`InternalSessionStore.recent_messages/4`).
   """
-  @spec recent_labelled_texts(map(), String.t(), pos_integer()) ::
+  @spec recent_messages(map(), String.t(), pos_integer()) ::
           {:ok, [map()]} | {:error, term()}
-  def recent_labelled_texts(%{"agent_id" => agent_id}, session_id, limit),
-    do: InternalSessionStore.recent_messages(agent_id, session_id, limit, &entry(&1, true))
+  def recent_messages(%{"agent_id" => agent_id}, session_id, limit),
+    do: InternalSessionStore.recent_messages(agent_id, session_id, limit, &entry/1)
 
   defp recent_texts(session, limit) do
     session
     |> InternalSession.get(:messages)
     |> List.wrap()
     |> Enum.reverse()
-    |> Stream.flat_map(&entry(&1, false))
+    |> Stream.flat_map(&entry/1)
     |> Enum.take(limit)
   end
 
@@ -153,30 +150,15 @@ defmodule SalixAgent.RouterDecision do
   defp request(messages, purpose, questions),
     do: %{"state" => %{"purpose" => purpose, "messages" => messages}, "questions" => questions}
 
-  defp entry(message, labels?) do
+  defp entry(message) do
     role = field(message, :role)
 
     with true <- role in ["user", "assistant"],
          text when text != "" <- message |> field(:content) |> text() |> String.trim() do
-      entry = %{"role" => role, "text" => cut(text)}
-      [if(labels?, do: Map.put(entry, "label", label(message)), else: entry)]
+      [%{"role" => role, "text" => cut(text)}]
     else
       _ -> []
     end
-  end
-
-  # The block `SalixAgent.IFC.Context` reads: the record's own, else the one
-  # sealed onto its origin.
-  defp label(message) do
-    origin = field(message, :trusted_origin)
-
-    block =
-      case field(message, :ifc) do
-        %{} = own -> own
-        _ -> if is_map(origin), do: field(origin, :ifc)
-      end
-
-    if is_map(block), do: field(block, :label)
   end
 
   defp text(content) when is_binary(content), do: content

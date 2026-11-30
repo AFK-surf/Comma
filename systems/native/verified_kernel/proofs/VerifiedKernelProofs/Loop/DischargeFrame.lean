@@ -227,6 +227,40 @@ theorem historyCompaction_reply_frame_step {s e t : Term} {provider : Bool} {j r
       Except.ok (t, r) = historyCompaction s e provider j ∧ ReplyFrame s t :=
   step_iff historyCompaction_reply_frame
 
+set_option backward.split false in
+theorem historyHandover_reply_frame {s e t : Term} {j r : List Term}
+    (h : historyHandover s e j = .ok (t, r)) : ReplyFrame s t := by
+  unfold historyHandover at h
+  repeat' first
+    | (execution_head_is h "VerifiedKernel.Session.recomputeContext"
+       exact recomputeContext_reply_frame h)
+    | (execution_head_is h "Pure.pure"
+       have same := pure_ok h
+       subst t
+       exact reply_frame_refl _)
+    | (execution_head_is h "Bind.bind"
+       have bound := bind_ok h
+       clear h
+       obtain ⟨value, _, prior, h⟩ := bound
+       first
+         | (execution_head_is prior "VerifiedKernel.Data.write"
+            refine reply_frame_trans (write_reply_frame prior (by keys_absent) (by keys_absent)) ?_)
+         | (execution_head_is prior "VerifiedKernel.Session.pruneResultRefs"
+            refine reply_frame_trans (pruneResultRefs_reply_frame prior) ?_)
+         | (execution_head_is prior "VerifiedKernel.Session.pruneCompactResults"
+            refine reply_frame_trans (pruneCompactResults_reply_frame prior) ?_)
+         | (execution_head_is prior "Pure.pure"
+            have same := pure_ok prior
+            subst value)
+         | skip)
+    | dsimp only at h
+    | split at h
+
+theorem historyHandover_reply_frame_step {s e t : Term} {j r : List Term} :
+    historyHandover s e j = .ok (t, r) ↔
+      Except.ok (t, r) = historyHandover s e j ∧ ReplyFrame s t :=
+  step_iff historyHandover_reply_frame
+
 reply_rule compactResult (state event)
 reply_rule storedResult (state event)
 reply_rule transcriptToolResult (state event)

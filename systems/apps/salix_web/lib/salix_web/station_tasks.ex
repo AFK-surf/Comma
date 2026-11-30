@@ -1756,26 +1756,46 @@ defmodule SalixWeb.StationTasks do
   Whether Task `conversation`'s latest Message of a person or Agent is one its
   Worker `agent_id` has not answered, among the last #{@recent_messages}.
   System Messages (a status, a watch's) and Worker Messages of milestones alone
-  are passed over; Salix's notices are the Worker's own.
+  are passed over; Salix's notices are the Worker's own. A child Task's report
+  (`SalixIM.ChildTaskReport`) is work for the Worker that created that Task.
   `{:ok, boolean}`, or an error when the Messages cannot be read.
   """
-  def worker_owes_answer?(group, conversation, agent_id) do
+  def worker_owes_answer?(group, conversation, agent_id, opts \\ []) do
     with {:ok, messages} <- conversations().recent(group, conversation, @recent_messages) do
-      latest =
-        messages
-        |> Enum.reject(&passed_over?(&1, agent_id))
-        |> Enum.max_by(& &1["seq"], fn -> nil end)
-
+      latest = latest_unpassed(messages, agent_id, opts)
       {:ok, not is_nil(latest) and latest["agent_id"] != agent_id}
     end
   end
 
-  defp passed_over?(%{"actor_type" => "system"}, _agent_id), do: true
+  defp latest_unpassed(messages, agent_id, opts) do
+    messages
+    |> Enum.reject(&passed_over?(&1, agent_id, opts))
+    |> Enum.max_by(& &1["seq"], fn -> nil end)
+  end
 
-  defp passed_over?(%{"agent_id" => agent_id} = message, agent_id),
+  defp passed_over?(%{"actor_type" => "system"} = message, _agent_id, _opts) do
+    type = get_in(message, ["metadata", "message_type"])
+    type != "task_loop_wake" and type != SalixIM.ChildTaskReport.message_type()
+  end
+
+  defp passed_over?(%{"agent_id" => agent_id} = message, agent_id, _opts),
     do: SalixIM.ConversationMilestone.only_milestones?(message["content"])
 
-  defp passed_over?(_message, _agent_id), do: false
+  defp passed_over?(message, _agent_id, opts) do
+    router = Keyword.get(opts, :ignore_router_notes_from)
+
+    cond do
+      get_in(message, ["metadata", "context_only"]) == true ->
+        true
+
+      is_binary(router) and router != "" and message["agent_id"] == router ->
+        get_in(message, ["metadata", "message_type"]) != "task_command" and
+          is_nil(message["task_loop_request"])
+
+      true ->
+        false
+    end
+  end
 
   @doc """
   Asks the station taking part in Task `conversation` `method` about its
@@ -2402,19 +2422,38 @@ defmodule SalixWeb.StationTasks do
         end
 
       {:error, reason} ->
-        wait = min(@put_again_max_ms, 1_000 * Integer.pow(2, failures))
+        tenant = SalixStore.Ids.tenant_id_from_group!(group)
 
-        Logger.warning(
-          "a station taking part in a Task did not take what it was given; given again in #{wait} ms: #{inspect(reason)}"
-        )
+        if online_run(tenant, group, device) do
+          wait = min(@put_again_max_ms, 1_000 * Integer.pow(2, failures))
 
-        SystemsClock.vreceive do
-          :give -> :ok
-        after
-          wait -> :ok
+          Logger.warning(
+            "a station taking part in a Task did not take what it was given; given again in #{wait} ms: #{inspect(reason)}"
+          )
+
+          SystemsClock.vreceive do
+            :give -> :ok
+          after
+            wait -> :ok
+          end
+
+          giving(key, failures + 1)
+        else
+          # Not connected, as with :unreachable: it is given again when it
+          # says hello, or when the Task has something new for it. A
+          # Workload's station that its Workload no longer admits
+          # (`:vmm_station_not_authorized`) connects, and says hello, only
+          # once it is admitted again.
+          Logger.info(
+            "a station taking part in a Task did not take what it was given and is not connected; given again when it says hello: group=#{group} task=#{conversation} device=#{device} #{inspect(reason)}"
+          )
+
+          SystemsRuntime.Proc.receive do
+            :give -> giving(key, 0)
+          after
+            0 -> :ok
+          end
         end
-
-        giving(key, failures + 1)
     end
   end
 
@@ -4189,7 +4228,7 @@ defmodule SalixWeb.StationTasks do
     # legacy single-session Station, while keeping the full `through` watermark.
     rendered_messages =
       messages
-      |> Enum.map(&message(&1, device, routing))
+      |> Enum.map(&message(&1, conversation, device, routing))
       |> then(fn list ->
         if needs_multi_session? do
           list
@@ -5204,7 +5243,7 @@ defmodule SalixWeb.StationTasks do
   # that station that posted it, one taking part now or one a Session of it
   # took the place of since (it lost the Task and was invited again): the
   # station keeps it as its Session's own, with what it declared.
-  defp message(message, device, routing) do
+  defp message(message, conversation, device, routing) do
     metadata = message["metadata"] || %{}
 
     author =
@@ -5226,7 +5265,7 @@ defmodule SalixWeb.StationTasks do
     %{
       "seq" => message["seq"],
       "author" => author,
-      "text" => message_text(message),
+      "text" => message_text(message, conversation),
       "declared" => metadata["declared"],
       "at" => message["created_at"]
     }
@@ -5351,6 +5390,19 @@ defmodule SalixWeb.StationTasks do
        do: {agent_id, files}
 
   defp file_source(_message), do: {nil, []}
+
+  defp message_text(message, conversation) do
+    base = message_text(message)
+
+    case message["task_loop_request"] do
+      %{"cadence" => %{}} = loop ->
+        guidance = SalixIM.TaskLoop.station_worker_guidance(loop, conversation)
+        if base == "", do: guidance, else: base <> "\n\n" <> guidance
+
+      _ ->
+        base
+    end
+  end
 
   # The runtime receives its local paths with the downloaded attachments.
   # Do not tell it that the Router's upload paths exist in its sandbox.
@@ -5728,13 +5780,15 @@ defmodule SalixWeb.StationTasks do
 
     with true <- is_binary(tool) and tool != "" and is_map(args),
          {:ok, row} <- taking_part(view, params),
-         :ok <- sandbox_authority(view, row) do
-      case SalixAgent.StationToolCalls.call(tool_ref(view, row), tool, args) do
+         :ok <- sandbox_authority(view, row),
+         {:ok, ref} <- tool_ref_for_call(view, row, tool) do
+      case SalixAgent.StationToolCalls.call(ref, tool, args) do
         {:ok, result} -> {:ok, result}
         {:refused, error, message} -> {:ok, refusal(error, message)}
       end
     else
       false -> {:error, :bad_request}
+      {:refused, error, message} -> {:ok, refusal(error, message)}
       {:error, _} = error -> error
     end
   end
@@ -5789,8 +5843,8 @@ defmodule SalixWeb.StationTasks do
       })
 
   # The call acts for the person whose Task it is (`owner_user_id`, else the
-  # provider user who asked for it in a Slack or Feishu chat, `ifc_requester`),
-  # under the Task conversation's own IFC label (`SalixIM.IFC.Ingress`).
+  # provider user who asked for it in a Slack or Feishu chat, stored as
+  # `source_refs.ifc_requester`).
   defp tool_ref(view, row) do
     requester =
       case conversations().owner(view.group_id, row.conversation_id) do
@@ -5808,15 +5862,6 @@ defmodule SalixWeb.StationTasks do
         _ -> nil
       end
 
-    label =
-      case SalixIM.IFC.Ingress.conversation_block(%{
-             "conversation_id" => row.conversation_id,
-             "conversation_kind" => "agent_task"
-           }) do
-        %{"label" => label} when is_list(label) -> label
-        _ -> nil
-      end
-
     %{
       tenant_id: view.tenant_id,
       group_id: view.group_id,
@@ -5825,9 +5870,32 @@ defmodule SalixWeb.StationTasks do
       device_id: view.device_id,
       session: row.session,
       requester: requester,
-      principal: principal,
-      label: label
+      principal: principal
     }
+  end
+
+  defp tool_ref_for_call(view, row, "loop." <> _) do
+    cond do
+      not primary_row?(row) ->
+        {:refused, "forbidden",
+         "only the Task's primary worker slot may manage its background loop"}
+
+      true ->
+        case resolve_loop_worker_session_id(view.group_id, row.conversation_id, row.agent_id) do
+          {:ok, session_id} ->
+            {:ok, Map.put(tool_ref(view, row), :task_worker_session_id, session_id)}
+
+          {:error, reason} ->
+            {:refused, "loop_worker_unavailable",
+             "this Task's primary worker session is unavailable (#{inspect(reason)})"}
+        end
+    end
+  end
+
+  defp tool_ref_for_call(view, row, _tool), do: {:ok, tool_ref(view, row)}
+
+  defp resolve_loop_worker_session_id(group_id, conversation_id, agent_id) do
+    conversations().task_loop_worker(group_id, conversation_id, agent_id)
   end
 
   # The station of the Task's own sandbox, over the connection of its current
@@ -6449,6 +6517,14 @@ defmodule SalixWeb.StationTasks do
              SalixIM.Conversations.get_group_conversation(group_id, conversation_id),
            do: {:ok, status}
     end
+
+    def task_loop_worker(group_id, conversation_id, agent_id),
+      do:
+        SalixIM.ConversationServer.task_loop_worker(
+          group_id,
+          conversation_id,
+          %{"agent_id" => agent_id}
+        )
 
     def participants(group_id, conversation_id) do
       case SalixIM.Conversations.list_group_conversation_participants(group_id, conversation_id) do

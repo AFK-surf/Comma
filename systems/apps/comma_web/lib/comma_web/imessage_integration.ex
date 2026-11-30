@@ -9,7 +9,8 @@ defmodule CommaWeb.IMessageIntegration do
 
   require Logger
 
-  alias Comma.{IMessageLinks, Workspaces}
+  alias Comma.{IMessageLinks, IMGuest, Workspaces}
+  alias CommaWeb.IMGuestIntegration
   alias SalixIM.{IMessageRelay, PhotonIMessage, ProviderConnects}
   alias SalixIM.Provider.IMessage
 
@@ -249,6 +250,12 @@ defmodule CommaWeb.IMessageIntegration do
              IMessageLinks.take_claim(code, message["transport"], message["sender_handle"])
              |> connect_stage(:claim),
            {:ok, link} <- link_identity(user, workspace, message, claim) |> connect_stage(:link) do
+        IMGuestIntegration.maybe_convert_displaced_guest(
+          "imessage",
+          message["sender_handle"],
+          user
+        )
+
         # A Router that started this attempt from the chat is waiting for it.
         CommaWeb.ChannelLinkTools.linked(workspace, "imessage", %{
           "sender_handle" => message["sender_handle"]
@@ -431,28 +438,32 @@ defmodule CommaWeb.IMessageIntegration do
 
   defp deliver(event, message) do
     case IMessageLinks.resolve_sender(message["sender_handle"]) do
+      {:ok, %{user: %{"kind" => "guest"}, workspace: workspace, link: link}} ->
+        deliver_guest(event, message, workspace, link)
+
       {:ok, %{workspace: workspace, link: link}} ->
-        case active_connect(workspace, link) do
-          {:ok, connect} ->
-            case IMessage.inbound(connect, event) do
-              {:ok, _} ->
-                Comma.Analytics.capture(
-                  link.owner_user_id,
-                  "comma_channel_message_received",
-                  message["message_id"],
-                  %{
-                    "workspace_id" => workspace["id"],
-                    "integration" => "imessage",
-                    "initiator_kind" => "human"
-                  }
-                )
+        deliver_bound(event, message, workspace, link, [])
 
-              {:error, reason} when reason in [:not_found, :imessage_link_inconsistent] ->
-                reply(message, "Reconnect iMessage in Comma Settings → Channels.")
+      {:error, :imessage_not_linked} ->
+        admit_or_guide_unbound(event, message)
+    end
+  end
 
-              other ->
-                other
-            end
+  defp deliver_bound(event, message, workspace, link, inbound_opts) do
+    case active_connect(workspace, link) do
+      {:ok, connect} ->
+        case IMessage.inbound(connect, event, inbound_opts) do
+          {:ok, _} ->
+            Comma.Analytics.capture(
+              link.owner_user_id,
+              "comma_channel_message_received",
+              message["message_id"],
+              %{
+                "workspace_id" => workspace["id"],
+                "integration" => "imessage",
+                "initiator_kind" => "human"
+              }
+            )
 
           {:error, reason} when reason in [:not_found, :imessage_link_inconsistent] ->
             reply(message, "Reconnect iMessage in Comma Settings → Channels.")
@@ -461,13 +472,214 @@ defmodule CommaWeb.IMessageIntegration do
             other
         end
 
-      {:error, :imessage_not_linked} ->
+      {:error, reason} when reason in [:not_found, :imessage_link_inconsistent] ->
+        reply(message, "Reconnect iMessage in Comma Settings → Channels.")
+
+      other ->
+        other
+    end
+  end
+
+  defp deliver_guest(event, message, workspace, link) do
+    sender = message["sender_handle"]
+    text = message["text"] || ""
+    explicit_lang = IMGuestIntegration.detect_language_from_text(text)
+
+    case IMGuest.get_peer("imessage", sender) do
+      nil ->
         guide(message, "Connect iMessage in Comma Settings → Channels to chat with Comma here.")
+
+      peer ->
+        lang = IMGuestIntegration.resolve_language(text, peer.locale, "en")
+
+        if not IMGuest.existing_guest_allowed?("imessage") do
+          CommaProduct.Telemetry.emit_im_guest_inbound("imessage", "paused")
+          reply(message, IMGuestIntegration.guest_unavailable_message(lang))
+        else
+          case IMGuest.check_budget(peer, workspace) do
+            {:ok, _remaining} ->
+              case IMGuest.check_inbound_guard("imessage", sender, text, locale: explicit_lang) do
+                :ok ->
+                  result =
+                    case IMGuestIntegration.issue_claim_url("imessage", sender) do
+                      {:ok, url} ->
+                        deliver_bound(event, message, workspace, link, guest_signup_url: url)
+
+                      {:error, _} ->
+                        deliver_bound(event, message, workspace, link, [])
+                    end
+
+                  CommaProduct.Telemetry.emit_im_guest_inbound(
+                    "imessage",
+                    if(result == :ok, do: "delivered", else: "error")
+                  )
+
+                  result
+
+                {:error, :im_guest_rate_limited} ->
+                  CommaProduct.Telemetry.emit_im_guest_inbound("imessage", "rate_limited")
+                  reply(message, IMGuestIntegration.guest_rate_limited_message(lang))
+
+                {:error, :im_guest_message_too_long} ->
+                  CommaProduct.Telemetry.emit_im_guest_inbound("imessage", "too_long")
+                  reply(message, IMGuestIntegration.guest_message_too_long_message(lang))
+
+                {:error, reason} ->
+                  CommaProduct.Telemetry.emit_im_guest_inbound("imessage", "error")
+                  {:error, reason}
+              end
+
+            {:error, :im_guest_credits_exhausted} ->
+              CommaProduct.Telemetry.emit_im_guest_inbound("imessage", "credits_exhausted")
+              notify_guest_exhausted(message, sender, lang)
+
+            {:error, :im_guest_already_converted} ->
+              CommaProduct.Telemetry.emit_im_guest_inbound("imessage", "already_converted")
+              guide(message, "Reconnect iMessage in Comma Settings → Channels.")
+
+            {:error, reason} ->
+              CommaProduct.Telemetry.emit_im_guest_inbound("imessage", "error")
+              {:error, reason}
+          end
+        end
+    end
+  end
+
+  defp admit_or_guide_unbound(event, %{"transport" => "photon"} = message) do
+    lang = IMGuestIntegration.resolve_language(message["text"], nil, "en")
+
+    if IMGuest.enabled?("imessage") and PhotonIMessage.dedicated_mode?() do
+      case ensure_imessage_guest_link(message, lang) do
+        {:ok, %{workspace: workspace, link: link}} ->
+          deliver_guest(event, message, workspace, link)
+
+        {:error, reason}
+        when reason in [
+               :im_guest_daily_limit,
+               :im_guest_hourly_limit,
+               :im_guest_daily_budget_exceeded
+             ] ->
+          guide(message, IMGuestIntegration.guest_unavailable_message(lang))
+
+        {:error, reason}
+        when reason in [
+               :imessage_link_busy,
+               :workspace_provisioning_busy,
+               :workspace_provisioning_failed
+             ] ->
+          CommaProduct.Telemetry.emit_im_guest_inbound("imessage", "busy")
+          {:error, reason}
+
+        {:error, reason} when reason in [:im_guest_already_converted, :im_guest_disabled] ->
+          guide(
+            message,
+            "Connect iMessage in Comma Settings → Channels to chat with Comma here."
+          )
+
+        {:error, reason} ->
+          CommaProduct.Telemetry.emit_im_guest_inbound("imessage", "error")
+
+          Logger.warning("im_guest_admit_failed",
+            event: "im_guest_admit_failed",
+            provider: "imessage",
+            reason_class: failure_reason(reason)
+          )
+
+          {:error, reason}
+      end
+    else
+      guide(message, "Connect iMessage in Comma Settings → Channels to chat with Comma here.")
+    end
+  end
+
+  defp admit_or_guide_unbound(_event, message) do
+    guide(message, "Connect iMessage in Comma Settings → Channels to chat with Comma here.")
+  end
+
+  defp ensure_imessage_guest_link(message, lang) do
+    sender = message["sender_handle"]
+
+    attrs = %{
+      "transport" => "photon",
+      "chat_guid" => message["chat_guid"],
+      "agent_user_id" => message["agent_user_id"],
+      "peer_label" => message["sender_display_name"],
+      "locale" => lang
+    }
+
+    with {:ok, %{user: user, workspace: workspace}} <-
+           IMGuest.admit_or_get_peer("imessage", sender, attrs) do
+      IMGuestIntegration.with_provider_lock("imessage", fn ->
+        case IMessageLinks.resolve_sender(sender) do
+          {:ok, %{workspace: existing_ws, link: link}} ->
+            {:ok, %{workspace: existing_ws, link: link}}
+
+          {:error, :imessage_not_linked} ->
+            with :ok <- retire_link(IMessageLinks.get_link(workspace["id"]), workspace),
+                 {:ok, connect} <-
+                   ProviderConnects.ensure_managed_imessage_im_connect(
+                     workspace["salix_tenant_id"],
+                     workspace["default_group_id"],
+                     message
+                   ),
+                 {:ok, %{link: link}} <-
+                   IMessageLinks.put_managed_link(
+                     user["id"],
+                     workspace["id"],
+                     message,
+                     connect["connect_id"]
+                   ),
+                 :ok <-
+                   ProviderConnects.activate_managed_imessage_im_connect(
+                     workspace["salix_tenant_id"],
+                     workspace["default_group_id"],
+                     connect["connect_id"]
+                   ) do
+              {:ok, %{workspace: workspace, link: link}}
+            end
+        end
+      end)
+    end
+  end
+
+  defp notify_guest_exhausted(message, sender, lang) do
+    if IMGuest.take_exhausted_notice?("imessage", sender) do
+      case IMGuestIntegration.issue_claim_url("imessage", sender) do
+        {:ok, url} ->
+          reply(message, IMGuestIntegration.exhausted_message("imessage", url, lang))
+
+        {:error, _} ->
+          guide(message, "Connect iMessage in Comma Settings → Channels to chat with Comma here.")
+      end
+    else
+      :ok
     end
   end
 
   defp status_message(message) do
     case IMessageLinks.resolve_sender(message["sender_handle"]) do
+      {:ok, %{user: %{"kind" => "guest"}, workspace: workspace}} ->
+        sender = message["sender_handle"]
+
+        with peer when not is_nil(peer) <- IMGuest.get_peer("imessage", sender),
+             {:ok, url} <- IMGuestIntegration.issue_claim_url("imessage", sender) do
+          lang = IMGuestIntegration.resolve_language(message["text"], peer.locale, "en")
+
+          remaining =
+            case IMGuest.check_budget(peer, workspace) do
+              {:ok, value} -> value
+              {:error, :im_guest_credits_exhausted} -> 0
+              _ -> 0
+            end
+
+          reply(
+            message,
+            IMGuestIntegration.guest_status_message("imessage", remaining, url, lang)
+          )
+        else
+          _ -> guide(message, "This private chat is not connected to Comma.")
+        end
+
       {:ok, %{workspace: workspace, link: link}} ->
         if link.chat_guid == message["chat_guid"] and active?(workspace, link),
           do: reply(message, "iMessage is connected to Comma."),

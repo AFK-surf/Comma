@@ -262,6 +262,16 @@ theorem historyCompaction_step {s e t : Term} {provider : Bool} {j r : List Term
     historyCompaction s e provider j = .ok (t, r) ↔ Except.ok (t, r) = historyCompaction s e provider j ∧ TranscriptExtends s t :=
   step_iff historyCompaction_extends
 
+/-- A handover moves watermarks and clears the context prefix; it never rewrites the message list. -/
+theorem historyHandover_extends {s e t : Term} {j r : List Term}
+    (h : historyHandover s e j = .ok (t, r)) : TranscriptExtends s t := by
+  unfold historyHandover at h
+  transcript_walk h
+
+theorem historyHandover_step {s e t : Term} {j r : List Term} :
+    historyHandover s e j = .ok (t, r) ↔ Except.ok (t, r) = historyHandover s e j ∧ TranscriptExtends s t :=
+  step_iff historyHandover_extends
+
 theorem compactResult_extends {s e t : Term} {j r : List Term} (h : compactResult s e j = .ok (t, r)) :
     TranscriptExtends s t := by
   unfold compactResult at h

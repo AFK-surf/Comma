@@ -513,6 +513,16 @@ theorem historyCompaction_ledger_frame_step {s e t : Term} {provider : Bool} {j 
     historyCompaction s e provider j = .ok (t, r) ↔ Except.ok (t, r) = historyCompaction s e provider j ∧ LedgerFrame s t :=
   step_iff historyCompaction_ledger_frame
 
+theorem historyHandover_ledger_frame {s e t : Term} {j r : List Term}
+    (h : historyHandover s e j = .ok (t, r)) : LedgerFrame s t := by
+  unfold historyHandover at h
+  ledger_frame_walk h
+
+
+theorem historyHandover_ledger_frame_step {s e t : Term} {j r : List Term} :
+    historyHandover s e j = .ok (t, r) ↔ Except.ok (t, r) = historyHandover s e j ∧ LedgerFrame s t :=
+  step_iff historyHandover_ledger_frame
+
 
 theorem compactResult_ledger_frame {s e t : Term} {j r : List Term} (h : compactResult s e j = .ok (t, r)) :
     LedgerFrame s t := by

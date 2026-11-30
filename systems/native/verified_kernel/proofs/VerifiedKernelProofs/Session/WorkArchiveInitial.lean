@@ -1,6 +1,5 @@
 import VerifiedKernelProofs.Session.WorkLifecycle
 import VerifiedKernelProofs.AgentLoop.Round
-import VerifiedKernelProofs.IFC.Identity
 
 namespace VerifiedKernel.Session.WorkConservation
 open Data

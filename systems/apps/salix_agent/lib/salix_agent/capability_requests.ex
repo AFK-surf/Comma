@@ -18,15 +18,8 @@ defmodule SalixAgent.CapabilityRequests do
   @callback notify_capability_request(request :: map()) :: :ok
 
   @default_request_ttl_seconds 120
-  @receipt_result_budget_ms 30_000
   @pending_page 100
-  @request_types ~w(host_access computer_use_start location oauth_authorization ifc_declassify account_link channel_link plugin_install)
-
-  # How long one confirmed information-flow transfer stays confirmed. Long
-  # enough for the Router to retry the effect it was refused for, short
-  # enough that a receipt is not a standing permission
-  # (docs/verification.md).
-  @declassification_ttl_ms 60 * 60 * 1000
+  @request_types ~w(host_access computer_use_start location oauth_authorization account_link channel_link plugin_install)
 
   @impl true
   def create_capability_request(attrs) when is_map(attrs) do
@@ -681,18 +674,22 @@ defmodule SalixAgent.CapabilityRequests do
   """
   @spec complete_plugin_install(String.t(), String.t(), String.t()) :: :ok
   def complete_plugin_install(group_id, tenant_id, plugin_id) when is_binary(plugin_id) do
-    {response, result} = plugin_installed_settlement(plugin_id)
+    case pending_plugin_installs(group_id, tenant_id, plugin_id) do
+      {:ok, []} ->
+        :ok
 
-    case each_pending(group_id, tenant_id, "plugin_install", fn request ->
-           if plugin_install_id(request) == plugin_id do
-             case complete(request, response, result) do
-               {:ok, completed} -> deliver_logged(completed)
-               {:error, _reason} -> :ok
-             end
-           end
-         end) do
-      :ok -> :ok
-      {:error, reason} -> Logger.warning("plugin install requests not read: #{inspect(reason)}")
+      {:ok, requests} ->
+        {response, result} = plugin_installed_settlement(group_id, tenant_id, plugin_id, requests)
+
+        Enum.each(requests, fn request ->
+          case complete(request, response, result) do
+            {:ok, completed} -> deliver_logged(completed)
+            {:error, _reason} -> :ok
+          end
+        end)
+
+      {:error, reason} ->
+        Logger.warning("plugin install requests not read: #{inspect(reason)}")
     end
 
     :ok
@@ -707,31 +704,64 @@ defmodule SalixAgent.CapabilityRequests do
   @spec complete_plugin_install_in_tx(String.t(), String.t(), String.t()) ::
           {:ok, [{map(), boolean()}]} | {:error, term()}
   def complete_plugin_install_in_tx(group_id, tenant_id, plugin_id) when is_binary(plugin_id) do
-    {response, result} = plugin_installed_settlement(plugin_id)
+    with {:ok, requests} <- pending_plugin_installs(group_id, tenant_id, plugin_id) do
+      {response, result} = plugin_installed_settlement(group_id, tenant_id, plugin_id, requests)
 
-    collect_pending_strict(group_id, tenant_id, "plugin_install", fn request ->
-      if plugin_install_id(request) == plugin_id do
-        with {:ok, settled, changed?} <- complete_in_tx(request, response, result) do
-          {:ok, [{settled, changed?}]}
+      requests
+      |> Enum.reduce_while({:ok, []}, fn request, {:ok, acc} ->
+        case complete_in_tx(request, response, result) do
+          {:ok, settled, changed?} -> {:cont, {:ok, [{settled, changed?} | acc]}}
+          {:error, _reason} = error -> {:halt, error}
         end
-      else
-        {:ok, []}
+      end)
+      |> case do
+        {:ok, settled} -> {:ok, Enum.reverse(settled)}
+        error -> error
       end
+    end
+  end
+
+  # Every active pending install request of the Group for `plugin_id`.
+  defp pending_plugin_installs(group_id, tenant_id, plugin_id) do
+    collect_pending_strict(group_id, tenant_id, "plugin_install", fn request ->
+      if plugin_install_id(request) == plugin_id, do: {:ok, [request]}, else: {:ok, []}
     end)
   end
 
-  defp plugin_installed_settlement(plugin_id) do
+  # The result names what the plugin unlocked (`SalixAgent.PluginInstallSummary`),
+  # read once for all waiting calls, so the Router uses it without a help round.
+  defp plugin_installed_settlement(_group_id, _tenant_id, plugin_id, []),
+    do: plugin_installed_settlement(plugin_id, %{})
+
+  defp plugin_installed_settlement(group_id, tenant_id, plugin_id, [first | _]) do
+    plugin_installed_settlement(
+      plugin_id,
+      SalixAgent.PluginInstallSummary.summary(
+        tenant_id,
+        group_id,
+        plugin_id,
+        first["source_agent_id"]
+      )
+    )
+  end
+
+  defp plugin_installed_settlement(plugin_id, unlocked) do
     response = %{"status" => "installed", "plugin_id" => plugin_id}
+
+    message =
+      "The user installed the plugin and it is now enabled in this Workspace. " <>
+        "If they only asked to install or connect it, confirm directly without re-checking " <>
+        "plugin definitions or connections; otherwise continue their request without asking again" <>
+        if(unlocked == %{},
+          do: ".",
+          else: ", calling the newly available tools directly."
+        )
 
     result =
       completed_result(
-        Map.put(
-          response,
-          "message",
-          "The user installed the plugin and it is now enabled in this Workspace. " <>
-            "If they only asked to install or connect it, confirm directly without re-checking " <>
-            "plugin definitions or connections; otherwise continue their request without asking again."
-        )
+        response
+        |> Map.merge(unlocked)
+        |> Map.put("message", message)
       )
 
     {response, result}
@@ -812,6 +842,46 @@ defmodule SalixAgent.CapabilityRequests do
     end
   end
 
+  @doc """
+  The conversation's active (pending, unexpired) install request for
+  `plugin_id`, newest first: `{:ok, request}`, `{:ok, nil}` or an error. A
+  request that ended (installed, declined, expired) is not active, so a new
+  one may follow it.
+  """
+  @spec pending_plugin_install(String.t(), String.t(), String.t(), String.t()) ::
+          {:ok, map() | nil} | {:error, term()}
+  @impl true
+  def pending_plugin_install(group_id, tenant_id, conversation_id, plugin_id) do
+    find_pending_plugin_install(group_id, tenant_id, conversation_id, plugin_id, nil)
+  end
+
+  defp find_pending_plugin_install(group_id, tenant_id, conversation_id, plugin_id, cursor) do
+    case PG.pending_in_conversation(
+           group_id,
+           tenant_id,
+           conversation_id,
+           "plugin_install",
+           now(),
+           cursor,
+           @pending_page
+         ) do
+      {:ok, %{items: items, next: next}} ->
+        case Enum.find(items, &(plugin_install_id(&1) == plugin_id)) do
+          nil when is_nil(next) ->
+            {:ok, nil}
+
+          nil ->
+            find_pending_plugin_install(group_id, tenant_id, conversation_id, plugin_id, next)
+
+          request ->
+            {:ok, request}
+        end
+
+      {:error, _reason} = error ->
+        error
+    end
+  end
+
   defp plugin_install_id(%{"request_type" => "plugin_install"} = request),
     do: get_in(request, ["request_payload", "plugin_install", "plugin_id"])
 
@@ -866,120 +936,6 @@ defmodule SalixAgent.CapabilityRequests do
 
   def decide_computer_use_start(group_id, request_id, attrs, tenant_id) do
     decide_permission(group_id, request_id, attrs, tenant_id, "computer_use_start")
-  end
-
-  @doc """
-  Records a person's decision on one information-flow transfer
-  (`docs/verification.md` §6.2).
-
-  The answer settles the request first, in one compare-and-set, and only a
-  settlement that actually moved it out of `pending` goes on to write
-  anything. A card can be delivered twice, its buttons survive a failed
-  update, and two people can press opposite ones at the same moment; a check
-  before the write would let all of those through and the second receipt
-  would silently replace the first. Once settled the request stays settled:
-  a replay writes no second receipt and cannot turn a refusal into consent.
-
-  Approval then writes the receipt *before* the agent is told anything, so
-  the retry the Router makes next finds it. A receipt is scoped to the
-  `(requester, sources, destination)` that was shown, expires on its own, and
-  is consumed by the one effect that uses it; a refusal writes nothing at
-  all. A receipt that cannot be written fails the decision rather than
-  reporting consent that grants nothing.
-  """
-  @spec decide_declassification(String.t(), String.t(), map(), String.t()) ::
-          {:ok, map()} | {:error, term()}
-  def decide_declassification(group_id, request_id, attrs, tenant_id) do
-    with {:ok, request} <- find(group_id, request_id, tenant_id),
-         :ok <- require_type(request, "ifc_declassify"),
-         {:ok, approved} <- optional_bool(attrs, "approved", false),
-         {:ok, settled} <- settle(request, %{"approved" => approved}) do
-      if settled["status"] == "expired" do
-        _ = deliver_stored_result(settled)
-        {:error, {:bad_request, "capability request has expired"}}
-      else
-        # Only the decision CAS winner can create a receipt. Recovery never does.
-        result =
-          case write_declassification_receipt(settled, approved) do
-            :ok -> permission_result(settled, approved, attrs)
-            {:error, _} -> receipt_incomplete_result()
-          end
-
-        with {:ok, completed} <- settle_receipt_result(settled, result),
-             :ok <- deliver_stored_result(completed) do
-          if approved and completed["result"]["status"] != "completed" do
-            {:error, {:bad_request, "authorization receipt result could not be confirmed"}}
-          else
-            {:ok, completed}
-          end
-        end
-      end
-    end
-  end
-
-  # The transition *is* the write. `update_record/2` is a compare-and-set over
-  # the stored record, so a request that is no longer pending — or that ran
-  # out its own clock while the card sat in the conversation — loses here
-  # rather than in a preflight read that two callers could both pass.
-  defp settle(request, response_payload) do
-    now = now()
-
-    result =
-      update_record_checked(
-        request,
-        fn
-          %{"status" => "pending"} = current ->
-            current = ensure_request_deadline(current)
-
-            if expired?(current) do
-              {:ok, expired_record(current)}
-            else
-              {:ok,
-               current
-               |> Map.put("status", "completed")
-               |> Map.put("response_payload", response_payload || %{})
-               |> Map.put("updated_at", now)
-               |> Map.put("completed_at", now)
-               |> Map.put(
-                 "settlement_deadline_ms",
-                 SystemsClock.system_time(:millisecond) + @receipt_result_budget_ms
-               )}
-            end
-
-          _settled ->
-            {:error, {:conflict, :already_settled}}
-        end,
-        settle_unknown: false
-      )
-
-    case result do
-      {:ok, settled} ->
-        notify(settled)
-        {:ok, settled}
-
-      {:error, _reason} = err ->
-        err
-    end
-  end
-
-  defp write_declassification_receipt(_request, false), do: :ok
-
-  defp write_declassification_receipt(request, true) do
-    case SalixAgent.Tools.IFC.receipt_attrs(request, @declassification_ttl_ms) do
-      {:ok, receipt_id, attrs} ->
-        case SalixStore.IFC.put_receipt(
-               request["tenant_id"],
-               request["group_id"],
-               receipt_id,
-               attrs
-             ) do
-          :ok -> :ok
-          {:error, reason} -> {:error, {:bad_request, "receipt write failed: #{inspect(reason)}"}}
-        end
-
-      :error ->
-        {:error, {:bad_request, "declassification request is missing its flow"}}
-    end
   end
 
   defp find(group_id, request_id, tenant_id) do
@@ -1219,9 +1175,6 @@ defmodule SalixAgent.CapabilityRequests do
   def tool_name_for_request(%{"request_type" => "oauth_authorization"}),
     do: "oauth.request_authorization"
 
-  def tool_name_for_request(%{"request_type" => "ifc_declassify"}),
-    do: "ifc.request_declassification"
-
   def tool_name_for_request(%{
         "request_type" => "account_link",
         "request_payload" => %{"account_link" => %{"tool_name" => name}}
@@ -1325,28 +1278,7 @@ defmodule SalixAgent.CapabilityRequests do
     |> Map.put("completed_at", timestamp)
   end
 
-  defp settle_receipt_result(request, proposed_result) do
-    update_record(
-      request,
-      fn current ->
-        cond do
-          is_map(current["result"]) -> current
-          receipt_result_due?(current) -> Map.put(current, "result", receipt_incomplete_result())
-          true -> Map.put(current, "result", proposed_result)
-        end
-      end
-    )
-  end
-
   defp reconcile_terminal_result(%{"result" => result} = request) when is_map(result), do: request
-
-  defp reconcile_terminal_result(
-         %{"request_type" => "ifc_declassify", "status" => "completed"} = request
-       ) do
-    if receipt_result_due?(request),
-      do: Map.put(request, "result", receipt_incomplete_result()),
-      else: request
-  end
 
   defp reconcile_terminal_result(request) do
     response = request["response_payload"] || %{}
@@ -1375,20 +1307,6 @@ defmodule SalixAgent.CapabilityRequests do
       end
 
     Map.put(request, "result", result)
-  end
-
-  defp receipt_result_due?(request) do
-    deadline = request["settlement_deadline_ms"]
-    not is_integer(deadline) or SystemsClock.system_time(:millisecond) >= deadline
-  end
-
-  defp receipt_incomplete_result do
-    failed_result(
-      "capability_receipt_result_unknown",
-      "The permission decision was recorded, but its authorization receipt could not be confirmed",
-      %{"status" => "failed"},
-      "The permission result could not be confirmed."
-    )
   end
 
   defp expired_record(request) do

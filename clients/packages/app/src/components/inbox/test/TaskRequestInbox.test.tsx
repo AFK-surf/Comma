@@ -723,10 +723,16 @@ it("follows a request the person sent as the Task it asked for, and raises its r
   await user().click(screen.getByRole("menuitem", { name: "Delete request" }));
   await flush();
   expect(screen.getByText("Delete this request?")).toBeTruthy();
-  expect(core.sent).not.toContainEqual(["taskRequests.hide", { request: "trq_9" }]);
+  expect(core.sent).not.toContainEqual([
+    "taskRequests.hide",
+    { request: "trq_9", workspace: "w1" },
+  ]);
   await user().click(screen.getByRole("button", { name: "Delete" }));
   await flush();
-  expect(core.sent).toContainEqual(["taskRequests.hide", { request: "trq_9" }]);
+  expect(core.sent).toContainEqual([
+    "taskRequests.hide",
+    { request: "trq_9", workspace: "w1" },
+  ]);
 });
 
 /** The result toasts on screen: those Sonner has not taken away. */
@@ -997,7 +1003,10 @@ it("withdraws a request the person sent while it waits, from its row's menu", as
   expect(screen.queryByRole("menuitem", { name: "Delete notification" })).toBeNull();
   await user().click(screen.getByRole("menuitem", { name: "Withdraw" }));
   await flush();
-  expect(core.sent).toContainEqual(["taskRequests.withdraw", { request: "trq_9" }]);
+  expect(core.sent).toContainEqual([
+    "taskRequests.withdraw",
+    { request: "trq_9", workspace: "w1" },
+  ]);
 });
 
 it("hides a decided request the person sent until its Task reports again", async () => {

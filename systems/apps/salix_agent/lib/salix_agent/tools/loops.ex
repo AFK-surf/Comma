@@ -23,9 +23,7 @@ defmodule SalixAgent.Tools.Loops do
   (`SalixAgent.Loops.scope/1`). Another scope's Loop reads as missing.
   """
 
-  alias SalixAgent.IFC.{Context, FileLabels}
   alias SalixAgent.Loops
-  alias SalixIFC.{Codec, Label}
 
   @default_artifact_path "/loops/main.elf"
 
@@ -282,7 +280,7 @@ defmodule SalixAgent.Tools.Loops do
 
     case Loops.create(ctx, attrs) do
       {:ok, loop} ->
-        SalixAgent.IFC.FileLabels.one(Jason.encode!(loop), path, ctx)
+        Jason.encode!(loop)
 
       {:error, :artifact_not_found} ->
         raise "no file at #{path} in the workspace; run loop.build with that path first (a file written this turn is visible from the next tool call once its write has landed)"
@@ -334,48 +332,21 @@ defmodule SalixAgent.Tools.Loops do
     end
   end
 
-  # A Loop's facts carry the label the Loop recorded at creation, which its
-  # wakes and lifecycle notices carry too. A Loop with no recorded label reads
-  # as agent-private, as any unlabelled read does.
   @doc false
   def list(_args, ctx) do
-    case Loops.list_labelled(scope!(ctx)) do
-      {:ok, loops} ->
-        label =
-          case loops do
-            [] ->
-              public_label()
-
-            _some ->
-              Enum.reduce(loops, [], fn {_loop, loop_label}, acc -> join(acc, loop_label) end)
-          end
-
-        loops |> Enum.map(&elem(&1, 0)) |> Jason.encode!() |> labelled(label, ctx)
-
-      {:error, reason} ->
-        raise "loop.list failed: #{inspect(reason)}"
+    case Loops.list(scope!(ctx)) do
+      {:ok, loops} -> Jason.encode!(loops)
+      {:error, reason} -> raise "loop.list failed: #{inspect(reason)}"
     end
   end
 
   @doc false
   def get(args, ctx) do
-    case Loops.get_labelled(scope!(ctx), loop_id!(args)) do
-      {:ok, loop, label} -> loop |> Jason.encode!() |> labelled(join([], label), ctx)
+    case Loops.get(scope!(ctx), loop_id!(args)) do
+      {:ok, loop} -> Jason.encode!(loop)
       {:error, :not_found} -> raise "loop not found"
       {:error, reason} -> raise "loop.get failed: #{inspect(reason)}"
     end
-  end
-
-  defp public_label, do: Codec.encode_label(Label.new([:public]))
-
-  defp join(acc, label) when is_list(label), do: FileLabels.join_encoded(acc, label)
-  defp join(acc, nil), do: FileLabels.join_encoded(acc, Context.private_wire())
-
-  # Silent for a session that is not labelling, as `SalixAgent.IFC.ConnectorLabels` is.
-  defp labelled(content, label, ctx) do
-    if is_map(Map.get(ctx, :ifc)),
-      do: {:tool_ifc, content, [], %{"label" => label}},
-      else: content
   end
 
   @doc false

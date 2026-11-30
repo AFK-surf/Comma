@@ -5,13 +5,11 @@ defmodule SalixIM.Provider.QQ.MessageSearch do
 
   QQ has no history or search API, so this reads only what the bot was sent
   and what it sent. A search is scoped to the caller's connect: its tenant and
-  its bot. Each hit is labelled by its group for information-flow control, as a
-  Feishu search hit is by its chat.
+  its bot.
   """
 
   import SalixIM.Provider.Util
 
-  alias SalixIM.IFC.ReadLabels
   alias SalixIM.QQMessageRecord
 
   @params ~w(query chat_id from_user_id after before count cursor)
@@ -57,7 +55,7 @@ defmodule SalixIM.Provider.QQ.MessageSearch do
               "Only messages QQ delivered to the bot: mentions, and every message of a group whose admin lets the bot read all messages. Nothing from before the bot joined."
           }
 
-          {:ok, put_ifc(result, ReadLabels.for_messages(connect, messages, "chat_id"))}
+          {:ok, result}
 
         {:error, {:read_over_budget, _detail}} ->
           {:error,
@@ -141,8 +139,7 @@ defmodule SalixIM.Provider.QQ.MessageSearch do
           "size" => blob[:size] || file["size"]
         }
 
-        {:ok,
-         put_ifc(result, ReadLabels.for_messages(connect, [%{"chat_id" => chat_id}], "chat_id"))}
+        {:ok, result}
       else
         {:error, {:size_limit, _size, max}} ->
           {:error, "the file is larger than the #{max} byte limit"}
@@ -331,7 +328,4 @@ defmodule SalixIM.Provider.QQ.MessageSearch do
     do: Base.url_encode64("#{ts_us}:#{message_id}", padding: false)
 
   defp encode_cursor(_cursor), do: ""
-
-  defp put_ifc(result, nil), do: result
-  defp put_ifc(result, ifc), do: Map.put(result, "__ifc__", ifc)
 end

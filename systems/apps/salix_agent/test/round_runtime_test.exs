@@ -508,7 +508,6 @@ defmodule SalixAgent.RoundRuntimeTest do
     DecideFixture.put_env(:decide_test_pid, SystemsRuntime.Proc.self())
     DecideFixture.put_env(:decide_selected_miniskill, "miniskill-runtime")
     DecideFixture.put_env(:plugin_store_mod, MiniskillPlugins)
-    DecideFixture.put_env(:ifc_facts_mod, nil)
     ctx = %{agent_id: context.agent_id, tenant_id: tenant, group_id: group}
 
     body = String.duplicate("MINISKILL_RUNTIME_INSTRUCTION\n", 500)
@@ -1086,7 +1085,7 @@ defmodule SalixAgent.RoundRuntimeTest do
              SalixAgent.InternalSession.get(session, :last_ack_message_id)
   end
 
-  test "context overflow compacts old history once and retries without acknowledging fresh input",
+  test "context overflow hands over once and retries without acknowledging fresh input",
        %{context: context} do
     sid = context.session_id
     ack_setup_input!(context.agent_id, sid)
@@ -1101,14 +1100,7 @@ defmodule SalixAgent.RoundRuntimeTest do
         }
       ])
 
-    previous = SystemsRuntime.get_env(:salix_agent, :summarizer)
-    on_exit(fn -> SystemsRuntime.put_env(:salix_agent, :summarizer, previous) end)
     test_pid = SystemsRuntime.Proc.self()
-
-    SystemsRuntime.put_env(:salix_agent, :summarizer, fn _summary, messages ->
-      SystemsRuntime.Proc.send(test_pid, {:overflow_summary, Enum.map(messages, & &1.id)})
-      "settled old history"
-    end)
 
     FunLLM.script([
       fn _messages, _tools ->
@@ -1124,12 +1116,15 @@ defmodule SalixAgent.RoundRuntimeTest do
     ])
 
     assert :ok = SalixAgent.InternalSessionFleet.wake(context.agent_id, sid)
-    settle_receive({:overflow_summary, [1]})
     settle_receive(:overflow_retried)
     assert eventually(fn -> assistant_message?(context.agent_id, sid) end)
-    settle_refute_receive({:overflow_summary, _}, 50)
     session = read_session!(context.agent_id, sid)
+    # One handover, at the settled history: the fresh request stays in the
+    # new generation, and no model call summarized anything.
     assert SalixAgent.InternalSession.compacted_through(session) == 1
+    assert SalixAgent.InternalSession.get(session, :summary_sequence) == 1
+    assert SalixAgent.InternalSession.get(session, :handover)["reason"] == "context_overflow"
+    assert SalixAgent.InternalSession.get(session, :summary) == nil
 
     assert SalixAgent.InternalSession.get(session, :context_overflow_recovery)["transcript_hwm"] ==
              2
@@ -1507,7 +1502,7 @@ defmodule SalixAgent.RoundRuntimeTest do
 
     projected_tool_message =
       session
-      |> SalixAgent.Compaction.context()
+      |> SalixAgent.Handover.context()
       |> Enum.find(fn message ->
         (message[:role] || message["role"]) == "tool" and
           (message[:tool_call_id] || message["tool_call_id"]) == "call-duplicate-output"

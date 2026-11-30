@@ -326,17 +326,19 @@ export function PersonTasks({ person }: { person: TaskRequestContact }) {
                   kind: "withdraw",
                   label: m.task_requests_withdraw(),
                   run: () =>
-                    void call("taskRequests.withdraw", { request: sent.id }).catch(
-                      requestFailed
-                    ),
+                    void call("taskRequests.withdraw", {
+                      request: sent.id,
+                      ...(own ? { workspace: own } : {}),
+                    }).catch(requestFailed),
                 }
               : {
                   kind: "delete",
                   label: m.task_requests_delete(),
                   run: () =>
-                    void call("taskRequests.hide", { request: sent.id }).catch(
-                      requestFailed
-                    ),
+                    void call("taskRequests.hide", {
+                      request: sent.id,
+                      ...(own ? { workspace: own } : {}),
+                    }).catch(requestFailed),
                 },
           open: () =>
             void navigate({

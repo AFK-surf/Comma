@@ -7,8 +7,16 @@ defmodule CommaWeb.TelegramIntegration do
 
   require Logger
 
-  alias Comma.{TelegramLinks, Workspaces}
-  alias CommaWeb.{TelegramBot, TelegramCommands, TelegramOIDC, TelegramTaskCards}
+  alias Comma.{IMGuest, TelegramLinks, Workspaces}
+
+  alias CommaWeb.{
+    IMGuestIntegration,
+    TelegramBot,
+    TelegramCommands,
+    TelegramOIDC,
+    TelegramTaskCards
+  }
+
   alias SalixIM.{ProviderConnects, ProviderHTTP}
 
   @tasks_shown 8
@@ -98,6 +106,12 @@ defmodule CommaWeb.TelegramIntegration do
          _ = Logger.metadata(connect_step: "link"),
          {:ok, link} <-
            link_identity(result.user, result.workspace, result.identity, result.attempt) do
+      IMGuestIntegration.maybe_convert_displaced_guest(
+        "telegram",
+        result.identity["id"],
+        result.user
+      )
+
       _ =
         TelegramBot.send_message(
           result.identity["id"],
@@ -161,9 +175,12 @@ defmodule CommaWeb.TelegramIntegration do
   defp handle_message(update, %{"text" => text} = message, identity) when is_binary(text) do
     case TelegramCommands.parse(text, TelegramBot.bot_username()) do
       {:command, "link", _args} ->
-        reply(identity, :link)
+        send_link_guidance(identity)
 
-      {:command, command, _args} when command in ["start", "help"] ->
+      {:command, "start", args} ->
+        send_start_guidance(identity, args)
+
+      {:command, "help", _args} ->
         best_effort_message(identity["id"], TelegramCommands.help(identity["language_code"]))
 
       {:command, "status", ""} ->
@@ -254,51 +271,176 @@ defmodule CommaWeb.TelegramIntegration do
   defp card_reply(update, _message, _text, identity), do: deliver_or_onboard(update, identity)
 
   defp send_devices(identity, action, message_id) do
-    with {:ok, %{user: user, workspace: workspace, link: link}} <-
-           TelegramLinks.resolve_sender(identity["id"]),
-         {:ok, connect} <-
-           ProviderConnects.get_active_connect_by_id(
-             workspace["default_group_id"],
-             link.connect_id,
-             "telegram"
-           ),
-         true <- managed_connect_matches?(connect, workspace, identity),
-         {:ok, result} <- Comma.ChatDevices.browse(user, workspace, link.connect_id, action) do
-      view = CommaWeb.ChatDeviceView.render(result, workspace, identity["language_code"])
+    case TelegramLinks.resolve_sender(identity["id"]) do
+      {:ok, %{user: %{"kind" => "guest"}}} ->
+        send_guest_feature_gate(identity, "Devices")
 
-      buttons =
-        Enum.map(view.choices, fn {label, value} ->
-          %{"text" => label, "callback_data" => "cd:" <> value}
-        end)
+      {:ok, %{user: user, workspace: workspace, link: link}} ->
+        with {:ok, connect} <-
+               ProviderConnects.get_active_connect_by_id(
+                 workspace["default_group_id"],
+                 link.connect_id,
+                 "telegram"
+               ),
+             true <- managed_connect_matches?(connect, workspace, identity),
+             {:ok, result} <- Comma.ChatDevices.browse(user, workspace, link.connect_id, action) do
+          view = CommaWeb.ChatDeviceView.render(result, workspace, identity["language_code"])
 
-      delivery =
-        if is_integer(message_id),
-          do: TelegramBot.edit_device_view(identity["id"], message_id, view.text, buttons),
-          else: TelegramBot.send_task_links(identity["id"], view.text, buttons)
+          buttons =
+            Enum.map(view.choices, fn {label, value} ->
+              %{"text" => label, "callback_data" => "cd:" <> value}
+            end)
 
-      case delivery do
-        {:ok, _} -> :ok
-        {:error, _} -> {:error, :telegram_delivery_unavailable}
-      end
-    else
+          delivery =
+            if is_integer(message_id),
+              do: TelegramBot.edit_device_view(identity["id"], message_id, view.text, buttons),
+              else: TelegramBot.send_task_links(identity["id"], view.text, buttons)
+
+          case delivery do
+            {:ok, _} -> :ok
+            {:error, _} -> {:error, :telegram_delivery_unavailable}
+          end
+        else
+          _ ->
+            best_effort_message(
+              identity["id"],
+              if(identity["language_code"] == "zh",
+                do: "设备列表已过期或暂不可用。请发送 /devices 重新查询。",
+                else: "Device view expired or unavailable. Send /devices to read it again."
+              )
+            )
+        end
+
       {:error, :telegram_not_linked} ->
         reply(identity, :not_linked)
+    end
+  end
 
-      _ ->
+  defp send_start_guidance(identity, args) do
+    args = String.trim(args || "")
+
+    entry_result =
+      if String.starts_with?(args, IMGuest.entry_prefix()) do
+        IMGuest.claim_telegram_entry_token(args, identity["id"])
+      else
+        :none
+      end
+
+    case TelegramLinks.resolve_sender(identity["id"]) do
+      {:ok, %{user: %{"kind" => "guest"}}} ->
         best_effort_message(
           identity["id"],
-          if(identity["language_code"] == "zh",
-            do: "设备列表已过期或暂不可用。请发送 /devices 重新查询。",
-            else: "Device view expired or unavailable. Send /devices to read it again."
-          )
+          IMGuestIntegration.guest_welcome_message("telegram", identity["language_code"])
         )
+
+      {:ok, _bound} ->
+        best_effort_message(identity["id"], TelegramCommands.help(identity["language_code"]))
+
+      {:error, :telegram_not_linked} ->
+        cond do
+          not IMGuest.enabled?("telegram") or already_converted_guest?(identity["id"]) ->
+            best_effort_message(identity["id"], TelegramCommands.help(identity["language_code"]))
+
+          entry_result == {:error, :im_guest_entry_token_invalid} and
+              IMGuest.telegram_entry_token_required?() ->
+            best_effort_message(
+              identity["id"],
+              IMGuestIntegration.telegram_entry_required_message(identity["language_code"])
+            )
+
+          IMGuest.telegram_entry_token_required?() and
+              not IMGuest.telegram_entry_verified?(identity["id"]) ->
+            best_effort_message(
+              identity["id"],
+              IMGuestIntegration.telegram_entry_required_message(identity["language_code"])
+            )
+
+          true ->
+            best_effort_message(
+              identity["id"],
+              IMGuestIntegration.guest_welcome_message("telegram", identity["language_code"])
+            )
+        end
     end
+  end
+
+  defp send_link_guidance(identity) do
+    case TelegramLinks.resolve_sender(identity["id"]) do
+      {:ok, %{user: %{"kind" => "guest"}}} -> send_guest_link(identity)
+      _other -> reply(identity, :link)
+    end
+  end
+
+  defp send_guest_link(identity) do
+    peer = IMGuest.get_peer("telegram", identity["id"])
+
+    lang =
+      IMGuestIntegration.resolve_language(nil, peer && peer.locale, identity["language_code"])
+
+    case IMGuestIntegration.issue_claim_url("telegram", identity["id"]) do
+      {:ok, url} ->
+        best_effort_message(
+          identity["id"],
+          IMGuestIntegration.guest_link_message(url, lang)
+        )
+
+      {:error, _} ->
+        reply(identity, :link)
+    end
+  end
+
+  defp send_guest_feature_gate(identity, feature) do
+    peer = IMGuest.get_peer("telegram", identity["id"])
+
+    lang =
+      IMGuestIntegration.resolve_language(nil, peer && peer.locale, identity["language_code"])
+
+    case IMGuestIntegration.issue_claim_url("telegram", identity["id"]) do
+      {:ok, url} ->
+        best_effort_message(
+          identity["id"],
+          IMGuestIntegration.guest_requires_account_message(feature, url, lang)
+        )
+
+      {:error, _} ->
+        reply(identity, :not_linked)
+    end
+  end
+
+  defp already_converted_guest?(telegram_user_id) do
+    match?(
+      %{converted_user_id: user_id} when is_binary(user_id),
+      IMGuest.get_peer("telegram", telegram_user_id)
+    )
   end
 
   defp send_status(identity) do
     case TelegramLinks.resolve_sender(identity["id"]) do
-      {:ok, %{workspace: workspace}} -> reply(identity, :status, workspace["name"])
-      {:error, :telegram_not_linked} -> reply(identity, :not_linked)
+      {:ok, %{user: %{"kind" => "guest"}, workspace: workspace}} ->
+        with peer when not is_nil(peer) <- IMGuest.get_peer("telegram", identity["id"]),
+             {:ok, url} <- IMGuestIntegration.issue_claim_url("telegram", identity["id"]) do
+          lang = IMGuestIntegration.resolve_language(nil, peer.locale, identity["language_code"])
+
+          remaining =
+            case IMGuest.check_budget(peer, workspace) do
+              {:ok, value} -> value
+              {:error, :im_guest_credits_exhausted} -> 0
+              _ -> 0
+            end
+
+          best_effort_message(
+            identity["id"],
+            IMGuestIntegration.guest_status_message("telegram", remaining, url, lang)
+          )
+        else
+          _ -> reply(identity, :not_linked)
+        end
+
+      {:ok, %{workspace: workspace}} ->
+        reply(identity, :status, workspace["name"])
+
+      {:error, :telegram_not_linked} ->
+        reply(identity, :not_linked)
     end
   end
 
@@ -306,6 +448,9 @@ defmodule CommaWeb.TelegramIntegration do
   # background projection, Topic->Task guess, or second Task lifecycle owner.
   defp send_tasks(identity) do
     case TelegramLinks.resolve_sender(identity["id"]) do
+      {:ok, %{user: %{"kind" => "guest"}}} ->
+        send_guest_feature_gate(identity, "Tasks")
+
       {:ok, %{user: user, workspace: workspace}} ->
         with {:ok, dismissed} <- Comma.TaskPanelDismissals.list(user["id"]),
              {:ok, tasks} <- recent_tasks(user, workspace["default_group_id"], dismissed) do
@@ -440,15 +585,11 @@ defmodule CommaWeb.TelegramIntegration do
 
   defp deliver_or_onboard(update, identity) do
     case TelegramLinks.resolve_sender(identity["id"]) do
+      {:ok, %{user: %{"kind" => "guest"}, link: link, workspace: workspace}} ->
+        deliver_guest(update, identity, workspace, link)
+
       {:ok, %{link: link, workspace: workspace}} ->
-        with {:ok, connect} <-
-               ProviderConnects.get_active_connect_by_id(
-                 workspace["default_group_id"],
-                 link.connect_id,
-                 "telegram"
-               ),
-             true <- managed_connect_matches?(connect, workspace, identity),
-             {:ok, _status} <- ProviderHTTP.handle_telegram_update(connect, update) do
+        with :ok <- deliver_bound(update, identity, workspace, link, []) do
           source_id =
             "telegram:#{workspace["id"]}:#{update["update_id"] || get_in(update, ["message", "message_id"])}"
 
@@ -464,14 +605,211 @@ defmodule CommaWeb.TelegramIntegration do
           )
 
           :ok
-        else
-          false -> {:error, :telegram_link_inconsistent}
-          {:error, :ignored} -> :ok
-          {:error, _reason} -> {:error, :telegram_delivery_unavailable}
         end
 
       {:error, :telegram_not_linked} ->
+        admit_or_guide_unbound(update, identity)
+    end
+  end
+
+  defp deliver_bound(update, identity, workspace, link, inbound_opts) do
+    with {:ok, connect} <-
+           ProviderConnects.get_active_connect_by_id(
+             workspace["default_group_id"],
+             link.connect_id,
+             "telegram"
+           ),
+         true <- managed_connect_matches?(connect, workspace, identity),
+         {:ok, _status} <- ProviderHTTP.handle_telegram_update(connect, update, inbound_opts) do
+      :ok
+    else
+      false -> {:error, :telegram_link_inconsistent}
+      {:error, :ignored} -> :ok
+      {:error, _reason} -> {:error, :telegram_delivery_unavailable}
+    end
+  end
+
+  defp deliver_guest(update, identity, workspace, link) do
+    peer_id = identity["id"]
+    text = get_in(update, ["message", "text"]) || get_in(update, ["message", "caption"]) || ""
+    explicit_lang = IMGuestIntegration.detect_language_from_text(text)
+
+    case IMGuest.get_peer("telegram", peer_id) do
+      nil ->
         reply(identity, :not_linked)
+
+      peer ->
+        lang =
+          IMGuestIntegration.resolve_language(text, peer.locale, identity["language_code"])
+
+        if not IMGuest.existing_guest_allowed?("telegram") do
+          CommaProduct.Telemetry.emit_im_guest_inbound("telegram", "paused")
+          best_effort_message(peer_id, IMGuestIntegration.guest_unavailable_message(lang))
+        else
+          case IMGuest.check_budget(peer, workspace) do
+            {:ok, _remaining} ->
+              case IMGuest.check_inbound_guard("telegram", peer_id, text, locale: explicit_lang) do
+                :ok ->
+                  result =
+                    case IMGuestIntegration.issue_claim_url("telegram", peer_id) do
+                      {:ok, url} ->
+                        deliver_bound(update, identity, workspace, link, guest_signup_url: url)
+
+                      {:error, _} ->
+                        deliver_bound(update, identity, workspace, link, [])
+                    end
+
+                  CommaProduct.Telemetry.emit_im_guest_inbound(
+                    "telegram",
+                    if(result == :ok, do: "delivered", else: "error")
+                  )
+
+                  result
+
+                {:error, :im_guest_rate_limited} ->
+                  CommaProduct.Telemetry.emit_im_guest_inbound("telegram", "rate_limited")
+
+                  best_effort_message(
+                    peer_id,
+                    IMGuestIntegration.guest_rate_limited_message(lang)
+                  )
+
+                {:error, :im_guest_message_too_long} ->
+                  CommaProduct.Telemetry.emit_im_guest_inbound("telegram", "too_long")
+
+                  best_effort_message(
+                    peer_id,
+                    IMGuestIntegration.guest_message_too_long_message(lang)
+                  )
+
+                {:error, reason} ->
+                  CommaProduct.Telemetry.emit_im_guest_inbound("telegram", "error")
+                  {:error, reason}
+              end
+
+            {:error, :im_guest_credits_exhausted} ->
+              CommaProduct.Telemetry.emit_im_guest_inbound("telegram", "credits_exhausted")
+              notify_guest_exhausted(identity, lang)
+
+            {:error, :im_guest_already_converted} ->
+              CommaProduct.Telemetry.emit_im_guest_inbound("telegram", "already_converted")
+              reply(identity, :not_linked)
+
+            {:error, reason} ->
+              CommaProduct.Telemetry.emit_im_guest_inbound("telegram", "error")
+              {:error, reason}
+          end
+        end
+    end
+  end
+
+  defp admit_or_guide_unbound(update, identity) do
+    text = get_in(update, ["message", "text"]) || get_in(update, ["message", "caption"]) || ""
+    lang = IMGuestIntegration.resolve_language(text, nil, identity["language_code"])
+
+    if IMGuest.enabled?("telegram") do
+      case ensure_telegram_guest_link(identity, lang) do
+        {:ok, %{workspace: workspace, link: link}} ->
+          deliver_guest(update, identity, workspace, link)
+
+        {:error, :im_guest_entry_token_required} ->
+          CommaProduct.Telemetry.emit_im_guest_inbound("telegram", "entry_required")
+
+          best_effort_message(
+            identity["id"],
+            IMGuestIntegration.telegram_entry_required_message(lang)
+          )
+
+        {:error, reason}
+        when reason in [
+               :im_guest_daily_limit,
+               :im_guest_hourly_limit,
+               :im_guest_daily_budget_exceeded
+             ] ->
+          best_effort_message(identity["id"], IMGuestIntegration.guest_unavailable_message(lang))
+
+        {:error, reason}
+        when reason in [
+               :telegram_link_busy,
+               :workspace_provisioning_busy,
+               :workspace_provisioning_failed
+             ] ->
+          CommaProduct.Telemetry.emit_im_guest_inbound("telegram", "busy")
+          {:error, reason}
+
+        {:error, reason} when reason in [:im_guest_already_converted, :im_guest_disabled] ->
+          reply(identity, :not_linked)
+
+        {:error, reason} ->
+          CommaProduct.Telemetry.emit_im_guest_inbound("telegram", "error")
+
+          Logger.warning("im_guest_admit_failed",
+            event: "im_guest_admit_failed",
+            provider: "telegram",
+            reason_class: if(is_atom(reason), do: Atom.to_string(reason), else: "other")
+          )
+
+          {:error, reason}
+      end
+    else
+      reply(identity, :not_linked)
+    end
+  end
+
+  defp ensure_telegram_guest_link(identity, lang) do
+    peer_id = identity["id"]
+
+    attrs = %{
+      "transport" => "bot",
+      "peer_label" => identity["username"],
+      "locale" => lang,
+      "is_premium" => identity["is_premium"] == true
+    }
+
+    with {:ok, %{user: user, workspace: workspace}} <-
+           IMGuest.admit_or_get_peer("telegram", peer_id, attrs) do
+      IMGuestIntegration.with_provider_lock("telegram", fn ->
+        case TelegramLinks.resolve_sender(peer_id) do
+          {:ok, %{workspace: existing_ws, link: link}} ->
+            {:ok, %{workspace: existing_ws, link: link}}
+
+          {:error, :telegram_not_linked} ->
+            with :ok <- retire_workspace_link(workspace),
+                 {:ok, connect} <- ensure_connect(workspace, identity),
+                 {:ok, %{link: link}} <-
+                   TelegramLinks.put_managed_link(
+                     user["id"],
+                     workspace["id"],
+                     identity,
+                     connect["connect_id"]
+                   ),
+                 :ok <-
+                   ProviderConnects.activate_managed_telegram_im_connect(
+                     workspace["salix_tenant_id"],
+                     workspace["default_group_id"],
+                     connect["connect_id"]
+                   ) do
+              {:ok, %{workspace: workspace, link: link}}
+            end
+        end
+      end)
+    end
+  end
+
+  defp notify_guest_exhausted(identity, lang) do
+    if IMGuest.take_exhausted_notice?("telegram", identity["id"]) do
+      case IMGuestIntegration.issue_claim_url("telegram", identity["id"]) do
+        {:ok, url} ->
+          best_effort_message(
+            identity["id"],
+            IMGuestIntegration.exhausted_message("telegram", url, lang)
+          )
+
+        {:error, _} ->
+          reply(identity, :not_linked)
+      end
+    else
+      :ok
     end
   end
 
@@ -561,7 +899,8 @@ defmodule CommaWeb.TelegramIntegration do
        %{
          "id" => user_id,
          "username" => from["username"],
-         "language_code" => TelegramCommands.language(from["language_code"])
+         "language_code" => TelegramCommands.language(from["language_code"]),
+         "is_premium" => from["is_premium"] == true
        }}
     else
       {:error, :ignored}

@@ -14,26 +14,10 @@ defmodule SalixAgent.StationToolCalls do
   its result; a Task a Worker created creates none
   (`SalixIM.Provider.Internal`).
 
-  The call carries a sealed origin (`SalixAgent.IFC.station_origin/3`): the
-  kernel's delegated-principal wrapper around the Task's requester (the
-  person whose Task it is), keyed `station:` and the device, with the Task
-  conversation's label, so a decision and its archive row say which station
-  acted for whom. Under audit or enforce the activation wire is built from
-  that origin alone, with no Session items, since the Worker of a station
-  Task has no Session here; a Task with no requester is refused before any
-  dispatch (`no_requester`), the fail-closed reading.
-
-  Returning a result to the sandbox is itself an egress: the Group's one Task
-  Worker holds every Task's files, and a read never filters inside Salix. So
-  a labelled result is for the sandbox only when the Task's requester is a
-  reader of its label, by the kernel's reading of the Group's facts
-  (`SalixIFC.reader?/3`); a result for someone else, an agent-private one (a
-  read that labelled nothing) or one whose readers are unknown is not
-  (`label_not_this_task`), nor is one the dispatcher did not label at all
-  (`label_unknown`), a tool's own failure text excepted. The verdict is
-  archived as an IFC decision, and the Group's mode decides as it does for a
-  round: under enforce the refusal stands and the prepared writes are
-  dropped; under audit it is recorded and the result goes back all the same.
+  The call carries a sealed origin (`SalixAgent.Principal.station_origin/2`):
+  the delegated-principal wrapper around the Task's requester (the person
+  whose Task it is), keyed `station:` and the device, so a tool that acts for
+  a person and its archive row say which station acted for whom.
 
   Bounds: at most #{4} calls in flight per station, arguments at most 1 MiB,
   a result at most 1 MiB (cut, and said so). The connection answers a call
@@ -49,7 +33,7 @@ defmodule SalixAgent.StationToolCalls do
 
   require Logger
 
-  alias SalixAgent.{IFC, SessionToolDispatch, ToolDisclosure, Tools}
+  alias SalixAgent.{Principal, SessionToolDispatch, ToolDisclosure, Tools}
 
   @registry SalixAgent.StationToolCalls.Registry
   @max_in_flight 4
@@ -60,8 +44,6 @@ defmodule SalixAgent.StationToolCalls do
   @answer_slop_ms 5_000
   @max_call_ms 19 * 60_000
 
-  @task_create "im_api.internal.task.create"
-
   @type ref :: %{
           required(:tenant_id) => String.t(),
           required(:group_id) => String.t(),
@@ -70,11 +52,10 @@ defmodule SalixAgent.StationToolCalls do
           required(:device_id) => String.t(),
           required(:session) => String.t(),
           # The person whose Task it is: its Comma owner (`owner_user_id`),
-          # else the provider user who asked for it (`ifc_requester`, an
-          # encoded principal); and the Task conversation's IFC label.
+          # else the provider user who asked for it (an encoded principal).
+          optional(:task_worker_session_id) => String.t() | nil,
           optional(:requester) => String.t() | nil,
-          optional(:principal) => String.t() | nil,
-          optional(:label) => [String.t()] | nil
+          optional(:principal) => String.t() | nil
         }
 
   @doc "The Registry that counts a station's calls in flight (a child of `SalixAgent.Application`)."
@@ -112,20 +93,8 @@ defmodule SalixAgent.StationToolCalls do
       %{
         "name" => name,
         "description" => description(entry),
-        "input_schema" =>
-          declaration_schema(ToolDisclosure.entry_schema(entry) || %{}, name, ctx.ifc_mode)
+        "input_schema" => ToolDisclosure.entry_schema(entry) || %{}
       }
-    end)
-  end
-
-  defp declaration_schema(schema, _name, :off), do: schema
-
-  defp declaration_schema(schema, name, _mode) do
-    schema
-    |> IFC.Declaration.for_tool(name)
-    |> update_in(["properties", "ifc", "properties", "sources", "description"], fn description ->
-      description <>
-        " For a Station Task call, src:q-1 identifies this call's content under the Task's label. This boundary has no Salix session history."
     end)
   end
 
@@ -163,7 +132,6 @@ defmodule SalixAgent.StationToolCalls do
 
     result =
       with :ok <- check_args(args),
-           :ok <- check_requester(ref),
            {:ok, slot} <- take_slot(ref.device_id) do
         execute(ref, tool, args, slot)
       end
@@ -199,14 +167,6 @@ defmodule SalixAgent.StationToolCalls do
          "arguments are at most 1 MiB; give larger content as a file of a post"}
   end
 
-  # Under audit or enforce the call needs the Task's requester to act for;
-  # a Task with none is refused here rather than at every effect.
-  defp check_requester(ref) do
-    if IFC.mode_for(ref.tenant_id, ref.group_id) == :off or not is_nil(origin(ref)),
-      do: :ok,
-      else: {:refused, "no_requester", "this Task has no requester to act for"}
-  end
-
   # The calling process holds a duplicate-key registration (its own slot, a
   # ref) while the call runs; one killed on timeout releases its slot with its
   # process. It registers first and counts after, so two calls admitted at
@@ -230,9 +190,6 @@ defmodule SalixAgent.StationToolCalls do
     do: SystemsRuntime.Registry.unregister_match(@registry, device_id, slot)
 
   defp execute(ref, tool, args, slot) do
-    declared? = IFC.Declaration.present?(%{args: args})
-    {args, ifc} = IFC.Declaration.lift(args)
-
     call = %{
       id:
         "station:" <>
@@ -242,10 +199,7 @@ defmodule SalixAgent.StationToolCalls do
       args: args
     }
 
-    call = if declared?, do: Map.put(call, :ifc, ifc), else: call
-
-    with [result] <- SessionToolDispatch.execute([call], tool_ctx(ref, call)),
-         :ok <- readable(ref, result, call),
+    with [result] <- SessionToolDispatch.execute([call], tool_ctx(ref)),
          {:ok, result} <- commit(ref, result) do
       content = to_string(result[:content] || result["content"] || "")
       error? = result[:error] == true or result["error"] == true
@@ -255,9 +209,6 @@ defmodule SalixAgent.StationToolCalls do
        %{"tool" => tool, "error" => error?, "content" => content}
        |> then(&if(truncated?, do: Map.put(&1, "truncated", true), else: &1))}
     else
-      {:refused, _error, _message} = refused ->
-        refused
-
       {:error, reason} ->
         {:ok,
          %{
@@ -294,143 +245,6 @@ defmodule SalixAgent.StationToolCalls do
     release_slot(ref.device_id, slot)
   end
 
-  # Returning a result to the sandbox is an egress: the content leaves Salix
-  # for a machine with the internet, where the Task's requester reads it. A
-  # read never filters inside Salix (§7), so the gate is here: a labelled
-  # result goes back only when the requester is a reader of its label, by the
-  # kernel's own reading of the Group's facts (`SalixIFC.reader?/3`); anything
-  # else, agent-private (an unlabelled read) and unknown included, is a
-  # refusal. The verdict is archived as an IFC decision like a round's
-  # (`SalixAgent.IFC.Check`), and then the mode decides, as it does there:
-  # under enforce the refusal stands and the prepared writes are dropped;
-  # under audit it is recorded and the result goes back all the same, since
-  # audit changes no outcome. A Group with the check off labels nothing and
-  # is not affected.
-  defp readable(ref, result, call) do
-    case IFC.mode_for(ref.tenant_id, ref.group_id) do
-      :off ->
-        :ok
-
-      mode ->
-        verdict = reader_verdict(ref, result, call, mode)
-        archive_verdict(ref, call, mode, verdict)
-
-        case {mode, verdict} do
-          {_mode, :ok} ->
-            :ok
-
-          {:audit, _refused} ->
-            :ok
-
-          {enforcing, refused} when enforcing in [:enforce, :easy] ->
-            discard(result)
-            refused
-        end
-    end
-  end
-
-  # The answer to a Task creation names the Task this call made for this
-  # Task's requester (its parent's owner), and no record's content: it is the
-  # sandbox's to read, whatever label the dispatcher gave the call.
-  defp reader_verdict(_ref, _result, %{name: @task_create}, _mode), do: :ok
-  defp reader_verdict(ref, result, _call, mode), do: reader_verdict(ref, result, mode)
-
-  defp reader_verdict(ref, result, mode) do
-    case Map.get(result, :ifc) || Map.get(result, "ifc") do
-      %{"label" => encoded} when is_list(encoded) ->
-        label = SalixIFC.Codec.decode_label(encoded, SalixIFC.Label.new([:agent_private]))
-
-        if SalixIFC.Label.public?(label) or reader?(ref, label, encoded, mode),
-          do: :ok,
-          else:
-            {:refused, "label_not_this_task",
-             "this content is not for this Task's requester to read; it stays in Salix"}
-
-      _unlabelled ->
-        # A result the dispatcher did not label (a refusal before dispatch)
-        # carries no data, but no audience either: only a tool's own failure
-        # text goes back, since it is the tool's, not a record's.
-        if result[:error] == true or result["error"] == true,
-          do: :ok,
-          else:
-            {:refused, "label_unknown",
-             "this result carries no audience label; it stays in Salix"}
-    end
-  end
-
-  defp archive_verdict(ref, call, mode, verdict) do
-    SalixAgent.EventArchive.Emit.ifc_decision(
-      %{
-        agent_id: ref.agent_id,
-        tenant_id: ref.tenant_id,
-        group_id: ref.group_id,
-        session_id: "station:" <> ref.device_id <> ":" <> ref.session
-      },
-      %{
-        "tool" => call.name,
-        "tool_call_id" => call.id,
-        "mode" => Atom.to_string(mode),
-        "effect" => "station_result",
-        "outcome" =>
-          case verdict do
-            :ok -> "allow"
-            {:refused, error, _message} -> error
-          end
-      }
-    )
-  end
-
-  defp reader?(ref, label, encoded, :easy) do
-    if SalixIFC.easy_protected?(
-         [%SalixIFC.Item{ref: "result", label: label, integrity: :data}],
-         :context
-       ),
-       do: resolve_reader(ref, label, encoded, :easy),
-       else: true
-  end
-
-  defp reader?(ref, label, encoded, mode), do: resolve_reader(ref, label, encoded, mode)
-
-  defp resolve_reader(ref, label, encoded, mode) do
-    case person(ref) do
-      nil ->
-        false
-
-      person ->
-        request = %{
-          "tenant_id" => ref.tenant_id,
-          "group_id" => ref.group_id,
-          "agent_id" => ref.agent_id,
-          "requester" => SalixIFC.Codec.encode_principal!(person),
-          "destination" => %{"kind" => "agent_private"},
-          "atoms" => encoded,
-          "trusted_origin" => origin(ref),
-          "now" => SystemsClock.system_time(:millisecond)
-        }
-
-        case IFC.resolve(request) do
-          {:ok, reply} ->
-            facts = SalixIFC.Codec.decode_facts(reply)
-
-            if mode == :easy,
-              do: SalixIFC.easy_reader?(person, label, facts) == true,
-              else: SalixIFC.reader?(person, label, facts) == true
-
-          {:error, _} ->
-            false
-        end
-    end
-  rescue
-    _ -> false
-  catch
-    _kind, _reason -> false
-  end
-
-  defp discard(result) do
-    (result[:events] || result["events"] || [])
-    |> Enum.each(&SalixAgent.AgentWorkspace.discard_prepared_write/1)
-  end
-
   # A tool's workspace events (`vfs_write`...) are committed to the Worker's
   # workspace as a round commits them (`SalixAgent.WorkspaceEvents`), behind an
   # operation id of this station session's; session events are dropped, since
@@ -460,9 +274,9 @@ defmodule SalixAgent.StationToolCalls do
   end
 
   # The Worker's context, as its own round builds it (`SalixAgent.RoundConfig`):
-  # its tool disclosure, plugin projection and skills, the sealed station
-  # origin, and under audit or enforce the activation wire from that origin.
-  defp origin(ref), do: IFC.station_origin(ref.device_id, person(ref), ref[:label])
+  # its tool disclosure, plugin projection and skills, and the sealed station
+  # origin.
+  defp origin(ref), do: Principal.station_origin(ref.device_id, person(ref))
 
   @doc "The sealed origin a call from `ref` carries: who it acts for."
   def origin_of(ref), do: origin(ref)
@@ -475,7 +289,7 @@ defmodule SalixAgent.StationToolCalls do
         {:comma_user, ref[:requester]}
 
       is_binary(ref[:principal]) ->
-        case SalixIFC.Codec.decode_principal(ref[:principal]) do
+        case Principal.decode(ref[:principal]) do
           {:ok, {:provider_user, _connect, _user} = person} -> person
           {:ok, {:comma_user, _user} = person} -> person
           _ -> nil
@@ -486,10 +300,9 @@ defmodule SalixAgent.StationToolCalls do
     end
   end
 
-  defp tool_ctx(ref, call \\ nil) do
+  defp tool_ctx(ref) do
     origin = origin(ref)
     role = agent_role(ref.agent_id)
-    ifc_mode = IFC.mode_for(ref.tenant_id, ref.group_id)
 
     station = %{
       station_device_id: ref.device_id,
@@ -503,20 +316,19 @@ defmodule SalixAgent.StationToolCalls do
       role: role,
       runtime_kind: :internal,
       round_id: "station:" <> ref.device_id <> ":" <> ref.session,
-      ifc_mode: ifc_mode,
       defer_tool_observations: true
     }
     |> Map.merge(station)
+    |> then(fn ctx ->
+      if is_binary(ref[:task_worker_session_id]) and ref[:task_worker_session_id] != "",
+        do: Map.put(ctx, :task_worker_session_id, ref[:task_worker_session_id]),
+        else: ctx
+    end)
     |> Map.merge(worker_config(ref, role, station))
     |> then(fn ctx ->
       if origin,
         do: Map.merge(ctx, %{trusted_origin: origin, trusted_origins: [origin]}),
         else: ctx
-    end)
-    |> then(fn ctx ->
-      if ifc_mode == :off or is_nil(call),
-        do: ctx,
-        else: Map.put(ctx, :ifc, activation_wire(ref, origin, call))
     end)
   end
 
@@ -543,43 +355,6 @@ defmodule SalixAgent.StationToolCalls do
 
         %{tool_disclosure: %{"tools" => []}}
     end
-  end
-
-  # The activation wire a round would carry, from a Session of one input: the
-  # call itself, as the request the Task's requester made through this
-  # station, sealed with the origin. The kernel finds the request item there
-  # (`ifc.request`), as it finds a delivered Message in a Worker's Session;
-  # nothing else is in it, since the Worker of a station Task has no Session
-  # here. One that cannot be built authorizes nothing (fail closed).
-  defp activation_wire(_ref, nil, _call), do: nil
-
-  defp activation_wire(ref, origin, call) do
-    source = "station-call:" <> call.id
-
-    state =
-      struct(SalixAgent.InternalSession.State, %{
-        agent_id: ref.agent_id,
-        session_id: "station:" <> ref.device_id <> ":" <> ref.session,
-        messages: [
-          %{
-            id: 1,
-            role: "user",
-            content: String.slice(call.name <> " " <> Jason.encode!(call.args), 0, 2_000),
-            source_message_id: source,
-            trusted_origin: origin
-          }
-        ]
-      })
-
-    IFC.Context.build(state,
-      source_message_id: source,
-      source_message_ids: [source],
-      trusted_origin: origin
-    )
-  rescue
-    _ -> nil
-  catch
-    _kind, _reason -> nil
   end
 
   defp agent_role(agent_id) do

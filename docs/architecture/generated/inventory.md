@@ -83,13 +83,12 @@
 | [`comma_ssh`](../../../systems/apps/comma_ssh/mix.exs) | `comma_product` | `comma_core`, `comma_tui`, `systems_clock` |
 | [`comma_tui`](../../../systems/apps/comma_tui/mix.exs) | `comma_product` | — |
 | [`comma_web`](../../../systems/apps/comma_web/mix.exs) | `comma_product` | `systems_clock`, `systems_observability`, `billing_core`, `billing_commerce`, `billing_stripe`, `comma_core`, `salix_agent`, `salix_cluster`, `salix_im`, `salix_mcp`, `salix_web`, `salix_meet_native` |
-| [`salix_agent`](../../../systems/apps/salix_agent/mix.exs) | `salix` | `systems_observability`, `salix_ifc`, `salix_store`, `salix_media`, `systems_clock` |
+| [`salix_agent`](../../../systems/apps/salix_agent/mix.exs) | `salix` | `systems_observability`, `salix_store`, `salix_media`, `systems_clock` |
 | [`salix_analytics`](../../../systems/apps/salix_analytics/mix.exs) | `salix` | `systems_clock`, `salix_store`, `salix_cluster` |
 | [`salix_calendar`](../../../systems/apps/salix_calendar/mix.exs) | `salix` | `systems_clock`, `salix_store` |
 | [`salix_cluster`](../../../systems/apps/salix_cluster/mix.exs) | `salix` | `salix_store`, `systems_clock`, `salix_agent`, `salix_calendar`, `salix_env`, `salix_im` |
 | [`salix_env`](../../../systems/apps/salix_env/mix.exs) | `salix` | `salix_store`, `systems_observability`, `systems_clock` |
-| [`salix_ifc`](../../../systems/apps/salix_ifc/mix.exs) | 传递/支持应用 | — |
-| [`salix_im`](../../../systems/apps/salix_im/mix.exs) | `salix` | `systems_clock`, `systems_runtime`, `salix_ifc`, `salix_store` |
+| [`salix_im`](../../../systems/apps/salix_im/mix.exs) | `salix` | `systems_clock`, `systems_runtime`, `salix_store` |
 | [`salix_llm`](../../../systems/apps/salix_llm/mix.exs) | `salix` | `systems_clock`, `systems_observability`, `salix_agent`, `salix_media` |
 | [`salix_mcp`](../../../systems/apps/salix_mcp/mix.exs) | `salix` | `systems_clock`, `salix_agent`, `salix_store`, `salix_env` |
 | [`salix_media`](../../../systems/apps/salix_media/mix.exs) | `salix` | `systems_clock` |

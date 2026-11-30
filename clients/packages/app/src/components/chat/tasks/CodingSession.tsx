@@ -1689,6 +1689,20 @@ export function CodingRecordSections({
   );
 }
 
+/**
+ * A sandbox Task's token use as the server kept it last, for a Task with no repository: only a Task with one reads
+ * its record and changes (`CodingRecordSections`).
+ */
+export function CodingUsageSection({ usage }: { usage: CodingUsage }) {
+  const messages = useCommaMessages();
+  return (
+    <section className="comma-task-panel-section" data-testid="task-panel-execution">
+      <h2 className="comma-task-panel-heading">{messages.coding_history()}</h2>
+      <UsageBlock usage={usage} />
+    </section>
+  );
+}
+
 /** What the session's model calls used, as a bar of the cached, fresh and written tokens. */
 function UsageBlock({ usage }: { usage: CodingUsage }) {
   const messages = useCommaMessages();

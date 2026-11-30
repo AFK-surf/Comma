@@ -672,10 +672,6 @@
           "scope": "runtime"
         },
         {
-          "name": "salix_ifc",
-          "scope": "runtime"
-        },
-        {
           "name": "salix_store",
           "scope": "runtime"
         },
@@ -778,12 +774,6 @@
       ]
     },
     {
-      "id": "salix_ifc",
-      "name": "salix_ifc",
-      "path": "systems/apps/salix_ifc/mix.exs",
-      "dependencies": []
-    },
-    {
       "id": "salix_im",
       "name": "salix_im",
       "path": "systems/apps/salix_im/mix.exs",
@@ -794,10 +784,6 @@
         },
         {
           "name": "systems_runtime",
-          "scope": "runtime"
-        },
-        {
-          "name": "salix_ifc",
           "scope": "runtime"
         },
         {

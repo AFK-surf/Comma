@@ -9,7 +9,6 @@ defmodule SalixAgent.ToolsHttpRequestTest do
   use SystemsClock.Case, async: false
 
   alias SalixAgent.Tools.HttpRequest
-  alias SalixAgent.{SessionToolDispatch, ToolDisclosure, Tools}
 
   defmodule MockApi do
     @moduledoc "Echo API; records what it saw for assertions."
@@ -113,35 +112,6 @@ defmodule SalixAgent.ToolsHttpRequestTest do
          %{"provider" => "slack", "alias" => "slack", "connection_id" => "http-request-slack"}
        ]}
     end
-  end
-
-  defmodule AuditFacts do
-    def mode(_, _), do: "audit"
-    def resolve(_), do: {:ok, %{"destination" => %{"label" => ["public"], "writers" => "any"}}}
-  end
-
-  test "script calls must correct missing declarations even in audit", %{base: base, ctx: ctx} do
-    previous = SystemsRuntime.get_env(:salix_agent, :ifc_facts_mod)
-    SystemsRuntime.put_env(:salix_agent, :ifc_facts_mod, AuditFacts)
-    on_exit(fn -> restore(:salix_agent, :ifc_facts_mod, previous) end)
-    ctx = Map.merge(ctx, %{role: "worker", runtime_kind: :script, ifc_mode: :audit})
-    ctx = Map.put(ctx, :tool_disclosure, ToolDisclosure.materialize("worker", :script, ctx))
-    state = SalixAgent.ScriptRun.new(ctx)
-    args = %{"url" => base <> "/echo"}
-
-    assert {{:ok, %{"guidance_reason" => "invalid_params"}}, state} =
-             SalixAgent.ScriptRun.host_call("web.http_request", args, state)
-
-    assert MockApi.last_request() == nil
-
-    assert {{:ok, %{"status" => 200}}, _} =
-             SalixAgent.ScriptRun.host_call(
-               "web.http_request",
-               Map.put(args, "ifc", %{"sources" => []}),
-               state
-             )
-
-    assert MockApi.last_request().path == "/echo"
   end
 
   setup do

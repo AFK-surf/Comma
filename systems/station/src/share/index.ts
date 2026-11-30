@@ -182,6 +182,9 @@ export class Sharing {
   private stops: (() => void)[] = [];
   /// Hosts that did not answer lately, and when (for the overview's `reachable`).
   private unreachable = new Map<string, number>();
+  /// The `revision` of the Codex login each borrowed profile was last lent (when its host names one): what this station
+  /// names as `rejected` when Codex was refused with it, so the host renews that login once, however many ask.
+  private lentRevision = new Map<string, string>();
   /// Shares this station is handing to another right now: not lent meanwhile.
   private moving = new Set<string>();
   private reconciling: Promise<void> | null = null;
@@ -834,18 +837,24 @@ export class Sharing {
   }
 
   /// A borrowed Codex subscription: its home's auth.json written with the host's current tokens (no refresh token, so
-  /// Codex never renews it here); when they run out.
-  async lendCodex(profile: Json): Promise<number> {
+  /// Codex never renews it here); when they run out. `rejected`: the provider refused the login lent before (Codex
+  /// answered 401), so the host is told which one, to renew it rather than lend it again.
+  async lendCodex(profile: Json, rejected = false): Promise<number> {
     const host = this.hostOf(profile);
     let got: Json;
+    const request: Json = { method: "share.lend", id: profile.share.id };
+    const revision = this.lentRevision.get(profile.id);
+    if (rejected && revision !== undefined) request.rejected = revision;
     try {
-      got = await this.ask(host, { method: "share.lend", id: profile.share.id });
+      got = await this.ask(host, request);
       this.unreachable.delete(host);
     } catch (e) {
       this.unreachable.set(host, this.time.now());
       this.deps.changed();
       throw new Error(`the station this subscription is signed in on did not lend it: ${(e as Error).message}`);
     }
+    if (typeof got?.revision === "string") this.lentRevision.set(profile.id, got.revision);
+    else this.lentRevision.delete(profile.id);
     const auth = {
       auth_mode: "chatgpt",
       OPENAI_API_KEY: null,

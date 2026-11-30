@@ -77,6 +77,14 @@ defmodule SalixStore.StationMembers do
               {:ok, String.t()} | :none
   @optional_callbacks app_member_role: 2
 
+  @doc """
+  Serializes station credential issuance against product-side membership /
+  workspace suspension on the product's owning repository before acquiring
+  SalixStore's inner revocation lock.
+  """
+  @callback with_credential_lock(group_id :: String.t(), fun :: (-> term())) :: term()
+  @optional_callbacks with_credential_lock: 2
+
   @group_enroller "group"
 
   @doc "The enroller of an enrollment issued for no member: its device has no owner."
@@ -208,6 +216,21 @@ defmodule SalixStore.StationMembers do
     implementations()
     |> Enum.map(& &1.workspace_active?(tenant_id, group_id))
     |> Enum.find(true, &is_boolean/1)
+  end
+
+  @doc "Runs `fun` under any registered product's per-group credential lifecycle lock."
+  def with_credential_lock(group_id, fun) when is_binary(group_id) and is_function(fun, 0) do
+    wrapped =
+      implementations()
+      |> Enum.filter(fn module ->
+        SystemsRuntime.Proc.ensure_loaded?(module)
+        function_exported?(module, :with_credential_lock, 2)
+      end)
+      |> Enum.reduce(fun, fn module, acc ->
+        fn -> module.with_credential_lock(group_id, acc) end
+      end)
+
+    wrapped.()
   end
 
   defp answer(tenant_id, group_id, user_id) do

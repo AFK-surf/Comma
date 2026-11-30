@@ -29,7 +29,7 @@ Free/Pro pooled lines send only to project Users with active assignments who mes
 2. The person sends the code, or `bridgebot connect <code>`, to that line. A named handle must send it; otherwise the first sender binds.
 3. Only then is the binding active. The reply welcomes the person and says what they can send.
 
-Replies go only to the bound Space, from its line. An unbound sender gets one guide a day (reset on link/disconnect); a link sends the Agent its last five since then as one input. Wrong-account or failed-binding codes get a reply.
+Replies go only to the bound Space. Unbound senders get a daily guide (link replays the last 5), or [IM guest preview](architecture/DOMAIN_CONCEPTS.md#guest-mode) on dedicated lines when `im_enabled`. Bad codes get a reply.
 Settings shows line, code, `sms:` link, QR code and time left, read every 3 s.
 The [receiver](../systems/apps/comma_web/lib/comma_web/imessage_photon_runtime.ex) lists received Messages from the Photon API, oldest first, at most five pages of 100 per pass.
 A verified webhook's Message starts a pass at once. A 60-second timer recovers missed webhooks.
@@ -196,13 +196,13 @@ Platform settings are one JSON object at `ctl/system/voice.json`, managed at `/d
 
 An answer counts at its uncalibrated field threshold (70% to 80% winning probability); its fixed sentence extends the instructions and sets the greeting language. No user or Jev text reaches GPT-Live. Nothing is stored.
 
-`SalixAgent.RouterDecision` sends the newest 12 user and assistant texts of the Router session, 1,500 bytes each, within 12 KiB. `decide` is public egress. By owner decision, message IFC labels and the Group IFC policy do not filter this text. Without text, it sends nothing.
+`SalixAgent.RouterDecision` sends the newest 12 user and assistant texts of the Router session, 1,500 bytes each, within 12 KiB. Without text, it sends nothing.
 It runs when `decide` is configured, metered as `voice_profile`; after 2.5 s or a failure, the base instructions apply.
 
 ## Call preferences
 
 The voice connect's `voice_preferences` (`PUT .../voice/preferences`) hold `voice` (preset, `custom`, or null), `custom_voice`, and `router_calls`. `POST .../voice/custom-voice` makes a voice from a description, 5 per Group a day, and deletes the one it replaces: OpenAI keeps 100. `.../voice/preview` makes a WAV sample, kept by the client; 30 per Group an hour, custom ones billed.
-With `router_calls`, a one-to-one call (not a Signal group) speaks as the Router: its name, own instructions, user notes and newest texts (`RouterPersona`). With IFC on, they pass the `voice.say` check for the caller; unlabelled ones are dropped. `voice.call_ended` adds the transcript.
+With `router_calls`, a one-to-one call (not a Signal group) speaks as the Router: its name, own instructions, user notes and newest texts (`RouterPersona`). `voice.call_ended` adds the transcript.
 
 ## Signal
 

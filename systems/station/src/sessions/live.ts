@@ -20,6 +20,9 @@ export type LiveStep = { id: string; step: "text" | "thinking" | "tool"; tool?: 
 
 export type TranscriptUsage = { modelCalls: number; inputTokens: number; cachedTokens: number; outputTokens: number; model: string | null };
 
+/// The calls and tokens of one model, or of one account.
+export type UsageCounts = { modelCalls: number; inputTokens: number; cachedTokens: number; outputTokens: number };
+
 export type LiveMessage =
   | { type: "steps"; steps: LiveStep[]; phase: { phase: Phase; elapsedMs: number } | null }
   | { type: "step"; event: LiveEvent }
@@ -52,10 +55,14 @@ export class TranscriptTail {
   usage: TranscriptUsage = { modelCalls: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, model: null };
   private seen = new Set<string>();
   private state: ReadState = { inner: new Map() };
+  /// The profile (account) its runtime session ran on: a session that goes on with another account starts a new
+  /// runtime session, so a transcript's calls are one account's. Null: not known.
+  profile: string | null;
 
-  constructor(runtime: "claude" | "codex", path: string) {
+  constructor(runtime: "claude" | "codex", path: string, profile: string | null = null) {
     this.runtime = runtime;
     this.path = path;
+    this.profile = profile;
   }
 
   /// New entries since the last read, with the index of the first.
@@ -191,7 +198,7 @@ export class ChainTail {
   private tails: TranscriptTail[];
 
   constructor(paths: Transcript[]) {
-    this.tails = paths.map(({ runtime, path }) => new TranscriptTail(runtime, path));
+    this.tails = paths.map(({ runtime, path, profile }) => new TranscriptTail(runtime, path, profile ?? null));
   }
 
   /// The transcript written to now.
@@ -229,18 +236,37 @@ export class ChainTail {
     return models;
   }
 
+  /// What each account's calls used, by profile id: a transcript's calls go to the profile its runtime session ran
+  /// on. The calls of a transcript whose profile is not known are in none, so these may add up to less than `usage`.
+  get byAccount(): Record<string, UsageCounts> {
+    const accounts: Record<string, UsageCounts> = {};
+    for (const t of this.tails) {
+      if (t.profile === null || t.profile === "" || t.usage.modelCalls === 0) continue;
+      const a = (accounts[t.profile] ??= { modelCalls: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0 });
+      a.modelCalls += t.usage.modelCalls;
+      a.inputTokens += t.usage.inputTokens;
+      a.cachedTokens += t.usage.cachedTokens;
+      a.outputTokens += t.usage.outputTokens;
+    }
+    return accounts;
+  }
+
   get partial(): boolean {
     return this.tails.some((t) => t.unreadable);
   }
 
-  /// Goes on with the transcripts given (those it has, then new ones): the new ones are read after what it has.
+  /// Goes on with the transcripts given (those it has, then new ones): the new ones are read after what it has. A
+  /// transcript it has takes the profile given now (one learned since).
   extend(paths: Transcript[]) {
     const same = (t: TranscriptTail, p: Transcript | undefined) => p !== undefined && t.path === p.path && t.runtime === p.runtime;
     if (paths.length < this.tails.length || this.tails.some((t, i) => !same(t, paths[i]))) {
-      this.tails = paths.map(({ runtime, path }) => new TranscriptTail(runtime, path));
+      this.tails = paths.map(({ runtime, path, profile }) => new TranscriptTail(runtime, path, profile ?? null));
       return;
     }
-    for (const { runtime, path } of paths.slice(this.tails.length)) this.tails.push(new TranscriptTail(runtime, path));
+    this.tails.forEach((t, i) => {
+      t.profile = paths[i]!.profile ?? t.profile;
+    });
+    for (const { runtime, path, profile } of paths.slice(this.tails.length)) this.tails.push(new TranscriptTail(runtime, path, profile ?? null));
   }
 
   /// New entries since the last read, with the index of the first (all from the first that changed when an earlier

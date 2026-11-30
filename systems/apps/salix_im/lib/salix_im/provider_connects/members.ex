@@ -26,7 +26,7 @@ defmodule SalixIM.ProviderConnects.Members do
   """
 
   alias SalixIM.GroupDirectory
-  alias SalixIM.IFC.People
+  alias SalixIM.ConnectPeople
   alias SalixStore.{CasRecord, Keys}
 
   @providers ~w(slack feishu lark)
@@ -128,12 +128,12 @@ defmodule SalixIM.ProviderConnects.Members do
   @doc """
   Up to 20 people of the connect whose name or email matches `query`, or the
   one person a provider user id names, for the grant picker
-  (`SalixIM.IFC.People.find/4`). `"complete"` is false when the bounded search
+  (`SalixIM.ConnectPeople.find/4`). `"complete"` is false when the bounded search
   could not read the whole directory.
   """
   def people(tenant_id, group_id, connect_id, query) do
     with {:ok, _connect} <- connect(tenant_id, group_id, connect_id),
-         {:ok, people, complete?} <- People.find(tenant_id, group_id, connect_id, query) do
+         {:ok, people, complete?} <- ConnectPeople.find(tenant_id, group_id, connect_id, query) do
       {:ok,
        %{
          "people" =>
@@ -199,7 +199,7 @@ defmodule SalixIM.ProviderConnects.Members do
   defp connect(_tenant_id, _group_id, _connect_id), do: {:error, :not_found}
 
   defp person(connect, subject) do
-    case People.describe(connect, [subject]) do
+    case ConnectPeople.describe(connect, [subject]) do
       %{^subject => %{} = person} -> {:ok, person}
       _unknown -> {:error, :person_not_found}
     end

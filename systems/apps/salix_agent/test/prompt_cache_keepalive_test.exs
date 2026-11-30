@@ -107,7 +107,6 @@ defmodule SalixAgent.PromptCacheKeepaliveTest do
       {:salix_agent, :mcp_provider_mod},
       {:salix_agent, :prompt_cache_keepalive},
       {:salix_agent, :session_titles},
-      {:salix_agent, :living_handoff},
       {:req, :default_options}
     ]
 
@@ -142,7 +141,6 @@ defmodule SalixAgent.PromptCacheKeepaliveTest do
     SystemsRuntime.put_env(:salix_agent, :event_archive_mod, ArchiveRecorder)
     SystemsRuntime.put_env(:salix_agent, :project_knowledge_provider_mod, NoKnowledge)
     SystemsRuntime.put_env(:salix_agent, :session_titles, false)
-    SystemsRuntime.put_env(:salix_agent, :living_handoff, false)
 
     SystemsRuntime.PersistentTerm.put({Metering, :test_pid}, SystemsRuntime.Proc.self())
     SystemsRuntime.PersistentTerm.put({ArchiveRecorder, :test_pid}, SystemsRuntime.Proc.self())
@@ -178,8 +176,7 @@ defmodule SalixAgent.PromptCacheKeepaliveTest do
 
     seed_delivery!(agent, session, 1, "keep this large prefix warm")
 
-    assert {:ok, _ctx, :final} =
-             Round.run(%{agent_id: agent, session_id: session}, session)
+    assert {:ok, _ctx, :final} = run_settled_round(agent, session)
 
     history_after_round = session_messages(agent, session)
 
@@ -265,7 +262,7 @@ defmodule SalixAgent.PromptCacheKeepaliveTest do
     requests = install_http_adapter(prompt_tokens: 80_000)
 
     seed_delivery!(agent, session, 1, "turn 1")
-    assert {:ok, _ctx, :final} = Round.run(%{agent_id: agent, session_id: session}, session)
+    assert {:ok, _ctx, :final} = run_settled_round(agent, session)
     assert length(recorded(requests)) == 1
 
     # Advance 2 minutes (still before 4m45s), then wake with a real delivery.
@@ -381,7 +378,7 @@ defmodule SalixAgent.PromptCacheKeepaliveTest do
     requests = install_http_adapter(prompt_tokens: 90_000, fail_ping: true)
 
     seed_delivery!(agent, session, 1, "turn before failing ping")
-    assert {:ok, _ctx, :final} = Round.run(%{agent_id: agent, session_id: session}, session)
+    assert {:ok, _ctx, :final} = run_settled_round(agent, session)
 
     # Ping #1 fails with HTTP 500 -> keepalive stops immediately (no Ping #2 even after 10m).
     settle_after(285_000)
@@ -422,7 +419,7 @@ defmodule SalixAgent.PromptCacheKeepaliveTest do
     requests = install_http_adapter(prompt_tokens: 90_000)
 
     seed_delivery!(agent, session, 1, "evictable session")
-    assert {:ok, _ctx, :final} = Round.run(%{agent_id: agent, session_id: session}, session)
+    assert {:ok, _ctx, :final} = run_settled_round(agent, session)
 
     {:ok, pid} = InternalSessionFleet.ensure_started(agent, session)
     ref = SystemsRuntime.Proc.monitor(pid)
@@ -474,7 +471,7 @@ defmodule SalixAgent.PromptCacheKeepaliveTest do
     requests = install_http_adapter(prompt_tokens: 90_000)
 
     seed_delivery!(agent, session, 1, "owned turn")
-    assert {:ok, _ctx, :final} = Round.run(%{agent_id: agent, session_id: session}, session)
+    assert {:ok, _ctx, :final} = run_settled_round(agent, session)
     assert length(recorded(requests)) == 1
 
     :ok = SalixAgent.Fleet.abort_agent_runtime(agent, 999, :superseded_test)
@@ -497,7 +494,7 @@ defmodule SalixAgent.PromptCacheKeepaliveTest do
     requests2 = install_http_adapter(prompt_tokens: 90_000, ping_cached_tokens: 0)
 
     seed_delivery!(agent2, session2, 1, "turn before cache miss ping")
-    assert {:ok, _ctx, :final} = Round.run(%{agent_id: agent2, session_id: session2}, session2)
+    assert {:ok, _ctx, :final} = run_settled_round(agent2, session2)
     assert length(recorded(requests2)) == 1
 
     # Ping #1 runs and observes 0 cached tokens -> no Ping #2 even after 10 minutes.
@@ -671,7 +668,7 @@ defmodule SalixAgent.PromptCacheKeepaliveTest do
     requests = install_http_adapter(prompt_tokens: 90_000)
 
     seed_delivery!(agent, session, 1, "free router turn")
-    assert {:ok, _ctx, :final} = Round.run(%{agent_id: agent, session_id: session}, session)
+    assert {:ok, _ctx, :final} = run_settled_round(agent, session)
 
     settle_after(285_000)
     assert length(recorded(requests)) == 2
@@ -706,7 +703,7 @@ defmodule SalixAgent.PromptCacheKeepaliveTest do
     requests2 = install_http_adapter(prompt_tokens: 90_000, omit_ping_usage: true)
 
     seed_delivery!(agent2, session2, 1, "turn before missing usage ping")
-    assert {:ok, _ctx, :final} = Round.run(%{agent_id: agent2, session_id: session2}, session2)
+    assert {:ok, _ctx, :final} = run_settled_round(agent2, session2)
     settle_after(285_000)
     assert length(recorded(requests2)) == 2
     settle_after(600_000)
@@ -735,7 +732,7 @@ defmodule SalixAgent.PromptCacheKeepaliveTest do
       )
 
     seed_delivery!(agent3, session3, 1, "turn before slow ping")
-    assert {:ok, _ctx, :final} = Round.run(%{agent_id: agent3, session_id: session3}, session3)
+    assert {:ok, _ctx, :final} = run_settled_round(agent3, session3)
 
     # Advance to 4m45s so Ping #1 starts and blocks waiting for an HTTP response.
     settle_after(285_000)
@@ -757,6 +754,10 @@ defmodule SalixAgent.PromptCacheKeepaliveTest do
 
     settle_receive({:DOWN, ^ref, :process, ^ping_pid, :killed})
     assert eventually(fn -> PromptCacheKeepalive.in_flight_count() == 0 end)
+
+    # Stop earlier test agents so their re-armed 285s keepalive timers do not
+    # fire alongside agent4's max_concurrent_pings=1 check below.
+    SalixAgent.TestSupport.stop_all_agents()
 
     # 5. Unified SystemsClock deadline kills a hung ping across any transport,
     # disarms keepalive, and releases the concurrency slot.
@@ -791,7 +792,7 @@ defmodule SalixAgent.PromptCacheKeepaliveTest do
       )
 
     seed_delivery!(agent4, session4, 1, "turn before hung ping")
-    assert {:ok, _ctx, :final} = Round.run(%{agent_id: agent4, session_id: session4}, session4)
+    assert {:ok, _ctx, :final} = run_settled_round(agent4, session4)
 
     settle_after(285_000)
     settle_receive({:ping_started, hung_pid})
@@ -809,6 +810,16 @@ defmodule SalixAgent.PromptCacheKeepaliveTest do
   end
 
   # ---- helpers ----
+
+  # A direct `:final` round replies before the driver's post-round `:reprocess`
+  # pass runs to idle. Settling here keeps the subsequent `settle_after/1` from
+  # firing the 4m45s keepalive timer while that immediate `:process` pass is
+  # still queued in the actor's mailbox.
+  defp run_settled_round(agent, session) do
+    result = Round.run(%{agent_id: agent, session_id: session}, session)
+    settle()
+    result
+  end
 
   defp set_route(model) do
     SystemsRuntime.PersistentTerm.put({Resolver, :route}, %{

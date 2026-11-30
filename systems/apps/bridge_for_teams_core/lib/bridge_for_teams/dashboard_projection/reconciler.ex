@@ -225,12 +225,12 @@ defmodule BridgeForTeams.DashboardProjection.Reconciler do
 
       {:error, reason} ->
         _ = fail_claim(repo, claim, reason, opts)
-        {:error, reason}
+        {:error, %{project_id: claim.project_id, reason: reason}}
     end
   rescue
     error ->
       _ = fail_claim(repo, claim, error, opts)
-      {:error, {:exception, error}}
+      {:error, %{project_id: claim.project_id, reason: {:exception, error}}}
   end
 
   defp guard_claim(repo, claim) do
@@ -296,9 +296,18 @@ defmodule BridgeForTeams.DashboardProjection.Reconciler do
     Logger.info("dashboard_projection_refresh_ok project_id=#{project_id}")
   end
 
+  defp log_result({:error, %{project_id: project_id, reason: reason}}) do
+    Logger.warning(
+      "dashboard_projection_refresh_failed project_id=#{project_id} reason=#{reason_class(reason)}"
+    )
+  end
+
   defp log_result({:error, reason}) do
     Logger.warning("dashboard_projection_refresh_failed reason=#{reason_class(reason)}")
   end
+
+  defp reason_class({:refresh_failed, source, reason}) when is_atom(source),
+    do: String.slice("#{source}:#{reason_class(reason)}", 0, 128)
 
   defp reason_class({:exception, _detail}), do: "exception"
   defp reason_class({:error, reason}), do: reason_class(reason)

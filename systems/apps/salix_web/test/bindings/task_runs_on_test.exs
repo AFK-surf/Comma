@@ -12,15 +12,6 @@ defmodule Salix.Bindings.TaskRunsOnTest do
   alias SalixEnv.Registry
   alias SalixStore.RuntimeIds
 
-  defmodule EnforcingFacts do
-    @moduledoc "An IFC facts resolver for a Group that enforces."
-    def mode(_tenant_id, _group_id), do: %{"mode" => "enforce"}
-  end
-
-  defmodule EasyFacts do
-    def mode(_tenant_id, _group_id), do: "easy"
-  end
-
   setup do
     {:ok, tenant} = Salix.Control.Tenants.create(%{"name" => "Task runs_on"})
     {:ok, group} = Salix.Control.Groups.create(%{"name" => "Task runs_on"}, tenant["tenant_id"])
@@ -45,47 +36,6 @@ defmodule Salix.Bindings.TaskRunsOnTest do
 
     assert AgentConversations.runs_on(scope, %{"kind" => "station", "device_id" => device_id}) ==
              {:ok, %{"kind" => "station", "device_id" => device_id}}
-  end
-
-  test "under IFC enforce, an agent's Task goes to a station only from public sources; a person's Task is not checked",
-       %{scope: scope} do
-    device_id = connect!(scope, "device-station", %{"tasks" => 2})
-    station = %{"kind" => "station", "device_id" => device_id}
-
-    SystemsRuntime.put_env(:salix_agent, :ifc_facts_mod, __MODULE__.EnforcingFacts)
-    on_exit(fn -> SystemsRuntime.delete_env(:salix_agent, :ifc_facts_mod) end)
-
-    place = fn extra ->
-      scope
-      |> Map.take([:tenant_id, :group_id])
-      |> Map.merge(extra)
-      |> SalixIM.TaskPlacement.resolve(scope.agent_id, %{"runs_on" => station}, false)
-    end
-
-    dm = SalixIFC.Codec.encode_label(SalixIFC.Label.new([{:scope, "lark", "oc_dm"}]))
-
-    # Made from a private chat, by an agent whose evidence the IFC check gave.
-    assert {:error, {:runs_on, :private_sources_to_machine, :requested} = refusal} =
-             place.(%{ifc_sources: dm})
-
-    assert SalixIM.TaskPlacement.message(refusal) =~ "runs_on {kind: sandbox}"
-    # An agent's Task with no evidence is not known to be public.
-    assert {:error, {:runs_on, :private_sources_to_machine, _}} = place.(%{ifc_sources: nil})
-
-    # Public sources (`sources: []`), or a Task a person makes in a product.
-    assert {:ok, %{runs_on: ^station}} = place.(%{ifc_sources: []})
-    assert {:ok, %{runs_on: ^station}} = place.(%{})
-  end
-
-  test "easy does not apply the private-source machine placement gate", %{scope: scope} do
-    device_id = connect!(scope, "easy-station", %{"tasks" => 2})
-    station = %{"kind" => "station", "device_id" => device_id}
-    SystemsRuntime.put_env(:salix_agent, :ifc_facts_mod, __MODULE__.EasyFacts)
-    on_exit(fn -> SystemsRuntime.delete_env(:salix_agent, :ifc_facts_mod) end)
-    scope = Map.put(scope, :ifc_sources, ["scope|lark|oc_dm"])
-
-    assert {:ok, %{runs_on: ^station}} =
-             SalixIM.TaskPlacement.resolve(scope, scope.agent_id, %{"runs_on" => station}, false)
   end
 
   test "a station that is not connected now is refused", %{scope: scope} do

@@ -10,13 +10,8 @@ defmodule SalixVoice.RouterPersona do
   assistant texts of its canonical session, which open the voice session as
   history. Requests that need tools still go to the Router as delegations.
 
-  The notes and history pass the same confidentiality check as the Router's
-  own `voice.say` to this call: when the Group's IFC mode is not `off`, a
-  message or the notes file is kept only when everyone who can hear the call
-  (the one-to-one audience ingress records for the caller) may read its
-  label. Unlabelled content reads as agent-private and is left out; a
-  resolver failure leaves out both. A Signal group call is not a one-to-one
-  and never speaks as the Router (`SalixVoice.CallActor`).
+  A Signal group call is not a one-to-one and never speaks as the Router
+  (`SalixVoice.CallActor`).
 
   Bounds: instructions and notes at most 6,000 bytes each; history at most 24
   messages of 1,500 bytes within 10 KiB, newest kept, under GPT-Live's
@@ -26,8 +21,7 @@ defmodule SalixVoice.RouterPersona do
 
   require Logger
 
-  alias SalixAgent.{AgentWorkspace, IFC, RouterDecision}
-  alias SalixIFC.{Codec, Label}
+  alias SalixAgent.{AgentWorkspace, RouterDecision}
 
   @max_persona_bytes 6_000
   @max_notes_bytes 6_000
@@ -47,35 +41,18 @@ defmodule SalixVoice.RouterPersona do
           input: [%{String.t() => String.t()}]
         }
 
-  @typedoc """
-  Who hears the call: the voice connect, the caller's id as voice ingress
-  records it (`from_user_id`) and the caller's encoded principal, if any.
-  """
-  @type audience :: %{
-          tenant_id: String.t(),
-          connect_id: String.t(),
-          user_id: String.t(),
-          requester: String.t() | nil
-        }
-
-  @doc "The Router identity of `group_id`'s calls heard by `audience`, or `{:error, code}`."
-  @spec resolve(String.t(), audience()) :: {:ok, t()} | {:error, String.t()}
-  def resolve(group_id, audience) do
+  @doc "The Router identity of `group_id`'s one-to-one calls, or `{:error, code}`."
+  @spec resolve(String.t()) :: {:ok, t()} | {:error, String.t()}
+  def resolve(group_id) do
     with {:ok, agent, session_id} <- RouterDecision.router(group_id) do
       agent_id = agent["agent_id"]
-      messages = recent_messages(agent, session_id, group_id)
-      # The label and the body come from one manifest entry, so a later write
-      # of the notes cannot pass under the label of an earlier one.
-      notes_entry = notes_entry(agent_id)
-      notes_label = notes_entry && notes_entry["ifc_label"]
-      readable = readable(group_id, audience, [notes_label | Enum.map(messages, & &1["label"])])
 
       {:ok,
        %{
          name: display_name(agent["name"]),
          persona: agent |> own_instructions() |> cut(@max_persona_bytes),
-         notes: if(readable.(notes_label), do: notes(agent_id, notes_entry)),
-         input: messages |> Enum.filter(&readable.(&1["label"])) |> history()
+         notes: notes(agent_id, notes_entry(agent_id)),
+         input: agent |> recent_messages(session_id, group_id) |> history()
        }}
     end
   rescue
@@ -140,7 +117,7 @@ defmodule SalixVoice.RouterPersona do
 
   # A call keeps the Router's identity when its history cannot be read.
   defp recent_messages(agent, session_id, group_id) do
-    case RouterDecision.recent_labelled_texts(agent, session_id, @max_messages) do
+    case RouterDecision.recent_messages(agent, session_id, @max_messages) do
       {:ok, messages} ->
         messages
 
@@ -174,8 +151,7 @@ defmodule SalixVoice.RouterPersona do
 
   defp notes(_agent_id, _entry), do: nil
 
-  # Newest first in; the result is oldest first, without labels, and fits the
-  # history bound.
+  # Newest first in; the result is oldest first and fits the history bound.
   defp history(messages) do
     messages
     |> Enum.reduce_while({[], 0}, fn message, {kept, size} ->
@@ -187,52 +163,6 @@ defmodule SalixVoice.RouterPersona do
     end)
     |> elem(0)
   end
-
-  # A predicate over stored labels: may everyone who hears the call read
-  # content with this label? One facts read covers every label at once. The
-  # destination is the caller's one-to-one on the voice connect, the audience
-  # voice ingress records for the call.
-  defp readable(group_id, audience, labels) do
-    request = %{
-      "tenant_id" => audience.tenant_id,
-      "group_id" => group_id,
-      "requester" => audience.requester,
-      "destination" => %{
-        "kind" => "provider_direct",
-        "provider" => "voice",
-        "connect_id" => audience.connect_id,
-        "user_id" => audience.user_id
-      },
-      "atoms" => labels |> Enum.flat_map(&Codec.encode_label(label(&1))) |> Enum.uniq(),
-      "now" => SystemsClock.system_time(:millisecond)
-    }
-
-    case IFC.resolve(request) do
-      {:ok, reply} ->
-        if IFC.mode(reply) == :off do
-          fn _label -> true end
-        else
-          facts = Codec.decode_facts(reply)
-          destination = label(get_in(reply, ["destination", "label"]))
-          &(SalixIFC.readers_subset?(destination, label(&1), facts) == true)
-        end
-
-      {:error, reason} ->
-        Logger.warning(
-          "voice router persona ifc facts failed group=#{group_id} reason=#{inspect(reason)}"
-        )
-
-        fn _label -> false end
-    end
-  end
-
-  # How `SalixAgent.IFC.Context` reads a stored label: no label is
-  # agent-private, an empty one is public, an unreadable one fails closed.
-  defp label([]), do: Label.new([:public])
-  defp label(atoms) when is_list(atoms), do: Codec.decode_label(atoms, private())
-  defp label(_none), do: private()
-
-  defp private, do: Label.new([:agent_private])
 
   defp present(text) when is_binary(text) do
     case String.trim(text) do

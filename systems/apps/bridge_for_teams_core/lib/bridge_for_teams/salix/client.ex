@@ -70,8 +70,6 @@ defmodule BridgeForTeams.Salix.Client do
   @callback create_group(attrs()) :: result()
   @callback update_group(group_id :: String.t(), tenant_id :: String.t(), attrs()) :: result()
   @callback get_group(group_id :: String.t()) :: result()
-  @callback ifc_on_group_ids(tenant_id :: String.t()) :: {:ok, [String.t()]} | {:error, term()}
-  @optional_callbacks ifc_on_group_ids: 1
   @callback create_group_conversation(group_id :: String.t(), attrs()) :: result()
   @callback create_task_conversation(
               group_id :: String.t(),
@@ -976,90 +974,38 @@ defmodule BridgeForTeams.Salix.Client do
               limit :: pos_integer()
             ) :: result()
 
-  # Every information-flow setting in one group, by connect: the group's mode,
-  # each conversation's observed facts merged with its operator classification,
-  # the tag clearances, and the principals' placements. Credential-free — no
-  # message content and no tokens, only who may read what.
-  @callback ifc_overview(tenant_id :: String.t(), group_id :: String.t()) :: result()
+  # Who may make one group's Router change memory, with the group's chat
+  # connects. Credential-free.
+  @callback memory_writers_overview(tenant_id :: String.t(), group_id :: String.t()) :: result()
 
-  # Classifies one conversation (tags, audience mode, sealed). Salix validates;
-  # an unknown audience mode or a tag carrying the codec's separator is
-  # rejected there rather than written and misread later.
-  @callback ifc_put_scope_label(
-              tenant_id :: String.t(),
-              group_id :: String.t(),
-              connect_id :: String.t(),
-              scope_id :: String.t(),
-              attrs :: map()
-            ) :: result()
-
-  # Returns one conversation to its defaults.
-  @callback ifc_delete_scope_label(
+  # Who can read one provider conversation, from live provider reads, for CFT
+  # Team Workspace delegation and receipts
+  # (`SalixIM.ConversationAudience.verify_conversation_audience/2`). Returns
+  # `{:ok, :internal_only | :external_or_mixed | :unknown}` or `{:error, reason}`.
+  @callback verify_conversation_audience(
               tenant_id :: String.t(),
               group_id :: String.t(),
               connect_id :: String.t(),
               scope_id :: String.t()
             ) :: result()
 
-  # Clears one provider user for one tag. A clearance only ever widens what
-  # someone may read; it never changes what they may write.
-  @callback ifc_put_tag_clearance(
-              tenant_id :: String.t(),
-              group_id :: String.t(),
-              connect_id :: String.t(),
-              tag :: String.t(),
-              user_id :: String.t()
-            ) :: result()
-
-  # Withdraws one clearance, by the principal key the overview returned.
-  @callback ifc_delete_tag_clearance(
-              tenant_id :: String.t(),
-              group_id :: String.t(),
-              connect_id :: String.t(),
-              tag :: String.t(),
-              principal_key :: String.t()
-            ) :: result()
-
-  # Overrides the provider's internal/external answer for one principal; a nil
-  # placement drops the override and restores the provider's own answer.
-  @callback ifc_put_placement_override(
-              tenant_id :: String.t(),
-              group_id :: String.t(),
-              connect_id :: String.t(),
-              user_id :: String.t(),
-              placement :: String.t() | nil
-            ) :: result()
-
   # People of one connect whose name, email or id matches a query, and the
   # names and emails of given ids, for the Data policy page's person picker.
-  @callback ifc_people(
+  @callback data_policy_people(
               tenant_id :: String.t(),
               group_id :: String.t(),
               connect_id :: String.t(),
               query :: String.t()
             ) :: result()
 
-  @callback ifc_describe_people(
+  @callback data_policy_describe_people(
               tenant_id :: String.t(),
               group_id :: String.t(),
               connect_id :: String.t(),
               ids :: [String.t()]
             ) :: result()
 
-  @optional_callbacks ifc_people: 4, ifc_describe_people: 4
-
-  # The Group's trusted SSH host keys, each with the tag that restricts it,
-  # if any. Fingerprints and names only; no key material beyond the public key.
-  @callback ssh_known_hosts(tenant_id :: String.t(), group_id :: String.t()) :: result()
-
-  # Restricts one SSH host key to the readers of a tag; a blank tag lifts the
-  # restriction.
-  @callback ssh_restrict_host(
-              tenant_id :: String.t(),
-              group_id :: String.t(),
-              fingerprint :: String.t(),
-              tag :: String.t()
-            ) :: result()
+  @optional_callbacks data_policy_people: 4, data_policy_describe_people: 4
 
   # Credential-free authority snapshot for one explicitly selected public
   # channel. Slack credentials remain inside Salix.

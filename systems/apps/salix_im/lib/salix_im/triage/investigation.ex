@@ -9,6 +9,7 @@ defmodule SalixIM.Triage.Investigation do
 
   alias SalixIM.{ConversationServer, Conversations, GroupDirectory, ProviderConnects}
   alias SalixIM.Ports.TriageDelegation
+  alias SalixIM.Provider.Slack.ThreadHistory
   alias SalixIM.Provider.Util
 
   alias SalixIM.Triage.{
@@ -149,13 +150,8 @@ defmodule SalixIM.Triage.Investigation do
   end
 
   def read_context(scope) do
-    with {:ok, _conversation, original} <- context(scope),
-         {:ok, group_atom} <- SalixIFC.Codec.encode_atom({:group, scope.group_id}) do
-      {:ok,
-       %{
-         "entries" => original.payload["context_sources"] || [],
-         "__ifc__" => %{"label" => [group_atom]}
-       }}
+    with {:ok, _conversation, original} <- context(scope) do
+      {:ok, %{"entries" => original.payload["context_sources"] || []}}
     end
   end
 
@@ -195,8 +191,7 @@ defmodule SalixIM.Triage.Investigation do
       response = %{
         "source_snapshot" => result["message_id"],
         "messages" => source_messages(original.payload, messages),
-        "expression_context" => original.payload["expression_context"],
-        "__ifc__" => SalixIM.IFC.ReadLabels.for_scope(connect, target["channel_id"])
+        "expression_context" => original.payload["expression_context"]
       }
 
       response =
@@ -387,13 +382,42 @@ defmodule SalixIM.Triage.Investigation do
     target = payload["target"]
 
     Enum.map(messages, fn row ->
-      Map.put(
-        row,
+      row
+      |> compact_source_message()
+      |> Map.put(
         "source_ref",
         "slack://#{target["workspace_id"]}/#{target["channel_id"]}/#{target["thread_ts"]}/#{row["message_ts"]}"
       )
     end)
   end
+
+  defp compact_source_message(row) when is_map(row) do
+    raw_payload = row["payload"]
+    base = Map.delete(row, "payload")
+
+    case decode_raw_slack_payload(raw_payload) do
+      {:ok, decoded} ->
+        extras =
+          decoded
+          |> ThreadHistory.summary()
+          |> Map.take(["files", "tables", "source_references", "task_cards", "reactions"])
+
+        Map.merge(extras, base)
+
+      :none ->
+        base
+    end
+  end
+
+  defp decode_raw_slack_payload(payload) when is_binary(payload) and payload != "" do
+    case Jason.decode(payload) do
+      {:ok, decoded} when is_map(decoded) -> {:ok, decoded}
+      _ -> :none
+    end
+  end
+
+  defp decode_raw_slack_payload(payload) when is_map(payload), do: {:ok, payload}
+  defp decode_raw_slack_payload(_), do: :none
 
   defp valid_completion_source?(
          %{"communication" => %{"kind" => "reaction", "emoji" => emoji}} = payload

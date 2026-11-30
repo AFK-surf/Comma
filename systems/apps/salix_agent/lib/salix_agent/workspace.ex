@@ -65,7 +65,6 @@ defmodule SalixAgent.Workspace do
              "storage_write"
            ),
          {:ok, event} <- AgentWorkspace.prepare_write(agent_id, path, body),
-         event = put_ifc_label(event, Keyword.get(opts, :ifc_label)),
          file = file_json(path, event),
          {:ok, result} <-
            SalixAgent.AgentActor.commit_workspace_operation(
@@ -98,7 +97,6 @@ defmodule SalixAgent.Workspace do
              "storage_write"
            ),
          {:ok, event} <- AgentWorkspace.prepare_managed_write_stream(agent_id, path, stream),
-         event = put_ifc_label(event, Keyword.get(opts, :ifc_label)),
          file = file_json(path, event) do
       SalixAgent.AgentActor.commit_workspace_operation(
         agent_id,
@@ -128,7 +126,6 @@ defmodule SalixAgent.Workspace do
              "storage_write"
            ),
          {:ok, event} <- AgentWorkspace.managed_write_ref(path, ref),
-         event = put_ifc_label(event, Keyword.get(opts, :ifc_label)),
          file = file_json(path, event) do
       SalixAgent.AgentActor.commit_workspace_operation(
         agent_id,
@@ -152,8 +149,6 @@ defmodule SalixAgent.Workspace do
     with {:ok, _agent} <- Control.get(agent_id),
          :ok <- validate_mutable_path(path),
          {:ok, event} <- AgentWorkspace.prepare_write_ref(path, ref),
-         event = put_ifc_label(event, Keyword.get(opts, :ifc_label)),
-         event = Map.put(event, "preserve_destination_label", true),
          file = file_json(path, event),
          {:ok, opts} <- authorize_storage_write(agent_id, [event], opts, "storage_write"),
          {:ok, result} <-
@@ -407,11 +402,6 @@ defmodule SalixAgent.Workspace do
     prefix = dir_prefix(path)
     Enum.any?(Map.keys(vfs), &String.starts_with?(&1, prefix))
   end
-
-  # A caller that replaces a file on someone's behalf keeps the audience the
-  # file already had (`docs/verification.md` §8): `ifc_label:` is that label.
-  defp put_ifc_label(event, label) when is_list(label), do: Map.put(event, "ifc_label", label)
-  defp put_ifc_label(event, _none), do: event
 
   defp file_json(path, meta) do
     %{

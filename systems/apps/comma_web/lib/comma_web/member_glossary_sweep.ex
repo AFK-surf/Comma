@@ -29,7 +29,7 @@ defmodule CommaWeb.MemberGlossarySweep do
     page =
       Repo.all(
         from(w in Workspace,
-          where: w.status == "active" and w.kind == "standard" and w.id > ^after_id,
+          where: w.status == "active" and w.kind in ["standard", "team"] and w.id > ^after_id,
           order_by: [asc: w.id],
           select: {w.id, w.owner_user_id},
           limit: @page

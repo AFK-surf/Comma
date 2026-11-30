@@ -64,9 +64,9 @@ defmodule SalixAgent.InternalAgentRuntime do
   run on, and how much of that model's context window its live context
   currently occupies.
 
-  The window and the used-token estimate both come from `SalixAgent.Compaction`
-  so this surface reports exactly what the auto-compaction trigger measures,
-  rather than a second estimate that could disagree with it.
+  The window, the soft cap, and the used-token estimate come from
+  `SalixAgent.Handover`, so this surface reports what the handover triggers
+  measure. `generation` is the context generation (`summary_sequence`).
 
   Provider config is resolved live (`LlmResolver`, willow's activation-time
   read), so a model change shows up here on the next call. An unresolvable
@@ -88,7 +88,8 @@ defmodule SalixAgent.InternalAgentRuntime do
           "activity_status" => to_string(InternalSession.activity_status(session)),
           "message_count" => InternalSession.total_message_count(session),
           "compacted_through" => InternalSession.compacted_through(session) || 0,
-          "estimated_context_tokens" => SalixAgent.Compaction.context_tokens_used(session),
+          "generation" => InternalSession.get(session, :summary_sequence) || 0,
+          "estimated_context_tokens" => SalixAgent.Handover.context_tokens_used(session),
           "context_bytes" => InternalSession.context_byte_size(session)
         }
         |> Map.merge(session_status_llm(agent_id, session))
@@ -110,8 +111,10 @@ defmodule SalixAgent.InternalAgentRuntime do
           model when is_binary(model) and model != "" ->
             %{
               "model" => model,
-              "context_tokens" => SalixAgent.Compaction.context_window(llm_opts)
+              "context_tokens" => SalixAgent.Handover.context_window(llm_opts),
+              "cache" => cache_status(session, llm_opts)
             }
+            |> put_optional("context_cap", SalixAgent.Handover.context_cap(llm_opts))
             |> put_optional("provider", llm_opt(llm_opts, :provider))
 
           _unresolved ->
@@ -147,14 +150,13 @@ defmodule SalixAgent.InternalAgentRuntime do
   end
 
   @doc false
-  def project_session_activity(agent_id, session, opts \\ []) do
+  def project_session_activity(agent_id, session) do
     activity =
       agent_id
       |> session_json(session)
       |> Map.put("wait", InternalSession.wait(session))
       |> put_funding(session)
       |> put_failure_trigger(session)
-      |> put_compacting(Keyword.get(opts, :compacting, false))
       |> SessionActivity.project()
 
     Map.put(
@@ -164,13 +166,11 @@ defmodule SalixAgent.InternalAgentRuntime do
     )
   end
 
-  defp put_compacting(json, true), do: Map.put(json, "compacting", true)
-  defp put_compacting(json, _compacting), do: json
-
   # The Profile named by the latest provider-funding refusal, so the member can
   # see which of their own keys or subscriptions ran out (and when a
   # subscription refills). Only the newest model failure counts.
   @funding_issues [
+    "insufficient_credits",
     "provider_quota_exhausted",
     "quota_exhausted",
     "subscription_authentication_required"
@@ -586,11 +586,16 @@ defmodule SalixAgent.InternalAgentRuntime do
     end)
   end
 
-  @spec compact_session(String.t(), String.t()) :: {:ok, map()} | {:error, term()}
-  def compact_session(agent_id, session_id) when is_binary(agent_id) and is_binary(session_id) do
+  @doc """
+  Start a new context generation of the Session now (`mode` `"afresh"` or
+  `"clear"`) and wait for its result. The Session keeps its id and transcript.
+  """
+  @spec handover_session(String.t(), String.t(), String.t()) :: {:ok, map()} | {:error, term()}
+  def handover_session(agent_id, session_id, mode \\ "afresh")
+      when is_binary(agent_id) and is_binary(session_id) and mode in ["afresh", "clear"] do
     with {:ok, _session} <- get_session_summary(agent_id, session_id) do
-      source_id = "session:compact:" <> session_id <> ":" <> random_id()
-      payload = %{kind: "session_compact", session_id: session_id}
+      source_id = "session:handover:" <> session_id <> ":" <> random_id()
+      payload = %{kind: "session_compact", session_id: session_id, mode: mode}
 
       with {:ok, _} <-
              deliver_control(
@@ -604,6 +609,35 @@ defmodule SalixAgent.InternalAgentRuntime do
       end
     end
   end
+
+  @doc """
+  Set the Session's own cold-cache handover choice: `true` or `false` wins
+  over the Group default, `nil` follows it again.
+  """
+  @spec set_handover_cold_cache(String.t(), String.t(), boolean() | nil) ::
+          {:ok, map()} | {:error, term()}
+  def set_handover_cold_cache(agent_id, session_id, choice)
+      when is_binary(agent_id) and is_binary(session_id) and
+             (is_boolean(choice) or is_nil(choice)) do
+    with {:ok, _session} <- get_session_summary(agent_id, session_id) do
+      source_id = "session:handover-policy:" <> session_id <> ":" <> random_id()
+
+      payload = %{
+        kind: "session_update",
+        session_id: session_id,
+        handover_cold_cache: choice,
+        updated_at: now()
+      }
+
+      with {:ok, _} <- deliver_control(agent_id, payload, source_id) do
+        {:ok, %{"handover_cold_cache" => choice}}
+      end
+    end
+  end
+
+  @doc "The former name of an afresh handover."
+  @spec compact_session(String.t(), String.t()) :: {:ok, map()} | {:error, term()}
+  def compact_session(agent_id, session_id), do: handover_session(agent_id, session_id, "afresh")
 
   @spec seed_transcript(String.t(), String.t(), map()) :: {:ok, map()} | {:error, term()}
   def seed_transcript(agent_id, session_id, attrs)
@@ -1719,6 +1753,27 @@ defmodule SalixAgent.InternalAgentRuntime do
       {n, ""} when n > 0 -> min(n, max_value)
       _ -> default
     end
+  end
+
+  # The prompt cache of the newest request of the current generation: `warm`
+  # within its time to live, `cold` after it, `none` before the generation's
+  # first model call. `pending_handover` is the reason a handover runs before
+  # the next round, if any.
+  defp cache_status(session, llm_opts) do
+    facts = SalixAgent.Handover.facts(session, llm_opts)
+    generation = InternalSession.get(session, :summary_sequence) || 0
+
+    state =
+      case InternalSession.query(session, :last_model_call) do
+        %{"generation" => ^generation, "at_ms" => at_ms} when is_integer(at_ms) ->
+          if at_ms + facts["cache_ttl_ms"] >= facts["now_ms"], do: "warm", else: "cold"
+
+        _ ->
+          "none"
+      end
+
+    %{"state" => state, "ttl_ms" => facts["cache_ttl_ms"]}
+    |> put_optional("pending_handover", SalixAgent.Handover.pending_reason(session, facts))
   end
 
   defp put_optional(map, _key, nil), do: map

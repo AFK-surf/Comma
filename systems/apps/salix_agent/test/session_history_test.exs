@@ -209,9 +209,7 @@ defmodule SalixAgent.SessionHistoryTest do
              "history_unavailable_or_invalid_request"
   end
 
-  @scope ["scope|w1|C1"]
-
-  defp summary_fact(seq, text, label \\ ["scope|w1|C1"]) do
+  defp summary_fact(seq, text) do
     %{
       "seq" => seq,
       "kind" => "compaction_summary",
@@ -219,8 +217,7 @@ defmodule SalixAgent.SessionHistoryTest do
       "event" => %{
         "summary" => text,
         "compacted_through" => seq,
-        "summary_sequence" => seq,
-        "label" => label
+        "summary_sequence" => seq
       }
     }
   end
@@ -234,15 +231,13 @@ defmodule SalixAgent.SessionHistoryTest do
         id: 1,
         seq: 1,
         role: "user",
-        content: "send the morning brief to Telegram",
-        ifc: %{"label" => ["public"]}
+        content: "send the morning brief to Telegram"
       },
       %{
         id: 2,
         seq: 3,
         role: "user",
-        content: "fix the Telegram markdown",
-        ifc: %{"label" => ["public"]}
+        content: "fix the Telegram markdown"
       }
     ]
 
@@ -287,28 +282,6 @@ defmodule SalixAgent.SessionHistoryTest do
              search(ctx, %{"query" => "telegram", "cursor" => next["next_cursor"]}),
              "episodes"
            )
-
-    # Labels: one item per result, then one per episode, in order. A public
-    # result and a channel-scoped episode do not make the answer agent-private.
-    ifc_ctx = Map.put(ctx, :ifc, %{})
-
-    assert {:tool_ifc, content, [], %{"label" => label, "items" => items}} =
-             History.search(%{"query" => "telegram"}, ifc_ctx)
-
-    decoded = Jason.decode!(content)
-    assert length(items) == length(decoded["results"]) + length(decoded["episodes"])
-    assert Enum.map(items, & &1["index"]) == [0, 1, 2]
-    assert Enum.map(items, & &1["label"]) == [["public"], ["public"], @scope]
-    assert label == SalixAgent.IFC.FileLabels.join_encoded(["public"], @scope)
-    refute "agent_private" in label
-
-    assert {:tool_ifc, _content, [], %{"items" => [%{"label" => @scope}]}} =
-             History.get(%{"seq" => 4}, ifc_ctx)
-
-    assert {:tool_ifc, content, [], %{"items" => items}} =
-             History.search(%{"query" => "markdown"}, ifc_ctx)
-
-    assert length(items) == length(Jason.decode!(content)["results"])
   end
 
   test "a summary longer than one index part ranks by the terms of all its parts", %{
@@ -599,42 +572,33 @@ defmodule SalixAgent.SessionHistoryTest do
     on_exit(fn -> SystemsRuntime.delete_env(:salix_agent, :session_history_scan_budget_ms) end)
   end
 
-  test "records the index has not reached are listed and searched at once, labelled as indexed",
+  test "records the index has not reached are listed and searched at once, as once indexed",
        %{agent: agent, ctx: ctx} do
     messages = [
-      %{id: 1, seq: 1, role: "user", content: "needle ask", ifc: %{"label" => ["public"]}},
-      %{id: 2, seq: 2, role: "assistant", content: "needle answer", ifc: %{"label" => @scope}},
-      %{id: 3, seq: 3, role: "user", content: "needle unlabelled"}
+      %{id: 1, seq: 1, role: "user", content: "needle ask"},
+      %{id: 2, seq: 2, role: "assistant", content: "needle answer"},
+      %{id: 3, seq: 3, role: "user", content: "needle again"}
     ]
 
     save(%{state(agent, 3) | messages: messages})
     assert %{indexed: 0} = Hot.state(agent, @session)
-    ifc_ctx = Map.put(ctx, :ifc, %{})
 
     read = fn ->
-      assert {:tool_ifc, listed, [], %{"items" => listed_items}} = History.list(%{}, ifc_ctx)
-
-      assert {:tool_ifc, found, [], %{"items" => found_items}} =
-               History.search(%{"query" => "needle"}, ifc_ctx)
-
-      {Jason.decode!(listed), listed_items, Jason.decode!(found), found_items}
+      {Jason.decode!(History.list(%{}, ctx)),
+       Jason.decode!(History.search(%{"query" => "needle"}, ctx))}
     end
 
-    {listed, listed_items, found, found_items} = unindexed = read.()
+    {listed, found} = unindexed = read.()
     assert Enum.map(listed["results"], & &1["seq"]) == [3, 2, 1]
     assert Enum.map(found["results"], & &1["seq"]) == [3, 2, 1]
     assert listed["complete"] and found["complete"] and listed["indexed_through"] == 0
-    labels = [["agent_private"], @scope, ["public"]]
-    assert Enum.map(listed_items, & &1["label"]) == labels
-    assert Enum.map(found_items, & &1["label"]) == labels
 
     Worker.index(agent, @session)
     assert %{indexed: 3} = Hot.state(agent, @session)
-    {listed, listed_items, found, found_items} = read.()
-    {old_listed, old_listed_items, old_found, old_found_items} = unindexed
+    {listed, found} = read.()
+    {old_listed, old_found} = unindexed
     assert listed["results"] == old_listed["results"]
     assert found["results"] == old_found["results"]
-    assert {listed_items, found_items} == {old_listed_items, old_found_items}
   end
 
   test "pages run from the unindexed tail through the hot and cold ranges without gaps or repeats",

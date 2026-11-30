@@ -378,7 +378,7 @@ defmodule SalixIM.FeishuTaskCard do
       else: {:error, "connect_id is required"}
   end
 
-  # The IFC destination takes chat_id as a hint for the replied message. Bind
+  # A card names chat_id beside the replied message. Bind
   # the card to the chat that really holds that message before any write.
   defp validate_card_address(connect, chat_id, message_id) do
     case Feishu.message_chat_id(connect, message_id) do

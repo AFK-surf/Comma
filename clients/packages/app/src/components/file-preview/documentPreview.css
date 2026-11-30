@@ -168,6 +168,15 @@
   text-autospace: normal;
 }
 
+/* The document page renders as one MarkdownStream inside its own scroll area:
+   disable markstream-react's unlayered content-visibility: auto (800px x 600px
+   intrinsic box) so a scrolled page never skips layout/paint on an off-screen
+   reservation. */
+.comma-document .markdown-stream .markdown-renderer {
+  content-visibility: visible;
+  contain-intrinsic-size: none;
+}
+
 /* Heading sizes go down with the level, from the title's. A first-level
    heading in the text is the title's size at a lighter weight; the last
    levels share the body's size and differ from it by weight. */
@@ -360,13 +369,13 @@
   transition: opacity var(--motion-duration-tooltip-exit) ease;
 }
 
-.comma-document-caret[data-present="true"] {
+.comma-document-caret[data-present="true"][data-placed="true"] {
   opacity: 1;
   transition-duration: var(--motion-duration-state-change);
 }
 
 /* A caret that waits blinks; one that types stays lit. */
-.comma-document-caret[data-present="true"][data-typing="false"] {
+.comma-document-caret[data-present="true"][data-placed="true"][data-typing="false"] {
   animation: comma-document-caret-blink var(--motion-duration-caret-blink) steps(1, end)
     infinite;
 }
@@ -2481,6 +2490,6 @@ span.comma-document-image {
 }
 
 :root[data-comma-reduced-motion="true"]
-  .comma-document-caret[data-present="true"][data-typing="false"] {
+  .comma-document-caret[data-present="true"][data-placed="true"][data-typing="false"] {
   animation: none;
 }

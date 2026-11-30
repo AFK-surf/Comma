@@ -1,7 +1,7 @@
 defmodule SalixAgent.StateTest do
   use SystemsClock.Case, async: false
 
-  alias SalixAgent.Compaction
+  alias SalixAgent.Handover
   alias SalixAgent.InternalSession
   alias SalixAgent.InternalSession.State, as: SessionState
   alias SalixAgent.State
@@ -932,7 +932,7 @@ defmodule SalixAgent.StateTest do
       assert Enum.map(session.messages, & &1.role) == ["event", "user"]
       assert Enum.map(session.messages, & &1.content) == ["hidden event", "visible input"]
 
-      assert Compaction.context(SalixAgent.InternalSession.open(session)) == [
+      assert Handover.context(SalixAgent.InternalSession.open(session)) == [
                %{
                  id: 2,
                  seq: 2,
@@ -991,7 +991,7 @@ defmodule SalixAgent.StateTest do
       assert List.last(materialized.messages).runtime_message_id == "runtime-1"
 
       runtime_context_message =
-        List.last(Compaction.context(SalixAgent.InternalSession.open(materialized)))
+        List.last(Handover.context(SalixAgent.InternalSession.open(materialized)))
 
       assert runtime_context_message.role == "runtime"
       assert runtime_context_message.kind == "runtime_message"

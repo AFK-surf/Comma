@@ -14,7 +14,7 @@ defmodule SalixAgent.Tools.DeviceConnection do
        SalixAgent.Tools.AsyncPolicy.normal_tool_auto_wait_seconds(),
        [roles: ["router"], safety: "write"]},
       {"device.use_local_account",
-       "On the turn that delivers the computer owner's yes to the card of device.ask_local_account, with that answer as ifc.request: run the runtime for this workspace on that computer's own login, with the same device_id and runtime the card asked about. Then create the Task on that computer. Anything else is refused and nothing changes.",
+       "On the turn that delivers the computer owner's yes to the card of device.ask_local_account: run the runtime for this workspace on that computer's own login, with the same device_id and runtime the card asked about. Then create the Task on that computer. Anything else is refused and nothing changes.",
        local_account_schema(), &__MODULE__.use_local_account/2,
        SalixAgent.Tools.AsyncPolicy.normal_tool_auto_wait_seconds(),
        [roles: ["router"], safety: "write"]}

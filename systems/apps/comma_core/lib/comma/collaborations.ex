@@ -49,12 +49,13 @@ defmodule Comma.Collaborations do
   def start(user, session, workspace_id, attrs) when is_map(attrs) do
     with {:ok, workspace} <- authorize_host(user, session, workspace_id),
          {:ok, emails} <- emails(attrs["emails"], user["email"]),
+         :ok <- disallow_team_external_emails(workspace, emails),
          {:ok, people} <- people(attrs["people"], user["id"], emails),
          emails = emails -- people_emails(people),
          :ok <- email_daily_quota(user["id"], length(emails)),
          {:ok, content} <- text(attrs["content"], @content_bytes, "content"),
          {:ok, request_id} <- request_id(attrs["client_request_id"]),
-         :ok <- all_contacts(user["id"], people),
+         :ok <- all_contacts(workspace, user["id"], people),
          title = title(attrs["title"], content),
          {:ok, task} <-
            Comma.Salix.Client.impl().create_collaborative_task(workspace, %{
@@ -248,10 +249,33 @@ defmodule Comma.Collaborations do
   ## Members
 
   @doc "The person's invites and the Tasks they are a member of, newest first."
-  def list(user, session) do
-    with :ok <- full_session(session) do
-      claim(user)
-      {:ok, list_rows(user)}
+  def list(user, session, opts \\ []) do
+    with :ok <- full_session(session),
+         {:ok, domain} <- resolve_list_domain(user, session, opts) do
+      if domain == :personal, do: claim(user)
+      {:ok, list_rows(user, domain)}
+    end
+  end
+
+  defp resolve_list_domain(user, session, opts) do
+    case Keyword.get(opts, :workspace_id) do
+      ws_id when is_binary(ws_id) and ws_id != "" ->
+        case Workspaces.authorize(user, session, ws_id) do
+          {:ok, %{"kind" => "team", "org_id" => org_id}} when is_binary(org_id) ->
+            {:ok, {:org, org_id}}
+
+          {:ok, _personal} ->
+            {:ok, :personal}
+
+          {:error, reason} ->
+            {:error, reason}
+        end
+
+      _ ->
+        case Keyword.get(opts, :org_id) do
+          org_id when is_binary(org_id) and org_id != "" -> {:ok, {:org, org_id}}
+          _ -> {:ok, :personal}
+        end
     end
   end
 
@@ -313,12 +337,16 @@ defmodule Comma.Collaborations do
     taken =
       from(c in TaskCollaborator, where: c.user_id == ^id, select: c.conversation_id)
 
+    team_workspaces =
+      from(w in Comma.Data.Workspace, where: w.kind == "team", select: w.id)
+
     {_count, claimed_ids} =
       from(c in TaskCollaborator,
         where:
           is_nil(c.user_id) and c.invited_email == ^email and
             c.status in ["invited", "active"] and
-            c.host_user_id != ^id and c.conversation_id not in subquery(taken),
+            c.host_user_id != ^id and c.conversation_id not in subquery(taken) and
+            c.workspace_id not in subquery(team_workspaces),
         select: c.id
       )
       |> Repo.update_all(set: [user_id: id, updated_at: now()])
@@ -327,15 +355,31 @@ defmodule Comma.Collaborations do
     :ok
   end
 
-  defp list_rows(user) do
-    rows =
+  defp disallow_team_external_emails(%{"kind" => "team"}, emails) when emails != [],
+    do: {:error, :forbidden}
+
+  defp disallow_team_external_emails(_workspace, _emails), do: :ok
+
+  defp list_rows(user, domain) do
+    base =
       from(c in TaskCollaborator,
+        join: w in Comma.Data.Workspace,
+        on: w.id == c.workspace_id,
         where: c.user_id == ^user["id"] and c.status in ["invited", "active"],
         order_by: [desc: c.inserted_at, desc: c.id],
         limit: 100
       )
-      |> Repo.all()
 
+    query =
+      case domain do
+        {:org, org_id} ->
+          where(base, [_c, w], w.kind == "team" and w.org_id == ^org_id)
+
+        :personal ->
+          where(base, [_c, w], w.kind != "team")
+      end
+
+    rows = Repo.all(query)
     list_view(rows)
   end
 
@@ -461,6 +505,9 @@ defmodule Comma.Collaborations do
 
   def subscribe(_user), do: {:error, :not_found}
 
+  @doc false
+  def broadcast_changed(user_id), do: changed(user_id)
+
   defp changed(nil), do: :ok
 
   defp changed(user_id),
@@ -516,7 +563,7 @@ defmodule Comma.Collaborations do
 
   defp authorize_host(user, session, workspace_id) do
     with :ok <- full_session(session),
-         {:ok, %{"kind" => "standard"} = workspace} <-
+         {:ok, %{"kind" => kind} = workspace} when kind in ["standard", "team"] <-
            Workspaces.authorize(user, session, workspace_id),
          true <- workspace["owner_user_id"] == user["id"] do
       {:ok, workspace}
@@ -633,24 +680,48 @@ defmodule Comma.Collaborations do
 
   defp emails(_emails, _host_email), do: {:error, {:bad_request, "emails are addresses"}}
 
-  # Everyone named is in the host's People: they hold an active grant with the
-  # host, in either direction. Who is not is refused without saying who.
-  defp all_contacts(host_id, people) do
-    owned =
-      from(w in Workspace,
-        where: w.owner_user_id in ^[host_id | people] and w.status != "deleted",
-        select: {w.id, w.owner_user_id}
-      )
-      |> Repo.all()
-      |> Map.new()
+  # Everyone named is in the host's People within the same domain: they hold an
+  # active grant with the host, in either direction, scoped to the host's org
+  # (for team workspaces) or personal domain (`org_id IS NULL` for standard).
+  defp all_contacts(host_workspace, host_id, people) do
+    {ws_query, grant_org_id} =
+      case host_workspace do
+        %{"kind" => "team", "org_id" => org_id} when is_binary(org_id) ->
+          {from(w in Workspace,
+             where:
+               w.owner_user_id in ^[host_id | people] and w.kind == "team" and
+                 w.org_id == ^org_id and w.status != "deleted",
+             select: {w.id, w.owner_user_id}
+           ), org_id}
 
-    linked =
+        _personal ->
+          {from(w in Workspace,
+             where:
+               w.owner_user_id in ^[host_id | people] and w.kind == "standard" and
+                 w.status != "deleted",
+             select: {w.id, w.owner_user_id}
+           ), nil}
+      end
+
+    owned = ws_query |> Repo.all() |> Map.new()
+
+    grant_query =
       from(g in TaskRequestGrant,
         where:
           g.status == "active" and g.workspace_id in ^Map.keys(owned) and
             g.grantee_user_id in ^[host_id | people],
         select: {g.workspace_id, g.grantee_user_id}
       )
+
+    grant_query =
+      if is_binary(grant_org_id) do
+        from(g in grant_query, where: g.org_id == ^grant_org_id)
+      else
+        from(g in grant_query, where: is_nil(g.org_id))
+      end
+
+    linked =
+      grant_query
       |> Repo.all()
       |> Enum.flat_map(fn {workspace_id, grantee} ->
         owner = owned[workspace_id]

@@ -6,6 +6,7 @@ import VerifiedKernel.Session.Kernel
 import VerifiedKernel.Session.Query.StateCore
 import VerifiedKernel.Session.Query.State
 import VerifiedKernel.Session.Query.Reply
+import VerifiedKernel.Session.Query.Handover
 
 /-! Queries ported from SalixAgent.Compaction, ContextProviders, Waits, TurnOutcome, and SessionHistory. See the README query catalog. -/
 
@@ -74,7 +75,7 @@ def firstKnowledge (messages : List Term) : KernelM (List Term) := do
 
 /-- The atom-keyed fields `model_message/1` copies out of a runtime message, in order. -/
 def runtimeModelFields : List String :=
-  ["id", "role", "kind", "runtime_message_id", "ifc", "type", "source_tool_call_id",
+  ["id", "role", "kind", "runtime_message_id", "type", "source_tool_call_id",
    "result_seq", "wait_id", "reason", "timeout_seconds", "deadline_ms", "source",
    "tool_call_id", "tool_call_ids", "failed_tool_calls",
    "pending_external_callback_tool_calls", "failed_llm_call", "diagnostic_visibility",
@@ -147,17 +148,19 @@ def providerCompactionItems (state : Term) : KernelM Term := do
     | .list (_ :: _) => return byAtom
     | _ => return nil
 
-/-- The summary or provider prefix `Compaction.context/1` puts in front of the
-live window. -/
+/-- The prefix `Compaction.context/1` puts in front of the live window: the
+handover preamble of the current generation, else a legacy summary or provider
+compaction that older Sessions still replay. -/
 def contextPrefix (state : Term) : KernelM Term := do
+  let handover := state.get (a "handover")
+  if handover.isMap then return list [HandoverQuery.message handover]
   let items ← providerCompactionItems state
   if items.truthy then
     return list [.map [(a "id", i 0), (a "role", b "provider_context"), (a "content", b ""),
       (a "provider_meta", .map [(b "responses_items", items)])]]
   let summary ← field state "summary"
   if summary.truthy then
-    return list [.map [(a "id", i 0), (a "role", b "summary"), (a "content", summary),
-      (a "ifc_view_label", state.get (a "summary_ifc_view_label"))]]
+    return list [.map [(a "id", i 0), (a "role", b "summary"), (a "content", summary)]]
   return list []
 
 /-! ### `Compaction.unfinished_activation_start_id/2`
@@ -230,25 +233,6 @@ def unfinishedActivationStartId (state args : Term) : KernelM Term := do
   | [] => return nil
   | first :: rest => rest.foldlM minimum first
 
-/-! ### Automatic compaction backoff -/
-
-/-- `Compaction.auto_compaction_block_result/3` on args
-`{config_fingerprint, last_id, now}`: `nil`, or the reason map the caller turns
-into a `noop` compact result. -/
-def autoCompactionBlockResult (state args : Term) : KernelM Term := do
-  let .tuple [fingerprint, lastId, now] := args | fail "function_clause"
-  let failure ← field state "compaction_failure"
-  if !failure.isMap then return nil
-  if failure.get (b "config_fingerprint") != fingerprint then return nil
-  if failure.get (b "recovery_summary_written") == a "true" &&
-      (← atMost lastId (intValue (failure.get (b "live_context_watermark")))) then
-    return .map [(b "reason", b "compaction_recovery_active")]
-  if failure.get (b "retryable") == a "true" &&
-      (← greater (intValue (failure.get (b "next_retry_at"))) now) then
-    return .map [(b "reason", b "compaction_backoff"),
-      (b "next_retry_at", failure.get (b "next_retry_at"))]
-  return nil
-
 /-! ### Async result window -/
 
 /-- `Compaction.resolve_async_result_for_request/3`: the window record for `seq`,
@@ -287,35 +271,6 @@ def latestUserInputMessage (state : Term) : KernelM Term := do
 
 /-! ### Registry -/
 
-private def summarizedView (messages lastId : Term) : KernelM Term := do
-  return list (← (← asList messages).filterM (fun message => do
-    let id := both message "id"
-    return id.isInteger && (← atMost id lastId)))
-
-/-- Capture the coordinates and exact provider view used by a compaction request. -/
-def snapshot (state args : Term) : KernelM Term := do
-  let .tuple [messages, lastId] := args | fail "function_clause"
-  return .tuple [← field state "storage_format", ← field state "summary_sequence",
-    ← field state "compacted_through", ← summarizedView messages lastId]
-
-/-- Admit a completed request against the current coordinates and sanitized view. -/
-def checkSnapshot (state args : Term) : KernelM Term := do
-  let .tuple [.tuple [format, sequence, watermark, expected], messages, lastId] := args
-    | fail "function_clause"
-  let currentFormat ← field state "storage_format"
-  let currentSequence ← field state "summary_sequence"
-  let currentWatermark ← field state "compacted_through"
-  if format == i 1 && (← atMost (i 2) currentFormat) then
-    return .tuple [a "error", .tuple [a "stale_compaction_snapshot", .map [
-      (a "expected_storage_format", i 1), (a "actual_storage_format", currentFormat)]]]
-  if !Term.numericEq sequence currentSequence || !Term.numericEq watermark currentWatermark then
-    return .tuple [a "error", .tuple [a "stale_compaction_snapshot", .map [
-      (a "expected_summary_sequence", sequence), (a "actual_summary_sequence", currentSequence),
-      (a "expected_compacted_through", watermark), (a "actual_compacted_through", currentWatermark)]]]
-  let actual ← summarizedView messages lastId
-  if Term.numericEq actual expected then return a "ok"
-  return .tuple [a "stale_compaction_view", expected, actual]
-
 private def query (f : Term → KernelM Term) : Op := fun state _ => f state
 private def predicate (f : Term → KernelM Bool) : Op :=
   fun state _ => return Term.bool (← f state)
@@ -326,32 +281,6 @@ def admission (state args : Term) : KernelM Term := do
   if (← field state "status") == a "active" then return a "session_active"
   if ← atMost lastId (← field state "compacted_through") then return a "no_new_live_messages"
   return a "ok"
-
-def failureEvents (state args : Term) : KernelM Term := do
-  let .tuple [watermark, covered, category, retryable, reason, fingerprint, summary] := args
-    | fail "function_clause"
-  let sid ← field state "session_id"
-  let previous ← field state "compaction_failure"
-  let count := previous.get (b "attempts")
-  let attempts := if previous.get (b "config_fingerprint") == fingerprint && count.isInteger then
-    integerValue count + 1 else 1
-  let recover := category == b "context_overflow" || !retryable.truthy || attempts ≥ 3
-  let now := integerValue (← observe (a "time")) / 1000
-  let failure := Term.map [(b "type", b "compaction_failure"), (b "session_id", sid),
-    (b "category", category), (b "retryable", retryable), (b "reason", reason),
-    (b "attempts", i attempts), (b "live_context_watermark", watermark),
-    (b "config_fingerprint", fingerprint), (b "failed_at", i now), (b "recovery_summary_written", Term.bool recover)]
-  let delay := ([30, 120, 300, 600] : List Int)[(max 0 (attempts - 1)).toNat]?.getD 600
-  let failure := if retryable.truthy && !recover then failure.put (b "next_retry_at") (i (now + delay)) else failure
-  if !recover then return list [failure]
-  let sequence ← add (← field state "summary_sequence") (i 1)
-  return list [
-    .map [(b "type", b "compaction"), (b "session_id", sid), (b "summary", summary),
-      (b "compacted_through", watermark), (b "compacted_seq", covered), (b "summary_sequence", sequence)],
-    failure,
-    .map [(b "type", b "compaction_recovery"), (b "session_id", sid), (b "kind", b "compaction_recovery"),
-      (b "category", category), (b "reason", reason), (b "compacted_through", watermark),
-      (b "summary_sequence", sequence), (b "created_at", i now)]]
 
 /-- The text a message or send carries: a non-empty string, or the non-empty
 text blocks of a content list joined by newlines. -/
@@ -431,7 +360,7 @@ def requestConversationTail (state limit : Term) : KernelM Term := do
     else return acc)
   return list (entries.drop (entries.length - n))
 
-/-! ### Living handoff tool-closed grouping and prefix digest -/
+/-! ### Tool-closed boundaries -/
 
 private def termKey : Term → Option String
   | .binary bytes => if bytes.isEmpty then none else String.fromUTF8? bytes
@@ -495,38 +424,6 @@ def toolClosedGroups (live : List Term) : KernelM (List (List Term)) := do
     groups := groups.push current.toList
   return groups.toList
 
-/-- Group `toolClosedGroups` into hot-tail spans (stackless).
-When at least two tool-closed groups start with a `"user"` message (multi-user
-Router session), each `"user"`-starting group is paired with all immediately
-following non-`"user"` groups so hot-tail protection counts whole user turns
-without splitting a user question from its answer. Otherwise (single-user
-Worker session), each tool-closed group is its own span. -/
-def hotTailSpans (groups : List (List Term)) : KernelM (List (List (List Term))) := do
-  let mut userStarts : Nat := 0
-  for grp in groups do
-    if let some first := grp.head? then
-      if (← messageRole first) == b "user" then
-        userStarts := userStarts + 1
-  if userStarts < 2 then
-    let mut single : Array (List (List Term)) := #[]
-    for grp in groups do
-      single := single.push [grp]
-    return single.toList
-  let mut spans : Array (List (List Term)) := #[]
-  let mut current : Array (List Term) := #[]
-  for grp in groups do
-    let startsUser ← match grp.head? with
-      | some first => pure ((← messageRole first) == b "user")
-      | none => pure false
-    if startsUser && !current.isEmpty then
-      spans := spans.push current.toList
-      current := #[grp]
-    else
-      current := current.push grp
-  if !current.isEmpty then
-    spans := spans.push current.toList
-  return spans.toList
-
 /-- True iff `through` is the last message id of a tool-closed group in `live`. -/
 def isToolClosedBoundary (live : List Term) (through : Term) : KernelM Bool := do
   let groups ← toolClosedGroups live
@@ -536,39 +433,15 @@ def isToolClosedBoundary (live : List Term) (through : Term) : KernelM Bool := d
         return true
   return false
 
-/-- Sum of `messageBytes` for every message in `messages` (stackless). -/
-def messagesByteSize (messages : List Term) : KernelM Nat := do
-  let mut total : Nat := 0
-  for msg in messages do
-    let sz ← messageBytes msg
-    let n := integerValue sz
-    if n > 0 then total := total + n.toNat
-  return total
-
-/-- Deterministic SHA-256 hex digest over canonical deterministic ETF encoding of
-`[state.summary, messages(<= through)]`, independent of map insertion order. -/
-def prefixDigest (state : Term) (live : List Term) (through : Term) : KernelM Term := do
-  let mut kept : Array Term := #[]
-  for msg in live do
-    if ← atMost (compactionMessageId msg) through then
-      kept := kept.push msg
-  let payload := list [← field state "summary", list kept.toList]
-  let bytes ← deterministic payload
-  return .binary (hex (← digest bytes))
-
 /-- Name → operation. Names match the Elixir functions they replace. -/
 def table : OpTable :=
   [("compaction_live_messages", query liveMessages),
    ("request_live_messages", query requestLiveMessages),
    ("request_conversation_tail", requestConversationTail),
    ("compaction_admission", admission),
-   ("compaction_failure_events", failureEvents),
-   ("compaction_snapshot", snapshot),
-   ("check_compaction_snapshot", checkSnapshot),
    ("compaction_context_prefix", query contextPrefix),
    ("provider_compaction_items", query providerCompactionItems),
    ("unfinished_activation_start_id", unfinishedActivationStartId),
-   ("auto_compaction_block_result", autoCompactionBlockResult),
    ("async_result_record", asyncResultRecord),
    ("adopted_llm_context?", predicate adoptedLlmContext),
    ("latest_user_input_message", query latestUserInputMessage)]

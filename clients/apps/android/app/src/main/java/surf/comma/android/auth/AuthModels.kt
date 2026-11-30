@@ -23,7 +23,15 @@ class ConversationScope internal constructor(
 
 data class Account(val id: String, val email: String, val name: String?, val status: String)
 data class Session(val token: SessionToken, val expiresAt: Long, val sessionId: String, val user: Account)
-data class Workspace(val id: String, val groupId: String, val name: String)
+data class Workspace(
+    val id: String,
+    val groupId: String,
+    val name: String,
+    val kind: String? = null,
+    val orgId: String? = null,
+    val orgName: String? = null,
+    val cftConnected: Boolean? = null,
+)
 data class WorkspaceSelection(val workspace: Workspace, val chatId: String)
 
 interface SessionStore {

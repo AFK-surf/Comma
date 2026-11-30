@@ -3,6 +3,7 @@ defmodule SalixWeb.LoopWebhook do
   import Plug.Conn
 
   alias SalixAgent.Loops
+  alias SalixAgent.Loops.WebhookCompactor
   alias SalixStore.Loops, as: Store
   alias Salix.App.RouterInbox.RateLimit
 
@@ -44,21 +45,108 @@ defmodule SalixWeb.LoopWebhook do
         reply(conn, 400, %{error: "json_object_required"})
 
       true ->
-        event_id =
-          case get_req_header(conn, "idempotency-key") do
-            [] -> Base.url_encode64(SystemsRuntime.Proc.random_bytes(24), padding: false)
-            [value] -> String.trim(value)
-            _ -> nil
-          end
+        case resolve_event_id(conn) do
+          {:error, :invalid_event_id} ->
+            reply(conn, 422, %{error: "invalid_event_id"})
 
-        if is_nil(event_id) or event_id == "" or byte_size(event_id) > 128 do
-          reply(conn, 422, %{error: "invalid_event_id"})
-        else
-          event = %{"event_id" => event_id, "topic" => "webhook", "payload" => conn.body_params}
-          deliver(conn, secret, event)
+          {:ok, event_id, source_header} ->
+            headers =
+              conn.req_headers
+              |> WebhookCompactor.sanitize_headers()
+              |> maybe_sync_delivery_header(source_header, event_id)
+
+            event =
+              %{"event_id" => event_id, "topic" => "webhook", "payload" => conn.body_params}
+              |> maybe_put_headers(headers)
+
+            deliver(conn, secret, event)
         end
     end
   end
+
+  defp resolve_event_id(conn) do
+    cond do
+      (vals = get_req_header(conn, "idempotency-key")) != [] ->
+        validate_idempotency_key(vals)
+
+      (vals = get_req_header(conn, "x-github-delivery")) != [] ->
+        validate_delivery_token(vals, "x-github-delivery")
+
+      (vals = get_req_header(conn, "x-delivery-id")) != [] ->
+        validate_delivery_token(vals, "x-delivery-id")
+
+      true ->
+        {:ok, Base.url_encode64(SystemsRuntime.Proc.random_bytes(24), padding: false), nil}
+    end
+  end
+
+  defp validate_idempotency_key([value]) when is_binary(value) do
+    if String.valid?(value) do
+      trimmed = String.trim(value)
+
+      if trimmed != "" and byte_size(trimmed) <= 128,
+        do: {:ok, trimmed, "idempotency-key"},
+        else: {:error, :invalid_event_id}
+    else
+      {:error, :invalid_event_id}
+    end
+  end
+
+  defp validate_idempotency_key(_), do: {:error, :invalid_event_id}
+
+  defp validate_delivery_token([value], source) when is_binary(value) do
+    if String.valid?(value) do
+      trimmed = trim_http_ows(value)
+
+      if trimmed != "" and byte_size(trimmed) <= 128 and
+           not has_invalid_delivery_chars?(trimmed) do
+        {:ok, trimmed, source}
+      else
+        {:error, :invalid_event_id}
+      end
+    else
+      {:error, :invalid_event_id}
+    end
+  end
+
+  defp validate_delivery_token(_, _source), do: {:error, :invalid_event_id}
+
+  defp trim_http_ows(str) do
+    str
+    |> String.trim_leading(" ")
+    |> trim_leading_ows()
+    |> trim_trailing_ows()
+  end
+
+  defp trim_leading_ows(<<c, rest::binary>>) when c in [?\s, ?\t], do: trim_leading_ows(rest)
+  defp trim_leading_ows(str), do: str
+
+  defp trim_trailing_ows(str) do
+    case str do
+      "" ->
+        ""
+
+      _ ->
+        len = byte_size(str)
+
+        if :binary.at(str, len - 1) in [?\s, ?\t],
+          do: trim_trailing_ows(binary_part(str, 0, len - 1)),
+          else: str
+    end
+  end
+
+  defp has_invalid_delivery_chars?(str), do: Regex.match?(~r/[\s,\x00-\x1f\x7f]/u, str)
+
+  defp maybe_sync_delivery_header(headers, source, event_id)
+       when source in ["x-github-delivery", "x-delivery-id"],
+       do: Map.put(headers, source, event_id)
+
+  defp maybe_sync_delivery_header(headers, _source, _event_id), do: headers
+
+  defp maybe_put_headers(event, headers) when map_size(headers) > 0,
+    do: Map.put(event, "headers", headers)
+
+  defp maybe_put_headers(event, _headers), do: event
 
   defp json_content_type?(conn) do
     case get_req_header(conn, "content-type") do

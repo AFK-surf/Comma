@@ -1,7 +1,7 @@
 defmodule CommaWeb.CommaSystemFilesTest do
   @moduledoc """
   Drive's System Files space over the real Router VFS: what the Workspace
-  owner may see and change, and the audience check for scoped memory notes.
+  owner may see and change.
   """
   use Comma.DataCase, async: false
   use SalixAgent.TestSupport.Settle, scope: ["Elixir.CommaWeb", "Elixir.Comma"]
@@ -11,33 +11,6 @@ defmodule CommaWeb.CommaSystemFilesTest do
   alias SalixAgent.AgentWorkspace
 
   @admin_token "test-token"
-
-  # The information-flow facts seam, answering from the test's own table.
-  defmodule Facts do
-    @moduledoc false
-    def mode(_tenant_id, _group_id), do: "enforce"
-
-    def resolve(request) do
-      members = SystemsRuntime.get_env(:comma_web, :system_files_test_members, %{})
-
-      {:ok,
-       %{
-         "mode" => "enforce",
-         "scopes" => %{},
-         "membership" =>
-           for(
-             atom <- request["atoms"],
-             Map.has_key?(members, atom),
-             into: %{},
-             do: {atom, %{"members" => members[atom], "revision" => 1}}
-           ),
-         "placements" => %{},
-         "receipts" => [],
-         "policy" => %{},
-         "now" => request["now"]
-       }}
-    end
-  end
 
   setup do
     unless SystemsRuntime.Proc.whereis(BillingCore.Repo), do: start_supervised!(BillingCore.Repo)
@@ -53,9 +26,7 @@ defmodule CommaWeb.CommaSystemFilesTest do
             {:salix_store, :s3_backend},
             {:comma_core, :salix_client},
             {:comma_web, :api_token},
-            {:salix_agent, :ifc_facts_mod},
-            {:salix_agent, :storage_authorization_mod},
-            {:comma_web, :system_files_test_members}
+            {:salix_agent, :storage_authorization_mod}
           ],
           do: {app, key, SystemsRuntime.get_env(app, key)}
 
@@ -218,45 +189,6 @@ defmodule CommaWeb.CommaSystemFilesTest do
     assert %{"content" => "Own rules."} = get!(c, "/instructions") |> ok_body()
   end
 
-  test "with the check on, a scoped note is visible only to its readers and keeps its label", c do
-    SystemsRuntime.put_env(:salix_agent, :ifc_facts_mod, Facts)
-
-    SystemsRuntime.put_env(:comma_web, :system_files_test_members, %{
-      "conversation|c_mine" => ["comma_user|" <> c.owner["id"]],
-      "conversation|c_theirs" => ["comma_user|someone-else"]
-    })
-
-    seed!(c.router, "/memory/scoped/mine.md", "From my DM.\n", ["conversation|c_mine"])
-    seed!(c.router, "/memory/scoped/theirs.md", "From their DM.\n", ["conversation|c_theirs"])
-    # Written before the check: no label, so agent-private.
-    seed!(c.router, "/memory/scoped/unlabelled.md", "Old note.\n")
-
-    assert %{"files" => [%{"path" => "/memory/scoped/mine.md"}]} =
-             get!(c, "?path=/memory/scoped") |> ok_body()
-
-    for path <- ["/memory/scoped/theirs.md", "/memory/scoped/unlabelled.md"] do
-      get!(c, "/content?path=#{path}") |> expect_status(404)
-      put!(c, path, "overwritten") |> expect_status(404)
-      delete!(c, path) |> expect_status(404)
-    end
-
-    assert {:ok, "From their DM.\n"} = AgentWorkspace.read(c.router, "/memory/scoped/theirs.md")
-
-    assert %{"content" => "From my DM.\n"} =
-             get!(c, "/content?path=/memory/scoped/mine.md") |> ok_body()
-
-    put!(c, "/memory/scoped/mine.md", "Edited.\n") |> ok_body()
-    assert {:ok, "Edited.\n"} = AgentWorkspace.read(c.router, "/memory/scoped/mine.md")
-    assert AgentWorkspace.label(c.router, "/memory/scoped/mine.md") == ["conversation|c_mine"]
-
-    # A new scoped note would have no label and vanish from its author. It is
-    # refused the way a hidden one is, so a guessed name reveals nothing.
-    assert put!(c, "/memory/scoped/new.md", "New.\n") |> expect_status(404) |> Map.fetch!(:body) ==
-             put!(c, "/memory/scoped/theirs.md", "New.\n")
-             |> expect_status(404)
-             |> Map.fetch!(:body)
-  end
-
   test "an edit or delete based on an older read is refused, not applied", c do
     seed!(c.router, "/memory/semantic/user.md", "Likes tea.\n")
     path = "/memory/semantic/user.md"
@@ -284,9 +216,8 @@ defmodule CommaWeb.CommaSystemFilesTest do
     assert {:error, :not_found} = AgentWorkspace.read(c.router, path)
   end
 
-  defp seed!(agent_id, path, body, label \\ nil) do
-    opts = if label, do: [ifc_label: label], else: []
-    assert {:ok, _result} = SalixAgent.Workspace.write(agent_id, path, body, opts)
+  defp seed!(agent_id, path, body) do
+    assert {:ok, _result} = SalixAgent.Workspace.write(agent_id, path, body)
   end
 
   defp create_user!(prefix) do

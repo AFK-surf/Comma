@@ -655,10 +655,6 @@ Rules:
   everyone who can reach the Swarm on any channel can use it, and the Swarm's
   history is shared. Connect the abilities only to a Swarm whose people may
   read that data.
-- Results carry the Group's audience. A WeCom group has no member list, so its
-  readers are unknown and IFC under `enforce` refuses data sent to it. Set an
-  internal group's audience on the Data policy page to serve it. IFC depends
-  on the agent declaring the sources it uses; it is not hard isolation.
 - Write tools (send mail, share documents, send messages) reach people outside
   the Swarm. Plugins turn whole abilities on and off: turning off mail removes
   reading and sending mail together; one write tool cannot be turned off alone.
@@ -766,17 +762,9 @@ Security and data notes:
 - Salix accepts a callback when its signature or decryption proves the Encrypt
   Key, or its token equals the Verification Token. A connect made by a scan
   takes no callback; its long connection is opened with the App Secret.
-- A confirmation for content that crosses an audience boundary goes to the
-  requester's private chat with the bot (`SalixIM.IFC.LarkConfirmation`). Only
-  that person's press decides it. The press never reaches the Router.
-- Information flow control reads the chat from Lark. A chat with `external` is
-  shared with another tenant. A `public` group has the audience of the whole
-  connect. Any other group is a room of the members that Lark lists.
 - Documents and Minutes are read as the bot. The bot opens a document only when
   it is shared with a chat that includes the bot, shared with the app, or open
-  by link inside the tenant. Information flow control labels reads and decides
-  writes with the rules of
-  [Feishu cloud documents](../docs/architecture/DOMAIN_CONCEPTS.md#feishu-cloud-documents).
+  by link inside the tenant.
 - A document link must be on a `larksuite.com` host. Feishu links go to a
   Feishu connect.
 - People sign in with their Lark account on the swarm's Connections page

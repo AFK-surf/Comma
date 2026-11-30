@@ -48,6 +48,7 @@ import {
   type ConversationViewState,
 } from "./chat/composer/conversationDraft";
 import { isStaleChatSessionError, useChatRegistry } from "./chat/ChatProvider";
+import { useActiveWorkspace } from "./activeWorkspace";
 import {
   resolveWorkspaceChat,
   useWorkspaceChat,
@@ -96,10 +97,17 @@ export const HomeRoute = memo(function HomeRoute({
   const locale = useCommaLocale();
   const messages = useCommaMessages();
   const registry = useChatRegistry();
+  const activeWorkspace = useActiveWorkspace(!workspaceId);
+  const effectiveWorkspaceId = workspaceId ?? activeWorkspace?.workspace?.id;
+  const workspaceUndetermined =
+    !workspaceId &&
+    Boolean(activeWorkspace?.selected) &&
+    (activeWorkspace?.status !== "ready" || !activeWorkspace.workspace);
   const chat = useWorkspaceChat({ routeWorkspaceId: workspaceId });
   const rememberedTarget = registry.getHomeConversationTarget();
-  const retainedConversationTarget =
-    !workspaceId || rememberedTarget?.workspaceId === workspaceId
+  const retainedConversationTarget = workspaceUndetermined
+    ? undefined
+    : !effectiveWorkspaceId || rememberedTarget?.workspaceId === effectiveWorkspaceId
       ? rememberedTarget
       : undefined;
   const [pendingDraft, setPendingDraft] = useState("");
@@ -107,7 +115,7 @@ export const HomeRoute = memo(function HomeRoute({
   const [pendingDraftEntry, setPendingDraftEntry] = useState<ChatDraftEntry>();
   const [pendingError, setPendingError] = useState<string | undefined>();
   const [pendingSend, setPendingSend] = useState(false);
-  const workspaceBusy = chat.state.status === "provisioning";
+  const workspaceBusy = chat.state.status === "provisioning" || workspaceUndetermined;
   const noWorkspaceMessage = messages.home_no_workspace();
 
   useLayoutEffect(() => {
@@ -143,14 +151,22 @@ export const HomeRoute = memo(function HomeRoute({
 
     try {
       await attempt.run(async (signal) => {
+        const sendWorkspaceId =
+          workspaceId ?? (activeWorkspace?.selected ? effectiveWorkspaceId : undefined);
+        const expectedWorkspaceId = workspaceId ?? effectiveWorkspaceId;
         const resolution = await resolveWorkspaceChat({
           core: registry.core,
-          ...(workspaceId ? { workspaceId, exactWorkspace: true } : {}),
+          ...(sendWorkspaceId
+            ? { workspaceId: sendWorkspaceId, exactWorkspace: true }
+            : {}),
           locale,
           session: registry.productLease,
           signal,
         });
-        if (resolution.status !== "ready") {
+        if (
+          resolution.status !== "ready" ||
+          (expectedWorkspaceId && resolution.workspaceId !== expectedWorkspaceId)
+        ) {
           throw new Error(noWorkspaceMessage);
         }
 
@@ -224,20 +240,30 @@ export const HomeRoute = memo(function HomeRoute({
   }, []);
   const handlePendingErrorClear = useCallback(() => setPendingError(undefined), []);
 
-  const conversationTarget =
-    chat.state.status === "ready"
-      ? {
-          conversationId: chat.state.conversation.id,
-          groupId: chat.state.groupId,
-          workspaceId: chat.state.workspaceId,
-        }
-      : chat.state.status === "loading" || chat.state.status === "error"
-        ? retainedConversationTarget
-        : undefined;
-  const conversationSummary =
-    chat.state.status === "ready"
-      ? chat.state.conversation
-      : retainedConversationTarget?.summary;
+  const expectedWorkspaceId = workspaceId ?? effectiveWorkspaceId;
+  const readyChat =
+    chat.state.status === "ready" &&
+    (!expectedWorkspaceId || chat.state.workspaceId === expectedWorkspaceId)
+      ? chat.state
+      : undefined;
+  const retainedMatchesWorkspace =
+    retainedConversationTarget &&
+    (!expectedWorkspaceId ||
+      retainedConversationTarget.workspaceId === expectedWorkspaceId)
+      ? retainedConversationTarget
+      : undefined;
+  const conversationTarget = readyChat
+    ? {
+        conversationId: readyChat.conversation.id,
+        groupId: readyChat.groupId,
+        workspaceId: readyChat.workspaceId,
+      }
+    : chat.state.status === "loading" || chat.state.status === "error"
+      ? retainedMatchesWorkspace
+      : undefined;
+  const conversationSummary = readyChat
+    ? readyChat.conversation
+    : retainedMatchesWorkspace?.summary;
 
   return (
     <HomeConversation

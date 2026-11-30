@@ -69,6 +69,7 @@ function publicShareRoute(): Plugin {
 }
 
 const miniAppLinkRequest = /^\/a\/[^/?#]+\/?(?:[?#].*)?$/;
+const imClaimLinkRequest = /^\/im-claim\/[^/?#]+\/?(?:[?#].*)?$/;
 
 const serveMiniAppRoutes: Connect.NextHandleFunction = (req, res, next) => {
   const path = req.url?.split("?")[0];
@@ -81,7 +82,10 @@ const serveMiniAppRoutes: Connect.NextHandleFunction = (req, res, next) => {
     res.end(miniAppRuntimeDocument());
     return;
   }
-  if (req.url && miniAppLinkRequest.test(req.url)) {
+  if (
+    req.url &&
+    (miniAppLinkRequest.test(req.url) || imClaimLinkRequest.test(req.url))
+  ) {
     res.setHeader("cache-control", "no-store");
     res.setHeader("referrer-policy", "no-referrer");
     res.setHeader("x-robots-tag", "noindex");

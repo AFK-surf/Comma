@@ -21,11 +21,7 @@ defmodule SalixAgent.TurnOutcomeTest do
     assert classify([end_turn.(%{"outcome" => "done"}), %{name: "call", args: %{}}]) ==
              :execute_tools
 
-    reply = %{
-      "tool" => "im_api.internal.send_message",
-      "params" => %{},
-      "ifc" => %{"sources" => []}
-    }
+    reply = %{"tool" => "im_api.internal.send_message", "params" => %{}}
 
     # A carried reply settles through the ordinary source-bound send.
     decision = end_turn.(%{"outcome" => "done", "reply" => reply})
@@ -33,7 +29,7 @@ defmodule SalixAgent.TurnOutcomeTest do
     # Dispatch sends the reply itself; history keeps the model's end_turn.
     assert {:reply, "done", [%{name: "call", args: ^reply}], [^decision]} = classify([decision])
 
-    for bad <- [Map.delete(reply, "params"), Map.put(reply, "ifc", false)] do
+    for bad <- [Map.delete(reply, "params"), Map.put(reply, "params", false)] do
       assert classify([end_turn.(%{"outcome" => "done", "reply" => bad})]) == :execute_tools
     end
   end

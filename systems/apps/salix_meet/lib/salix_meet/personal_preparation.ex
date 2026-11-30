@@ -46,7 +46,7 @@ defmodule SalixMeet.PersonalPreparation do
              "and save that person before reading the next. Cite read_recipient for identity. " <>
              "Find supported follow-ups and relevant new progress for this person and meeting. " <>
              "Use only read_shared_source public originals. Submit preparation through publish_personal_report " <>
-             "with this fixed connect_id, user_id and explicit ifc.sources original references. Never copy personal content " <>
+             "with this fixed connect_id, user_id and the tool call ids of the original results in sources. Never copy personal content " <>
              "into the shared report or Task checkpoints. Submit an empty draft with the read originals " <>
              "when no personal action is supported; the basic meeting reminder still goes out. " <>
              "Do not invent deadlines or new work in ten minutes. If next_cursor is non-null, call " <>
@@ -137,10 +137,7 @@ defmodule SalixMeet.PersonalPreparation do
        %{
          "connect_id" => connect_id(plan),
          "recipient" => Map.take(recipient, ~w(user_id email name)),
-         "source_label" =>
-           SalixIFC.Codec.encode_label(
-             SalixIFC.Label.new([{:scope, connect_id(plan), "@" <> recipient["user_id"]}])
-           )
+         "source_label" => ["scope|#{connect_id(plan)}|@#{recipient["user_id"]}"]
        }}
     else
       {:error, :not_found} -> {:error, :meeting_personal_recipient_not_authorized}
@@ -249,7 +246,7 @@ defmodule SalixMeet.PersonalPreparation do
 
   defp requester(_provider, _context), do: nil
 
-  defp source_labels(%{"sources_label" => labels, "declassified" => []})
+  defp source_labels(%{"sources_label" => labels})
        when is_list(labels) and length(labels) <= 32,
        do: {:ok, labels}
 

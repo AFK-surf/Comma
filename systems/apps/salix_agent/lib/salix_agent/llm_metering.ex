@@ -12,10 +12,31 @@ defmodule SalixAgent.LLMMetering do
 
   def before_llm_call(fact), do: safe_call(:before_llm_call, fact)
 
-  def capture_decision(fact, {:ok, %{billing_exemption: "free_router_model"}}),
-    do: Map.put(fact, :billing_exemption, "free_router_model")
+  def capture_decision(fact, {:ok, decision}) when is_map(decision) do
+    fact =
+      if Map.get(decision, :billing_exemption) == "free_router_model" or
+           Map.get(decision, "billing_exemption") == "free_router_model" do
+        Map.put(fact, :billing_exemption, "free_router_model")
+      else
+        Map.delete(fact, :billing_exemption)
+      end
 
-  def capture_decision(fact, _decision), do: Map.delete(fact, :billing_exemption)
+    fact
+    |> put_decision_fact(:authorized_at, decision)
+    |> put_decision_fact(:binding_version, decision)
+  end
+
+  def capture_decision(fact, _decision) do
+    fact
+    |> Map.delete(:billing_exemption)
+    |> Map.delete(:authorized_at)
+    |> Map.delete(:binding_version)
+  end
+
+  defp put_decision_fact(fact, key, decision) do
+    value = Map.get(decision, key) || Map.get(decision, Atom.to_string(key))
+    if is_nil(value), do: Map.delete(fact, key), else: Map.put(fact, key, value)
+  end
 
   @doc """
   The fee check before a platform key serves a platform Router's request in
@@ -34,6 +55,7 @@ defmodule SalixAgent.LLMMetering do
 
     case before_llm_call(fact) do
       :ok -> :ok
+      {:ok, decision} when is_map(decision) -> {:ok, decision}
       {:ok, _decision} -> :ok
       {:error, {:billing_unavailable, decision}} -> {:error, decision}
       {:error, _reason} -> {:error, %{reason: "fee_control_error"}}
@@ -45,16 +67,22 @@ defmodule SalixAgent.LLMMetering do
   a platform Router's route (response meta `"funding"` scope `platform`) is
   platform-funded and settled by the Router's billing (`record` or `deduct`).
   """
-  def served_by(fact, %{"funding" => %{"scope" => "platform", "billing" => billing}})
-      when billing in ["record", "deduct"],
-      do:
-        fact
-        |> Map.delete(:billing_exemption)
-        |> Map.merge(%{
-          credential_scope: "platform",
-          tenant_account_pool: false,
-          settlement: billing
-        })
+  def served_by(fact, %{"funding" => %{"scope" => "platform", "billing" => billing} = funding})
+      when billing in ["record", "deduct"] do
+    fact =
+      case funding["admission_decision"] do
+        decision when is_map(decision) -> capture_decision(fact, {:ok, decision})
+        _ -> fact
+      end
+
+    fact
+    |> Map.delete(:billing_exemption)
+    |> Map.merge(%{
+      credential_scope: "platform",
+      tenant_account_pool: false,
+      settlement: billing
+    })
+  end
 
   def served_by(fact, _meta), do: fact
 

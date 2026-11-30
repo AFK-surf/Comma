@@ -2791,3 +2791,43 @@ msgstr ""
 #: lib/bridge_for_teams_web/controllers/dashboard_onboarding_wizard.ex
 msgid "You do not have access to that organization."
 msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_members.ex
+msgid "Only organization admins can bind Comma workspaces."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_members.ex
+msgid "Only organization admins can unbind Comma workspaces."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_members.ex
+msgid "Only organization admins can update credit caps."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_members.ex
+msgid "That Comma account is already bound to another member in this organization."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_members.ex
+msgid "Couldn't bind Comma workspace."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_members.ex
+msgid "Binding not found."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_members.ex
+msgid "Couldn't unbind Comma workspace."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_members.ex
+msgid "Member does not have an active Team Comma Workspace."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_members.ex
+msgid "Credit cap must be a non-negative number."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_members.ex
+msgid "Couldn't update credit cap."
+msgstr ""

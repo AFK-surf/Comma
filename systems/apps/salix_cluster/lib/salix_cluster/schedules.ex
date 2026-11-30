@@ -141,11 +141,9 @@ defmodule SalixCluster.Schedules do
           "prompt",
           "receiver",
           "payload",
-          # Who this schedule acts for, and what its prompt was written from.
-          # Recorded once, at creation, because a fire has no one to ask
-          # (docs/verification.md).
+          # Who this schedule acts for. Recorded once, at creation, because a
+          # fire has no one to ask.
           "ifc_creator",
-          "ifc_label",
           "meeting_preparation"
         ])
         |> Map.put_new("receiver", "agent")
@@ -483,7 +481,7 @@ defmodule SalixCluster.Schedules do
         source_sent_at_ms: scheduled_for_ms,
         source_timezone: payload["timezone"]
       }
-      |> put_ifc_origin(id, payload)
+      |> put_creator_origin(id, payload)
       |> put_meeting_origin(id, payload, scheduled_for_ms)
 
     delivery_opts =
@@ -495,20 +493,12 @@ defmodule SalixCluster.Schedules do
     SalixAgent.deliver(payload["agent_id"], inbox_payload, delivery_opts)
   end
 
-  # A fire acts with its creator's authority
-  # (`docs/verification.md` §8). The principal is
-  # `{:schedule, id, creator}`, which the kernel keys by the creator — so every
-  # effect this fire causes is decided against the creator's *current*
-  # membership, not against whatever was true when the schedule was made. The
-  # schedule id is carried alongside so a decision, and its archive row, can
-  # say which schedule acted.
-  #
-  # Sealed on the delivery, next to the label the prompt was written under, so
-  # the model can neither supply it nor change it — the same seal an inbound
-  # provider message gets. A schedule with no creator carries nothing and
-  # authorizes nothing, which is the fail-closed reading.
-  defp put_ifc_origin(inbox_payload, id, payload) do
-    case SalixAgent.IFC.schedule_origin(id, payload["ifc_creator"], payload["ifc_label"]) do
+  # A fire acts with its creator's authority: the principal is
+  # `{:schedule, id, creator}`, sealed on the delivery so the model can neither
+  # supply it nor change it. A schedule with no creator carries nothing and
+  # authorizes nothing that needs a person.
+  defp put_creator_origin(inbox_payload, id, payload) do
+    case SalixAgent.Principal.schedule_origin(id, payload["ifc_creator"]) do
       nil -> inbox_payload
       origin -> Map.put(inbox_payload, :trusted_origin, origin)
     end
@@ -811,7 +801,6 @@ defmodule SalixCluster.Schedules do
         "receiver",
         "payload",
         "ifc_creator",
-        "ifc_label",
         "meeting_preparation"
       ])
 

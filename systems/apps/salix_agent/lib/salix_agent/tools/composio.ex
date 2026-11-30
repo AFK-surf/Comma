@@ -49,8 +49,6 @@ defmodule SalixAgent.Tools.Composio do
   @connected_accounts_max_pages 10
   @external_side_effect_opts [safety: "write"]
 
-  alias SalixAgent.IFC.ConnectorLabels
-
   @doc "Tool defs in canonical registry order."
   @spec defs() ::
           [
@@ -196,7 +194,7 @@ defmodule SalixAgent.Tools.Composio do
 
   @doc false
   def check_connection(args, ctx),
-    do: ConnectorLabels.group_audience(do_check_connection(args, ctx), ctx)
+    do: do_check_connection(args, ctx)
 
   defp do_check_connection(args, ctx) do
     connected_account_id = required_arg(args, "connected_account_id")
@@ -282,7 +280,7 @@ defmodule SalixAgent.Tools.Composio do
 
   @doc false
   def list_tools(args, ctx),
-    do: ConnectorLabels.group_audience(do_list_tools(args, ctx), ctx)
+    do: do_list_tools(args, ctx)
 
   defp do_list_tools(args, ctx) do
     toolkit = optional_arg(args, "toolkit")
@@ -339,7 +337,7 @@ defmodule SalixAgent.Tools.Composio do
 
   @doc false
   def get_tool(args, ctx),
-    do: ConnectorLabels.group_audience(do_get_tool(args, ctx), ctx)
+    do: do_get_tool(args, ctx)
 
   defp do_get_tool(args, ctx) do
     tool_slug = args |> required_arg("tool_slug") |> String.upcase()
@@ -371,7 +369,7 @@ defmodule SalixAgent.Tools.Composio do
 
   @doc false
   def list_toolkits_catalog(args, ctx),
-    do: ConnectorLabels.group_audience(do_list_toolkits_catalog(args, ctx), ctx)
+    do: do_list_toolkits_catalog(args, ctx)
 
   defp do_list_toolkits_catalog(args, ctx) do
     query = optional_arg(args, "query")
@@ -415,7 +413,7 @@ defmodule SalixAgent.Tools.Composio do
 
   @doc false
   def execute(args, ctx),
-    do: ConnectorLabels.group_audience(do_execute(args, ctx), ctx)
+    do: do_execute(args, ctx)
 
   defp do_execute(args, ctx) do
     tool_slug = args |> required_arg("tool_slug") |> String.upcase()

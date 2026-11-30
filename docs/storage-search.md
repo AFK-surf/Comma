@@ -78,17 +78,17 @@ Canonical indexing and body archival continue independently. Oversized records r
 New materialized user and runtime messages keep `accepted_input`: `{queue_id, kind, dedupe_key, payload}` from the canonical queue item.
 This immutable value keeps the full accepted payload, including attachment, origin, billing, and reply-obligation metadata.
 It is part of the Session record, not a separate ledger or authority for billing or reply state.
-Flat message fields stay consumer projections. Model, compaction, and public history views omit `accepted_input`, so it cannot bypass disclosure or attachment policy.
+Flat message fields stay consumer projections. Model, handover, and public history views omit `accepted_input`, so it cannot bypass disclosure or attachment policy.
 The sealing byte bound counts these bytes. Older records lack this value and cannot recover discarded metadata.
 
 ### Sealing and recovery
 
 Deploy the reader that restores uncompacted cold context to all serving nodes before deploying this producer.
-Record commits raise the archive target to committed `last_seq`. Logical compaction remains independent.
+Record commits raise the archive target to committed `last_seq`. Logical handover remains independent.
 The Agent's ring Pod discovers 256 pending records or a tail idle for 30 seconds, using `last_activity_at`.
 Each discovery page returns at most 128 control rows and advances past rows that are still waiting.
 An admitted hint also inspects at most 256 payload lengths against the existing 16 MiB segment line.
-Continuous input drains through bounded visits, and idle tails close without model compaction.
+Continuous input drains through bounded visits, and idle tails close without a model call.
 New cuts stop at 256 records or the first byte-line crossing, including an oversized record.
 A matching landed segment retains its original boundary.
 

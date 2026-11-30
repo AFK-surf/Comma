@@ -204,10 +204,12 @@ defmodule CommaWeb.MacAppsPluginTest do
 
     w = CommaWeb.TestWorkers.with_default_worker!(w)
     agent_id = w["default_worker_agent_id"]
-    {:ok, principal} = SalixIFC.Codec.encode_principal({:comma_user, user["id"]})
+    {:ok, principal} = SalixAgent.Principal.encode({:comma_user, user["id"]})
 
     for provider <- ["schedule", "loop"] do
-      ctx = %{trusted_origin: %{"provider" => provider, "ifc" => %{"principal" => principal}}}
+      ctx = %{
+        trusted_origin: %{"provider" => provider, "authority" => %{"principal" => principal}}
+      }
 
       assert {:error, refused} =
                SalixMCP.Provider.call_tool(agent_id, "mac", "calendar_list_events", %{}, ctx)

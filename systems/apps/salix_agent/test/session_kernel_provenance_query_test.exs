@@ -3,16 +3,12 @@ defmodule SalixAgent.SessionKernelProvenanceQueryTest do
   Coverage for the provenance query catalog
   (`runtime/VerifiedKernel/Session/Query/Provenance.lean`).
 
-  The callers `SalixAgent.IFC.Context` and `SalixAgent.ToolCallProvenance`
-  read these queries through the kernel from both a handle and a state map.
-  An empty session answers the fail-closed activation.
+  `SalixAgent.OrganizationScopes` reads these queries through the kernel from
+  both a handle and a state map.
   """
   use SystemsClock.Case, async: false
 
   alias SalixAgent.InternalSession.State
-  alias SalixVerifiedKernel.Session, as: Resident
-
-  defp ask(state, name, args \\ nil), do: Resident.query(Resident.open(state), name, args)
 
   ## Fixtures ---------------------------------------------------------------
 
@@ -36,10 +32,6 @@ defmodule SalixAgent.SessionKernelProvenanceQueryTest do
     )
   end
 
-  defp sealed(label, extra \\ %{}) do
-    Map.merge(%{"integrity" => "command", "label" => label}, extra)
-  end
-
   defp user(id, source_id, extra) do
     Map.merge(
       %{id: id, role: "user", content: "hello #{id}", source_message_id: source_id},
@@ -47,39 +39,14 @@ defmodule SalixAgent.SessionKernelProvenanceQueryTest do
     )
   end
 
-  ## `SalixAgent.IFC.Context` -----------------------------------------------
+  ## `SalixAgent.OrganizationScopes` ---------------------------------------
 
-  test "ifc_context answers an empty session with the fail-closed activation" do
-    assert ask(base(), :ifc_context, {nil, [], nil}) == %{
-             "items" => [],
-             "input_refs" => %{},
-             "requester" => nil,
-             "source_scope" => ["agent_private"],
-             "consumed_refs" => [],
-             "request" => nil
-           }
-  end
-
-  test "IFC.Context.build/2 goes through the kernel from both a handle and a map" do
-    messages = [
-      user(1, "s1", %{trusted_origin: human_origin(%{"ifc" => sealed(["conversation|conv-1"])})})
-    ]
-
-    opts = [source_message_id: "s1", source_message_ids: ["s1"]]
-    state = base(%{messages: messages})
-    expected = SalixAgent.IFC.Context.build(state, opts)
-
-    assert SalixAgent.IFC.Context.build(SalixAgent.InternalSession.open(state), opts) == expected
-    assert expected["request"] == "src:q-1"
-    assert expected["consumed_refs"] == ["src:q-1"]
-  end
-
-  test "IFC.Context.organization_scopes/3 goes through the kernel" do
+  test "OrganizationScopes.of/3 goes through the kernel" do
     messages = [
       user(1, "s1", %{
         trusted_origin:
           human_origin(%{
-            "ifc" => %{"integrity" => "command"},
+            "authority" => %{"integrity" => "command"},
             "meeting_preparation" => %{"scope" => "team"}
           })
       })
@@ -87,13 +54,9 @@ defmodule SalixAgent.SessionKernelProvenanceQueryTest do
 
     state = base(%{messages: messages})
 
-    assert SalixAgent.IFC.Context.organization_scopes(state, ["s1"]) == [%{"scope" => "team"}]
+    assert SalixAgent.OrganizationScopes.of(state, ["s1"]) == [%{"scope" => "team"}]
 
-    assert SalixAgent.IFC.Context.organization_scopes(
-             SalixAgent.InternalSession.open(state),
-             ["s1"]
-           ) == [%{"scope" => "team"}]
+    assert SalixAgent.OrganizationScopes.of(SalixAgent.InternalSession.open(state), ["s1"]) ==
+             [%{"scope" => "team"}]
   end
-
-  ## `SalixAgent.ToolCallProvenance` ----------------------------------------
 end

@@ -20,7 +20,7 @@ defmodule SalixAgent.ScriptRun do
     * `salix.call {"tool", "args"}`: the gateway to every canonical tool the
       calling round may see. The call runs here, in the tool process that
       owns the script, through `SalixAgent.SessionToolDispatch` with the
-      round's own context, so disclosure, IFC and the outer dependency
+      round's own context, so disclosure and the outer dependency
       admission all apply exactly as they do to a direct call. A
       tool failure comes back as data (`{"ok": false, "error": text}`): a
       JSON-RPC error would reach the guest as a bare `SF_HOST_ERROR`.
@@ -365,19 +365,7 @@ defmodule SalixAgent.ScriptRun do
       |> Map.put(:runtime_kind, :script)
       |> Map.put(:defer_tool_observations, true)
 
-    # A host call declares its provenance the same way the `call` envelope
-    # does (docs/verification.md); the object is lifted off the arguments
-    # so the target tool's schema is untouched.
-    {tool_args, ifc} = SalixAgent.IFC.Declaration.lift(args || %{})
-
-    tool_call =
-      %{id: "script-host:" <> random_id(), name: name, args: tool_args}
-      |> then(
-        &if(SalixAgent.IFC.Declaration.present?(%{args: args}),
-          do: Map.put(&1, :ifc, ifc),
-          else: &1
-        )
-      )
+    tool_call = %{id: "script-host:" <> random_id(), name: name, args: args || %{}}
 
     [result] = SessionToolDispatch.execute([tool_call], ctx)
 

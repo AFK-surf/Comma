@@ -14,6 +14,7 @@ defmodule CommaWeb.PluginInstallTools do
   every call waiting for the plugin.
   """
 
+  alias Comma.Workspaces
   alias CommaWeb.ChannelLinkTools
   alias SalixAgent.PluginStore
 
@@ -44,6 +45,58 @@ defmodule CommaWeb.PluginInstallTools do
       end
     end
   end
+
+  @doc """
+  The Router's product plugin catalog (`SalixAgent.PluginCatalog`) for the
+  Workspace whose Group is `group_id`: `{:ok, %{"installed" => entries,
+  "uninstalled" => entries}}`, or an error. The Group comes from the
+  Router's own session configuration, not from a model argument.
+  """
+  def router_catalog(%{tenant_id: tenant_id, group_id: group_id}) do
+    if catalog_repo_available?() do
+      with {:ok, workspace} <- Workspaces.get_by_group(group_id),
+           true <- workspace["salix_tenant_id"] == tenant_id || {:error, :not_found},
+           {:ok, plugins} <- Comma.Plugins.router_catalog(workspace) do
+        {installed, uninstalled} = Enum.split_with(plugins, &(&1["installed"] == true))
+
+        {:ok,
+         %{
+           "installed" => Enum.map(installed, &catalog_entry/1),
+           "uninstalled" => Enum.map(uninstalled, &catalog_entry/1)
+         }}
+      end
+    else
+      {:error, :not_found}
+    end
+  end
+
+  # Simulated Salix worlds (`SystemsSim`) and standalone Salix runs do not own
+  # `Comma.Repo`; touching the host Repo pool from a simulated process blocks
+  # the simulation scheduler.
+  defp catalog_repo_available? do
+    is_nil(:persistent_term.get(SystemsSim.Scheduler, nil)) and
+      is_pid(SystemsRuntime.Proc.whereis(Comma.Repo))
+  end
+
+  defp catalog_entry(plugin) do
+    %{
+      "id" => plugin["id"],
+      "name" => plugin["name"],
+      "summary" => first_sentence(plugin["description"]),
+      "device_local" => plugin["device_local"] == true,
+      "mcp_ids" => plugin["mcp_ids"] || []
+    }
+  end
+
+  # One line per plugin keeps the catalog short.
+  defp first_sentence(text) when is_binary(text) do
+    case Regex.run(~r/\A.*?[.。](?=\s|\z)/su, String.trim(text)) do
+      [sentence] -> sentence
+      nil -> String.trim(text)
+    end
+  end
+
+  defp first_sentence(_text), do: ""
 
   defp device_plugin?(workspace, plugin_id) do
     case PluginStore.get_definition(

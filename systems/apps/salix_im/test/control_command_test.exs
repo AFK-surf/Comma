@@ -118,8 +118,12 @@ defmodule SalixIM.ControlCommandTest do
       do: {:ok, %{"session_id" => session_id, "estimated_context_tokens" => 4_096}}
 
     @impl true
-    def compact_session(_agent_id, _session_id),
+    def handover_session(_agent_id, _session_id, _mode),
       do: {:ok, %{"status" => "noop", "reason" => "no_new_live_messages"}}
+
+    @impl true
+    def set_handover_cold_cache(_agent_id, _session_id, choice),
+      do: {:ok, %{"handover_cold_cache" => choice}}
   end
 
   defmodule ExternalRuntimeAgentControl do
@@ -134,7 +138,11 @@ defmodule SalixIM.ControlCommandTest do
     def session_status(_agent_id, _session_id), do: {:error, :internal_runtime_only}
 
     @impl true
-    def compact_session(_agent_id, _session_id), do: {:error, :internal_runtime_only}
+    def handover_session(_agent_id, _session_id, _mode), do: {:error, :internal_runtime_only}
+
+    @impl true
+    def set_handover_cold_cache(_agent_id, _session_id, _choice),
+      do: {:error, :internal_runtime_only}
   end
 
   defmodule FailedAgentControl do
@@ -161,11 +169,15 @@ defmodule SalixIM.ControlCommandTest do
     end
 
     @impl true
-    def compact_session(_agent_id, _session_id), do: {:ok, %{"status" => "compacted"}}
+    def handover_session(_agent_id, _session_id, _mode), do: {:ok, %{"status" => "handed_over"}}
+
+    @impl true
+    def set_handover_cold_cache(_agent_id, _session_id, choice),
+      do: {:ok, %{"handover_cold_cache" => choice}}
   end
 
   defmodule FreshAgentControl do
-    @moduledoc "A session that has never been compacted."
+    @moduledoc "A session that never started a new context generation."
     @behaviour SalixIM.Ports.AgentControl
 
     @impl true
@@ -186,7 +198,11 @@ defmodule SalixIM.ControlCommandTest do
     end
 
     @impl true
-    def compact_session(_agent_id, _session_id), do: {:ok, %{"status" => "compacted"}}
+    def handover_session(_agent_id, _session_id, _mode), do: {:ok, %{"status" => "handed_over"}}
+
+    @impl true
+    def set_handover_cold_cache(_agent_id, _session_id, choice),
+      do: {:ok, %{"handover_cold_cache" => choice}}
   end
 
   defmodule StubAgentControl do
@@ -241,18 +257,33 @@ defmodule SalixIM.ControlCommandTest do
          "estimated_context_tokens" => 41_203,
          "message_count" => 214,
          "compacted_through" => 180,
+         "generation" => 3,
+         "context_cap" => 100_000,
+         "cache" => %{"state" => "warm", "ttl_ms" => 3_600_000},
          "status" => "active",
          "activity_status" => "thinking"
        }}
     end
 
     @impl true
-    def compact_session(agent_id, session_id) do
+    def handover_session(agent_id, session_id, mode) do
       Agent.update(__MODULE__, fn state ->
-        %{state | calls: [{:compact_session, agent_id, session_id} | state.calls]}
+        %{state | calls: [{:handover_session, agent_id, session_id, mode} | state.calls]}
       end)
 
-      Agent.get(__MODULE__, &Map.get(&1, :compact_result, {:ok, %{"status" => "compacted"}}))
+      Agent.get(
+        __MODULE__,
+        &Map.get(&1, :handover_result, {:ok, %{"status" => "handed_over", "reason" => "manual"}})
+      )
+    end
+
+    @impl true
+    def set_handover_cold_cache(agent_id, session_id, choice) do
+      Agent.update(__MODULE__, fn state ->
+        %{state | calls: [{:set_handover_cold_cache, agent_id, session_id, choice} | state.calls]}
+      end)
+
+      {:ok, %{"handover_cold_cache" => choice}}
     end
   end
 
@@ -556,8 +587,10 @@ defmodule SalixIM.ControlCommandTest do
       assert req.params["channel"] == "C1"
       assert req.params["thread_ts"] == "100.000"
       assert req.params["text"] =~ "claude-opus-5 (anthropic)"
-      assert req.params["text"] =~ "41,203 / 128,000 tokens (32%)"
-      assert req.params["text"] =~ "214 (compacted through #180)"
+      assert req.params["text"] =~ "41,203 / 128,000 tokens (32%, soft cap 100,000)"
+      assert req.params["text"] =~ "Generation: 3"
+      assert req.params["text"] =~ "Cache: warm"
+      assert req.params["text"] =~ "214 (generation starts after #180)"
       # The state annotation is the operationally useful half of this line —
       # it is how a chat user learns the agent is thinking, waiting or failed.
       assert req.params["text"] =~ "Session: #{session_id} (thinking)"
@@ -565,39 +598,70 @@ defmodule SalixIM.ControlCommandTest do
       refute_router_message(ctx.group_id, "cmd-status")
     end
 
-    test "clear switches only the group's Router and replies in the source thread", ctx do
+    test "clear starts a new generation of the same Router session", ctx do
       assert {:ok, session_id} =
                SalixIM.ProviderConnects.agent_group_router_session_id(ctx.agent_id, ctx.group_id)
 
-      assert {:ok, group} = SalixIM.GroupDirectory.get_group(ctx.group_id)
-
       assert {:ok, :command} = enqueue(ctx, "<salix-command>clear</salix-command>", "cmd-clear")
 
-      assert [{:switch_router_session, agent_id, tenant_id, ^session_id}] =
+      assert [{:handover_session, agent_id, ^session_id, "clear"}, {:session_status, _, _}] =
                StubAgentControl.calls()
 
       assert agent_id == ctx.agent_id
-      assert tenant_id == group["tenant_id"]
       req = MockSlack.last_request("chat.postMessage")
       assert req.params["channel"] == "C1"
       assert req.params["thread_ts"] == "100.000"
-      assert req.params["text"] =~ "Started a new Router session: ses1_0000000000000007002"
-      assert req.params["text"] =~ "all chats"
+      assert req.params["text"] =~ "Started a new context generation (same session)."
       refute_router_message(ctx.group_id, "cmd-clear")
     end
 
-    test "compact triggers a compaction and reports the resulting context", ctx do
+    test "handover starts a new generation and reports the resulting context", ctx do
       assert {:ok, :command} =
-               enqueue(ctx, "<salix-command>compact</salix-command>", "cmd-compact")
+               enqueue(ctx, "<salix-command>handover</salix-command>", "cmd-handover")
 
-      assert [{:compact_session, _agent, _session}, {:session_status, _, _}] =
+      assert [{:handover_session, _agent, _session, "afresh"}, {:session_status, _, _}] =
                StubAgentControl.calls()
 
       req = MockSlack.last_request("chat.postMessage")
-      assert req.params["text"] =~ "Compaction complete."
+      assert req.params["text"] =~ "Started a new context generation (same session)."
       assert req.params["text"] =~ "41,203 / 128,000 tokens"
 
+      refute_router_message(ctx.group_id, "cmd-handover")
+    end
+
+    test "compact is the former name of handover", ctx do
+      assert {:ok, :command} =
+               enqueue(ctx, "<salix-command>compact</salix-command>", "cmd-compact")
+
+      assert [{:handover_session, _agent, _session, "afresh"}, {:session_status, _, _}] =
+               StubAgentControl.calls()
+
+      req = MockSlack.last_request("chat.postMessage")
+      assert req.params["text"] =~ "compact is now handover"
       refute_router_message(ctx.group_id, "cmd-compact")
+    end
+
+    test "handover auto sets the session's own cold-cache choice", ctx do
+      for {argument, choice, reply} <- [
+            {"on", true, "on"},
+            {"off", false, "off"},
+            {"default", nil, "follows the Group default"}
+          ] do
+        assert {:ok, :command} =
+                 enqueue(
+                   ctx,
+                   "<salix-command>handover auto #{argument}</salix-command>",
+                   "cmd-auto-#{argument}"
+                 )
+
+        assert {:set_handover_cold_cache, _agent, _session, ^choice} =
+                 List.last(StubAgentControl.calls())
+
+        assert MockSlack.last_request("chat.postMessage").params["text"] =~ reply
+      end
+
+      assert {:error, {:bad_argument, "handover"}} =
+               ControlCommand.parse("<salix-command>handover sideways</salix-command>")
     end
 
     test "VFS commands default to denied, remain intercepted, and read no workspace", ctx do
@@ -816,12 +880,16 @@ defmodule SalixIM.ControlCommandTest do
       event = slack_mention_event(ctx, "compact")
 
       assert {:ok, :accepted} = slack_event(ctx, "Ev-replay", event)
-      assert [{:compact_session, _, _}, {:session_status, _, _}] = StubAgentControl.calls()
+
+      assert [{:handover_session, _, _, "afresh"}, {:session_status, _, _}] =
+               StubAgentControl.calls()
 
       # Same event id again: the receipt already exists, so the legacy path
       # answers duplicate without re-running.
       assert {:ok, :duplicate} = slack_event(ctx, "Ev-replay", event)
-      assert [{:compact_session, _, _}, {:session_status, _, _}] = StubAgentControl.calls()
+
+      assert [{:handover_session, _, _, "afresh"}, {:session_status, _, _}] =
+               StubAgentControl.calls()
     end
   end
 

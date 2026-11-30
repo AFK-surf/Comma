@@ -2,7 +2,10 @@ import { firstTouch, sanitizeAttribution, webPersistence } from "@comma/analytic
 import posthog, { type PostHog, type CaptureResult } from "posthog-js";
 import { uiClock } from "@comma/ui/clock";
 import { getActiveCommaConfig } from "@comma/config";
-import type { SessionLifecycleSnapshot } from "@comma/session-contract";
+import {
+  sessionPrincipalKind,
+  type SessionLifecycleSnapshot,
+} from "@comma/session-contract";
 import type { AudioCaptureTranscriptionFailed, NativeInfo } from "@comma/native-bridge";
 import type { CoreFailure } from "@comma/core-client";
 import type { SessionLifecycleProjectionSource } from "../session/react";
@@ -48,6 +51,11 @@ const eventNames = new Set([
   "comma_checkout_open_failed",
   "comma_billing_returned",
   "comma_channels_opened",
+  "comma_im_claim_viewed",
+  "comma_im_claim_login_started",
+  "comma_im_claim_confirmed",
+  "comma_im_claim_succeeded",
+  "comma_im_claim_failed",
 ]);
 
 // PostHog enriches even manually captured events. Keep that enrichment bounded:
@@ -95,6 +103,22 @@ const propertyNames = new Set([
   "widget_reason",
   "plan_key",
   "billing_entry",
+  "provider",
+  "claim_outcome",
+]);
+
+const imClaimProviders = new Set<unknown>(["imessage", "telegram"]);
+const imClaimOutcomes = new Set<unknown>([
+  "valid",
+  "invalid",
+  "unavailable",
+  "connected",
+  "already_redeemed",
+  "channel_already_linked",
+  "guest_forbidden",
+  "forbidden",
+  "busy",
+  "signed_out",
 ]);
 
 export function sanitizeCommaAnalyticsEvent(event: CaptureResult | null) {
@@ -118,6 +142,8 @@ export function sanitizeCommaAnalyticsEvent(event: CaptureResult | null) {
   )
     delete properties.plan_key;
   if (!billingEntries.has(properties.billing_entry)) delete properties.billing_entry;
+  if (!imClaimProviders.has(properties.provider)) delete properties.provider;
+  if (!imClaimOutcomes.has(properties.claim_outcome)) delete properties.claim_outcome;
   if (event.event === "$pageview") {
     // A stable product route, never a filesystem URL or a URL with OAuth handles.
     properties.$current_url = `comma://client${properties.route}`;
@@ -169,6 +195,9 @@ export function commaAnalyticsRoute(hash: string): string {
   const path = hash.replace(/^#/, "").split(/[?#]/, 1)[0] || "/";
   if (["/", "/inbox", "/tasks", "/plugins", "/settings"].includes(path)) {
     return path;
+  }
+  if (/^\/im-claim\/[^/]+\/?$/.test(path)) {
+    return "/im-claim/:token";
   }
   if (/^\/(inbox|tasks)\/[^/]+\/[^/]+\/[^/]+\/?$/.test(path)) {
     return `/${path.split("/")[1]}/:workspaceId/:groupId/:conversationId`;
@@ -386,7 +415,10 @@ function report(
     sessionResolved = true;
     analytics.sessionResolved = true;
     const userId =
-      snapshot.phase === "signed_in" ? snapshot.principal.userId : undefined;
+      snapshot.phase === "signed_in" &&
+      sessionPrincipalKind(snapshot.principal) !== "guest"
+        ? snapshot.principal.userId
+        : undefined;
     if (firstSnapshot)
       safely(() => {
         const previousUser = client.get_property("$user_id");
@@ -656,6 +688,34 @@ export function captureCommaBilling(
 export function captureCommaChannelsOpened() {
   if (active?.sessionResolved)
     safely(() => active?.client.capture("comma_channels_opened", {}));
+}
+
+export type ImClaimAnalyticsProvider = "imessage" | "telegram";
+export type ImClaimAnalyticsOutcome =
+  | "valid"
+  | "invalid"
+  | "unavailable"
+  | "connected"
+  | "already_redeemed"
+  | "channel_already_linked"
+  | "guest_forbidden"
+  | "forbidden"
+  | "busy"
+  | "signed_out";
+
+export function captureCommaImClaim(
+  event:
+    | "comma_im_claim_viewed"
+    | "comma_im_claim_login_started"
+    | "comma_im_claim_confirmed"
+    | "comma_im_claim_succeeded"
+    | "comma_im_claim_failed",
+  properties: {
+    provider?: ImClaimAnalyticsProvider | undefined;
+    claim_outcome?: ImClaimAnalyticsOutcome | undefined;
+  } = {}
+) {
+  if (active?.sessionResolved) safely(() => active?.client.capture(event, properties));
 }
 
 export function markCommaClientReady() {

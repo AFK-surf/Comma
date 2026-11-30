@@ -125,12 +125,6 @@ defmodule SalixAgent.ToolResultProjection do
       "status" => candidate.status,
       "is_error" => candidate.is_error
     }
-    |> then(fn event ->
-      case field(candidate.result, :ifc) do
-        %{} = ifc -> Map.put(event, "ifc", ifc)
-        _ -> event
-      end
-    end)
   end
 
   @doc """

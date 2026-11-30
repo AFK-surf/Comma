@@ -16,7 +16,7 @@ import VerifiedKernel.Session.Restart
 import VerifiedKernel.Session.Request
 import VerifiedKernel.Session.ArchiveMatch
 import VerifiedKernel.Session.LoopHost
-import VerifiedKernel.Session.CompactionHost
+import VerifiedKernel.Session.HandoverHost
 import VerifiedKernel.Session.WriteValidation
 import VerifiedKernel.Session.FenceStamp
 import VerifiedKernel.Session.RepairHost
@@ -28,7 +28,7 @@ open Data
 def queryTable : OpTable :=
   StateQuery.table ++ ReplyQuery.table ++ RoundQuery.table ++ CompactionQuery.table ++
     RepairQuery.table ++ RuntimeQuery.table ++ StorageQuery.table ++
-    ProvenanceQuery.table ++ Fork.queryTable ++ Command.table ++ Presentation.table ++ ScheduledPresentation.table ++ Settlement.table ++ Restart.table ++ Request.table ++ ArchiveMatch.table ++ LoopHost.table ++ CompactionHost.table ++ WriteValidation.table ++ FenceStamp.table ++ RepairHost.table ++ recordAdmissionTable
+    ProvenanceQuery.table ++ Fork.queryTable ++ Command.table ++ Presentation.table ++ ScheduledPresentation.table ++ Settlement.table ++ Restart.table ++ Request.table ++ ArchiveMatch.table ++ LoopHost.table ++ HandoverHost.table ++ WriteValidation.table ++ FenceStamp.table ++ RepairHost.table ++ recordAdmissionTable
 
 /-- Every lifecycle operation the host can run over a resident state. -/
 def lifecycleTable : OpTable := Lifecycle.table ++ Fork.lifecycleTable

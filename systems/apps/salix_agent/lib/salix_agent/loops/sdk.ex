@@ -162,16 +162,33 @@ defmodule SalixAgent.Loops.Sdk do
     call returns `SF_CLOSED` or an error: return.
   * `loop.webhook` enables a secret URL for this Loop. `loop.list` and
     `loop.get` return the saved URL. External senders POST a JSON object
-    without an Authorization header. The topic is `webhook` and the payload
-    is the full object. Send `Idempotency-Key` for retries. Without it,
-    each request has a fresh event ID. Treat the URL as a credential.
+    up to 2 MiB without an Authorization header. The topic is `webhook`.
+    Top-level `_webhook` is reserved for server metadata and stripped from
+    inbound bodies. Payloads pass through when the full event envelope
+    (`{event_id, topic, payload}`) fits in <= 16 KiB (adding `serde_json`
+    expansion budget only for scientific-notation floats and out-of-64-bit
+    integers), payload depth <= 31 (envelope depth <= 32), and <= 4000
+    payload nodes (attaching `_webhook.headers` when allowlisted routing
+    headers such as `X-GitHub-Event` are present and still fit); otherwise
+    they compact deterministically to <= 12 KiB (full envelope <= 16 KiB)
+    and <= 1024 nodes, keeping priority fields and `_webhook`
+    (`truncated: true`, re-encoded `original_bytes`, allowlisted `headers`).
+    Non-webhook ingress (`loop.send`, group events, product events) and
+    historical pending replay keep original payloads without truncation.
+    Event ID priority is `Idempotency-Key` (trimmed, <= 128 bytes), then
+    `X-GitHub-Delivery`, then `X-Delivery-Id` (single-value token, HTTP OWS
+    `SP`/`HTAB` trimmed only, <= 128 bytes; invalid UTF-8, multi-value,
+    whitespace/Unicode whitespace, control chars, or comma `,` returns
+    `422`; GitHub manual Redeliver reuses the same GUID and deduplicates);
+    if all three are absent, a fresh ID is generated. Treat the URL as a
+    credential.
   * Tools run with the Loop's own sealed origin and the creator's
     authority. Read tools, SSH tools, the external environment tools and
     `web.http_request`, `composio.execute`, and `decide` are the tools a Loop may call. Salix messaging,
     memory, workspace and schedule writes are never callable. Give tool
     calls a timeout of at least 10000 ms; the host runs them under your
     deadline.
-  * `composio.execute` calls connected provider tools, including writes, under the Agent's existing disclosure and IFC checks. Use a fixed tool slug and account.
+  * `composio.execute` calls connected provider tools, including writes, under the Agent's existing tool disclosure. Use a fixed tool slug and account.
     `composio.create_trigger` binds a provider watch to this Loop from a normal Agent round.
     Incoming Composio events use the trigger slug as topic and provider event ID for retries.
   * For a product event (`meeting.completed`: a meeting of this workspace

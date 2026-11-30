@@ -228,6 +228,12 @@ export const TOPICS = {
    * (`workspace.select`), else its first (read again when shown).
    */
   workspace: { prefer: ["string", "def"] },
+  /** All workspaces the signed-in account belongs to, plus the active workspace id. */
+  workspaces: {},
+  /** Pending team workspace invitations waiting for the signed-in person's acceptance. */
+  teamWorkspaceInvitations: {},
+  /** Same-org colleagues for a team workspace (`workspace`: team workspace id, or active). */
+  teamColleagues: { workspace: ["string", "def"] },
   /** The signed-in account's profile (kept on the device; read again whenever a surface first shows it). */
   profile: {},
   /** The account's open sessions, this one first (read whenever a surface first shows it). */
@@ -1158,6 +1164,22 @@ export interface BillingSubscription {
     | undefined;
 }
 
+export interface BillingTeamPool {
+  status?: string | null | undefined;
+  org_name?: string | null | undefined;
+  purchased_seats?: number | null | undefined;
+  pool_total_credits?: number | null | undefined;
+  pool_used_credits?: number | null | undefined;
+  pool_remaining_credits?: number | null | undefined;
+  member_cap_credits?: number | null | undefined;
+  member_used_credits?: number | null | undefined;
+  member_remaining_credits?: number | null | undefined;
+  effective_remaining_credits?: number | null | undefined;
+  cap_is_custom?: boolean | undefined;
+  period_start?: string | null | undefined;
+  period_end?: string | null | undefined;
+}
+
 /** A workspace's balance and subscription. */
 export interface BillingSummary {
   billing_account_id: string;
@@ -1166,6 +1188,11 @@ export interface BillingSummary {
   /** The credits that pay only for cloud sandboxes and storage. An older server does not send them. */
   non_llm_credits?: number | undefined;
   non_llm_credits_expires_at?: string | null | undefined;
+  workspace_kind?: WorkspaceKind | undefined;
+  org_id?: string | null | undefined;
+  org_name?: string | null | undefined;
+  managed_by_org?: boolean | undefined;
+  team_pool?: BillingTeamPool | null | undefined;
   active_subscription?: BillingSubscription | null | undefined;
   active_grants: BillingGrant[];
 }
@@ -2705,9 +2732,14 @@ export type FileSource =
   /** The avatar of the person who sent a Task request to the workspace, for its owner. */
   | { source: "sender-avatar"; workspace: string; request: string; revision: string }
   /** The avatar of the person a request the signed-in person sent went to. */
-  | { source: "recipient-avatar"; request: string; revision: string }
+  | {
+      source: "recipient-avatar";
+      request: string;
+      revision: string;
+      workspace?: string;
+    }
   /** The avatar of a person the signed-in person may send requests to, through their grant. */
-  | { source: "target-avatar"; grant: string; revision: string }
+  | { source: "target-avatar"; grant: string; revision: string; workspace?: string }
   /** The avatar of a person who holds an active grant on the signed-in person's workspace. */
   | { source: "grant-avatar"; workspace: string; grant: string; revision: string }
   /** The avatar of a person in a Collaborative Task the signed-in person hosts or joined. */
@@ -3026,15 +3058,63 @@ export interface WorkspaceChatValue {
   provisioning?: { workspaceId: string; groupId: string; retryAfterSeconds: number };
 }
 
+export type WorkspaceKind = "standard" | "guest" | "team";
+
+export interface WorkspaceSummary {
+  id: string;
+  groupId: string;
+  name: string;
+  kind?: WorkspaceKind | undefined;
+  orgId?: string | null | undefined;
+  orgName?: string | null | undefined;
+  cftConnected?: boolean | undefined;
+}
+
 /** `workspace`: null when the account has none. */
 export interface ResolvedWorkspace {
   status: "loading" | "ready" | "error";
-  workspace: { id: string; groupId: string; name: string } | null;
+  workspace: WorkspaceSummary | null;
   /**
    * With no `prefer`: whether a workspace was ever selected (`workspace.select`) for this account, rather than the
    * first one taken by default.
    */
   selected?: boolean;
+}
+
+export interface WorkspacesValue {
+  status: "loading" | "ready" | "error";
+  activeWorkspaceId: string | null;
+  workspaces: WorkspaceSummary[];
+}
+
+export interface TeamWorkspaceInvitation {
+  bindingId: string;
+  bindingVersion: number;
+  orgId: string;
+  orgName: string;
+  commaEmail: string;
+  invitedAt: string | null;
+}
+
+export interface TeamWorkspaceInvitationsValue {
+  status: "loading" | "ready" | "error";
+  degraded: boolean;
+  invitations: TeamWorkspaceInvitation[];
+}
+
+export interface TeamColleague {
+  bftUserId: string;
+  commaUserId?: string | null | undefined;
+  workspaceId?: string | null | undefined;
+  name: string | null;
+  email: string | null;
+  connected: boolean;
+}
+
+export interface TeamColleaguesValue {
+  status: "loading" | "ready" | "error";
+  workspaceId: string | null;
+  colleagues: TeamColleague[];
 }
 
 /** The signed-in account's profile. `locale`: the account's app language, null until a device reports one. */
@@ -3978,6 +4058,9 @@ export interface TopicValues {
   download: DownloadValue;
   fileStream: FileStreamValue;
   workspace: ResolvedWorkspace;
+  workspaces: WorkspacesValue;
+  teamWorkspaceInvitations: TeamWorkspaceInvitationsValue;
+  teamColleagues: TeamColleaguesValue;
   marks: MarksValue;
   /** None: 自动. */
   screenQuality: { quality: ScreenQuality | null };
@@ -4775,6 +4858,31 @@ export interface Calls {
   };
   /** The workspace the app works in from now on, on every window (kept with the account until it signs out). */
   "workspace.select": { params: { workspace: string }; result: null };
+  /** Re-reads the signed-in account's workspace list on demand (e.g. after a workspace load error). */
+  "workspace.refresh": { params: Record<string, never>; result: null };
+  /** Re-reads pending team workspace invitations. */
+  "teamWorkspaceInvitations.refresh": {
+    params: { minIntervalMs?: number };
+    result: null;
+  };
+  /** Accepts a pending team workspace invitation and provisions the team workspace. */
+  "teamWorkspaceInvitations.accept": {
+    params: { bindingId: string; bindingVersion: number };
+    result: { workspace: WorkspaceSummary | null };
+  };
+  /** Declines a pending team workspace invitation. */
+  "teamWorkspaceInvitations.decline": {
+    params: { bindingId: string; bindingVersion: number };
+    result: null;
+  };
+  /** Connects with a same-org colleague in a team workspace for People task requests. */
+  "teamColleagues.connect": {
+    params: {
+      workspace: string;
+      targetWorkspaceId: string;
+    };
+    result: null;
+  };
   /**
    * A drop on the Task board: `visible`, the bucket's shown cards in their new order, takes the slots they held among
    * the stored ones (hidden Tasks keep theirs). Shown at once; saved one write at a time per bucket, the newest drop
@@ -5223,6 +5331,19 @@ export interface Calls {
   "emailChange.confirm": {
     params: { challengeId: string; code: string };
     result: { email: string };
+  };
+  /** Unauthenticated preview of an IM guest Magic Link claim token (provider, masked handle, expiry). */
+  "imGuest.claim.preview": {
+    params: { token: string };
+    result: ImGuestClaimPreviewResult;
+  };
+  /**
+   * Redeems an IM guest Magic Link into the signed-in registered account's Workspace, with bounded retry on
+   * `workspace_provisioning` and channel lock contention (`*_link_busy`).
+   */
+  "imGuest.claim.redeem": {
+    params: { token: string; workspaceId?: string; replaceExisting?: boolean };
+    result: ImGuestClaimRedeemResult;
   };
   /**
    * Registers the device's APNs token (`token`, of `environment`) for the session `session`, to be told of
@@ -6101,9 +6222,15 @@ export interface Calls {
     };
     result: { status: TaskRequestStatus };
   };
-  "taskRequests.withdraw": { params: { request: string }; result: null };
+  "taskRequests.withdraw": {
+    params: { request: string; workspace?: string };
+    result: null;
+  };
   /** Hides a decided sent request from the sender's lists on the server; leaves the recipient's Task untouched. */
-  "taskRequests.hide": { params: { request: string }; result: null };
+  "taskRequests.hide": {
+    params: { request: string; workspace?: string };
+    result: null;
+  };
   "collaborations.refresh": { params: Record<string, never>; result: null };
   /** Join a Collaborative Task one is invited to, decline the invite, or leave the Task. */
   "collaborations.answer": {
@@ -7003,6 +7130,11 @@ export type ChatViewTarget = {
 
 /** Where each topic's keyed lists are: a change to one item goes out as that item's change. */
 export const TOPIC_SPECS: Record<string, KeyedSpec> = {
+  workspaces: { fields: { workspaces: byId } },
+  teamWorkspaceInvitations: {
+    fields: { invitations: { key: ["bindingId", "bindingVersion"] } },
+  },
+  teamColleagues: { fields: { colleagues: { key: ["bftUserId"] } } },
   plugins: { fields: { plugins: byId, categories: byId } },
   onboardingApps: { fields: { rows: byId } },
   tasks: { fields: { items: byId, workspaces: byId } },
@@ -7109,6 +7241,9 @@ export const TOPIC_SPECS: Record<string, KeyedSpec> = {
   },
   taskLabels: { fields: { catalog: { fields: { labels: byId } } } },
   taskMembers: { fields: { members: byIndex } },
+  collaborations: {
+    fields: { items: { key: ["id"], item: { fields: { members: byIndex } } } },
+  },
   recommendations: {
     fields: { envelope: { fields: { settings: { fields: { sources: byIndex } } } } },
   },
@@ -7517,3 +7652,30 @@ export interface MeetingRecorderValue {
     recording: MeetingRecording;
   } | null;
 }
+
+export type ImGuestProvider = "imessage" | "telegram";
+
+export type ImGuestClaimPreviewResult =
+  | {
+      status: "valid";
+      provider: ImGuestProvider;
+      peerHint: string;
+      expiresAt: number;
+    }
+  | { status: "invalid" }
+  | { status: "unavailable" };
+
+export type ImGuestClaimRedeemResult =
+  | {
+      status: "connected";
+      provider: ImGuestProvider;
+      workspaceId: string | null;
+      alreadyRedeemed: boolean;
+      importStatus: string | null;
+    }
+  | { status: "channel_already_linked"; provider: ImGuestProvider }
+  | { status: "invalid" }
+  | { status: "guest_forbidden" }
+  | { status: "forbidden" }
+  | { status: "busy" }
+  | { status: "unavailable" };

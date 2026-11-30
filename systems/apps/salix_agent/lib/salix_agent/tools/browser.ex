@@ -167,7 +167,7 @@ defmodule SalixAgent.Tools.Browser do
         body = Base.decode64!(data)
 
         case SalixAgent.FileBackend.prepare_write(
-               SalixAgent.StorageAuthorization.replacing_content(ctx),
+               ctx,
                path,
                body
              ) do

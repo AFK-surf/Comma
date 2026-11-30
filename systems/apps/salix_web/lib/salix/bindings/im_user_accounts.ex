@@ -74,7 +74,7 @@ defmodule Salix.Bindings.IMUserAccounts do
   end
 
   defp own_bot_user?(person, binding, acting) do
-    case SalixIFC.Codec.decode_principal(person) do
+    case SalixAgent.Principal.decode(person) do
       {:ok, {:provider_user, connect_id, open_id}} ->
         present?(open_id) and open_id == binding["provider_account_id"] and
           connect_id == field(acting, "connect_id")

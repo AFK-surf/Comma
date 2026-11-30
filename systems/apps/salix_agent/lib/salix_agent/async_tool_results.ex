@@ -92,16 +92,6 @@ defmodule SalixAgent.AsyncToolResults do
     type = if status == "failed", do: "async_tool_call_failed", else: "async_tool_call_completed"
     now = completed_at_ms || SystemsClock.system_time(:millisecond)
 
-    result =
-      case raw_field(pending, :ifc_view_label) do
-        label when is_list(label) ->
-          ifc = raw_field(result, :ifc) || %{"label" => ["agent_private"]}
-          result |> Map.delete(:ifc) |> Map.put("ifc", Map.put(ifc, "view_label", label))
-
-        _ ->
-          result
-      end
-
     %{
       "type" => type,
       "session_id" => session_id(pending),

@@ -706,4 +706,529 @@ describe("taskFeed topic and calls", () => {
     await t.time.pass(6_000, 1_000);
     expect(stream!.closed).toBe(true);
   });
+
+  it("drops archived page-2 tasks on refresh and persists the reconciled pages across restart", async () => {
+    const host = new FakeHost();
+    let page2Entries = [
+      rawEntry("tfe_done_old_1", { task_status: "completed" }),
+      rawEntry("tfe_done_old_2", { task_status: "completed" }),
+    ];
+    let page1HasMore = true;
+
+    host.api.on("GET", feedA, (req) => {
+      const url = new URL(`https://api.comma.test${req.path}`);
+      if (url.searchParams.get("cursor") === "cur_p2") {
+        return json(200, {
+          entries: page2Entries,
+          has_more: false,
+          next_cursor: null,
+        });
+      }
+      return json(200, {
+        entries: [rawEntry("tfe_recent_1", { task_status: "active" })],
+        has_more: page1HasMore,
+        next_cursor: page1HasMore ? "cur_p2" : null,
+      });
+    });
+
+    const first = setup(host);
+    first.core.observeSession(signedIn());
+    const feed = first.watch({ topic: "taskFeed", workspace: "wsp_a" });
+    await first.time.pass(100);
+
+    const loadMore = first.client.call("taskFeed.loadMore", {
+      workspace: "wsp_a",
+      cursor: "cur_p2",
+    });
+    await first.time.pass(100);
+    await loadMore;
+    expect(feed.get().entries.map((e) => e.id)).toEqual([
+      "tfe_recent_1",
+      "tfe_done_old_1",
+      "tfe_done_old_2",
+    ]);
+
+    // Archive one page-2 task on the server and emit SSE invalidation: page 2 is re-read and reconciled.
+    page2Entries = [rawEntry("tfe_done_old_2", { task_status: "completed" })];
+    first.api.open(eventsA)!.event(invalidated("v2"));
+    await first.time.pass(100);
+    expect(feed.get().entries.map((e) => e.id)).toEqual([
+      "tfe_recent_1",
+      "tfe_done_old_2",
+    ]);
+
+    // Archive the last page-2 task so the feed shrinks to 1 page (has_more = false).
+    page2Entries = [];
+    page1HasMore = false;
+    first.api.open(eventsA)!.event(invalidated("v3"));
+    await first.time.pass(100);
+    expect(feed.get().entries.map((e) => e.id)).toEqual(["tfe_recent_1"]);
+    expect(feed.get().hasMore).toBe(false);
+    first.core.close();
+
+    // Persisted SQLite cache must no longer contain the archived page-2 tasks on offline restart.
+    host.api.on("GET", feedA, offline());
+    const second = setup(host);
+    host.api.on("GET", "/v1/comma/workspaces", offline());
+    second.core.observeSession(signedIn());
+    const cached = second.watch({ topic: "taskFeed", workspace: "wsp_a" });
+    await second.time.pass(100);
+    expect(cached.get().entries.map((e) => e.id)).toEqual(["tfe_recent_1"]);
+    expect(cached.get().hasMore).toBe(false);
+  });
+
+  it("evicts archived tasks immediately on tasks.archive and invalidates freshness while feed is unsubscribed", async () => {
+    const t = setup();
+    let archivedOnServer = false;
+    t.api.on("GET", feedA, (req) => {
+      const url = new URL(`https://api.comma.test${req.path}`);
+      if (url.searchParams.get("cursor") === "cur_p2") {
+        return json(200, {
+          entries: archivedOnServer
+            ? []
+            : [rawEntry("tfe_old_done", { task_status: "completed" })],
+          has_more: false,
+          next_cursor: null,
+        });
+      }
+      return json(200, {
+        entries: [rawEntry("tfe_recent", { task_status: "active" })],
+        has_more: !archivedOnServer,
+        next_cursor: archivedOnServer ? null : "cur_p2",
+      });
+    });
+    t.api.on("GET", "/v1/comma/groups/grp_a/conversations", {
+      data: [],
+      has_more: false,
+    });
+    t.api.on("GET", "/v1/comma/groups/grp_a/task-summaries", {
+      data: [],
+      has_more: false,
+    });
+    t.api.on(
+      "POST",
+      "/v1/comma/groups/grp_a/conversations/cnv_tfe_old_done/archive",
+      () => {
+        archivedOnServer = true;
+        return json(200, {
+          id: "cnv_tfe_old_done",
+          group_id: "grp_a",
+          kind: "agent_task",
+          status: "archived",
+          title: "Task tfe_old_done",
+          updated_at: 1_795_195_100,
+          archived_at: 1_795_195_100,
+          archived_from_status: "completed",
+        });
+      }
+    );
+
+    t.core.observeSession(signedIn());
+    const firstSub = t.watch({ topic: "taskFeed", workspace: "wsp_a" });
+    await t.time.pass(100);
+    const loadMore = t.client.call("taskFeed.loadMore", {
+      workspace: "wsp_a",
+      cursor: "cur_p2",
+    });
+    await t.time.pass(100);
+    await loadMore;
+    expect(firstSub.get().entries.map((e) => e.id)).toEqual([
+      "tfe_recent",
+      "tfe_old_done",
+    ]);
+
+    // Unsubscribe and wait past eviction (6s), still within the 15s freshness window.
+    firstSub.unsub();
+    await t.time.pass(6_000, 1_000);
+    const getsBeforeArchive = t.api.seen("GET", feedA).length;
+
+    const archivePromise = t.client.call("tasks.archive", {
+      group: "grp_a",
+      conversation: "cnv_tfe_old_done",
+      action: "archive",
+      version: 1_795_195_000,
+    });
+    await t.time.pass(100);
+    await archivePromise;
+
+    // Resubscribing within 15s immediately shows the pruned cache (no flash of the archived task)
+    // and triggers a fresh GET instead of reusing the stale freshness window.
+    const release = t.api.hold("GET", feedA);
+    const secondSub = t.watch({ topic: "taskFeed", workspace: "wsp_a" });
+    await t.time.pass(50);
+    expect(secondSub.get().entries.map((e) => e.id)).toEqual(["tfe_recent"]);
+
+    release();
+    await t.time.pass(100);
+    expect(t.api.seen("GET", feedA).length).toBeGreaterThan(getsBeforeArchive);
+    expect(secondSub.get().entries.map((e) => e.id)).toEqual(["tfe_recent"]);
+    expect(secondSub.get().hasMore).toBe(false);
+  });
+
+  it("prunes archived tasks observed via tasks list refresh while feed is unsubscribed", async () => {
+    const t = setup();
+    let archivedOnServer = false;
+    t.api.on("GET", feedA, () =>
+      json(200, {
+        entries: archivedOnServer
+          ? [rawEntry("tfe_keep", { task_status: "active" })]
+          : [
+              rawEntry("tfe_keep", { task_status: "active" }),
+              rawEntry("tfe_remote_archived", { task_status: "completed" }),
+            ],
+        has_more: false,
+        next_cursor: null,
+      })
+    );
+    t.api.on("GET", "/v1/comma/groups/grp_a/conversations", () =>
+      json(200, {
+        data: [
+          {
+            id: "cnv_tfe_remote_archived",
+            group_id: "grp_a",
+            kind: "agent_task",
+            status: archivedOnServer ? "archived" : "completed",
+            title: "Task tfe_remote_archived",
+            updated_at: 1_795_195_200,
+          },
+        ],
+        has_more: false,
+      })
+    );
+
+    t.core.observeSession(signedIn());
+    const feed = t.watch({ topic: "taskFeed", workspace: "wsp_a" });
+    await t.time.pass(100);
+    expect(feed.get().entries.map((e) => e.id)).toEqual([
+      "tfe_keep",
+      "tfe_remote_archived",
+    ]);
+
+    feed.unsub();
+    await t.time.pass(6_000, 1_000);
+
+    // Another device or Router archives the task; the tasks topic observes status: "archived".
+    archivedOnServer = true;
+    const tasksSub = t.watch({ topic: "tasks", workspace: "wsp_a" });
+    await t.time.pass(100);
+    tasksSub.unsub();
+
+    // Even before the feed GET resolves, the pruned SQLite cache already excludes the archived task.
+    const release = t.api.hold("GET", feedA);
+    const reopened = t.watch({ topic: "taskFeed", workspace: "wsp_a" });
+    await t.time.pass(50);
+    expect(reopened.get().entries.map((e) => e.id)).toEqual(["tfe_keep"]);
+    release();
+    await t.time.pass(100);
+    expect(reopened.get().entries.map((e) => e.id)).toEqual(["tfe_keep"]);
+  });
+
+  it("preserves pages appended by concurrent loadMore while refresh is in flight when cursor still aligns", async () => {
+    const t = setup();
+    let page1Entries = [rawEntry("tfe_p1", { task_status: "active" })];
+    let page1NextCursor: string | null = "cur_p2";
+    t.api.on("GET", feedA, (req) => {
+      const url = new URL(`https://api.comma.test${req.path}`);
+      if (url.searchParams.get("cursor") === "cur_p2") {
+        return json(200, {
+          entries: [rawEntry("tfe_p2", { task_status: "completed" })],
+          has_more: false,
+          next_cursor: null,
+        });
+      }
+      return json(200, {
+        entries: page1Entries,
+        has_more: page1NextCursor !== null,
+        next_cursor: page1NextCursor,
+      });
+    });
+
+    t.core.observeSession(signedIn());
+    const feed = t.watch({ topic: "taskFeed", workspace: "wsp_a" });
+    await t.time.pass(100);
+    expect(feed.get().entries.map((e) => e.id)).toEqual(["tfe_p1"]);
+
+    // Hold page-1 refresh triggered by SSE, then run loadMore("cur_p2") concurrently while refresh is in flight.
+    page1Entries = [rawEntry("tfe_p1_fresh", { task_status: "active" })];
+    const releaseRefresh = t.api.hold("GET", feedA);
+    t.api.open(eventsA)!.event(invalidated("v2"));
+    await t.time.pass(20);
+
+    const loadMore = t.client.call("taskFeed.loadMore", {
+      workspace: "wsp_a",
+      cursor: "cur_p2",
+    });
+    await t.time.pass(50);
+    await loadMore;
+    expect(feed.get().entries.map((e) => e.id)).toEqual(["tfe_p1", "tfe_p2"]);
+
+    // When the in-flight page-1 refresh resolves with the same next_cursor, page 2 is kept.
+    releaseRefresh();
+    await t.time.pass(100);
+    expect(feed.get().entries.map((e) => e.id)).toEqual(["tfe_p1_fresh", "tfe_p2"]);
+    expect(feed.get().hasMore).toBe(false);
+
+    // If page 1 shrinks (next_cursor becomes null), stale deeper pages are dropped instead of stitched.
+    page1NextCursor = null;
+    t.api.open(eventsA)!.event(invalidated("v3"));
+    await t.time.pass(100);
+    expect(feed.get().entries.map((e) => e.id)).toEqual(["tfe_p1_fresh"]);
+    expect(feed.get().hasMore).toBe(false);
+  });
+
+  it("keeps the refreshed page-1 prefix and SSE stream alive when a deeper page fails during refresh", async () => {
+    const t = setup();
+    let failPage2 = false;
+    let page1Id = "tfe_p1";
+    t.api.on("GET", feedA, (req) => {
+      const url = new URL(`https://api.comma.test${req.path}`);
+      if (url.searchParams.get("cursor") === "cur_p2") {
+        if (failPage2) return json(500, { error: "internal" });
+        return json(200, {
+          entries: [rawEntry("tfe_p2", { task_status: "completed" })],
+          has_more: false,
+          next_cursor: null,
+        });
+      }
+      return json(200, {
+        entries: [rawEntry(page1Id, { task_status: "active" })],
+        has_more: true,
+        next_cursor: "cur_p2",
+      });
+    });
+
+    t.core.observeSession(signedIn());
+    const feed = t.watch({ topic: "taskFeed", workspace: "wsp_a" });
+    await t.time.pass(100);
+    const loadMore = t.client.call("taskFeed.loadMore", {
+      workspace: "wsp_a",
+      cursor: "cur_p2",
+    });
+    await t.time.pass(100);
+    await loadMore;
+    expect(feed.get().entries.map((e) => e.id)).toEqual(["tfe_p1", "tfe_p2"]);
+
+    const stream = t.api.open(eventsA)!;
+    expect(stream.closed).toBe(false);
+
+    page1Id = "tfe_new";
+    failPage2 = true;
+    stream.event(invalidated("v2"));
+    await t.time.pass(100);
+
+    expect(feed.get().entries.map((e) => e.id)).toEqual(["tfe_new"]);
+    expect(feed.get().hasMore).toBe(true);
+    expect(feed.get().nextCursor).toBe("cur_p2");
+    expect(feed.get().errorCode).toBeUndefined();
+    expect(stream.closed).toBe(false);
+  });
+
+  it("invalidates the unshown attention view on SSE events so switching views refreshes archived tasks", async () => {
+    const t = setup();
+    let archived = false;
+    t.api.on("GET", feedA, (req) => {
+      const url = new URL(`https://api.comma.test${req.path}`);
+      if (url.searchParams.get("attention") === "1") {
+        return json(200, {
+          entries: [rawEntry("tfe_attn", { task_status: "waiting_user" })],
+          has_more: false,
+          next_cursor: null,
+        });
+      }
+      return json(200, {
+        entries: archived
+          ? [rawEntry("tfe_attn", { task_status: "waiting_user" })]
+          : [
+              rawEntry("tfe_attn", { task_status: "waiting_user" }),
+              rawEntry("tfe_done", { task_status: "completed" }),
+            ],
+        has_more: false,
+        next_cursor: null,
+      });
+    });
+
+    t.core.observeSession(signedIn());
+    const allView = t.watch({ topic: "taskFeed", workspace: "wsp_a" });
+    await t.time.pass(100);
+    expect(allView.get().entries.map((e) => e.id)).toEqual(["tfe_attn", "tfe_done"]);
+
+    // Switch from "all" to "attention" (no tasks topic subscribed); SSE stream stays open.
+    const attnView = t.watch({
+      topic: "taskFeed",
+      workspace: "wsp_a",
+      attention: "1",
+    });
+    allView.unsub();
+    await t.time.pass(6_000, 1_000);
+    expect(attnView.get().entries.map((e) => e.id)).toEqual(["tfe_attn"]);
+
+    // Another device archives tfe_done while only "attention" is shown.
+    archived = true;
+    t.api.open(eventsA)!.event(invalidated("v2"));
+    await t.time.pass(100);
+
+    // Switching back to "all" must refresh instead of reusing stale live/fresh state.
+    const allReopened = t.watch({ topic: "taskFeed", workspace: "wsp_a" });
+    await t.time.pass(100);
+    expect(allReopened.get().entries.map((e) => e.id)).toEqual(["tfe_attn"]);
+  });
+
+  it("stages local archive immediately, prevents in-flight refresh resurrection, rolls back on error, and restores on unarchive", async () => {
+    const t = setup();
+    let archivedOnServer = false;
+    let forceStaleFeedResponse = false;
+    let failArchivePost = false;
+    t.api.on("GET", feedA, () =>
+      json(200, {
+        entries:
+          archivedOnServer && !forceStaleFeedResponse
+            ? [rawEntry("tfe_keep", { task_status: "active" })]
+            : [
+                rawEntry("tfe_keep", { task_status: "active" }),
+                rawEntry("tfe_target", { task_status: "completed" }),
+              ],
+        has_more: false,
+        next_cursor: null,
+      })
+    );
+    t.api.on("GET", "/v1/comma/groups/grp_a/conversations", {
+      data: [],
+      has_more: false,
+    });
+    t.api.on("GET", "/v1/comma/groups/grp_a/task-summaries", {
+      data: [],
+      has_more: false,
+    });
+    t.api.on(
+      "POST",
+      "/v1/comma/groups/grp_a/conversations/cnv_tfe_target/archive",
+      () => {
+        if (failArchivePost) return json(500, { error: "boom" });
+        archivedOnServer = true;
+        return json(200, {
+          id: "cnv_tfe_target",
+          group_id: "grp_a",
+          kind: "agent_task",
+          status: "archived",
+          title: "Task tfe_target",
+          updated_at: 1_795_195_100,
+          archived_at: 1_795_195_100,
+          archived_from_status: "completed",
+        });
+      }
+    );
+    t.api.on(
+      "POST",
+      "/v1/comma/groups/grp_a/conversations/cnv_tfe_target/unarchive",
+      () => {
+        archivedOnServer = false;
+        return json(200, {
+          id: "cnv_tfe_target",
+          group_id: "grp_a",
+          kind: "agent_task",
+          status: "completed",
+          title: "Task tfe_target",
+          updated_at: 1_795_195_200,
+        });
+      }
+    );
+
+    t.core.observeSession(signedIn());
+    const feed = t.watch({ topic: "taskFeed", workspace: "wsp_a" });
+    await t.time.pass(100);
+    expect(feed.get().entries.map((e) => e.id)).toEqual(["tfe_keep", "tfe_target"]);
+
+    // 1. Optimistic hide before POST resolves, and rollback on 500 error.
+    failArchivePost = true;
+    const releaseFailPost = t.api.hold(
+      "POST",
+      "/v1/comma/groups/grp_a/conversations/cnv_tfe_target/archive"
+    );
+    const failedArchive = t.client
+      .call("tasks.archive", {
+        group: "grp_a",
+        conversation: "cnv_tfe_target",
+        action: "archive",
+        version: 1_795_195_000,
+      })
+      .catch(() => null);
+    await t.time.pass(60);
+    expect(feed.get().entries.map((e) => e.id)).toEqual(["tfe_keep"]);
+
+    releaseFailPost();
+    await t.time.pass(100);
+    await failedArchive;
+    expect(feed.get().entries.map((e) => e.id)).toEqual(["tfe_keep", "tfe_target"]);
+
+    // 2. An in-flight refresh that started before archive must not resurrect tfe_target when it resolves
+    // with pre-archive server data.
+    failArchivePost = false;
+    forceStaleFeedResponse = true;
+    const releaseStaleRefresh = t.api.hold("GET", feedA);
+    t.api.open(eventsA)!.event(invalidated("v2"));
+    await t.time.pass(60);
+
+    const archiveOk = t.client.call("tasks.archive", {
+      group: "grp_a",
+      conversation: "cnv_tfe_target",
+      action: "archive",
+      version: 1_795_195_000,
+    });
+    await t.time.pass(60);
+    await archiveOk;
+    expect(feed.get().entries.map((e) => e.id)).toEqual(["tfe_keep"]);
+
+    // Hold the follow-up refresh so we inspect the exact snapshot right after the stale refresh resolves.
+    const releaseFollowUp = t.api.hold("GET", feedA);
+    releaseStaleRefresh();
+    await t.time.pass(60);
+    expect(feed.get().entries.map((e) => e.id)).toEqual(["tfe_keep"]);
+
+    forceStaleFeedResponse = false;
+    releaseFollowUp();
+    await t.time.pass(100);
+    expect(feed.get().entries.map((e) => e.id)).toEqual(["tfe_keep"]);
+
+    // 3. Unarchiving restores the task in the feed.
+    const unarchiveOk = t.client.call("tasks.archive", {
+      group: "grp_a",
+      conversation: "cnv_tfe_target",
+      action: "unarchive",
+      version: 1_795_195_100,
+    });
+    await t.time.pass(100);
+    await unarchiveOk;
+    expect(feed.get().entries.map((e) => e.id)).toEqual(["tfe_keep", "tfe_target"]);
+  });
+
+  it("does not double-refresh the feed from Tasks' streamed refresh while TaskFeed's own SSE stream is connected", async () => {
+    const t = setup();
+    t.api.on("GET", feedA, {
+      entries: [rawEntry("tfe_1", { task_status: "active" })],
+      has_more: false,
+      next_cursor: null,
+    });
+    t.api.on("GET", "/v1/comma/groups/grp_a/conversations", {
+      data: [],
+      has_more: false,
+    });
+
+    t.core.observeSession(signedIn());
+    const feed = t.watch({ topic: "taskFeed", workspace: "wsp_a" });
+    const tasks = t.watch({ topic: "tasks", workspace: "wsp_a" });
+    await t.time.pass(100);
+    const getsAfterInit = t.api.seen("GET", feedA).length;
+
+    // Emit SSE invalidation on all open streams for eventsA (both TaskFeed and Tasks).
+    const openStreams = t.api.streams.filter((s) => s.path === eventsA && !s.closed);
+    expect(openStreams.length).toBeGreaterThanOrEqual(2);
+    for (const stream of openStreams) {
+      stream.event(invalidated("v2"));
+    }
+    await t.time.pass(100);
+    expect(t.api.seen("GET", feedA).length).toBe(getsAfterInit + 1);
+
+    tasks.unsub();
+    feed.unsub();
+  });
 });

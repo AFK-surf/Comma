@@ -146,14 +146,15 @@ defmodule SalixAgent.InternalSessionFleet do
   @spec compact_session(
           String.t(),
           String.t(),
-          :compact | :maybe_compact,
+          :handover | :clear | :maybe_compact,
           map(),
           keyword(),
           keyword()
         ) ::
-          {:ok, map(), SalixAgent.Compaction.compact_result()} | {:error, term()}
+          {:ok, map(), SalixAgent.Handover.handover_result()} | {:error, term()}
   def compact_session(agent_id, session_id, mode, context, compact_opts, opts \\ [])
-      when is_binary(agent_id) and is_binary(session_id) and mode in [:compact, :maybe_compact] and
+      when is_binary(agent_id) and is_binary(session_id) and
+             mode in [:handover, :clear, :maybe_compact] and
              is_map(context) and is_list(compact_opts) do
     timeout = Keyword.get(opts, :timeout, :infinity)
     start_opts = opts |> Keyword.drop([:timeout]) |> Keyword.put(:process_on_init, false)

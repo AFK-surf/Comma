@@ -429,11 +429,10 @@ export class StationTasks {
   /** The workspace a task list means (tasks.ts `workspace`): its own, else the one in focus, else the first known. */
   tasksWorkspace: ((account: Account, wanted: unknown) => string) | undefined;
 
-  /** A topic's workspace: its own, else the first known; "" while none is known. */
+  /** A topic's workspace: its own, else the active/first known; "" while none is known. */
   #workspaceOf(account: Account, wanted: unknown): string {
-    const known = this.#workspaces.list(account) ?? [];
     if (typeof wanted === "string" && wanted) return wanted;
-    return known[0]?.id ?? "";
+    return this.#workspaces.resolveForAccount(account, "")?.id ?? "";
   }
 
   #value(topic: Topic): StationTasksValue {

@@ -84,8 +84,7 @@ defmodule CommaWeb.Stations do
 
   # One bounded read of the Group's devices for whoever asked: anyone who can
   # talk to the Group's agents may read and write in its still.fail
-  # workspaces, and information flow control decides where what they read may
-  # go. still.fail stations need no station gateway.
+  # workspaces. still.fail stations need no station gateway.
   @impl true
   def stillfail_stations(ctx) do
     with {:ok, ctx} <- SalixAgent.AgentRuntimeConfig.complete_context(ctx),
@@ -178,7 +177,7 @@ defmodule CommaWeb.Stations do
   # their organization email; any failure refuses (fail closed).
   defp app_member_scope(ctx, tenant_id, group_id) do
     with {:provider_user, connect_id, subject} <-
-           SalixAgent.IFC.principal(ctx[:trusted_origin]),
+           SalixAgent.Principal.from_origin(ctx[:trusted_origin]),
          {:ok, role} <- SalixStore.StationMembers.app_member_role(tenant_id, group_id),
          {:ok, %{"provider" => provider} = connect} when provider in ~w(slack feishu lark) <-
            SalixIM.ProviderConnects.get_active_connect_by_id(group_id, connect_id) do
@@ -243,7 +242,7 @@ defmodule CommaWeb.Stations do
   @doc false
   # The Comma user who asked for the current turn (also used by CommaWeb.StationWorkers).
   def requester(ctx) do
-    case SalixAgent.IFC.principal(ctx[:trusted_origin]) do
+    case SalixAgent.Principal.from_origin(ctx[:trusted_origin]) do
       {:comma_user, user_id} ->
         {:ok, user_id}
 

@@ -22,7 +22,7 @@ function makeOrgContext(slug: string) {
     capabilities: {
       operations: true,
       triage: true,
-      information_flow: true,
+      data_policy: true,
       meetings: true,
       settings: true,
     },
@@ -273,14 +273,14 @@ describe("Teams billing in General settings", () => {
     }
     await user.click(screen.getByRole("option", { name: "Brazil" }));
     const brazilSeats = section.getByRole("textbox", { name: "Seats to purchase" });
-    expect(brazilSeats).toHaveValue("31");
+    expect(brazilSeats).toHaveValue("30");
     expect(brazilSeats).not.toHaveAttribute("aria-invalid", "true");
     expect(brazilSeats).not.toHaveAttribute("aria-describedby");
     expect(section.getByRole("textbox", { name: "CPF number" })).toBeVisible();
-    expect(section.getByText("Estimated quarterly total: BRL 38,750.00")).toBeVisible();
-    for (const invalid of ["35", "30"]) {
+    expect(section.getByText("Estimated quarterly total: BRL 37,500.00")).toBeVisible();
+    for (const invalid of ["35", "29"]) {
       fill("Seats to purchase", invalid);
-      expect(brazilSeats).toHaveAccessibleDescription("Enter between 31 and 34 seats.");
+      expect(brazilSeats).toHaveAccessibleDescription("Enter between 30 and 34 seats.");
       expect(section.queryByText(/Estimated quarterly total/)).toBeNull();
       expect(
         section.getByRole("button", { name: "Renew subscription" })
@@ -292,7 +292,7 @@ describe("Teams billing in General settings", () => {
     await pick(user, /Billing country$/, "Chile");
     const chileSeats = section.getByRole("textbox", { name: "Seats to purchase" });
     expect(chileSeats).toHaveValue("40");
-    expect(chileSeats).toHaveAccessibleDescription("Enter between 31 and 32 seats.");
+    expect(chileSeats).toHaveAccessibleDescription("Enter between 30 and 32 seats.");
     expect(section.queryByText(/Estimated quarterly total/)).toBeNull();
     expect(section.getByRole("button", { name: /Document type$/ })).toHaveTextContent(
       "RUT"
@@ -469,7 +469,7 @@ describe("Teams billing in General settings", () => {
       capabilities: {
         operations: true,
         triage: true,
-        information_flow: true,
+        data_policy: true,
         meetings: true,
         settings: true,
       },

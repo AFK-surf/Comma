@@ -63,6 +63,15 @@ defmodule BillingCore.FeeControl do
   end
 
   defp do_authorize(attrs) do
+    account_id = attrs[:billing_account_id] || attrs["billing_account_id"]
+
+    attrs =
+      if BillingCore.TeamWorkspacePools.team_workspace_account?(account_id) do
+        Map.put(attrs, :mode, :enforce)
+      else
+        attrs
+      end
+
     state = attrs[:state]
 
     if match?(%State{}, state) do
@@ -154,8 +163,193 @@ defmodule BillingCore.FeeControl do
     repo = attrs[:repo] || SystemsRuntime.get_env(:billing_core, :repo, BillingCore.Repo)
     sql = attrs[:sql_runner] || Ecto.Adapters.SQL
     account_id = Map.fetch!(attrs, :billing_account_id)
-    checked_at = checked_at(attrs)
 
+    if BillingCore.TeamWorkspacePools.team_workspace_account?(account_id) do
+      explicit_checked_at = attrs[:checked_at] || attrs[:metered_at]
+
+      team_workspace_availability(
+        repo,
+        sql,
+        account_id,
+        explicit_checked_at,
+        attrs[:resource_kind]
+      )
+    else
+      checked_at = checked_at(attrs)
+      standard_repo_availability(repo, sql, account_id, checked_at, attrs[:resource_kind])
+    end
+  end
+
+  defp team_workspace_availability(repo, sql, account_id, checked_at, resource_kind) do
+    account_status =
+      sql.query!(
+        repo,
+        """
+        SELECT status
+        FROM billing_accounts
+        WHERE id = $1
+        LIMIT 1
+        """,
+        [account_id]
+      )
+      |> case do
+        %{rows: [[status] | _]} when status in ["active", "inactive", "suspended"] -> status
+        _ -> "missing"
+      end
+
+    if account_status != "active" do
+      %{
+        balance_snapshot: 0,
+        account_status: account_status,
+        entitlement_mode: :metered,
+        entitlement_policy: Policy.default(),
+        team_workspace: true,
+        pool_remaining: 0,
+        member_remaining: 0,
+        binding_version: nil
+      }
+    else
+      # Linearize admission against concurrent `suspend_member_cap` (`FOR UPDATE`)
+      # using a shared row lock (`FOR SHARE`) on `team_workspace_member_caps` so
+      # concurrent admissions never block each other, and `authorized_at` is
+      # captured strictly after acquiring the share lock.
+      run_share_locked = fn ->
+        case sql.query!(
+               repo,
+               """
+               SELECT org_id, pool_billing_account_id, bft_user_id, binding_version,
+                      cap_credits, status
+               FROM team_workspace_member_caps
+               WHERE member_billing_account_id = $1
+               LIMIT 1
+               FOR SHARE
+               """,
+               [account_id]
+             ).rows do
+          [] ->
+            # Fail-closed: ba_team_ws_* without a member cap row is always rejected.
+            %{
+              balance_snapshot: 0,
+              account_status: "missing",
+              entitlement_mode: :metered,
+              entitlement_policy: Policy.default(),
+              team_workspace: true,
+              pool_remaining: 0,
+              member_remaining: 0,
+              binding_version: nil
+            }
+
+          [[_org_id, _pool_id, _bft_user_id, binding_version, _cap_credits, "suspended"]] ->
+            %{
+              balance_snapshot: 0,
+              account_status: "inactive",
+              entitlement_mode: :metered,
+              entitlement_policy: Policy.default(),
+              team_workspace: true,
+              pool_remaining: 0,
+              member_remaining: 0,
+              binding_version: to_int(binding_version)
+            }
+
+          [[org_id, pool_id, bft_user_id, binding_version, cap_credits, "active"]] ->
+            effective_checked_at =
+              if is_nil(checked_at) do
+                SystemsClock.utc_now()
+              else
+                checked_at
+              end
+
+            pool_status =
+              sql.query!(
+                repo,
+                "SELECT status FROM billing_accounts WHERE id = $1 LIMIT 1",
+                [pool_id]
+              )
+              |> case do
+                %{rows: [[status] | _]} -> status
+                _ -> "missing"
+              end
+
+            if pool_status != "active" do
+              %{
+                balance_snapshot: 0,
+                account_status: "inactive",
+                entitlement_mode: :metered,
+                entitlement_policy: Policy.default(),
+                team_workspace: true,
+                pool_remaining: 0,
+                member_remaining: 0,
+                binding_version: to_int(binding_version),
+                checked_at: effective_checked_at
+              }
+            else
+              [[window_id, used_credits, pool_balance]] =
+                sql.query!(
+                  repo,
+                  """
+                  WITH active_window AS (
+                    SELECT id
+                    FROM team_workspace_pool_windows
+                    WHERE org_id = $1
+                      AND period_start <= $2
+                      AND period_end > $2
+                    ORDER BY period_start DESC
+                    LIMIT 1
+                  )
+                  SELECT
+                    (SELECT id FROM active_window),
+                    COALESCE(
+                      (SELECT u.used_credits
+                       FROM team_workspace_member_usage_windows u
+                       JOIN active_window w ON w.id = u.window_id
+                       WHERE u.org_id = $1 AND u.bft_user_id = $3),
+                      0
+                    ),
+                    COALESCE(
+                      (SELECT SUM(GREATEST(g.remaining_credits, 0))
+                       FROM credit_grants g
+                       WHERE g.billing_account_id = $4
+                         AND g.status = 'active'
+                         AND g.valid_from <= $2
+                         AND (g.expires_at IS NULL OR g.expires_at > $2)
+                         AND #{Credits.pays_for_sql("$5")}),
+                      0
+                    )
+                  """,
+                  [org_id, effective_checked_at, bft_user_id, pool_id, to_string(resource_kind)]
+                ).rows
+
+              cap_i = to_int(cap_credits)
+              used_i = to_int(used_credits)
+              pool_rem = if is_nil(window_id), do: 0, else: to_int(pool_balance)
+              member_rem = max(cap_i - used_i, 0)
+              effective_rem = min(pool_rem, member_rem)
+
+              %{
+                balance_snapshot: effective_rem,
+                account_status: "active",
+                entitlement_mode: :metered,
+                entitlement_policy: Policy.default(),
+                team_workspace: true,
+                pool_remaining: pool_rem,
+                member_remaining: member_rem,
+                binding_version: to_int(binding_version),
+                checked_at: effective_checked_at
+              }
+            end
+        end
+      end
+
+      if sql == Ecto.Adapters.SQL and function_exported?(repo, :transaction, 1) do
+        {:ok, snap} = repo.transaction(run_share_locked)
+        snap
+      else
+        run_share_locked.()
+      end
+    end
+  end
+
+  defp standard_repo_availability(repo, sql, account_id, checked_at, resource_kind) do
     account_status =
       sql.query!(
         repo,
@@ -186,7 +380,7 @@ defmodule BillingCore.FeeControl do
           AND (expires_at IS NULL OR expires_at > $2)
           AND #{Credits.pays_for_sql("$3")}
         """,
-        [account_id, checked_at, to_string(attrs[:resource_kind])]
+        [account_id, checked_at, to_string(resource_kind)]
       )
 
     balance =
@@ -243,6 +437,22 @@ defmodule BillingCore.FeeControl do
     reason = reason(account_status, entitlement_mode, balance_snapshot, estimated_credits)
     would_block = reason in ["missing_account", "account_inactive", "insufficient_credits"]
     allowed? = mode == :shadow or not would_block
+    checked_at_val = Map.get(snapshot, :checked_at) || checked_at(attrs)
+
+    team_workspace? = Map.get(snapshot, :team_workspace) == true
+
+    exhaustion_scope =
+      if reason == "insufficient_credits" and team_workspace? do
+        pool_remaining = Map.get(snapshot, :pool_remaining, 0)
+
+        if estimated_credits > pool_remaining do
+          :team_pool_exhausted
+        else
+          :team_member_cap
+        end
+      else
+        nil
+      end
 
     %Decision{
       decision_id: Map.get(attrs, :decision_id) || id("decision"),
@@ -263,7 +473,10 @@ defmodule BillingCore.FeeControl do
       entitlement_policy: entitlement_policy,
       provider: Map.get(attrs, :provider),
       sku: Map.get(attrs, :sku),
-      checked_at: checked_at(attrs)
+      checked_at: checked_at_val,
+      exhaustion_scope: exhaustion_scope,
+      authorized_at: if(allowed? and team_workspace?, do: checked_at_val, else: nil),
+      binding_version: if(team_workspace?, do: Map.get(snapshot, :binding_version), else: nil)
     }
   end
 
@@ -350,7 +563,20 @@ defmodule BillingCore.FeeControl do
   defp normalize_entitlement_mode("unlimited_metered"), do: :unlimited_metered
   defp normalize_entitlement_mode(_mode), do: :metered
 
-  defp normalize_number(%Decimal{} = value), do: Decimal.to_integer(value)
+  defp to_int(%Decimal{} = value) do
+    if Decimal.integer?(value) do
+      Decimal.to_integer(value)
+    else
+      raise ArgumentError, "expected whole integer/decimal, got fractional: #{inspect(value)}"
+    end
+  end
+
+  defp to_int(value) when is_integer(value), do: value
+
+  defp to_int(value),
+    do: raise(ArgumentError, "expected integer/decimal, got: #{inspect(value)}")
+
+  defp normalize_number(%Decimal{} = value), do: to_int(value)
   defp normalize_number(value) when is_integer(value), do: value
   defp normalize_number(value) when is_float(value), do: floor(value)
   defp normalize_number(_value), do: 0

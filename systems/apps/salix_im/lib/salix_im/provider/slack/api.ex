@@ -576,6 +576,74 @@ defmodule SalixIM.Provider.Slack.API do
     |> Map.get("members", [])
   end
 
+  @max_member_pages 10
+
+  @doc """
+  Complete cursor-paginated `conversations.members` read up to `limit` total
+  members. Follows `response_metadata.next_cursor` until empty; if any page
+  returns a non-empty `next_cursor` after reaching `limit` or the page bound
+  (even on a short page), returns `:incomplete` rather than claiming a
+  complete member list.
+  """
+  @spec conversation_members_complete(credential(), String.t(), pos_integer(), keyword()) ::
+          {:ok, [String.t()]} | :incomplete | :error
+  def conversation_members_complete(token, channel, limit, opts \\ [])
+      when is_integer(limit) and limit > 0 and is_list(opts) do
+    page_limit = min(limit, 1000)
+    max_pages = Keyword.get(opts, :max_pages, @max_member_pages)
+
+    fetch_page =
+      Keyword.get(opts, :fetch_page, fn cursor ->
+        fields = put_field([channel: channel, limit: page_limit], :cursor, cursor)
+        post_form(token, "conversations.members", fields)
+      end)
+
+    do_conversation_members_complete(fetch_page, nil, [], limit, max_pages)
+  end
+
+  defp do_conversation_members_complete(_fetch_page, _cursor, _acc, _limit, pages_left)
+       when pages_left <= 0,
+       do: :incomplete
+
+  defp do_conversation_members_complete(fetch_page, cursor, acc, limit, pages_left) do
+    case fetch_page.(cursor) do
+      %{"members" => page_members} = response when is_list(page_members) ->
+        merged = acc ++ page_members
+
+        next_cursor =
+          normalize_slack_cursor(get_in(response, ["response_metadata", "next_cursor"]))
+
+        cond do
+          is_nil(next_cursor) ->
+            if length(merged) > limit, do: :incomplete, else: {:ok, Enum.uniq(merged)}
+
+          length(merged) >= limit ->
+            :incomplete
+
+          true ->
+            do_conversation_members_complete(
+              fetch_page,
+              next_cursor,
+              merged,
+              limit,
+              pages_left - 1
+            )
+        end
+
+      _ ->
+        :error
+    end
+  end
+
+  defp normalize_slack_cursor(cursor) when is_binary(cursor) do
+    case String.trim(cursor) do
+      "" -> nil
+      trimmed -> trimmed
+    end
+  end
+
+  defp normalize_slack_cursor(_), do: nil
+
   @doc """
   `conversations.replies`. `opts`: `:cursor`, `:oldest`, `:latest`,
   `:inclusive`, `:include_all_metadata`, `:limit`. Returns

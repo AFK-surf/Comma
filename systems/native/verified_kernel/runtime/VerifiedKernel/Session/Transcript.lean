@@ -9,7 +9,7 @@ def transcriptToolResult (state event : Term) : KernelM Term := do
   let base ← traceFields event ["message_id", "tool_call_id", "content", "repair_outcome", "created_at"]
   let base := (base.put (a "id") (base.get (a "message_id"))).put (a "role") (b "tool")
   let base ← remove base (a "message_id")
-  let message ← putIfc (present (← merge base (← toolTrace event))) event
+  let message := present (← merge base (← toolTrace event))
   let appended ← appendMessage state event message
   let tool ← Data.event event "tool_name"
   let input ← Data.event event "input"
@@ -31,7 +31,7 @@ def transcriptAssistant (state event : Term) : KernelM Term := do
   let withPrivate := if privateFields == empty then traced else traced.put (a "do_not_send_to_llm") privateFields
   let withProvider ← truthyPut withPrivate (a "provider_meta") (← Data.event event "provider_meta")
   let withPhase ← truthyPut withProvider (a "visible_reply_phase") (← Data.event event "visible_reply_phase")
-  let appended ← appendMessage state event (← putIfc withPhase event)
+  let appended ← appendMessage state event withPhase
   -- One model round on the current input; fresh input and an advancing ACK clear it.
   let count := streakCount (← field appended "input_round_streak")
   write appended [("input_round_streak", .map [(b "count", ← add count (i 1))])]
@@ -140,17 +140,6 @@ def runtimeAppend (state event : Term) : KernelM Term := do
     (a "content_kind", contentKind), (a "source_refs", sourceRefs),
     (a "no_wake", if noWake then a "true" else nil), (a "created_at", created)]
   let message := present (← merge base fields)
-  let kind ← Data.event event "runtime_message_type"
-  let message ← if kind == b "tool_call_completed" || kind == b "tool_call_failed" then do
-    let result ← resolveResult state ((← Data.event event "source_tool_call_id").default (b ""))
-    let fallback := Term.map [(b "label", list [b "agent_private"])]
-    let ifc := match result with
-      | .tuple [.atom "ok", record] =>
-        let label := (record.get (b "result")).get (b "ifc")
-        if record.get (b "status") == b "completed" && label.isMap then label else fallback
-      | _ => fallback
-    pure (message.put (a "ifc") ifc)
-    else pure message
   let refs := (← field state "async_result_refs").default empty
   let refKey ← alias event (b "tool_call_id") (b "source_tool_call_id")
   let ref ← get? refs refKey

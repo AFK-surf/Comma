@@ -222,6 +222,10 @@ export class FakeSynchronicityProvider implements SynchronicityProvider {
     return this.#streams.serve(request, this.#streamSource);
   }
 
+  abortStreams(): void {
+    this.#streams.abortAll();
+  }
+
   async openLocalRoot(): Promise<SynchronicityOpenLocalRootResult> {
     return { status: "opened" };
   }

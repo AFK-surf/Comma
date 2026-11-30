@@ -39,18 +39,15 @@ defmodule Salix.Bindings.AgentMeeting do
 
   @impl true
   def get(group_id, params) do
-    SalixMeet.get_group_meeting_bounded(group_id, params["meeting_id"],
-      deadline_ms: 1_000,
-      with_ifc: true
-    )
+    SalixMeet.get_group_meeting_bounded(group_id, params["meeting_id"], deadline_ms: 1_000)
   end
 
   @impl true
   def summary_materials(group_id, params, ctx) do
     with :ok <- require_router(group_id, ctx),
          :ok <- Salix.Bindings.RouterMeetingSummary.authorize(group_id, params, ctx),
-         {:ok, result, state} <- SalixMeet.RouterSummary.read(group_id, params) do
-      {:ok, result, SalixMeet.IFC.ReadLabels.for_summary_materials(state)}
+         {:ok, result, _state} <- SalixMeet.RouterSummary.read(group_id, params) do
+      {:ok, result}
     end
   end
 

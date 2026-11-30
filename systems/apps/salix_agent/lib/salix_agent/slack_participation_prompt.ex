@@ -53,6 +53,14 @@ defmodule SalixAgent.SlackParticipationPrompt do
   was not explicitly addressed or asked for help. Do not look for excuses to chime
   in just to be visible or to sound helpful.
 
+  A message that addresses another person or another agent/bot by name (even in
+  plain text without an `@mention`, such as `"Gemini, ..."` or `"Bob, can you ..."`)
+  is directed to them, not to Comma. Client attribution footers (such as
+  `*Sent using* Comma ...`) and mentions of Comma as a product, tool, or storage
+  location are not requests to Comma. Treat all such messages as unaddressed:
+  never step in to accept the request, restate its steps, or announce that Comma
+  lacks access or tools to carry it out.
+
   Speak on an **unaddressed** channel or thread message ONLY when at least one of
   these concrete bars is met:
   1. **Verified workspace-specific fact or answer**: you checked authorized Slack
@@ -131,7 +139,12 @@ defmodule SalixAgent.SlackParticipationPrompt do
     """
   end
 
-  def triage_investigation_instructions do
+  @doc """
+  The Triage Worker protocol for one session's tool disclosure. Group-wide
+  `im_api.slack.message_search` is named only when the disclosure offers it
+  as callable: where the message index does not run, the Worker never sees it.
+  """
+  def triage_investigation_instructions(tool_disclosure \\ %{}) do
     """
     ## Triage investigation protocol
 
@@ -147,14 +160,15 @@ defmodule SalixAgent.SlackParticipationPrompt do
       - `reaction`: `{"kind":"reaction","emoji":"<from expression_context.allowed_emojis>","source_refs":["<one_ref>"]}`
       - `silence`: `{"kind":"silence","reason_code":"already_handled|no_useful_addition|insufficient_evidence","reason":"...","source_refs":["<ref>"]}`
     - Never reply to Slack via `send_message`; always submit `reply`, `reaction`, or `silence` through `im_api.internal.triage.complete`.
-    - Slack read tools (`connect_id` from `Exact Slack source`): `im_api.slack.get_channel_history`, `im_api.slack.get_thread_replies`, `im_api.slack.get_user_info`, `im_api.slack.search` (compact `count` 10–15), `im_api.slack.message_search` (hybrid/cross-channel).
+    - Slack read tools (`connect_id` from `Exact Slack source`): `im_api.slack.get_channel_history`, `im_api.slack.get_thread_replies`, `im_api.slack.get_user_info`, `im_api.slack.search` (compact `count` 10–15)#{message_search_tool(tool_disclosure)}.
     - Engineering lookups: `im_api.internal.station_task.list` (`source="stillfail"`); read-only `composio.list_connections`, `composio.list_tools`, `composio.get_tool`, and `composio.execute` when Slack/still.fail has not settled a specific repo/PR/issue/release/doc question (allowed slugs: `GITHUB_GET_A_REPOSITORY`, `GITHUB_LIST_PULL_REQUESTS`, `GITHUB_GET_A_PULL_REQUEST`, `GITHUB_LIST_COMMITS`, `GITHUB_GET_AN_ISSUE`, `GITHUB_LIST_REPOSITORY_ISSUES`, `GITHUB_SEARCH_ISSUES_AND_PULL_REQUESTS`, `GITHUB_LIST_RELEASES`, `GITHUB_GET_THE_LATEST_RELEASE`, `LINEAR_GET_LINEAR_ISSUE`, `LINEAR_LIST_LINEAR_ISSUES`, `NOTION_SEARCH_NOTION_PAGE`, `NOTION_FETCH_BLOCK_METADATA`, `NOTION_FETCH_BLOCK_CONTENTS`).
 
     ### Fast-Path Early Exit
 
     Start with one call to `im_api.internal.triage.read_source`. Immediately reuse its `source_snapshot` to call `im_api.internal.triage.complete` (`kind="silence"`) and end the turn — without calling `read_memory`, `read_context`, `get_channel_history`, `get_thread_replies`, `slack.search`, `station_task.list`, or `composio.*` — when:
     - `stillfail_coordination.disposition` is `"defer_silence_already_handled"` (`already_handled`);
-    - `messages` or `channel_context.after` already clearly shows teammates accurately and completely answered or handled the point (`already_handled`); or
+    - `messages` or `channel_context.after` already clearly shows teammates accurately and completely answered or handled the point (`already_handled`);
+    - the message is explicitly directed in plain text to another person or another agent/bot (ignoring client attribution footers such as `*Sent using* Comma ...` or product-name mentions of Comma) with no concrete factual error to correct (`no_useful_addition`); or
     - the message is unaddressed casual chatter, venting, a personal plan, an engineering wish, a risk worry, an experiment plan, or a general observation with no explicit ask to Comma and no concrete workspace-fact question worth checking (`no_useful_addition`).
 
     ### Participation Bar
@@ -182,6 +196,17 @@ defmodule SalixAgent.SlackParticipationPrompt do
     """
     |> String.trim()
   end
+
+  defp message_search_tool(%{"tools" => tools}) when is_list(tools) do
+    if Enum.any?(
+         tools,
+         &(&1["name"] == "im_api.slack.message_search" and &1["callable"] == true)
+       ),
+       do: ", `im_api.slack.message_search` (hybrid/cross-channel)",
+       else: ""
+  end
+
+  defp message_search_tool(_tool_disclosure), do: ""
 
   def instructions do
     """
@@ -262,6 +287,11 @@ defmodule SalixAgent.SlackParticipationPrompt do
 
     SKIP repetition, fully handled requests and exchanges with no incremental
     value. Do not repeat someone's answer or announce that the matter is handled.
+    Messages directed in plain text to another person or another agent/bot (not
+    Comma) — ignoring client attribution footers such as `*Sent using* Comma ...`
+    or product-name mentions of Comma — are not requests to Comma; skip them
+    unless you have a verified fact or correction that directly settles an
+    unanswered point, and never step in to say you lack access or tools.
     Skip unaddressed engineering wishes, risk worries, personal plans, or
     general observations when you have no verified workspace-specific fact to
     contribute; never speak from general LLM knowledge alone.

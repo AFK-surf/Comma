@@ -27,7 +27,17 @@ defmodule SalixAgent.CapabilityRequestStore do
   @callback reconcile_capability_request(String.t(), String.t(), String.t(), map() | nil) ::
               {:ok, map() | :not_found} | {:error, term()}
 
-  @optional_callbacks pending_capability_request?: 3, reconcile_capability_request: 4
+  @doc "Optional: the conversation's active `plugin_install` request for a plugin, if any."
+  @callback pending_plugin_install(
+              group_id :: String.t(),
+              tenant_id :: String.t(),
+              conversation_id :: String.t(),
+              plugin_id :: String.t()
+            ) :: {:ok, map() | nil} | {:error, term()}
+
+  @optional_callbacks pending_capability_request?: 3,
+                      reconcile_capability_request: 4,
+                      pending_plugin_install: 4
 
   @doc "The configured implementation module."
   @spec impl() :: module()
@@ -43,6 +53,19 @@ defmodule SalixAgent.CapabilityRequestStore do
           {:ok, map()} | {:error, term()}
   def create_capability_request(attrs) when is_map(attrs) do
     impl().create_capability_request(attrs)
+  end
+
+  @doc """
+  The conversation's active `plugin_install` request for `plugin_id`:
+  `{:ok, request}`, `{:ok, nil}`, or `{:ok, nil}` too when the implementation
+  has no such query.
+  """
+  def pending_plugin_install(group_id, tenant_id, conversation_id, plugin_id) do
+    mod = impl()
+
+    if Code.ensure_loaded?(mod) and function_exported?(mod, :pending_plugin_install, 4),
+      do: mod.pending_plugin_install(group_id, tenant_id, conversation_id, plugin_id),
+      else: {:ok, nil}
   end
 
   def execution_fields(request) when is_map(request) do

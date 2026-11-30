@@ -355,9 +355,6 @@ defmodule SalixAgent.InternalSession do
   def obligation_admission_full?(session, payload, limit),
     do: query(session, :obligation_admission_full?, {payload, limit})
 
-  def should_compact?(session, threshold, context_tokens, model \\ nil),
-    do: query(session, :should_compact?, {threshold, context_tokens, model})
-
   def prepare_prompt_snapshot(session, configured_prompt),
     do: query(session, :prepare_prompt_snapshot, configured_prompt)
 
@@ -422,23 +419,15 @@ defmodule SalixAgent.InternalSession do
   def onboarding_send_completed?(session, last_ack),
     do: query(session, :onboarding_send_completed?, last_ack)
 
-  # Compaction and context providers (see the README query catalog).
-  def compaction_live_messages(session), do: query(session, :compaction_live_messages)
+  # The context window and context providers (see the README query catalog).
   def request_live_messages(session), do: query(session, :request_live_messages)
 
   @doc "The newest `limit` user and assistant messages with text, without exporting the rest."
   def request_conversation_tail(session, limit) when is_integer(limit) and limit >= 0,
     do: query(session, :request_conversation_tail, limit)
 
-  def compaction_context_prefix(session), do: query(session, :compaction_context_prefix)
-  def provider_compaction_items(session), do: query(session, :provider_compaction_items)
-  def handoff_window(session, opts \\ %{}), do: query(session, :handoff_window, opts)
-
   def unfinished_activation_start_id(session, messages) when is_list(messages),
     do: query(session, :unfinished_activation_start_id, messages)
-
-  def auto_compaction_block_result(session, fingerprint, last_id, now),
-    do: query(session, :auto_compaction_block_result, {fingerprint, last_id, now})
 
   def async_result_record(session, seq) when is_integer(seq),
     do: query(session, :async_result_record, seq)
@@ -452,12 +441,9 @@ defmodule SalixAgent.InternalSession do
   def visible_reply_async_completion_facts(session, result),
     do: query(session, :visible_reply_async_completion_facts, result)
 
-  # IFC context and project knowledge (see the README query catalog).
-  def ifc_context(session, source_message_id, source_message_ids, trusted_origin),
-    do: query(session, :ifc_context, {source_message_id, source_message_ids, trusted_origin})
-
-  def ifc_organization_scopes(session, source_message_ids, kind) when is_list(source_message_ids),
-    do: query(session, :ifc_organization_scopes, {source_message_ids, kind})
+  # Organization grants and project knowledge (see the README query catalog).
+  def organization_scopes(session, source_message_ids, kind) when is_list(source_message_ids),
+    do: query(session, :organization_scopes, {source_message_ids, kind})
 
   def project_knowledge_question(session), do: query(session, :project_knowledge_question)
 
@@ -502,7 +488,7 @@ defmodule SalixAgent.InternalSession do
         {result, fallback}
       )
 
-  @doc "`{result, events}` of a compaction request that settles without running."
+  @doc "`{result, events}` of a handover request that settles without running."
   def compaction_result_events(session_id, status, reason, source_message_id)
       when is_binary(session_id),
       do:

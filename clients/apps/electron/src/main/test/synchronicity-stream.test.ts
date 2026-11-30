@@ -112,4 +112,32 @@ describe("Drive media streams", () => {
     expect(response.status).toBe(200);
     await expect(response.text()).rejects.toThrow();
   });
+
+  it("aborts in-flight serve() during source.resolve() when abortAll() runs on workspace switch", async () => {
+    const content = Buffer.from("personal-secret-bytes");
+    const { source } = sourceOf(content);
+    const registry = new DriveStreamRegistry();
+    const url = open(registry, content.byteLength);
+    let releaseResolve!: () => void;
+    const paused = new Promise<void>((resolve) => {
+      releaseResolve = resolve;
+    });
+    const read = vi.fn(source.read);
+    const slowSource: DriveStreamSource = {
+      resolve: async (ref) => {
+        await paused;
+        return source.resolve(ref);
+      },
+      read,
+    };
+
+    const serving = registry.serve(new Request(url), slowSource);
+    registry.abortAll();
+    releaseResolve();
+
+    const response = await serving;
+    expect(response.status).toBe(404);
+    expect(await response.text()).toBe("");
+    expect(read).not.toHaveBeenCalled();
+  });
 });

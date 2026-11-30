@@ -117,27 +117,6 @@ defmodule SalixAgent.Tools.MCPImageTest do
     assert round_request(agent, "mcp.blender.viewport", content) =~ Base.encode64(@png)
   end
 
-  test "the stored image carries the Group's audience, not the round's", %{
-    agent: agent,
-    ctx: ctx
-  } do
-    # A round that declared only public sources: the file must still read as
-    # the Group's, as the result itself does.
-    labelling =
-      ctx
-      |> Map.put(:ifc, %{"items" => []})
-      |> Map.put(:ifc_evidence, %{"sources_label" => ["public"]})
-
-    group_label = ["group|#{ctx.group_id}"]
-
-    assert {:tool_ifc, content, [event], %{"label" => ^group_label}} =
-             MCP.call_dynamic_operation("mcp.blender.viewport", %{}, labelling)
-
-    assert [_text, %{"file_ref" => %{"path" => path}}] = Jason.decode!(content)
-    {:ok, _} = AgentWorkspace.seed_operation(agent, "viewport", %{}, [event])
-    assert AgentWorkspace.label(agent, path) == group_label
-  end
-
   test "an error result keeps its status and still shows its image", %{ctx: ctx} do
     assert {:tool_status, "error", content, [_event]} =
              MCP.call_dynamic_operation("mcp.blender.render", %{}, ctx)

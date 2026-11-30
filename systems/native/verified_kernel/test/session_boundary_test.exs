@@ -517,28 +517,6 @@ defmodule SalixVerifiedKernel.SessionBoundaryTest do
 
   defp finish_batch_observations(result), do: result
 
-  test "compaction failure uses current retry state and the request's coverage" do
-    session = Session.new("agent", "session")
-    args = {9, 4, "compaction_error", true, "unavailable", "config", "recovery summary"}
-    [failure] = Session.query(session, :compaction_failure_events, args)
-    assert failure["attempts"] == 1
-    assert failure["next_retry_at"] - failure["failed_at"] == 30
-    next = apply_events(session, [failure])
-    [failure] = Session.query(next, :compaction_failure_events, args)
-    assert failure["attempts"] == 2
-    next = apply_events(next, [failure])
-    assert [compaction, failure, recovery] = Session.query(next, :compaction_failure_events, args)
-    assert compaction["compacted_seq"] == 4
-    assert compaction["compacted_through"] == 9
-    assert failure["recovery_summary_written"]
-    assert recovery["summary_sequence"] == compaction["summary_sequence"]
-
-    assert [reset] =
-             Session.query(next, :compaction_failure_events, put_elem(args, 5, "new-config"))
-
-    assert reset["attempts"] == 1
-  end
-
   test "activation retry does not retry a response superseded by newer input" do
     session = trusted_session()
     metadata = %{"retryable" => true}
@@ -1236,38 +1214,6 @@ defmodule SalixVerifiedKernel.SessionBoundaryTest do
 
     assert {%{"status" => "not_settled", "reason" => "repair_required"}, []} =
              Session.query(background, :output_preparation, {phase, "blocked", true})
-  end
-
-  test "compaction admits fresh input beyond its ceiling but rejects changed covered content and coordinates" do
-    session = open(storage_format: 3, summary_sequence: 2, compacted_through: 4)
-    view = [%{id: 5, content: "covered"}]
-    basis = Session.query(session, :compaction_snapshot, {view, 5})
-
-    assert :ok =
-             Session.query(
-               session,
-               :check_compaction_snapshot,
-               {basis, view ++ [%{id: 6, content: "fresh"}], 5}
-             )
-
-    assert {:stale_compaction_view, ^view, [%{id: 5, content: "changed"}]} =
-             Session.query(
-               session,
-               :check_compaction_snapshot,
-               {basis, [%{id: 5, content: "changed"}], 5}
-             )
-
-    changed = open(storage_format: 3, summary_sequence: 3, compacted_through: 4)
-
-    assert {:error, {:stale_compaction_snapshot, %{actual_summary_sequence: 3}}} =
-             Session.query(changed, :check_compaction_snapshot, {basis, view, 5})
-
-    legacy = open(storage_format: 1, summary_sequence: 2, compacted_through: 4)
-    legacy_basis = Session.query(legacy, :compaction_snapshot, {view, 5})
-
-    assert {:error,
-            {:stale_compaction_snapshot, %{expected_storage_format: 1, actual_storage_format: 3}}} =
-             Session.query(session, :check_compaction_snapshot, {legacy_basis, view, 5})
   end
 
   test "archive adoption ignores only retired guard diagnostics and preserves message facts" do

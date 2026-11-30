@@ -13,7 +13,7 @@ People keep their order among themselves; the inputs they pass keep theirs.
 
 Everything queued for one provider thread is one activation, by exact consume:
 its answer goes to one place, and a separate activation per message would only
-keep other threads waiting. IFC decides each effect for the input it declares. -/
+keep other threads waiting. -/
 
 namespace VerifiedKernel.Session.StateQuery
 open Data

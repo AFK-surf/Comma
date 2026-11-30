@@ -25,7 +25,7 @@ defmodule SalixVerifiedKernel.ActivationLatencyTest do
     queued = Fixture.apply_events(initial, [Fixture.queue_event("session")])
 
     # Lower bound only: the real actor also repairs, configures, authorizes,
-    # builds its prompt, and writes the encoded snapshot. No LLM or IFC here.
+    # builds its prompt, and writes the encoded snapshot. No LLM here.
     {us, timings} =
       :timer.tc(fn ->
         {query_us, {events, true, hwm}} =

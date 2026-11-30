@@ -193,8 +193,8 @@ export class RouterKeys {
       const known = this.#workspaces.list(account.value);
       if (!known?.some((w) => w.id === prefer))
         yield* this.#workspaces.refresh(Priority.shown).pipe(Effect.ignore);
-      const list = this.#workspaces.list(account.value) ?? [];
-      const workspace = (list.find((w) => w.id === prefer) ?? list[0])?.id ?? null;
+      const workspace =
+        this.#workspaces.resolveForAccount(account.value, prefer)?.id ?? null;
       const keys = workspace
         ? yield* ctx.api
             .request(

@@ -1,19 +1,36 @@
 import { useCommaMessages } from "@comma/i18n/react";
 import { ExclamationTriangleIcon } from "@comma/ui/components/icons";
 import { openUsageBillingSettings } from "../../../../billing/outOfCredits";
+import { useIsTeamWorkspace, useWorkspaces } from "../../../../activeWorkspace";
 import type { ChatMessage } from "@comma/core/chat";
 
 export function FailedDeliveryNotice({
+  isTeamWorkspace,
   message,
   onDiscard,
   onRetry,
+  workspaceId,
 }: {
+  isTeamWorkspace?: boolean | undefined;
   message: ChatMessage;
   onDiscard: (clientRequestId: string) => void;
   onRetry: (clientRequestId: string) => void;
+  workspaceId?: string | undefined;
 }) {
   const messagesApi = useCommaMessages();
-  // A send refused for Comma credits says how to add them, in both windows.
+  const workspaces = useWorkspaces(
+    isTeamWorkspace === undefined && Boolean(workspaceId)
+  )?.workspaces;
+  const matchedKind = workspaceId
+    ? workspaces?.find((w) => w.id === workspaceId)?.kind
+    : undefined;
+  const activeIsTeam = useIsTeamWorkspace(
+    isTeamWorkspace === undefined && matchedKind === undefined
+  );
+  const team =
+    isTeamWorkspace ??
+    (matchedKind !== undefined ? matchedKind === "team" : activeIsTeam);
+  // A send refused for Comma credits says how to add them (or view usage in a team workspace).
   const outOfCredits =
     message.failureAction === "billing" ||
     message.error === messagesApi.chat_insufficient_credits();
@@ -40,7 +57,7 @@ export function FailedDeliveryNotice({
                 onClick={() => openUsageBillingSettings("failed_delivery")}
                 type="button"
               >
-                {messagesApi.chat_add_credits()}
+                {team ? messagesApi.chat_view_usage() : messagesApi.chat_add_credits()}
               </button>
             ) : null}
             <button

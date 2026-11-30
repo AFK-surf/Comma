@@ -74,7 +74,6 @@ defmodule SalixAgent.WorkerTaskFailureReport do
       name: "call",
       args: %{
         "tool" => @send,
-        "ifc" => %{"sources" => []},
         "params" => %{
           "connect_id" => "internal",
           "conversation_id" => cid,

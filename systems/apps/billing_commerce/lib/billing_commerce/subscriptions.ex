@@ -99,16 +99,19 @@ defmodule BillingCommerce.Subscriptions do
       end
 
     issued =
-      Enum.map(cycles, fn cycle ->
+      Enum.flat_map(cycles, fn cycle ->
         case issue_cycle(repo, sql, cycle) do
+          {:ok, {:skipped, _reason}} ->
+            []
+
           {:ok, result} ->
             project_cycle(result)
-            result
+            [result]
 
           {:error, reason} ->
             result = mark_cycle_failed(repo, sql, cycle, inspect(reason))
             project_cycle(result)
-            result
+            [result]
         end
       end)
 

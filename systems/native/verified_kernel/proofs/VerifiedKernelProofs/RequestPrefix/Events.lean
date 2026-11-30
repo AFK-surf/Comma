@@ -10,7 +10,7 @@ watermark (`AckFrame`). This module proves them for every run of completed event
 not in the closed list `prefixEventTypes`:
 
 * `session_system_prompt` writes the stored prompt;
-* `compaction` and `provider_compaction` write the compaction prefix and watermark;
+* `compaction`, `provider_compaction`, and `handover` write the context prefix and watermark;
 * `ack` writes the acknowledgment watermark that attachment inlining reads;
 * `archive_advance` removes a prefix of the transcript.
 
@@ -26,10 +26,12 @@ set_option Elab.async false
 set_option maxHeartbeats 1000000
 
 /-- The state fields that a provider request reads besides the transcript: the stored prompt, the
-compaction prefix and watermark, and the watermark of attachment inlining. -/
+context prefix (handover preamble or legacy summary) and watermark, the watermark of attachment
+inlining, and the context generation. -/
 def PrefixKept (s t : Term) : Prop :=
   t.isMap = s.isMap ∧ SameKey s t "system_prompt" ∧ SameKey s t "provider_compaction" ∧
-    SameKey s t "summary" ∧ SameKey s t "compacted_through" ∧ SameKey s t "last_ack_message_id" ∧ SameKey s t "summary_ifc_view_label"
+    SameKey s t "summary" ∧ SameKey s t "compacted_through" ∧ SameKey s t "last_ack_message_id" ∧
+    SameKey s t "handover" ∧ SameKey s t "summary_sequence"
 
 theorem same_key_refl (s : Term) (k : String) : SameKey s s k := ⟨rfl, rfl, rfl⟩
 
@@ -38,14 +40,16 @@ theorem same_key_trans {s t u : Term} {k : String} (first : SameKey s t k) (seco
   ⟨second.1.trans first.1, second.2.1.trans first.2.1, second.2.2.trans first.2.2⟩
 
 theorem prefix_kept_refl (s : Term) : PrefixKept s s :=
-  ⟨rfl, same_key_refl _ _, same_key_refl _ _, same_key_refl _ _, same_key_refl _ _, same_key_refl _ _, same_key_refl _ _⟩
+  ⟨rfl, same_key_refl _ _, same_key_refl _ _, same_key_refl _ _, same_key_refl _ _, same_key_refl _ _, same_key_refl _ _,
+    same_key_refl _ _⟩
 
 theorem prefix_kept_trans {s t u : Term} (first : PrefixKept s t) (second : PrefixKept t u) :
     PrefixKept s u :=
   ⟨second.1.trans first.1, same_key_trans first.2.1 second.2.1, same_key_trans first.2.2.1 second.2.2.1,
     same_key_trans first.2.2.2.1 second.2.2.2.1, same_key_trans first.2.2.2.2.1 second.2.2.2.2.1,
     same_key_trans first.2.2.2.2.2.1 second.2.2.2.2.2.1,
-    same_key_trans first.2.2.2.2.2.2 second.2.2.2.2.2.2⟩
+    same_key_trans first.2.2.2.2.2.2.1 second.2.2.2.2.2.2.1,
+    same_key_trans first.2.2.2.2.2.2.2 second.2.2.2.2.2.2.2⟩
 
 /-! ### `write` keeps the fields it does not name -/
 
@@ -124,9 +128,11 @@ theorem write_prefix_kept {s t : Term} {entries : List (String × Term)} {j r : 
     (summary : entries.all (fun e => e.1 != "summary") = true)
     (compacted : entries.all (fun e => e.1 != "compacted_through") = true)
     (ack : entries.all (fun e => e.1 != "last_ack_message_id") = true)
-    (view : entries.all (fun e => e.1 != "summary_ifc_view_label") = true) : PrefixKept s t :=
+    (handover : entries.all (fun e => e.1 != "handover") = true)
+    (generation : entries.all (fun e => e.1 != "summary_sequence") = true) : PrefixKept s t :=
   ⟨write_isMap h, write_same_key h prompt, write_same_key h compaction, write_same_key h summary,
-    write_same_key h compacted, write_same_key h ack, write_same_key h view⟩
+    write_same_key h compacted, write_same_key h ack, write_same_key h handover,
+    write_same_key h generation⟩
 
 theorem write_prefix_kept_step {s t : Term} {entries : List (String × Term)} {j r : List Term} :
     write s entries j = .ok (t, r) ↔ Except.ok (t, r) = write s entries j ∧
@@ -135,7 +141,8 @@ theorem write_prefix_kept_step {s t : Term} {entries : List (String × Term)} {j
         entries.all (fun e => e.1 != "summary") = true →
         entries.all (fun e => e.1 != "compacted_through") = true →
         entries.all (fun e => e.1 != "last_ack_message_id") = true →
-        entries.all (fun e => e.1 != "summary_ifc_view_label") = true → PrefixKept s t) :=
+        entries.all (fun e => e.1 != "handover") = true →
+        entries.all (fun e => e.1 != "summary_sequence") = true → PrefixKept s t) :=
   step_iff write_prefix_kept
 
 /-! ### Walking a reducer -/
@@ -146,7 +153,7 @@ macro_rules
     `(tactic| first
       | (head_is $h [write]; simp only [write_prefix_kept_step] at $h:ident; obtain ⟨_, kept⟩ := $h
          refine prefix_kept_trans
-           (kept (by keys_absent) (by keys_absent) (by keys_absent) (by keys_absent) (by keys_absent) (by keys_absent)) ?_)
+           (kept (by keys_absent) (by keys_absent) (by keys_absent) (by keys_absent) (by keys_absent) (by keys_absent) (by keys_absent)) ?_)
       | (head_step $h "_prefix_kept_step"; obtain ⟨_, kept⟩ := $h; refine prefix_kept_trans kept ?_))
 
 syntax "prefix_kept_walk" ident : tactic
@@ -204,7 +211,7 @@ macro_rules
 
 /-! ### The reducers that keep the request fields
 
-`metadataPrompt`, `historyCompaction` and `sessionAck` write them; `archiveAdvance` removes a
+`metadataPrompt`, `historyCompaction`, `historyHandover` and `sessionAck` write them; `archiveAdvance` removes a
 transcript prefix. No other reducer calls these four. -/
 
 prefix_rule appendFields (state event message)
@@ -256,7 +263,7 @@ theorem runtimeAppend_prefix_kept {s e t : Term} {j r : List Term} (h : runtimeA
     PrefixKept s t := by
   obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, appended, written, bumped, reset⟩ := runtimeAppend_ops h
   exact prefix_kept_trans (appendFields_prefix_kept appended) (prefix_kept_trans
-    (write_prefix_kept written (by keys_absent) (by keys_absent) (by keys_absent) (by keys_absent) (by keys_absent) (by keys_absent))
+    (write_prefix_kept written (by keys_absent) (by keys_absent) (by keys_absent) (by keys_absent) (by keys_absent) (by keys_absent) (by keys_absent))
     (prefix_kept_trans (bumpHwm_prefix_kept bumped) (resetFresh_prefix_kept reset)))
 
 theorem runtimeAppend_prefix_kept_step {s e t : Term} {j r : List Term} :
@@ -272,7 +279,7 @@ theorem transcriptDelivery_prefix_kept {s e t : Term} {j r : List Term}
     appended, written, obligated, bumped, reset⟩
   · exact prefix_kept_refl _
   · exact prefix_kept_trans (appendFields_prefix_kept appended) (prefix_kept_trans
-      (write_prefix_kept written (by keys_absent) (by keys_absent) (by keys_absent) (by keys_absent) (by keys_absent) (by keys_absent))
+      (write_prefix_kept written (by keys_absent) (by keys_absent) (by keys_absent) (by keys_absent) (by keys_absent) (by keys_absent) (by keys_absent))
       (prefix_kept_trans (addObligation_prefix_kept obligated)
         (prefix_kept_trans (bumpHwm_prefix_kept bumped) (resetFresh_prefix_kept reset))))
 
@@ -285,8 +292,8 @@ theorem transcriptSeed_prefix_kept {s e t : Term} {j r : List Term} (h : transcr
     PrefixKept s t := by
   obtain ⟨_, _, _, _, _, _, _, _, _, _, _, seeded, bytes⟩ := transcriptSeed_ops h
   exact prefix_kept_trans
-    (write_prefix_kept seeded (by keys_absent) (by keys_absent) (by keys_absent) (by keys_absent) (by keys_absent) (by keys_absent))
-    (write_prefix_kept bytes (by keys_absent) (by keys_absent) (by keys_absent) (by keys_absent) (by keys_absent) (by keys_absent))
+    (write_prefix_kept seeded (by keys_absent) (by keys_absent) (by keys_absent) (by keys_absent) (by keys_absent) (by keys_absent) (by keys_absent))
+    (write_prefix_kept bytes (by keys_absent) (by keys_absent) (by keys_absent) (by keys_absent) (by keys_absent) (by keys_absent) (by keys_absent))
 
 theorem transcriptSeed_prefix_kept_step {s e t : Term} {j r : List Term} :
     transcriptSeed s e j = .ok (t, r) ↔ Except.ok (t, r) = transcriptSeed s e j ∧ PrefixKept s t :=
@@ -306,7 +313,7 @@ theorem sessionEvent_prefix_kept {s e t : Term} {j r : List Term} (h : sessionEv
   repeat' first
     | (execution_head_is h "VerifiedKernel.Data.write"
        exact prefix_kept_trans kept
-         (write_prefix_kept h (by keys_absent) (by keys_absent) (by keys_absent) (by keys_absent) (by keys_absent) (by keys_absent)))
+         (write_prefix_kept h (by keys_absent) (by keys_absent) (by keys_absent) (by keys_absent) (by keys_absent) (by keys_absent) (by keys_absent)))
     | (execution_head_is h "Bind.bind"
        have bound := bind_ok h
        clear h
@@ -315,7 +322,7 @@ theorem sessionEvent_prefix_kept {s e t : Term} {j r : List Term} (h : sessionEv
          | (execution_head_is prior "VerifiedKernel.Data.write"
             replace kept := prefix_kept_trans kept
               (write_prefix_kept prior (by keys_absent) (by keys_absent) (by keys_absent) (by keys_absent)
-                (by keys_absent) (by keys_absent)))
+                (by keys_absent) (by keys_absent) (by keys_absent)))
          | (execution_head_is prior "Pure.pure"; have same := pure_ok prior; subst value)
          | skip)
     | dsimp only at h
@@ -337,7 +344,7 @@ theorem afterEvent_prefix_kept {previous next e t : Term} {j r : List Term}
 /-- The event types whose reducers can change what a later provider request reads before its new
 messages. -/
 def prefixEventTypes : List String :=
-  ["session_system_prompt", "compaction", "provider_compaction", "ack", "archive_advance"]
+  ["session_system_prompt", "compaction", "provider_compaction", "handover", "ack", "archive_advance"]
 
 /-- The type of `event` is not in `prefixEventTypes`. -/
 def PrefixQuiet (event : Term) : Prop :=
@@ -349,10 +356,11 @@ theorem inner_prefix_kept {s e t : Term} {j r : List Term} (quiet : PrefixQuiet 
   have prompt := quiet "session_system_prompt" (by simp [prefixEventTypes])
   have summary := quiet "compaction" (by simp [prefixEventTypes])
   have provider := quiet "provider_compaction" (by simp [prefixEventTypes])
+  have handover := quiet "handover" (by simp [prefixEventTypes])
   have ack := quiet "ack" (by simp [prefixEventTypes])
   have archive := quiet "archive_advance" (by simp [prefixEventTypes])
   unfold inner at h
-  simp only [prompt, summary, provider, ack, archive, Bool.false_eq_true, ↓reduceIte, ite_ok_iff] at h
+  simp only [prompt, summary, provider, handover, ack, archive, Bool.false_eq_true, ↓reduceIte, ite_ok_iff] at h
   prefix_kept_walk h
 
 /-- `runTrusted` completing with `done` keeps the request fields, for every normalized event outside
@@ -422,15 +430,24 @@ theorem PrefixKept.window {s s' : Term} (h : PrefixKept s s') : RequestPrefix.Sa
   rcases member with rfl | rfl | rfl | rfl
   · exact h.2.2.1
   · exact h.2.2.2.1
-  · exact h.2.2.2.2.2.2
   · exact h.2.2.2.2.1
+  · exact h.2.2.2.2.2.2.1
+
+theorem PrefixKept.generation {s s' : Term} (h : PrefixKept s s') :
+    s'.get (a "summary_sequence") = s.get (a "summary_sequence") := h.2.2.2.2.2.2.2.2.1
+
+theorem PrefixKept.through {s s' : Term} (h : PrefixKept s s') :
+    s'.get (a "compacted_through") = s.get (a "compacted_through") := h.2.2.2.2.1.2.1
+
+theorem PrefixKept.handover {s s' : Term} (h : PrefixKept s s') :
+    s'.get (a "handover") = s.get (a "handover") := h.2.2.2.2.2.2.1.2.1
 
 theorem PrefixKept.prompt {s s' : Term} (h : PrefixKept s s') :
     s'.get (a "system_prompt") = s.get (a "system_prompt") := h.2.1.2.1
 
 theorem PrefixKept.watermark {s s' : Term} (h : PrefixKept s s') :
     RequestPrefix.watermark s' = RequestPrefix.watermark s := by
-  obtain ⟨map, -, -, -, -, ⟨has, get, binary⟩, -⟩ := h
+  obtain ⟨map, -, -, -, -, ⟨has, get, binary⟩, -, -⟩ := h
   simp only [RequestPrefix.watermark, RoundQuery.valueOf, map, has, get, binary]
 
 end VerifiedKernel.Session.PrefixEvents
@@ -448,24 +465,24 @@ theorem runs_share_prefix {s s' delta delta' cfg tools mode body body' : Term} {
     (hJ : HostAnswers host J) (hJ' : HostAnswers host J') (hpre : PrefetchSound host pre)
     (hpre' : PrefetchSound host pre')
     (runs : PrefixRuns s s') (msgs : s.get (a "messages") = list xs)
-    (h : Session.Request.dispatch s (.tuple [delta, .binary name, cfg, tools, mode]) pre nil J =
+    (h : Session.Request.dispatch s (.tuple [delta, .binary name, cfg, tools, mode]) pre J =
       .ok (body, K))
-    (h' : Session.Request.dispatch s' (.tuple [delta', .binary name, cfg, tools, mode]) pre' nil J' =
+    (h' : Session.Request.dispatch s' (.tuple [delta', .binary name, cfg, tools, mode]) pre' J' =
       .ok (body', K')) :
     let pr := String.fromUTF8! name
     let md := String.fromUTF8! (Provider.bytes mode)
     ∃ D Y tools' b₁ b₂, tools = list tools' ∧
-      (∃ X j k, Provider.Request.body pr cfg (wireMessages pr (D ++ X)) (wire pr tools') md j = .ok (b₁, k)) ∧
+      (∃ X j k, Provider.Request.body pr cfg (wireMessages pr cfg (D ++ X)) (wire pr tools') md j = .ok (b₁, k)) ∧
       (∃ j k, Provider.encode (Provider.scrub b₁) j = .ok (body, k)) ∧
-      (∃ X j k, Provider.Request.body pr cfg (wireMessages pr (D ++ (Y ++ X))) (wire pr tools') md j = .ok (b₂, k)) ∧
+      (∃ X j k, Provider.Request.body pr cfg (wireMessages pr cfg (D ++ (Y ++ X))) (wire pr tools') md j = .ok (b₂, k)) ∧
       (∃ j k, Provider.encode (Provider.scrub b₂) j = .ok (body', k)) ∧
       (∃ C C', (∃ j k, Session.Request.context s j = .ok (list C, k)) ∧
         (∃ j k, Session.Request.context s' j = .ok (list (C ++ C'), k)) ∧
         D = (promptHead (Session.ReplyQuery.presentTerm (s.get (a "system_prompt"))) ++ C).map
           (inlineOne host (watermark s)) ∧
         Y = C'.map (inlineOne host (watermark s'))) ∧
-      ∀ b₀ j k, Provider.Request.body pr cfg (wireMessages pr D) (wire pr tools') md j = .ok (b₀, k) →
-        ProviderLoop.ClosedHistory (wireMessages pr D) →
+      ∀ b₀ j k, Provider.Request.body pr cfg (wireMessages pr cfg D) (wire pr tools') md j = .ok (b₀, k) →
+        ProviderLoop.ClosedHistory (wireMessages pr cfg D) →
         ProviderLoop.headOf pr b₁ = ProviderLoop.headOf pr b₀ ∧ ProviderLoop.headOf pr b₂ = ProviderLoop.headOf pr b₀ ∧
           ProviderLoop.messagesOf pr b₀ <+: ProviderLoop.messagesOf pr b₁ ∧
           ProviderLoop.messagesOf pr b₀ <+: ProviderLoop.messagesOf pr b₂ :=

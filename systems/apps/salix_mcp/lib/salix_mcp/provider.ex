@@ -256,7 +256,7 @@ defmodule SalixMCP.Provider do
     else
       origin = ctx[:trusted_origin] || ctx["trusted_origin"]
 
-      case SalixAgent.IFC.principal(origin) do
+      case SalixAgent.Principal.from_origin(origin) do
         {:comma_user, _} -> person_key(origin)
         {:provider_user, _, _} -> person_key(origin)
         _nobody -> {:error, refusal}
@@ -330,7 +330,7 @@ defmodule SalixMCP.Provider do
   end
 
   # A schedule fire or a Loop wake carries the principal sealed when it was
-  # created (SalixAgent.IFC.principal/1), but no person asks for it when it runs.
+  # created (SalixAgent.Principal.from_origin/1), but no person asks for it when it runs.
   defp unattended?(ctx) do
     origin = ctx[:trusted_origin] || ctx["trusted_origin"] || %{}
     to_string(origin["provider"] || origin[:provider] || "") in ["schedule", "loop"]
@@ -364,7 +364,7 @@ defmodule SalixMCP.Provider do
   defp requester(ctx) do
     case SystemsRuntime.get_env(:salix_mcp, :requester_mod) do
       nil ->
-        case SalixAgent.IFC.principal(ctx[:trusted_origin]) do
+        case SalixAgent.Principal.from_origin(ctx[:trusted_origin]) do
           {:comma_user, user_id} -> {:ok, user_id}
           _ -> {:error, :requester_required}
         end

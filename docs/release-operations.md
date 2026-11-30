@@ -105,6 +105,7 @@ Nontransactional steps need idempotent repair and explicit schema postconditions
 `destructive` records data removal. `backupRequired` records whether the owner requires preservation of durable facts.
 Durable facts require backups. Owner-approved disposable projections do not.
 Contract steps stay ledger facts but cannot run in an ordinary plan. A later contract operation needs exact selection and the required data and backup evidence.
+Contract step `salix-20261130050000` drops the `ifc_*` tables once no old Pod remains.
 
 Comma, Billing, and BFT share `schema_migrations`. SalixStore uses `salix_schema_migrations` with its own owner allowlist.
 Foreign ledger versions are contamination, not implicit completion.

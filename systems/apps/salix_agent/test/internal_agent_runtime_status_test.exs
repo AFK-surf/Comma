@@ -6,7 +6,7 @@ defmodule SalixAgent.InternalAgentRuntimeStatusTest do
   """
   use SystemsClock.Case, async: false
 
-  alias SalixAgent.{Compaction, InternalAgentRuntime, InternalSessionStore}
+  alias SalixAgent.{Handover, InternalAgentRuntime, InternalSessionStore}
 
   defmodule AgentModelResolver do
     @moduledoc false
@@ -100,7 +100,7 @@ defmodule SalixAgent.InternalAgentRuntimeStatusTest do
     assert status["context_bytes"] == SalixAgent.InternalSession.context_byte_size(session)
 
     # The reported usage IS the trigger's own estimate, not a second one.
-    assert status["estimated_context_tokens"] == Compaction.context_tokens_used(session)
+    assert status["estimated_context_tokens"] == Handover.context_tokens_used(session)
     assert status["estimated_context_tokens"] > 0
     assert status["estimated_context_tokens"] < status["context_tokens"]
   end

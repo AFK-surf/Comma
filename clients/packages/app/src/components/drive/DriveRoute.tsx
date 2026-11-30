@@ -68,6 +68,7 @@ import {
   useDriveRefreshOnFocus,
 } from "./driveBackend";
 import { useDriveFileReveal } from "./useDriveFileReveal";
+import { useActiveWorkspaceId } from "../activeWorkspace";
 import { collectDroppedFiles, useDriveDropZone } from "./driveDropZone";
 
 export function DriveRoute() {
@@ -75,6 +76,7 @@ export function DriveRoute() {
   const messages = useCommaMessages();
   const navigate = useNavigate();
   const registry = useChatRegistry();
+  const activeWorkspaceId = useActiveWorkspaceId();
   const store = getDriveStore();
   const snapshot = useDriveSnapshot(store);
   const bridge = getNativeBridge();
@@ -249,15 +251,27 @@ export function DriveRoute() {
       const attempt = registry.beginAttempt();
       try {
         await attempt.run(async (signal) => {
-          let target = registry.getHomeConversationTarget();
+          if (!activeWorkspaceId) {
+            throw new Error(messages.chat_unavailable());
+          }
+          const remembered = registry.getHomeConversationTarget();
+          let target =
+            remembered && remembered.workspaceId === activeWorkspaceId
+              ? remembered
+              : undefined;
           if (!target) {
             const resolution = await resolveWorkspaceChat({
               core: registry.core,
               locale,
               session: registry.productLease,
               signal,
+              workspaceId: activeWorkspaceId,
+              exactWorkspace: true,
             });
-            if (resolution.status !== "ready") {
+            if (
+              resolution.status !== "ready" ||
+              resolution.workspaceId !== activeWorkspaceId
+            ) {
               throw new Error(messages.chat_unavailable());
             }
             target = {
@@ -286,7 +300,16 @@ export function DriveRoute() {
         attempt.release();
       }
     },
-    [call, clearSelection, locale, messages, navigate, registry, store]
+    [
+      activeWorkspaceId,
+      call,
+      clearSelection,
+      locale,
+      messages,
+      navigate,
+      registry,
+      store,
+    ]
   );
 
   const onFileMenuAction = useCallback(

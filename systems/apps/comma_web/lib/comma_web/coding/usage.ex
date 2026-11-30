@@ -27,6 +27,7 @@ defmodule CommaWeb.Coding.Usage do
           "model" => if(is_binary(usage["model"]), do: usage["model"], else: nil)
         }
         |> put_public_models(usage["models"])
+        |> put_public_accounts(usage["accounts"])
         |> put_public_partial(usage["partial"])
         |> put_public_by_slot(usage["by_slot"])
 
@@ -80,6 +81,43 @@ defmodule CommaWeb.Coding.Usage do
   end
 
   defp put_public_models(acc, _models), do: acc
+
+  @account_kinds ~w(subscription api_key platform)
+
+  # What each account used, by the station's profile id (an opaque key): its
+  # counters, what it is (`kind`; `unknown` for one Salix has not named) and,
+  # for a workspace account, its provider (`source`). No name or e-mail. Only
+  # an id Salix made (`sh-` and a digest) goes out: another one a station names
+  # may be readable, and its use stays in the totals only.
+  defp put_public_accounts(acc, accounts) when is_map(accounts) and map_size(accounts) > 0 do
+    sanitized =
+      for {id, %{} = value} <- accounts, share_id?(id), into: %{} do
+        entry = %{
+          "modelCalls" => numeric(value["modelCalls"]),
+          "inputTokens" => numeric(value["inputTokens"]),
+          "cachedTokens" => numeric(value["cachedTokens"]),
+          "outputTokens" => numeric(value["outputTokens"]),
+          "kind" => if(value["kind"] in @account_kinds, do: value["kind"], else: "unknown")
+        }
+
+        {id, maybe_put_source(entry, value["source"])}
+      end
+
+    if map_size(sanitized) > 0, do: Map.put(acc, "accounts", sanitized), else: acc
+  end
+
+  defp put_public_accounts(acc, _accounts), do: acc
+
+  # `SalixWeb.StationProfiles`' share id: `sh-` and 24 lower-case base32 characters.
+  defp share_id?(id), do: is_binary(id) and Regex.match?(~r/\Ash-[a-z2-7]{24}\z/, id)
+
+  defp maybe_put_source(entry, source) when is_binary(source) do
+    if Regex.match?(~r/\A[a-z0-9_.-]{1,32}\z/, source),
+      do: Map.put(entry, "source", source),
+      else: entry
+  end
+
+  defp maybe_put_source(entry, _source), do: entry
 
   defp put_public_partial(acc, true), do: Map.put(acc, "partial", true)
   defp put_public_partial(acc, _other), do: acc

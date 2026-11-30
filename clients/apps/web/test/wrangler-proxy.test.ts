@@ -170,6 +170,25 @@ describe("Comma web static worker", () => {
     expect(response.headers.get("cache-control")).toBe("no-store");
   });
 
+  it("opens an IM guest claim link in the main app without leaking its token", async () => {
+    const assetsFetch = vi.fn(async (request: Request) =>
+      new URL(request.url).pathname === "/"
+        ? new Response("main app", { headers: { "content-type": "text/html" } })
+        : new Response("other", { status: 404 })
+    );
+
+    const response = await worker.fetch(
+      new Request(`https://app.comma.surf/im-claim/cimc_${"c".repeat(32)}`),
+      { ASSETS: { fetch: assetsFetch } }
+    );
+
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe("main app");
+    expect(response.headers.get("referrer-policy")).toBe("no-referrer");
+    expect(response.headers.get("x-robots-tag")).toBe("noindex");
+    expect(response.headers.get("cache-control")).toBe("no-store");
+  });
+
   it("keeps staging out of search indexes and leaves production indexable", async () => {
     const assetsFetch = vi.fn(async () => new Response("app", { status: 200 }));
     const env = { ASSETS: { fetch: assetsFetch } };

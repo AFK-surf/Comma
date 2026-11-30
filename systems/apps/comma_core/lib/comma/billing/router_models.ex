@@ -84,7 +84,8 @@ defmodule Comma.Billing.RouterModels do
         %Workspace{status: "active"} ->
           if workspace.salix_router_agent_id == agent_id and
                workspace.salix_tenant_id == fact[:tenant_id] and
-               workspace.billing_owner_id == fact[:billing_account_id] do
+               workspace.billing_owner_id == fact[:billing_account_id] and
+               not metered_im_guest_workspace?(workspace) do
             listed?(fact.provider, fact.sku)
           else
             {:ok, false}
@@ -103,7 +104,8 @@ defmodule Comma.Billing.RouterModels do
   def free_conversation?(workspace, conversation) do
     agent_id = get_in(conversation, ["internal", "billing_context", "salix_agent_id"])
 
-    if is_binary(agent_id) and agent_id == workspace["router_agent_id"] do
+    if is_binary(agent_id) and agent_id == workspace["router_agent_id"] and
+         not metered_im_guest_workspace?(workspace) do
       with {:ok, %{models: [_ | _] = models}} <- get(),
            {:ok, config} when is_map(config) <-
              SalixAgent.AgentModel.resolve_llm_for_agent(agent_id) do
@@ -132,6 +134,14 @@ defmodule Comma.Billing.RouterModels do
       {:ok, Enum.member?(policy.models, %{"provider" => provider, "sku" => sku})}
     end
   end
+
+  defp metered_im_guest_workspace?(%Workspace{kind: "guest", id: workspace_id}),
+    do: Comma.IMGuest.metered_guest_workspace?(workspace_id)
+
+  defp metered_im_guest_workspace?(%{"kind" => "guest", "id" => workspace_id}),
+    do: Comma.IMGuest.metered_guest_workspace?(workspace_id)
+
+  defp metered_im_guest_workspace?(_workspace), do: false
 
   defp bounded?(value),
     do: is_binary(value) and byte_size(value) <= 200 and String.trim(value) != ""

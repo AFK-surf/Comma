@@ -21,7 +21,7 @@ def defaults : List (String × Term) :=
    ("last_ack_message_id", i 0), ("terminal_reply_ack_hwm", nil), ("runtime_failure_reply", nil), ("queue_ack_id", i 0),
    ("next_queue_id", i 1), ("input_queue", list []), ("next_message_id", i 1),
    ("input_dedupe", emptySet), ("conversation_sources", empty), ("summary_sequence", i 0), ("compacted_through", i 0),
-   ("summary", nil), ("summary_ifc_view_label", nil), ("provider_compaction", nil), ("compaction_failure", nil),
+   ("summary", nil), ("provider_compaction", nil), ("compaction_failure", nil),
    ("visible_reply_repair", nil), ("visible_reply_activation_scope", nil),
    ("visible_reply_intent", nil), ("visible_reply_egress_facts", empty),
    ("provider_reply_obligations", empty), ("messages", list []), ("events", list []),
@@ -35,7 +35,8 @@ def defaults : List (String × Term) :=
    ("async_result_refs", empty), ("llm_failure_streak", nil), ("context_overflow_recovery", nil),
    ("runaway_unsettled_streak", nil), ("repeated_tool_result_streak", nil), ("input_round_streak", nil),
    ("active_source_message_ids", list []), ("last_compaction_recovery", nil),
-   ("compact_results", empty), ("fork_request_id", nil), ("model", nil)]
+   ("compact_results", empty), ("fork_request_id", nil), ("model", nil), ("handover", nil),
+   ("handover_cold_cache", nil)]
 
 /-- `%State{}` with every default. -/
 def blank : Term :=
@@ -290,8 +291,11 @@ highest-id assistant boundary at or below `compacted_through` still in the
 transcript, else the stored `compacted_provider_states`, which keeps them
 after the archive drops those messages and across reloads. A summary or
 provider compaction replaces the messages that carried the states, not the
-context the model adopted from them. -/
+context the model adopted from them. A handover replaces both: its generation
+starts without them. -/
 def compactedProviderStates (state : Term) : KernelM Term := do
+  -- A handover keeps no earlier context: the providers inject their state again.
+  if (state.get (a "handover")).isMap then return empty
   let compacted := (← field state "compacted_through").default (i 0)
   let messages := wrap (← field state "messages")
   let found ← messages.foldlM (fun (acc : Option (Int × Term)) message => do
@@ -375,7 +379,8 @@ def normalize (state : Term) : KernelM Term := do
      ("active_source_message_ids", list scope),
      ("last_compaction_recovery", optionalMap (← field state "last_compaction_recovery")),
      ("compact_results", (← field state "compact_results").default empty),
-     ("fork_request_id", ← field state "fork_request_id")]
+     ("fork_request_id", ← field state "fork_request_id"),
+     ("handover", optionalMap (← field state "handover"))]
   let normalized ← write normalized [("activity_status", ← activity normalized)]
   let providers ← retainedProviderStates normalized migration
   let normalized ← write normalized [("context_provider_states", providers)]

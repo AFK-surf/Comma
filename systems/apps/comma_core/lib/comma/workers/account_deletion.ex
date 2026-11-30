@@ -53,7 +53,10 @@ defmodule Comma.Workers.AccountDeletion do
     result =
       try do
         with :ok <-
-               from(w in Workspace, where: w.id in ^ids and w.status == "deleted", order_by: w.id)
+               from(w in Workspace,
+                 where: w.id in ^ids and w.status == "deleted" and w.kind != "team",
+                 order_by: w.id
+               )
                |> Repo.all()
                |> Enum.reduce_while(:ok, fn workspace, :ok ->
                  case Comma.Salix.Client.retire_workspace_scope(payload(workspace)) do

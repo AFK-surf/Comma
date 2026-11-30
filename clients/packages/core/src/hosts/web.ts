@@ -190,6 +190,17 @@ export function authRequestInit(
   request: AuthRequest,
   signal: AbortSignal
 ): RequestInit {
+  if (request.anonymous) {
+    return {
+      method: request.method,
+      headers: new Headers(request.headers),
+      credentials: "omit",
+      referrerPolicy: "no-referrer",
+      keepalive: false,
+      signal,
+      ...(request.body ? { body: request.body as BodyInit } : {}),
+    };
+  }
   return {
     method: request.method,
     headers: new Headers(authHeaders(request)),

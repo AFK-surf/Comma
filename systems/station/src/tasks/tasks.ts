@@ -64,6 +64,7 @@ import { canonicalUsagePerson } from "../store/usage.ts";
 import type { ChatSurface, PostFrom, ThreadRef } from "../sessions/chat.ts";
 import type { Runtime } from "../sessions/config.ts";
 import type { Hub } from "../sessions/hub.ts";
+import type { UsageCounts } from "../sessions/live.ts";
 import { INTERNAL_CHANNEL } from "../sessions/internal.ts";
 import { imageSize } from "../sessions/image-size.ts";
 import { newSessionAtomic } from "../sessions/lifecycle.ts";
@@ -166,6 +167,16 @@ export type TaskFile = { index: number; name: string; size: number };
 
 const text = (v: Json, key: string): string => (v !== null && typeof v === "object" && typeof v[key] === "string" ? v[key].trim() : "");
 const count = (v: unknown): number | null => (typeof v === "number" && Number.isSafeInteger(v) && v >= 0 ? v : null);
+
+/// A session's usage with what each model (`models`) and each account (`accounts`, by profile id) used of it, each
+/// given when it names any.
+function withBreakdown(usage: Json, byModel: Record<string, UsageCounts> | undefined, byAccount: Record<string, UsageCounts> | undefined): Json {
+  return {
+    ...usage,
+    ...(byModel && Object.keys(byModel).length > 0 ? { models: byModel } : {}),
+    ...(byAccount && Object.keys(byAccount).length > 0 ? { accounts: byAccount } : {}),
+  };
+}
 const chars = (s: string) => Array.from(s).length;
 /// An entry that is a Message of the Task: something said, or milestones recorded alone.
 const isMessage = (e: EntryRow) => e.kind === "message" || e.kind === "milestone";
@@ -1738,8 +1749,9 @@ export class Tasks implements ChatSurface {
     return standing === null ? status : { ...status, ...standing };
   }
 
-  /// task.history from a Salix host: the entries of the execution history of the requested Session (or primary),
-  /// plus `task_usage` aggregated across all active sessions of the Task (`by_slot` + `models`).
+  /// task.history from a Salix host: the entries of the execution history of the requested Session (or primary) and
+  /// its `usage`, which says what each model (`models`) and each account (`accounts`, by profile id) used; plus
+  /// `task_usage` aggregated across all active sessions of the Task (`by_slot`, `models` and `accounts`).
   private executionHistory(peer: string, request: Json): Json {
     const thread = this.hosts.has(peer) ? this.elsewhere(peer, text(request, "task")) : null;
     const active = thread === null ? [] : this.activeSlots(thread);
@@ -1753,14 +1765,16 @@ export class Tasks implements ChatSurface {
       active[0]!;
     let entries: { text: string }[] = [];
     let usage: Json = null;
-    let chosenByModel: Record<string, { modelCalls: number; inputTokens: number; cachedTokens: number; outputTokens: number }> | undefined;
+    let chosenByModel: Record<string, UsageCounts> | undefined;
+    let chosenByAccount: Record<string, UsageCounts> | undefined;
     let chosenPartial = false;
     let chosenUnreadable = false;
     try {
       const h = this.hub.history(chosen.session);
       entries = h.entries;
-      usage = h.usage ?? null;
       chosenByModel = h.byModel;
+      chosenByAccount = h.byAccount;
+      usage = h.usage ? withBreakdown(h.usage, chosenByModel, chosenByAccount) : null;
       chosenPartial = h.partial === true;
     } catch {
       chosenUnreadable = true;
@@ -1782,7 +1796,8 @@ export class Tasks implements ChatSurface {
     }
     // Aggregate usage across all active slots of the Task (camelCase TranscriptUsage).
     const by_slot: Record<string, Json> = {};
-    const models: Record<string, { modelCalls: number; inputTokens: number; cachedTokens: number; outputTokens: number }> = {};
+    const models: Record<string, UsageCounts> = {};
+    const accounts: Record<string, UsageCounts> = {};
     let totalCalls = 0;
     let totalInput = 0;
     let totalCached = 0;
@@ -1791,12 +1806,14 @@ export class Tasks implements ChatSurface {
     let primaryModel: string | null = null;
     for (const entry of active) {
       let u: Json = null;
-      let slotByModel: Record<string, { modelCalls: number; inputTokens: number; cachedTokens: number; outputTokens: number }> | undefined;
+      let slotByModel: Record<string, UsageCounts> | undefined;
+      let slotByAccount: Record<string, UsageCounts> | undefined;
       let slotPartial = false;
       let unreadable = false;
       if (entry.session === chosen.session) {
         u = usage;
         slotByModel = chosenByModel;
+        slotByAccount = chosenByAccount;
         slotPartial = chosenPartial;
         unreadable = chosenUnreadable;
       } else {
@@ -1804,6 +1821,7 @@ export class Tasks implements ChatSurface {
           const h = this.hub.history(entry.session);
           u = h.usage ?? null;
           slotByModel = h.byModel;
+          slotByAccount = h.byAccount;
           slotPartial = h.partial === true;
         } catch {
           unreadable = true;
@@ -1819,8 +1837,7 @@ export class Tasks implements ChatSurface {
         by_slot[entry.slot] = { session: entry.session, is_primary: entry.isPrimary, usage: null, ...(slotPartial ? { unreadable: true } : {}) };
         continue;
       }
-      const slotUsage =
-        slotByModel && Object.keys(slotByModel).length > 0 ? { ...u, models: slotByModel } : u;
+      const slotUsage = withBreakdown(u, slotByModel, slotByAccount);
       by_slot[entry.slot] = { session: entry.session, is_primary: entry.isPrimary, usage: slotUsage, ...(slotPartial ? { unreadable: true } : {}) };
       if (entry.isPrimary && typeof u.model === "string") primaryModel = u.model;
       const calls = typeof u.modelCalls === "number" ? u.modelCalls : 0;
@@ -1846,6 +1863,13 @@ export class Tasks implements ChatSurface {
         m.cachedTokens += cached;
         m.outputTokens += output;
       }
+      for (const [account, counts] of Object.entries(slotByAccount ?? {})) {
+        const a = (accounts[account] ??= { modelCalls: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0 });
+        a.modelCalls += counts.modelCalls;
+        a.inputTokens += counts.inputTokens;
+        a.cachedTokens += counts.cachedTokens;
+        a.outputTokens += counts.outputTokens;
+      }
     }
     const task_usage: Json = {
       modelCalls: totalCalls,
@@ -1855,6 +1879,7 @@ export class Tasks implements ChatSurface {
       model: primaryModel ?? (usage && typeof usage.model === "string" ? usage.model : null),
       by_slot,
       models,
+      ...(Object.keys(accounts).length > 0 ? { accounts } : {}),
       ...(partial ? { partial: true } : {}),
     };
     return { start, total: entries.length, entries: entries.slice(start, end), usage, task_usage };

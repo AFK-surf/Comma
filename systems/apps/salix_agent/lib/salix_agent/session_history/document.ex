@@ -61,23 +61,10 @@ defmodule SalixAgent.SessionHistory.Document do
       "text" => text,
       "kind" => record.kind,
       "tool_name" => tool_name(record),
-      "label" => label(record)
+      # The index keeps a `label` column that nothing reads any more.
+      "label" => []
     }
   end
-
-  @doc """
-  The encoded audience of a record: a summary fact's own label, else the
-  record's IFC block, else the one sealed onto its trusted origin. A record
-  with none reads as agent-private.
-  """
-  def label(%{kind: "fact"} = record), do: Episodes.label(record) || ["agent_private"]
-
-  def label(%{data: data}) when is_map(data) do
-    get_in(data, ["ifc", "label"]) || get_in(data, ["trusted_origin", "ifc", "label"]) ||
-      ["agent_private"]
-  end
-
-  def label(_record), do: ["agent_private"]
 
   defp tool_name(%{kind: "fact", data: data}), do: data["kind"] || ""
   defp tool_name(%{data: data}), do: data["tool_name"] || data["name"] || ""

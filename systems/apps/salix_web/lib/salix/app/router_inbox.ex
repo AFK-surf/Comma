@@ -7,8 +7,7 @@ defmodule Salix.App.RouterInbox do
   crosses the same ingress funnel every provider inbound crosses —
   `SalixIM.ProviderConnects.enqueue_group_router_im_provider_message/5` with
   `provider = "api"` — so it is deduplicated, sealed into `trusted_origin`,
-  archived, and labelled for information-flow checking exactly as a Slack or
-  Feishu message is. It does not write the Router Conversation and it carries
+  and archived exactly as a Slack or Feishu message is. It does not write the Router Conversation and it carries
   no reply obligation: the Router decides where, if anywhere, to say something.
 
   This module sits in `Salix.App` because it composes a Control fact (the
@@ -226,7 +225,7 @@ defmodule Salix.App.RouterInbox do
     metadata =
       %{
         "provider" => @provider,
-        # The funnel and IFC ingress both require a non-empty connect_id; the
+        # The funnel requires a non-empty connect_id; the
         # key is the "connect" this message arrived through.
         "connect_id" => key_id,
         "api_key_id" => key_id,

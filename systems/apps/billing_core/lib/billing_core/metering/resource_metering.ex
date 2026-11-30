@@ -58,6 +58,8 @@ defmodule BillingCore.ResourceMetering do
     |> Map.put(:quantity, quantity)
     |> Map.put(:component, default_component(kind))
     |> Map.put(:meter_unit, default_meter_unit(kind))
+    |> Map.put(:authorized_at, context.authorized_at)
+    |> Map.put(:binding_version, context.binding_version)
     |> BillingCore.RepoCharges.charge_meter_event()
   end
 
@@ -127,7 +129,13 @@ defmodule BillingCore.ResourceMetering do
         owner["salix_tenant_id"] || owner[:salix_tenant_id] || attrs[:tenant_id] || "unknown",
       group_id:
         owner["salix_group_id"] || owner[:salix_group_id] || attrs[:group_id] || "unknown",
-      actor_type: attrs[:actor_type] || "system"
+      actor_type: attrs[:actor_type] || "system",
+      authorized_at:
+        attrs[:authorized_at] || attrs["authorized_at"] || owner["authorized_at"] ||
+          owner[:authorized_at],
+      binding_version:
+        attrs[:binding_version] || attrs["binding_version"] || owner["binding_version"] ||
+          owner[:binding_version]
     }
   end
 

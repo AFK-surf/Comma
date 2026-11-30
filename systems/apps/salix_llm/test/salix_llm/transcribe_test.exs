@@ -401,6 +401,95 @@ defmodule SalixLlm.TranscribeTest do
       refute_received {:asked, _}
     end
 
+    test "a failed chunk's parts run concurrently and stay in index order" do
+      [chunk] = test_chunks(["a|b|c"], [300])
+
+      {:ok, barrier} =
+        Task.start_link(fn ->
+          waiters =
+            for _ <- 1..2 do
+              receive do
+                {:arrived, pid} -> pid
+              end
+            end
+
+          Enum.each(waiters, &SystemsRuntime.Proc.send(&1, :go))
+        end)
+
+      transcribe = fn _cfg, audio_b64, "mp3", _prompt ->
+        case Base.decode64!(audio_b64) do
+          "a|b|c" ->
+            {:error, {:asr_incomplete_transcript, "length"}}
+
+          value when value in ["a", "b"] ->
+            SystemsRuntime.Proc.send(barrier, {:arrived, SystemsRuntime.Proc.self()})
+            receive(do: (:go -> {:ok, "[00:01] Speaker: #{value}"}))
+
+          value ->
+            {:ok, "[00:01] Speaker: #{value}"}
+        end
+      end
+
+      assert {:ok, transcript} =
+               Transcribe.transcribe_chunks(%{}, [chunk], "prompt",
+                 transcribe_fun: transcribe,
+                 part_chunker: PartChunker,
+                 batch_timeout_ms: 5_000
+               )
+
+      assert transcript ==
+               "[00:05:01] Speaker: a\n[00:06:01] Speaker: b\n[00:07:01] Speaker: c"
+    end
+
+    test "an exception inside a split part returns an error tuple without killing the caller" do
+      [chunk] = test_chunks(["a|boom"], [300])
+
+      transcribe = fn _cfg, audio_b64, "mp3", _prompt ->
+        case Base.decode64!(audio_b64) do
+          "a|boom" -> {:error, {:asr_incomplete_transcript, "length"}}
+          "a" -> {:ok, "[00:01] Speaker: a"}
+          "boom" -> raise "part boom"
+        end
+      end
+
+      assert {:error,
+              {:asr_chunk_failed, 0, {:asr_part_failed, 1, {:asr_part_exception, "part boom"}}}} =
+               Transcribe.transcribe_chunks(%{}, [chunk], "prompt",
+                 transcribe_fun: transcribe,
+                 part_chunker: PartChunker
+               )
+    end
+
+    test "recordings use adaptive_voiced_seconds for the word ceiling while dictation keeps strict voiced_seconds" do
+      [chunk] = test_chunks(["quiet"], [0])
+
+      quiet_chunk =
+        Map.merge(chunk, %{
+          voiced_seconds: 1.5,
+          adaptive_voiced_seconds: 60.0
+        })
+
+      long_text = "[00:00] Speaker: " <> String.duplicate("quiet speech line. ", 12)
+      transcribe = fn _cfg, _audio_b64, "mp3", _prompt -> {:ok, long_text} end
+
+      # Recording accepts the transcript under adaptive_voiced_seconds (60 s),
+      # even though strict voiced_seconds (1.5 s) would have rejected it.
+      assert {:ok, "[00:00:00] Speaker: " <> _} =
+               Transcribe.transcribe_chunks(%{}, [quiet_chunk], "prompt",
+                 transcribe_fun: transcribe,
+                 part_chunker: UncutChunker
+               )
+
+      # Dictation (min_voiced_seconds < 1.0) keeps strict voiced_seconds and
+      # still drops words exceeding the strict voiced time.
+      assert {:error, :asr_empty_transcript} =
+               Transcribe.transcribe_chunks(%{}, [quiet_chunk], "prompt",
+                 transcribe_fun: transcribe,
+                 part_chunker: UncutChunker,
+                 min_voiced_seconds: 0.04
+               )
+    end
+
     test "a part that fails too fails the complete batch" do
       chunks = test_chunks(["first", "a|bad"], [0, 300])
 
@@ -884,5 +973,85 @@ defmodule SalixLlm.TranscribeTest do
 
       %{index: index, offset_seconds: offset, path: path, format: "mp3"}
     end)
+  end
+end
+
+defmodule SalixLlm.TranscribeDeadlineTest do
+  use SystemsClock.Case, async: false
+
+  alias SalixLlm.Transcribe
+  alias SalixLlm.TranscribeTest.{PartChunker, UncutChunker}
+
+  setup do
+    SystemsClock.manual(drive: true)
+    on_exit(&SystemsClock.reset/0)
+    :ok
+  end
+
+  test "a slow declined chunk stops same-model retries when the batch budget cannot fit another" do
+    [chunk] = test_chunk("declined", 0)
+    test_pid = SystemsRuntime.Proc.self()
+
+    transcribe = fn _cfg, audio_b64, "mp3", _prompt ->
+      SystemsRuntime.Proc.send(test_pid, {:asked, Base.decode64!(audio_b64)})
+      SystemsClock.sleep(18_000)
+      {:error, {:asr_incomplete_transcript, "content_filter: OTHER"}}
+    end
+
+    assert {:error, :asr_declined} =
+             Transcribe.transcribe_chunks(%{}, [chunk], "prompt",
+               transcribe_fun: transcribe,
+               part_chunker: UncutChunker,
+               batch_timeout_ms: 45_000
+             )
+
+    assert_received {:asked, "declined"}
+    assert_received {:asked, "declined"}
+    refute_received {:asked, _}
+  end
+
+  test "a slow declined splittable chunk stops retrying in time to split and keep clean parts" do
+    [chunk] = test_chunk("clean|declined", 0)
+
+    transcribe = fn _cfg, audio_b64, "mp3", _prompt ->
+      case Base.decode64!(audio_b64) do
+        "clean|declined" ->
+          SystemsClock.sleep(18_000)
+          {:error, {:asr_incomplete_transcript, "content_filter: OTHER"}}
+
+        "clean" ->
+          SystemsClock.sleep(3_000)
+          {:ok, "[00:01] Speaker: clean"}
+
+        "declined" ->
+          SystemsClock.sleep(3_000)
+          {:error, {:asr_incomplete_transcript, "content_filter: OTHER"}}
+      end
+    end
+
+    assert {:ok, transcript} =
+             Transcribe.transcribe_chunks(%{}, [chunk], "prompt",
+               transcribe_fun: transcribe,
+               part_chunker: PartChunker,
+               batch_timeout_ms: 45_000
+             )
+
+    assert transcript ==
+             "[00:00:01] Speaker: clean\n" <>
+               "[00:01:00] (Not transcribed: the transcription model declined this audio until [00:02:00].)"
+  end
+
+  defp test_chunk(content, offset) do
+    dir =
+      Path.join(
+        System.tmp_dir!(),
+        "salix-transcribe-deadline-test-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+      )
+
+    File.mkdir_p!(dir)
+    on_exit(fn -> File.rm_rf!(dir) end)
+    path = Path.join(dir, "chunk-0.mp3")
+    File.write!(path, content)
+    [%{index: 0, offset_seconds: offset, path: path, format: "mp3"}]
   end
 end

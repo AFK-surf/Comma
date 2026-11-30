@@ -132,6 +132,7 @@ export function useScreenToChat():
               session: registry.productLease,
               signal,
               workspaceId: workspace,
+              exactWorkspace: Boolean(workspace),
             });
             if (resolution.status !== "ready") throw new Error("Chat is unavailable.");
             target = {

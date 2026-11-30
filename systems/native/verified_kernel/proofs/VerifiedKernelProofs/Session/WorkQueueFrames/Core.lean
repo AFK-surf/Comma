@@ -557,6 +557,41 @@ theorem historyCompaction_queue_frame_step {s e t : Term} {provider : Bool} {j r
     historyCompaction s e provider j = .ok (t, r) ↔ Except.ok (t, r) = historyCompaction s e provider j ∧ QueueFrame s t :=
   step_iff historyCompaction_queue_frame
 
+set_option backward.split false in
+/-- A handover moves watermarks and clears the context prefix; it never rewrites the message list. -/
+theorem historyHandover_queue_frame {s e t : Term} {j r : List Term}
+    (h : historyHandover s e j = .ok (t, r)) : QueueFrame s t := by
+  unfold historyHandover at h
+  repeat' first
+    | (execution_head_is h "VerifiedKernel.Session.recomputeContext"
+       exact recomputeContext_queue_frame h)
+    | (execution_head_is h "Pure.pure"
+       have same := pure_ok h
+       subst t
+       exact queue_frame_refl _)
+    | (execution_head_is h "Bind.bind"
+       have bound := bind_ok h
+       clear h
+       obtain ⟨value, _, prior, h⟩ := bound
+       first
+         | (execution_head_is prior "VerifiedKernel.Data.write"
+            refine queue_frame_trans (write_queue_frame prior (by keys_absent) (by keys_absent) (by keys_absent) (by keys_absent) (by keys_absent)) ?_)
+         | (execution_head_is prior "VerifiedKernel.Session.pruneResultRefs"
+            refine queue_frame_trans (pruneResultRefs_queue_frame prior) ?_)
+         | (execution_head_is prior "VerifiedKernel.Session.pruneCompactResults"
+            refine queue_frame_trans (pruneCompactResults_queue_frame prior) ?_)
+         | (execution_head_is prior "Pure.pure"
+            have same := pure_ok prior
+            subst value)
+         | skip)
+    | dsimp only at h
+    | split at h
+
+
+theorem historyHandover_queue_frame_step {s e t : Term} {j r : List Term} :
+    historyHandover s e j = .ok (t, r) ↔ Except.ok (t, r) = historyHandover s e j ∧ QueueFrame s t :=
+  step_iff historyHandover_queue_frame
+
 
 set_option backward.split false in
 theorem compactResult_queue_frame {s e t : Term} {j r : List Term} (h : compactResult s e j = .ok (t, r)) :

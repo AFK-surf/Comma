@@ -39,6 +39,10 @@ defmodule CommaWeb.Auth do
       CommaWeb.TaskShareEndpoints.public_path?(conn.request_path) ->
         conn
 
+      # Read-only IM guest Magic Link preview is unauthenticated and never mutates.
+      CommaWeb.IMGuestIntegration.public_path?(conn.request_path) ->
+        conn
+
       # External email guest collaboration links authenticate via invite token
       # or single-task `cgs_...` bearer token inside CollaborationGuestEndpoints.
       CommaWeb.CollaborationGuestEndpoints.public_path?(conn.request_path) ->

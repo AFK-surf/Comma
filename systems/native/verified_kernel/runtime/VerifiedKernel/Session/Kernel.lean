@@ -52,6 +52,7 @@ def inner (state event : Term) : KernelM Term := do
   else if kind == b "session_event" then sessionEvent state event
   else if kind == b "compaction" then historyCompaction state event false
   else if kind == b "provider_compaction" then historyCompaction state event true
+  else if kind == b "handover" then historyHandover state event
   else if kind == b "session_compact_result" then compactResult state event
   else if kind == b "archive_advance" then archiveAdvance state event
   else if kind == b "tool_result_stored" then storedResult state event

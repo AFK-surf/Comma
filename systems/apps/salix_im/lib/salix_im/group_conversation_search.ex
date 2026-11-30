@@ -5,21 +5,13 @@ defmodule SalixIM.GroupConversationSearch do
   Authorization comes exclusively from the caller Group's control record
   (`search_group_ids`, validated and bounded by `Salix.Control.Groups`).
   Every target Group must belong to the caller's Tenant and remain visible.
-  A target Group with information-flow control on is authorized only for a
-  caller Group that also has it on: results carry the caller Group's own
-  audience, which would otherwise drop the target's labels.
 
-  Privacy and information-flow boundaries enforced at the source before any hit
-  or message reaches the calling Agent:
+  Privacy boundaries enforced at the source before any hit or message reaches
+  the calling Agent:
     * private chats (`user_chat`, Slack `D*` and `G*`, Feishu/Lark `p2p`, QQ
-      `c2c`/`private`, voice and iMessage, IFC `direct` scopes) are excluded;
+      `c2c`/`private`, voice and iMessage) are excluded;
     * a Task is excluded when it, or any Task or Conversation it was created
-      from, came from such a chat, from a `sealed`, members-only or tagged
-      scope, or from a source whose label cannot be read;
-    * scopes marked `sealed`, members-only or carrying classification `tags`
-      in the target Group's `SalixStore.IFC` policy are excluded, and so are
-      Slack rooms that are not public channels when the target Group has
-      information-flow control on;
+      from, came from such a chat;
     * Agent execution transcripts (`SessionHistory`) are never searched or read.
 
   Groups that share a Slack workspace or a Feishu/Lark/QQ app share one mirror
@@ -31,14 +23,11 @@ defmodule SalixIM.GroupConversationSearch do
   authorized `group_id` that admits it.
   """
 
-  alias SalixIFC.Codec
   alias SalixIM.{Conversations, FeishuMessageMirror, GroupDirectory, LarkMessageRecord}
   alias SalixIM.{ProviderConnects, QQMessageRecord, SlackMessageMirror}
-  alias SalixIM.IFC.{Ingress, Projection}
   alias SalixIM.Provider.Slack.SearchQuery
   alias SalixIM.Triage.ClickHouseReader
   alias SalixStore.{ConversationSearch, Ids}
-  alias SalixStore.IFC, as: IFCStore
 
   @hit_prefix "ghit1."
   @default_limit 20
@@ -58,21 +47,18 @@ defmodule SalixIM.GroupConversationSearch do
   @private_providers ["voice", "imessage"]
 
   @doc """
-  Authorized target Groups for `caller_group_id`, ordered by `group_id`. A
-  target with information-flow control on is left out unless the caller has it
-  on too; `ifc` says whether the target has it on.
+  Authorized target Groups for `caller_group_id`, ordered by `group_id`.
   """
   @spec authorized_groups(String.t()) ::
           {:ok,
            %{
              tenant_id: String.t(),
-             groups: [%{group_id: String.t(), name: String.t(), ifc: boolean()}]
+             groups: [%{group_id: String.t(), name: String.t()}]
            }}
           | {:error, term()}
   def authorized_groups(caller_group_id) when is_binary(caller_group_id) do
     with {:ok, caller} <- GroupDirectory.get_group(String.trim(caller_group_id)) do
       tenant_id = text(caller["tenant_id"])
-      caller_ifc? = Ingress.enabled?(caller)
 
       groups =
         caller["search_group_ids"]
@@ -85,11 +71,7 @@ defmodule SalixIM.GroupConversationSearch do
         |> Enum.flat_map(fn target_id ->
           case GroupDirectory.get_group(target_id, tenant_id) do
             {:ok, target} ->
-              ifc? = Ingress.enabled?(target)
-
-              if ifc? and not caller_ifc?,
-                do: [],
-                else: [%{group_id: target_id, name: group_name(target), ifc: ifc?}]
+              [%{group_id: target_id, name: group_name(target)}]
 
             _unavailable ->
               []
@@ -148,7 +130,7 @@ defmodule SalixIM.GroupConversationSearch do
 
     tasks =
       SystemsRuntime.Task.async(fn ->
-        search_task_conversations(tenant_id, selected, query, limit)
+        search_task_conversations(selected, query, limit)
       end)
 
     mirrors =
@@ -184,7 +166,7 @@ defmodule SalixIM.GroupConversationSearch do
 
   defp remaining_ms(deadline), do: max(deadline - SystemsClock.monotonic_time(:millisecond), 1)
 
-  defp search_task_conversations(tenant_id, selected, query, limit) do
+  defp search_task_conversations(selected, query, limit) do
     group_ids = Enum.map(selected, & &1.group_id)
     by_id = Map.new(selected, &{&1.group_id, &1})
 
@@ -208,7 +190,7 @@ defmodule SalixIM.GroupConversationSearch do
       conv_id = text(hit["conversation_id"])
 
       with %{} = target <- Map.get(by_id, group_id),
-           {:ok, record} <- admissible_task_conversation(tenant_id, target, conv_id) do
+           {:ok, record} <- admissible_task_conversation(target, conv_id) do
         updated_us = conversation_timestamp_us(record, hit)
 
         locator =
@@ -236,13 +218,13 @@ defmodule SalixIM.GroupConversationSearch do
 
   # A Task is admissible when neither it nor anything it was created from is
   # private. Its lineage (`parent_conversation_id`,
-  # `origin_task_conversation_id`, and Tasks its IFC provenance names) is read
-  # in the same Group, at most `@max_lineage_depth` levels up; a parent that
-  # is not a Task, cannot be read, or lies deeper excludes it.
-  defp admissible_task_conversation(tenant_id, target, conv_id) do
+  # `origin_task_conversation_id`) is read in the same Group, at most
+  # `@max_lineage_depth` levels up; a parent that is not a Task, cannot be
+  # read, or lies deeper excludes it.
+  defp admissible_task_conversation(target, conv_id) do
     with {:ok, record} <- Conversations.get_group_conversation_record(target.group_id, conv_id),
          true <- task_record?(record),
-         :ok <- admissible_lineage(tenant_id, target, record) do
+         :ok <- admissible_lineage(target, record) do
       {:ok, record}
     else
       _ -> :excluded
@@ -252,13 +234,12 @@ defmodule SalixIM.GroupConversationSearch do
   defp task_record?(record),
     do: (record["kind"] || record["conversation_kind"]) == "agent_task"
 
-  defp admissible_lineage(tenant_id, target, record) do
+  defp admissible_lineage(target, record) do
     own_id = text(record["conversation_id"])
 
-    case task_origin(tenant_id, target, record) do
+    case task_origin(record) do
       {:ok, next} ->
         walk_lineage(
-          tenant_id,
           target,
           Enum.map(next, &{&1, 1}),
           MapSet.new([own_id])
@@ -269,12 +250,12 @@ defmodule SalixIM.GroupConversationSearch do
     end
   end
 
-  defp walk_lineage(_tenant_id, _target, [], _visited), do: :ok
+  defp walk_lineage(_target, [], _visited), do: :ok
 
-  defp walk_lineage(tenant_id, target, [{conv_id, depth} | rest], visited) do
+  defp walk_lineage(target, [{conv_id, depth} | rest], visited) do
     cond do
       MapSet.member?(visited, conv_id) ->
-        walk_lineage(tenant_id, target, rest, visited)
+        walk_lineage(target, rest, visited)
 
       depth > @max_lineage_depth ->
         :restricted
@@ -283,9 +264,8 @@ defmodule SalixIM.GroupConversationSearch do
         with {:ok, record} <-
                Conversations.get_group_conversation_record(target.group_id, conv_id),
              true <- task_record?(record),
-             {:ok, next} <- task_origin(tenant_id, target, record) do
+             {:ok, next} <- task_origin(record) do
           walk_lineage(
-            tenant_id,
             target,
             rest ++ Enum.map(next, &{&1, depth + 1}),
             MapSet.put(visited, conv_id)
@@ -298,37 +278,30 @@ defmodule SalixIM.GroupConversationSearch do
 
   # `{:ok, conversations it was created from}`, or `:restricted` when the
   # record's own origin is private.
-  defp task_origin(tenant_id, target, record) do
+  defp task_origin(record) do
     refs =
       case record["source_refs"] do
         %{} = refs -> refs
         _none -> %{}
       end
 
-    case restricted_task_origin?(tenant_id, target, refs) do
-      {false, provenance_tasks} ->
-        parents =
-          [refs["parent_conversation_id"], refs["origin_task_conversation_id"]]
-          |> Enum.map(&text/1)
-          |> Kernel.++(provenance_tasks)
-          |> Enum.reject(&(&1 == ""))
-          |> Enum.uniq()
+    if restricted_task_origin?(refs) do
+      :restricted
+    else
+      parents =
+        [refs["parent_conversation_id"], refs["origin_task_conversation_id"]]
+        |> Enum.map(&text/1)
+        |> Enum.reject(&(&1 == ""))
+        |> Enum.uniq()
 
-        {:ok, parents}
-
-      true ->
-        :restricted
+      {:ok, parents}
     end
   end
 
-  # `true` when a Task's recorded origin is private, else `{false, ids}` with
-  # the Tasks its IFC provenance names.
-  defp restricted_task_origin?(tenant_id, target, refs) do
-    with false <- restricted_origin_chat?(tenant_id, target, origin_chat(refs)),
-         false <- restricted_reply_source?(tenant_id, target, refs["task_reply_source"]),
-         false <- restricted_ifc_return?(tenant_id, target, refs["ifc_return"]) do
-      provenance_atoms(tenant_id, target, refs["ifc_provenance"])
-    end
+  # True when a Task's recorded origin is private.
+  defp restricted_task_origin?(refs) do
+    restricted_origin_chat?(origin_chat(refs)) or
+      restricted_reply_source?(refs["task_reply_source"])
   end
 
   # The server-sealed `origin_chat`, or, for a Task written before it, the
@@ -349,101 +322,22 @@ defmodule SalixIM.GroupConversationSearch do
     }
   end
 
-  defp restricted_origin_chat?(tenant_id, target, chat) do
+  defp restricted_origin_chat?(chat) do
     provider = String.downcase(text(chat["provider"]))
-    connect_id = text(chat["connect_id"])
-    scope_id = text(chat["scope_id"])
 
     text(chat["conversation_kind"]) == "user_chat" or provider in @private_providers or
       String.downcase(text(chat["chat_type"])) in @private_origin_chat_types or
-      private_scope_id?(scope_id) or
-      (connect_id != "" and scope_id != "" and
-         restricted_scope?(tenant_id, target, provider, connect_id, scope_id))
+      private_scope_id?(text(chat["scope_id"]))
   end
 
-  defp restricted_reply_source?(tenant_id, target, %{"chat_id" => _} = source) do
-    connect_id = text(source["connect_id"])
-    chat = text(source["chat_id"])
+  defp restricted_reply_source?(%{} = source),
+    do: slack_private_channel?(text(source["channel"]))
 
-    private_scope_id?(chat) or
-      (connect_id != "" and chat != "" and
-         restricted_scope?(tenant_id, target, text(source["provider"]), connect_id, chat))
-  end
-
-  defp restricted_reply_source?(tenant_id, target, %{} = source) do
-    connect_id = text(source["connect_id"])
-    channel = text(source["channel"])
-
-    slack_private_channel?(channel) or
-      (connect_id != "" and channel != "" and
-         restricted_scope?(tenant_id, target, "slack", connect_id, channel))
-  end
-
-  defp restricted_reply_source?(_tenant_id, _target, _source), do: false
-
-  defp restricted_ifc_return?(tenant_id, target, %{} = ifc_return) do
-    return_target =
-      case ifc_return["target"] do
-        %{} = return_target -> return_target
-        _ -> %{}
-      end
-
-    connect_id = text(return_target["connect_id"])
-    channel = non_empty(text(return_target["channel"]), text(return_target["chat_id"]))
-
-    private_scope_id?(channel) or
-      (connect_id != "" and channel != "" and
-         restricted_scope?(tenant_id, target, nil, connect_id, channel)) or
-      provenance_atoms(tenant_id, target, ifc_return["source_scope"]) == true
-  end
-
-  defp restricted_ifc_return?(_tenant_id, _target, _ifc_return), do: false
-
-  # `true` when an encoded label names a private source or cannot be read,
-  # else `{false, ids}` of the Tasks it names.
-  defp provenance_atoms(tenant_id, target, encoded) do
-    encoded
-    |> List.wrap()
-    |> Enum.reduce_while({false, []}, fn atom, {false, tasks} ->
-      case provenance_atom(tenant_id, target, atom) do
-        :ok -> {:cont, {false, tasks}}
-        {:task, id} -> {:cont, {false, [id | tasks]}}
-        :restricted -> {:halt, true}
-      end
-    end)
-    |> case do
-      {false, tasks} -> {false, tasks |> Enum.reverse() |> Enum.uniq()}
-      true -> true
-    end
-  end
-
-  defp provenance_atom(tenant_id, target, encoded) do
-    case Codec.decode_atom(encoded) do
-      {:ok, {:task, id}} ->
-        {:task, text(id)}
-
-      {:ok, {:scope, connect_id, scope_id}} ->
-        if private_scope_id?(scope_id) or
-             restricted_scope?(tenant_id, target, nil, connect_id, scope_id),
-           do: :restricted,
-           else: :ok
-
-      {:ok, atom} when atom == :public ->
-        :ok
-
-      {:ok, {kind, _id}} when kind in [:space, :group] ->
-        :ok
-
-      # `:agent_private`, `{:tag, _}`, `{:conversation, _}` (a Conversation
-      # that is not a Task, such as a `user_chat`), and anything unreadable.
-      _private ->
-        :restricted
-    end
-  end
+  defp restricted_reply_source?(_source), do: false
 
   defp private_scope_id?(scope_id) do
     slack_private_channel?(scope_id) or String.starts_with?(scope_id, "c2c:") or
-      String.starts_with?(scope_id, "user:") or Projection.direct_scope_id?(scope_id)
+      String.starts_with?(scope_id, "user:")
   end
 
   # Slack DMs (`D*`) and multi-person DMs or legacy private groups (`G*`).
@@ -458,7 +352,7 @@ defmodule SalixIM.GroupConversationSearch do
   # whose mirror is one index. Each distinct reader query runs once; its rows
   # are then filtered per Group and connect, and a message more than one Group
   # admits is kept for the lowest `group_id`. Each query asks for more rows
-  # than the search returns, since private and classified rows are dropped
+  # than the search returns, since private rows are dropped
   # afterwards.
   defp search_im_mirrors(tenant_id, selected, query, limit, deadline) do
     reader_limit = min(limit * 3, @max_mirror_rows)
@@ -476,7 +370,7 @@ defmodule SalixIM.GroupConversationSearch do
     |> SystemsClock.async_stream(
       fn {_key, [{_key2, run, _group, _connect} | _] = entries} ->
         case run.() do
-          {:ok, page} -> mirror_hits(tenant_id, entries, List.wrap(page.messages))
+          {:ok, page} -> mirror_hits(entries, List.wrap(page.messages))
           _unavailable -> []
         end
       end,
@@ -618,34 +512,23 @@ defmodule SalixIM.GroupConversationSearch do
 
   # The rows of one reader query, filtered for each Group and connect that
   # shares it, in `group_id` order.
-  defp mirror_hits(tenant_id, entries, messages) do
+  defp mirror_hits(entries, messages) do
     entries
     |> Enum.sort_by(fn {_key, _run, group, connect} ->
       {group.group_id, text(connect["connect_id"])}
     end)
     |> Enum.flat_map(fn {key, _run, group, connect} ->
-      connect_hits(tenant_id, key, group, connect, messages)
+      connect_hits(key, group, connect, messages)
     end)
   end
 
-  defp connect_hits(tenant_id, {:slack, workspace_id, _channel}, group, connect, messages) do
+  defp connect_hits({:slack, workspace_id, _channel}, group, connect, messages) do
     connect_id = text(connect["connect_id"])
-
-    allowed =
-      allowed_scope_ids(
-        tenant_id,
-        group,
-        "slack",
-        connect_id,
-        Enum.map(messages, &text(&1["channel"]))
-      )
 
     messages
     |> Enum.filter(fn msg ->
       ch = text(msg["channel"])
-
-      ch != "" and not slack_private_channel?(ch) and MapSet.member?(allowed, ch) and
-        routed_slack_channel?(connect, ch)
+      ch != "" and not slack_private_channel?(ch) and routed_slack_channel?(connect, ch)
     end)
     |> Enum.map(fn msg ->
       ch = text(msg["channel"])
@@ -674,24 +557,12 @@ defmodule SalixIM.GroupConversationSearch do
     end)
   end
 
-  defp connect_hits(tenant_id, {provider, _app_id}, group, connect, rows)
+  defp connect_hits({provider, _app_id}, group, connect, rows)
        when provider in ["feishu", "lark"] do
     connect_id = text(connect["connect_id"])
 
-    allowed =
-      allowed_scope_ids(
-        tenant_id,
-        group,
-        provider,
-        connect_id,
-        Enum.map(rows, &text(&1["chat_id"]))
-      )
-
     rows
-    |> Enum.filter(fn row ->
-      chat_id = text(row["chat_id"])
-      chat_id != "" and not private_chat_row?(row) and MapSet.member?(allowed, chat_id)
-    end)
+    |> Enum.filter(fn row -> text(row["chat_id"]) != "" and not private_chat_row?(row) end)
     |> Enum.map(fn row ->
       chat_id = text(row["chat_id"])
       ts_us = int_or_zero(row["create_time_us"])
@@ -719,23 +590,11 @@ defmodule SalixIM.GroupConversationSearch do
     end)
   end
 
-  defp connect_hits(tenant_id, {:qq, scope}, group, connect, rows) do
+  defp connect_hits({:qq, scope}, group, connect, rows) do
     connect_id = text(connect["connect_id"])
 
-    allowed =
-      allowed_scope_ids(
-        tenant_id,
-        group,
-        "qq",
-        connect_id,
-        Enum.map(rows, &text(&1["chat_id"]))
-      )
-
     rows
-    |> Enum.filter(fn row ->
-      chat_id = text(row["chat_id"])
-      chat_id != "" and not private_chat_row?(row) and MapSet.member?(allowed, chat_id)
-    end)
+    |> Enum.filter(fn row -> text(row["chat_id"]) != "" and not private_chat_row?(row) end)
     |> Enum.map(fn row ->
       chat_id = text(row["chat_id"])
       ts_us = int_or_zero(row["create_time_us"])
@@ -759,19 +618,16 @@ defmodule SalixIM.GroupConversationSearch do
 
   defp message_identity(row, ts_us), do: non_empty(text(row["message_id"]), ts_us)
 
-  # A 1:1 chat by the provider's own chat type (Feishu/Lark `p2p`, QQ `c2c`)
-  # or by an IFC direct scope id.
-  defp private_chat_row?(row) do
-    String.downcase(text(row["chat_type"])) in @private_chat_types or
-      Projection.direct_scope_id?(text(row["chat_id"]))
-  end
+  # A 1:1 chat by the provider's own chat type (Feishu/Lark `p2p`, QQ `c2c`).
+  defp private_chat_row?(row),
+    do: String.downcase(text(row["chat_type"])) in @private_chat_types
 
   # ---------------------------------------------------------------------------
-  # Read execution (live re-authorization + non-sealed/non-DM re-check)
+  # Read execution (live re-authorization + non-DM re-check)
   # ---------------------------------------------------------------------------
 
-  defp read_located(tenant_id, target, %{"k" => "conversation", "c" => conv_id} = loc, limit) do
-    with {:ok, record} <- admissible_task_conversation(tenant_id, target, conv_id),
+  defp read_located(_tenant_id, target, %{"k" => "conversation", "c" => conv_id} = loc, limit) do
+    with {:ok, record} <- admissible_task_conversation(target, conv_id),
          {:ok, raw_messages} <- read_task_messages(target.group_id, conv_id, loc["seq"], limit) do
       messages =
         raw_messages
@@ -811,7 +667,6 @@ defmodule SalixIM.GroupConversationSearch do
     thread_ts = text(loc["th"])
 
     with false <- slack_private_channel?(channel),
-         false <- restricted_scope?(tenant_id, target, "slack", connect_id, channel),
          {:ok, connect} <-
            ProviderConnects.get_active_connect_by_id(target.group_id, connect_id, "slack"),
          true <- routed_slack_channel?(connect, channel),
@@ -852,9 +707,7 @@ defmodule SalixIM.GroupConversationSearch do
        when provider in ["feishu", "lark"] do
     thread_id = text(loc["th"])
 
-    with false <- Projection.direct_scope_id?(chat_id),
-         false <- restricted_scope?(tenant_id, target, provider, connect_id, chat_id),
-         {:ok, connect} <-
+    with {:ok, connect} <-
            ProviderConnects.get_active_connect_by_id(target.group_id, connect_id, provider),
          {:ok, reader} <- feishu_or_lark_reader(provider),
          app_id = text(connect["app_id"]),
@@ -894,16 +747,14 @@ defmodule SalixIM.GroupConversationSearch do
   end
 
   defp read_located(
-         tenant_id,
+         _tenant_id,
          target,
          %{"k" => "qq", "cn" => connect_id, "ch" => chat_id} = loc,
          limit
        ) do
     reader = SystemsRuntime.get_env(:salix_im, :qq_message_record_reader_mod)
 
-    with false <- Projection.direct_scope_id?(chat_id),
-         false <- restricted_scope?(tenant_id, target, "qq", connect_id, chat_id),
-         {:ok, connect} <-
+    with {:ok, connect} <-
            ProviderConnects.get_active_connect_by_id(target.group_id, connect_id, "qq"),
          true <- QQMessageRecord.enabled?() and is_atom(reader) and not is_nil(reader),
          {opts, _newest_first} = chat_window(chat_id, "", loc["t"], limit),
@@ -992,97 +843,6 @@ defmodule SalixIM.GroupConversationSearch do
       true ->
         {:error, :search_unavailable}
     end
-  end
-
-  # ---------------------------------------------------------------------------
-  # Scope classification & routing filters
-  # ---------------------------------------------------------------------------
-
-  # The scope ids of one connect a search may return for `target`: not direct,
-  # sealed, members-only or tagged (on the scope or its canonical scope), and,
-  # where the target Group has information-flow control on, no Slack room that
-  # is not a public channel. Without the target's IFC rows only a Group with
-  # information-flow control off admits a scope.
-  defp allowed_scope_ids(_tenant_id, _target, _provider, _connect_id, []), do: MapSet.new()
-
-  defp allowed_scope_ids(tenant_id, target, provider, connect_id, raw_ids) do
-    ids =
-      raw_ids
-      |> Enum.map(&text/1)
-      |> Enum.reject(&(&1 == "" or Projection.direct_scope_id?(&1)))
-      |> Enum.uniq()
-
-    room_blocked? = provider == "slack" and target.ifc == true
-
-    if ids == [] do
-      MapSet.new()
-    else
-      case IFCStore.scopes(tenant_id, target.group_id, connect_id, ids) do
-        {:ok, stored} ->
-          canonicals =
-            stored
-            |> Map.values()
-            |> Enum.map(& &1.canonical_scope_id)
-            |> Enum.filter(&(is_binary(&1) and &1 != "" and not Map.has_key?(stored, &1)))
-            |> Enum.uniq()
-
-          canonical_rows =
-            case canonicals do
-              [] ->
-                {:ok, %{}}
-
-              list ->
-                IFCStore.scopes(tenant_id, target.group_id, connect_id, list)
-            end
-
-          case canonical_rows do
-            {:ok, canonical_rows} ->
-              all_rows = Map.merge(stored, canonical_rows)
-
-              ids
-              |> Enum.reject(&scope_row_restricted?(&1, all_rows, room_blocked?))
-              |> MapSet.new()
-
-            {:error, _reason} ->
-              unavailable_scopes(target, ids)
-          end
-
-        {:error, _reason} ->
-          unavailable_scopes(target, ids)
-      end
-    end
-  end
-
-  defp unavailable_scopes(%{ifc: true}, _ids), do: MapSet.new()
-  defp unavailable_scopes(_target, ids), do: MapSet.new(ids)
-
-  defp restricted_scope?(tenant_id, target, provider, connect_id, scope_id) do
-    not MapSet.member?(
-      allowed_scope_ids(tenant_id, target, provider, connect_id, [scope_id]),
-      scope_id
-    )
-  end
-
-  defp scope_row_restricted?(scope_id, rows, room_blocked?) do
-    row = Map.get(rows, scope_id)
-    canonical_id = row && row.canonical_scope_id
-
-    canonical =
-      if is_binary(canonical_id) and canonical_id != "",
-        do: Map.get(rows, canonical_id),
-        else: nil
-
-    Projection.direct_scope_id?(scope_id) or
-      (is_binary(canonical_id) and Projection.direct_scope_id?(canonical_id)) or
-      row_blocked?(row, room_blocked?) or
-      row_blocked?(canonical, room_blocked?)
-  end
-
-  defp row_blocked?(nil, _room_blocked?), do: false
-
-  defp row_blocked?(row, room_blocked?) do
-    row.kind == "direct" or row.sealed == true or row.audience_mode == "members" or
-      List.wrap(row.tags) != [] or (room_blocked? and row.kind == "room")
   end
 
   defp routed_slack_channel?(connect, channel_id) do

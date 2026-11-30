@@ -34,12 +34,6 @@ defmodule SalixAgent.Tools.ImRouter do
   @egress_archive_broker_key :egress_archive_reservation_broker
   @egress_archive_reservation_key :egress_archive_reservation
 
-  # A read adapter says what audience its result came from by putting a label
-  # block under this key. It is runtime metadata, not content: it is popped
-  # before the result is encoded, so the model never sees it and can never
-  # supply it (docs/verification.md).
-  @ifc_result_key "__ifc__"
-
   @doc """
   List IM connects visible to `agent_id`. Each connect is a JSON-able map that
   MUST carry `"connect_id"` and `"provider"` (willow's summaries add
@@ -75,8 +69,6 @@ defmodule SalixAgent.Tools.ImRouter do
   @doc "Optional owner-resolved catalog; shares scope reads across connects and their manuals."
   @callback discovery_catalog(String.t(), map()) ::
               {:ok, %{connects: [map()], manuals: map()}} | {:error, term()}
-  @callback task_execution_request(String.t(), map(), map()) ::
-              {:ok, String.t(), String.t()} | :none
   # Trusted producer contract: no connection, tenant, role or runtime data.
   @callback builtin_provider_manual(String.t()) :: {:ok, map()} | {:error, term()}
 
@@ -85,8 +77,7 @@ defmodule SalixAgent.Tools.ImRouter do
                       provider_manual: 3,
                       group_providers: 1,
                       list_connects: 2,
-                      discovery_catalog: 2,
-                      task_execution_request: 3
+                      discovery_catalog: 2
 
   @doc """
   Invoke one provider API. `args` is
@@ -128,17 +119,11 @@ defmodule SalixAgent.Tools.ImRouter do
 
   @doc """
   The internal operations a Worker calls from outside a round, as a Loop or
-  a Task's station: the read of its Task, and, where the Group's Cloud VM is retired,
-  the creation of sandbox Tasks (`SalixIM.Provider.Internal`).
+  a Task's station: the read of its Task, and the creation of child Tasks,
+  in a sandbox or inside Salix, in every Group (`SalixIM.Provider.Internal`).
   """
-  def internal_task_disclosure_entries(ctx) do
-    names =
-      if SalixAgent.Sandboxes.cloud_vm_retired?(ctx[:group_id]),
-        do: [@read_conversation, @task_create],
-        else: [@read_conversation]
-
-    internal_entries(ctx, names)
-  end
+  def internal_task_disclosure_entries(ctx),
+    do: internal_entries(ctx, [@read_conversation, @task_create])
 
   defp internal_entries(ctx, names) do
     mod = SystemsRuntime.get_env(:salix_agent, :im_provider_mod)
@@ -415,9 +400,7 @@ defmodule SalixAgent.Tools.ImRouter do
             provider_api_summary(provider, api, nil, "") |> Map.delete("callable")
           end)
 
-        with_ifc(Jason.encode!(%{"provider" => provider, "apis" => entries}), %{
-          "label" => ["public"]
-        })
+        Jason.encode!(%{"provider" => provider, "apis" => entries})
 
       _ ->
         connected_provider_apis_list(args, ctx)
@@ -905,7 +888,6 @@ defmodule SalixAgent.Tools.ImRouter do
 
         {:ok, %{} = result} ->
           {reservation, result} = Map.pop(result, @egress_archive_reservation_key)
-          {ifc, result} = Map.pop(result, @ifc_result_key)
 
           maybe_archive_committed_egress(
             ctx,
@@ -922,7 +904,7 @@ defmodule SalixAgent.Tools.ImRouter do
               do: SalixAgent.Tools.TaskCard.after_create(result, ctx, params),
               else: result
 
-          with_ifc(encode_provider_result(result), ifc)
+          encode_provider_result(result)
 
         {:ok, result} ->
           encode_provider_result(result)
@@ -948,13 +930,6 @@ defmodule SalixAgent.Tools.ImRouter do
   end
 
   defp maybe_put_own_work(tool_context, _provider, _api, _params), do: tool_context
-
-  # A labelled read hands the dispatcher its label alongside the content;
-  # `SalixAgent.IFC.Check.stamp_results/3` keeps it instead of falling back.
-  defp with_ifc(content, %{"label" => label} = ifc) when is_list(label) and is_binary(content),
-    do: {:tool_ifc, content, [], ifc}
-
-  defp with_ifc(content, _absent), do: content
 
   defp maybe_start_egress_archive_broker(ctx, "internal", "internal.send_message") do
     SalixAgent.EventArchive.EgressReservationBroker.start(ctx, ctx_session_id(ctx))
@@ -1183,12 +1158,6 @@ defmodule SalixAgent.Tools.ImRouter do
       # `SalixAgent.Loops.Capabilities`): a Worker's own Task creation names
       # it as the new Task's parent.
       "task_conversation_id" => ctx[:task_conversation_id] || ctx["task_conversation_id"],
-      # What the information-flow decision established about this exact call.
-      # A provider operation that creates a durable resource records it as
-      # that resource's provenance (docs/verification.md).
-      "ifc_evidence" => ctx[:ifc_evidence] || ctx["ifc_evidence"],
-      # The person of a call that audit denied, which has no evidence.
-      "ifc_requester" => ctx[:ifc_requester] || ctx["ifc_requester"],
       # A Task created now does not belong to the answered person who is still
       # the turn source (`SalixAgent.Tools.TaskCard.person_superseded?/1`).
       "person_source_superseded" => SalixAgent.Tools.TaskCard.person_superseded?(ctx) || nil,

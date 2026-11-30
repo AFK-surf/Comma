@@ -361,8 +361,7 @@ export class Compute {
   }
 
   #workspaceOf(account: Account, prefer: string): string | null {
-    const list = this.#workspaces.list(account) ?? [];
-    return (list.find((w) => w.id === prefer) ?? list[0])?.id ?? null;
+    return this.#workspaces.resolveForAccount(account, prefer)?.id ?? null;
   }
 
   /** One read: the page, then a creation awaiting its answer (kept on the device) by its request id. */

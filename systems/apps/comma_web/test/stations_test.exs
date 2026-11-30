@@ -320,7 +320,7 @@ defmodule CommaWeb.StationsTest do
 
     settle_receive({:station_task_delivery, ^worker, worker_payload})
     worker_ctx = task_context(f, worker, worker_payload)
-    assert SalixAgent.IFC.principal(worker_ctx.trusted_origin) == nil
+    assert SalixAgent.Principal.from_origin(worker_ctx.trusted_origin) == nil
 
     stub_gateway(&Req.Test.json(&1, %{"ok" => true, "result" => %{"stdout" => "task"}}))
 

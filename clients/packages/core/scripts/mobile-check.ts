@@ -19,8 +19,11 @@ const here = dirname(fileURLToPath(import.meta.url));
  * phones' People tab reads through the core.
  * Raised from 1_800_000 to 1_830_000 for the shared `taskFeed` topic, calls, and milestone activity projection
  * (`task-feed.ts`).
+ * Raised from 1_830_000 to 1_860_000 for team workspace contracts (`team-workspaces.ts`), pending invitations and
+ * same-org colleagues topics, and multi-workspace domain isolation.
+ * Raised from 1_860_000 to 1_870_000 for IM guest Magic Link claim preview and redemption (`im-guest.ts`).
  */
-const MAX_BUNDLE_BYTES = 1_830_000;
+const MAX_BUNDLE_BYTES = 1_870_000;
 const dir = mkdtempSync(join(tmpdir(), "comma-mobile-check-"));
 try {
   const script = join(dir, "core.js");

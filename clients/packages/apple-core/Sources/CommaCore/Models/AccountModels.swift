@@ -30,9 +30,26 @@ public struct Workspace: Codable, Equatable, Identifiable, Sendable {
     public let groupID: String
     public let name: String
     public let status: String?
-    enum CodingKeys: String, CodingKey { case id, groupID = "group_id", name, status }
-    public init(id: String, groupID: String, name: String, status: String? = nil) {
+    public let kind: String?
+    public let orgID: String?
+    public let orgName: String?
+    public let cftConnected: Bool?
+    enum CodingKeys: String, CodingKey {
+        case id, groupID = "group_id", name, status, kind
+        case orgID = "org_id", orgName = "org_name", cftConnected = "cft_connected"
+    }
+    public init(
+        id: String,
+        groupID: String,
+        name: String,
+        status: String? = nil,
+        kind: String? = nil,
+        orgID: String? = nil,
+        orgName: String? = nil,
+        cftConnected: Bool? = nil
+    ) {
         self.id = id; self.groupID = groupID; self.name = name; self.status = status
+        self.kind = kind; self.orgID = orgID; self.orgName = orgName; self.cftConnected = cftConnected
     }
 }
 

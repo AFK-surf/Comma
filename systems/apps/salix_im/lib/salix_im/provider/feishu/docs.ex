@@ -19,9 +19,6 @@ defmodule SalixIM.Provider.Feishu.Docs do
   sharing, media, and wiki discovery use the Drive, Docx block, and Wiki APIs
   that the CLI uses for the same purposes.
 
-  Every read carries the audience label that `SalixIM.IFC.ReadLabels` derives
-  from the document's collaborators and link setting. The destination of a
-  write is decided by `SalixAgent.IFC.Destination` and `SalixIM.IFC.Facts`.
   Writes are never retried: an ambiguous provider result is reported as an
   unknown outcome.
   """
@@ -29,7 +26,6 @@ defmodule SalixIM.Provider.Feishu.Docs do
   import SalixIM.Provider.Util, only: [str: 1, int_or: 2, maybe_put: 3]
 
   alias SalixIM.FeishuFiles
-  alias SalixIM.IFC.ReadLabels
   alias SalixIM.Ports.AgentWorkspace
   alias SalixIM.Provider.Feishu.API
 
@@ -86,15 +82,11 @@ defmodule SalixIM.Provider.Feishu.Docs do
              page_token: page_token
            }) do
       {:ok,
-       labelled(
-         %{
-           "comments" => List.wrap(data["items"]),
-           "has_more" => data["has_more"] == true,
-           "next_page_token" => str(data["page_token"])
-         },
-         connect,
-         ref
-       )}
+       %{
+         "comments" => List.wrap(data["items"]),
+         "has_more" => data["has_more"] == true,
+         "next_page_token" => str(data["page_token"])
+       }}
     end
   end
 
@@ -104,16 +96,12 @@ defmodule SalixIM.Provider.Feishu.Docs do
          {:ok, public} <- public_setting(connect, target),
          {:ok, members} <- members(connect, target) do
       {:ok,
-       labelled(
-         %{
-           "document" => document_summary(target),
-           "link_share_entity" => str(public["link_share_entity"]),
-           "permission_public" => public,
-           "members" => members
-         },
-         connect,
-         ref
-       )}
+       %{
+         "document" => document_summary(target),
+         "link_share_entity" => str(public["link_share_entity"]),
+         "permission_public" => public,
+         "members" => members
+       }}
     end
   end
 
@@ -123,7 +111,7 @@ defmodule SalixIM.Provider.Feishu.Docs do
          {:ok, target} <- resolve(connect, ref),
          {:ok, staged} <-
            FeishuFiles.stage_doc_media(agent_id, connect, target.obj_token, params["file_token"]) do
-      {:ok, labelled(Map.put(staged, "file_token", str(params["file_token"])), connect, ref)}
+      {:ok, Map.put(staged, "file_token", str(params["file_token"]))}
     end
   end
 
@@ -393,86 +381,7 @@ defmodule SalixIM.Provider.Feishu.Docs do
              |> maybe_put("revision_id", positive(params["revision_id"]))
            ),
          {:ok, result} <- fetch_result(agent_id, ref, format, data) do
-      {:ok, labelled(result, connect, ref)}
-    end
-  end
-
-  # ---------------------------------------------------------------------------
-  # Audience
-  # ---------------------------------------------------------------------------
-
-  @doc """
-  The document's link setting and collaborators, as Feishu reports them to this
-  app. `SalixIM.IFC.ReadLabels.for_document/2` turns it into a read label.
-
-  Listing collaborators needs share permission on the document. Without it the
-  result is an error, which every caller treats as an unknown audience.
-  """
-  @spec audience(map(), term()) :: {:ok, map()} | {:error, String.t()}
-  def audience(connect, doc) do
-    with {:ok, ref} <- parse_ref(doc, ""),
-         {:ok, target} <- resolve(connect, ref),
-         do: permission_audience(connect, target)
-  end
-
-  @doc """
-  The audience of any Drive permission target (`perm_token`, `perm_type`),
-  such as a Minutes recording, in the shape of `audience/2`.
-  """
-  @spec permission_audience(map(), %{perm_token: String.t(), perm_type: String.t()}) ::
-          {:ok, map()} | {:error, String.t()}
-  def permission_audience(connect, target) do
-    with {:ok, public} <- public_setting(connect, target),
-         {:ok, members} <- members(connect, target) do
-      by_type = Enum.group_by(members, &str(&1["member_type"]), &str(&1["member_id"]))
-
-      {:ok,
-       %{
-         "link_share_entity" => str(public["link_share_entity"]),
-         "chat_ids" => Map.get(by_type, "openchat", []),
-         "user_ids" => Map.get(by_type, "openid", []),
-         "other_members" =>
-           by_type |> Map.drop(["openchat", "openid", "appid"]) |> Map.values() |> List.flatten()
-       }}
-    end
-  end
-
-  @doc """
-  The link-sharing setting of a document, folder, or wiki node: the one fact a
-  write destination needs to tell a tenant audience from an internet one.
-  """
-  @spec link_share_entity(map(), term(), String.t()) :: {:ok, String.t()} | {:error, String.t()}
-  def link_share_entity(connect, token, type) do
-    with {:ok, target} <- permission_target(connect, token, type),
-         {:ok, public} <- public_setting(connect, target) do
-      case str(public["link_share_entity"]) do
-        "" -> {:error, "Feishu permission setting did not include link_share_entity"}
-        entity -> {:ok, entity}
-      end
-    end
-  end
-
-  defp permission_target(_connect, token, "folder") do
-    raw = str(token)
-
-    token =
-      if String.contains?(raw, "://"),
-        do: path_token(URI.parse(raw).path || "", "/drive/folder/") || "",
-        else: raw
-
-    if token == "",
-      do: {:error, "folder token is required"},
-      else: {:ok, %{perm_token: token, perm_type: "folder"}}
-  end
-
-  defp permission_target(connect, token, type) do
-    with {:ok, ref} <- parse_ref(token, type), do: resolve(connect, ref)
-  end
-
-  defp labelled(result, connect, ref) do
-    case ReadLabels.for_document(connect, fn -> audience(connect, ref) end) do
-      nil -> result
-      ifc -> Map.put(result, "__ifc__", ifc)
+      {:ok, result}
     end
   end
 
@@ -797,10 +706,6 @@ defmodule SalixIM.Provider.Feishu.Docs do
         {:error, "parent_type must be folder or wiki when parent is a bare token"}
     end
   end
-
-  @doc "The parent location of `feishu.create_doc`, for the destination resolver."
-  @spec create_parent(map()) :: {:ok, map() | nil} | {:error, String.t()}
-  def create_parent(params) when is_map(params), do: parent(params)
 
   defp share_target(params) do
     chat_id = str(params["share_chat_id"])

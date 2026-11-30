@@ -31,8 +31,12 @@ defmodule CommaWeb.ProactiveOwner do
   """
   def personal_workspace_owner?(%{"owner_user_id" => owner} = workspace, owner_user_id)
       when is_binary(owner_user_id) and owner == owner_user_id do
-    members = workspace["members"] || []
-    Enum.map(members, & &1["user_id"]) in [[], [owner_user_id]]
+    if Map.get(workspace, "kind", "standard") == "standard" do
+      members = workspace["members"] || []
+      Enum.map(members, & &1["user_id"]) in [[], [owner_user_id]]
+    else
+      false
+    end
   end
 
   def personal_workspace_owner?(_workspace, _owner_user_id), do: false

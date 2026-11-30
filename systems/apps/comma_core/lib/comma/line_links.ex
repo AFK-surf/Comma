@@ -40,13 +40,13 @@ defmodule Comma.LineLinks do
   end
 
   def get(user, session, workspace_id) do
-    with {:ok, workspace} <- Workspaces.authorize(user, session, workspace_id) do
+    with {:ok, workspace} <- Workspaces.authorize_standard(user, session, workspace_id) do
       {:ok, workspace, get_link(workspace_id)}
     end
   end
 
   def create_claim(user, session, workspace_id) do
-    with {:ok, workspace} <- Workspaces.authorize(user, session, workspace_id) do
+    with {:ok, workspace} <- Workspaces.authorize_standard(user, session, workspace_id) do
       expires_at = DateTime.add(SystemsClock.utc_now(), @claim_ttl_seconds, :second)
       create_claim(workspace, user["id"], expires_at, 0)
     end
@@ -70,7 +70,7 @@ defmodule Comma.LineLinks do
       claim = claim |> Ecto.Changeset.change(consumed_at: now) |> Repo.update!()
 
       with {:ok, user} <- Accounts.get_user(claim.owner_user_id),
-           {:ok, workspace} <- Workspaces.authorize(user, %{}, claim.workspace_id) do
+           {:ok, workspace} <- Workspaces.authorize_standard(user, %{}, claim.workspace_id) do
         %{claim: claim, user: user, workspace: workspace}
       else
         _unavailable -> Repo.rollback(:invalid_line_claim)
@@ -95,7 +95,7 @@ defmodule Comma.LineLinks do
 
   def put_link(user_id, workspace_id, line_identity, connect_id, proof) do
     with {:ok, user} <- Accounts.get_user(user_id),
-         {:ok, _workspace} <- Workspaces.authorize(user, %{}, workspace_id) do
+         {:ok, _workspace} <- Workspaces.authorize_standard(user, %{}, workspace_id) do
       Repo.transaction(fn ->
         lock_workspace!(workspace_id)
         require_current_claim!(proof, workspace_id, user_id)
@@ -114,7 +114,7 @@ defmodule Comma.LineLinks do
 
       link ->
         with {:ok, user} <- Accounts.get_user(link.owner_user_id),
-             {:ok, workspace} <- Workspaces.authorize(user, %{}, link.workspace_id) do
+             {:ok, workspace} <- Workspaces.authorize_standard(user, %{}, link.workspace_id) do
           {:ok, %{link: link, user: user, workspace: workspace}}
         else
           _unavailable -> {:error, :line_not_linked}
@@ -123,7 +123,7 @@ defmodule Comma.LineLinks do
   end
 
   def delete(user, session, workspace_id) do
-    with {:ok, workspace} <- Workspaces.authorize(user, session, workspace_id) do
+    with {:ok, workspace} <- Workspaces.authorize_standard(user, session, workspace_id) do
       Repo.transaction(fn ->
         lock_workspace!(workspace_id)
 
@@ -146,7 +146,7 @@ defmodule Comma.LineLinks do
 
   @doc "Cancels the Workspace's open claim, if any. It never removes a link."
   def cancel_claim(user, session, workspace_id) do
-    with {:ok, _workspace} <- Workspaces.authorize(user, session, workspace_id) do
+    with {:ok, _workspace} <- Workspaces.authorize_standard(user, session, workspace_id) do
       with_lifecycle_lock(fn ->
         Repo.transaction(fn ->
           lock_workspace!(workspace_id)

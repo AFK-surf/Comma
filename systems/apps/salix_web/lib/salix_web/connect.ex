@@ -120,6 +120,8 @@ defmodule SalixWeb.Connect do
       |> Enum.reject(fn {_k, v} -> is_nil(v) end)
       |> Map.new()
 
+    {product, tenant_name, group_name} = connect_context(tenant_id, meta, scope)
+
     case register(scope, fn ->
            Registry.connect(
              to_string(node()),
@@ -138,6 +140,9 @@ defmodule SalixWeb.Connect do
              connection_generation: record["connection_generation"],
              tenant_id: tenant_id,
              group_id: group_id,
+             product: product,
+             tenant_name: tenant_name,
+             group_name: group_name,
              owner_user_id: meta["owner_user_id"],
              device_id: meta["device_id"],
              connector_id: meta["connector_id"],
@@ -202,7 +207,7 @@ defmodule SalixWeb.Connect do
         {:error, {400, "group_id is not accepted with station credential auth"}}
 
       true ->
-        with :ok <- validate_connector_token_scope(token, tenant_id, token_group) do
+        with {:ok, group_record} <- validate_connector_token_scope(token, tenant_id, token_group) do
           name = connector_name(token, trimmed(params["name"]))
 
           alias_name =
@@ -212,6 +217,7 @@ defmodule SalixWeb.Connect do
           {:ok,
            %{
              group_id: token_group,
+             group_name: nonblank(group_record["name"]),
              name: name,
              alias: alias_name,
              token_expires_at: token["expires_at"],
@@ -325,10 +331,34 @@ defmodule SalixWeb.Connect do
 
   defp validate_connector_token_scope(_token, tenant_id, group) do
     case Salix.Control.Groups.get(group, tenant_id) do
-      {:ok, _group} -> :ok
+      {:ok, group_record} -> {:ok, group_record}
       _ -> {:error, :not_found}
     end
   end
+
+  defp connect_context(tenant_id, meta, scope) do
+    tenant =
+      case Salix.Control.Tenants.get(tenant_id) do
+        {:ok, record} when is_map(record) -> record
+        _ -> nil
+      end
+
+    product =
+      nonblank(meta["product"]) ||
+        nonblank(tenant && tenant["product"]) ||
+        if(nonblank(meta["owner_user_id"]), do: "comma")
+
+    {product, nonblank(tenant && tenant["name"]), nonblank(Map.get(scope, :group_name))}
+  end
+
+  defp nonblank(v) when is_binary(v) do
+    case String.trim(v) do
+      "" -> nil
+      trimmed -> trimmed
+    end
+  end
+
+  defp nonblank(_), do: nil
 
   # The credential's capability scope is server-authoritative: it travels from
   # the token record into the durable registry meta, never from anything the

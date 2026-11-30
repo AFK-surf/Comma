@@ -276,52 +276,6 @@ defmodule SalixAgent.AgentWorkspace do
     end
   end
 
-  @doc """
-  The audience a file carries, as encoded atoms, or `nil` when it has none
-  (`docs/verification.md` §8).
-
-  A file written while the check was on records the join of everything the
-  write drew on. `nil` means the question was never asked of this file — it
-  predates the check, or was written while the Group was `off` — and a read of
-  it is treated as agent-private rather than as public.
-  """
-  @spec label(String.t(), String.t()) :: [String.t()] | nil
-  def label(agent_id, path) do
-    case retained(agent_id, path) do
-      {:labelled, label} -> label
-      _unknown_or_absent -> nil
-    end
-  end
-
-  @doc """
-  What a write to `path` would keep, and whether its audience is known
-  (`docs/verification.md` §8).
-
-  `label/2` answers this with two values, and a write needs three. "Nothing is
-  retained" and "something is retained whose audience nobody recorded" are
-  opposites for a write that keeps what it did not touch: the first is safe to
-  ignore, the second is exactly the case the join exists for. Collapsing them
-  into `nil` is what let a partial edit of an unlabelled file relabel the
-  content it kept.
-
-    * `{:labelled, atoms}` — the file records an audience.
-    * `:unlabelled` — the file exists and does not, so what it keeps has to be
-      read the way `SalixAgent.IFC.FileLabels` reads it: agent-private.
-    * `:absent` — nothing is there to keep. Only a confirmed `:not_found`
-      earns this; a store that cannot answer is `:unlabelled`, because a write
-      that cannot see what it is overwriting must not assume it is overwriting
-      nothing.
-  """
-  @spec retained(String.t(), String.t()) :: {:labelled, [String.t()]} | :unlabelled | :absent
-  def retained(agent_id, path) do
-    case entry(agent_id, path) do
-      {:ok, %{"ifc_label" => label}} when is_list(label) -> {:labelled, label}
-      {:ok, _entry_without_a_usable_label} -> :unlabelled
-      {:error, :not_found} -> :absent
-      {:error, _unreadable} -> :unlabelled
-    end
-  end
-
   @doc "Return the current workspace manifest."
   @spec manifest(String.t()) :: {:ok, map()} | {:error, term()}
   def manifest(agent_id) do
@@ -597,18 +551,6 @@ defmodule SalixAgent.AgentWorkspace do
 
   defp normalize_state(agent_id, _state), do: %State{agent_id: agent_id}
 
-  # Join against the owner-held destination at commit time, not a stale
-  # preflight read. An existing file with no audience remains private.
-  defp imported_label(%{"preserve_destination_label" => true} = event, existing)
-       when is_map(existing) do
-    SalixAgent.IFC.FileLabels.join_encoded(
-      event["ifc_label"] || ["agent_private"],
-      existing["ifc_label"] || ["agent_private"]
-    )
-  end
-
-  defp imported_label(event, _existing), do: event["ifc_label"]
-
   defp apply_workspace_event(%{"type" => "vfs_write", "path" => path} = ev, %State{} = state) do
     entry = %{"ref" => ev["ref"], "size" => ev["size"], "hash" => ev["hash"]}
 
@@ -616,16 +558,6 @@ defmodule SalixAgent.AgentWorkspace do
       case ev["modified_at"] do
         ts when is_integer(ts) -> Map.put(entry, "modified_at", ts)
         _ -> entry
-      end
-
-    # What the write drew on, so a later read of this path is no weaker than
-    # reading its sources would have been
-    # (docs/verification.md). A write made while the
-    # check was off carries none, which reads as agent-private.
-    entry =
-      case imported_label(ev, Map.get(state.vfs, path)) do
-        label when is_list(label) -> Map.put(entry, "ifc_label", label)
-        _absent -> entry
       end
 
     %State{state | vfs: Map.put(state.vfs, path, entry)}

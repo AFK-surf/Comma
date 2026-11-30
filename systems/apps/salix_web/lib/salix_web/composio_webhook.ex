@@ -68,7 +68,21 @@ defmodule SalixWeb.ComposioWebhook do
             b["trigger_slug"] == metadata["trigger_slug"]
         end)
 
-      event = %{"event_id" => id, "topic" => metadata["trigger_slug"], "payload" => data}
+      compacted_data =
+        SalixAgent.Loops.WebhookCompactor.compact(
+          data,
+          %{},
+          event_id: id,
+          topic: metadata["trigger_slug"]
+        )
+
+      event = %{
+        "event_id" => id,
+        "topic" => metadata["trigger_slug"],
+        "payload" => compacted_data,
+        "compacted" => true
+      }
+
       # At most 100 active subscribers per Group. Each batch has 20 workers,
       # and each owner call has the existing five-second delivery deadline.
       results =

@@ -757,6 +757,16 @@ defmodule SalixIM.ConversationServer do
   def task_loop_wake(group_id, conversation_id, loop, payload, source_id),
     do: call(group_id, conversation_id, {:task_loop_wake, loop, payload, source_id})
 
+  @doc """
+  Appends a child Task's report (`SalixIM.ChildTaskReport`) to Task
+  `conversation_id`'s active primary Worker as a system Message, delivered
+  to it alone and waking it. `attrs` carries `idempotency_key`, so the same
+  report appended again is the one already there. `{:ok, :not_reported}`
+  when the Task is gone, ended, or has no such Worker.
+  """
+  def append_child_task_report(group_id, conversation_id, attrs) when is_map(attrs),
+    do: call(group_id, conversation_id, {:conversation_api, {:child_task_report, attrs}})
+
   @doc "The Session of the Task's Worker that the Loop `loop` wakes: the Loop's Agent in the Task."
   def task_loop_worker(group_id, conversation_id, loop),
     do: call(group_id, conversation_id, {:task_loop_worker, loop})

@@ -2907,3 +2907,43 @@ msgstr "如果该邮箱匹配任何组织，我们已发送登录链接。邮件
 #: lib/bridge_for_teams_web/controllers/dashboard_onboarding_wizard.ex
 msgid "You do not have access to that organization."
 msgstr "您无权访问该组织。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_members.ex
+msgid "Only organization admins can bind Comma workspaces."
+msgstr "只有组织管理员可以绑定 Comma 工作空间。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_members.ex
+msgid "Only organization admins can unbind Comma workspaces."
+msgstr "只有组织管理员可以解绑 Comma 工作空间。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_members.ex
+msgid "Only organization admins can update credit caps."
+msgstr "只有组织管理员可以修改额度上限。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_members.ex
+msgid "That Comma account is already bound to another member in this organization."
+msgstr "该 Comma 账号已绑定到此组织的其他成员。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_members.ex
+msgid "Couldn't bind Comma workspace."
+msgstr "无法绑定 Comma 工作空间。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_members.ex
+msgid "Binding not found."
+msgstr "未找到绑定记录。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_members.ex
+msgid "Couldn't unbind Comma workspace."
+msgstr "无法解绑 Comma 工作空间。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_members.ex
+msgid "Member does not have an active Team Comma Workspace."
+msgstr "该成员没有处于活跃状态的团队 Comma 工作空间。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_members.ex
+msgid "Credit cap must be a non-negative number."
+msgstr "额度上限必须是非负数。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_members.ex
+msgid "Couldn't update credit cap."
+msgstr "无法更新额度上限。"

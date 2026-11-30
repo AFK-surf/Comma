@@ -148,10 +148,9 @@ defmodule SalixAgent.Tools.History do
         # Episodes are summaries a later compaction replaced: the summary still
         # in model context sits above compacted_seq and is not one.
         episode_ceiling = min(ceiling, state[:compacted_seq] || 0)
-        {episodes, rows} = episodes(ctx, terms, args["cursor"], episode_ceiling)
+        episodes = episodes(ctx, terms, args["cursor"], episode_ceiling)
         response = if episodes, do: Map.put(response, "episodes", episodes), else: response
-        # items index results first, then episodes, one each.
-        labelled(response, page ++ rows, ctx)
+        Jason.encode!(response)
       else
         error -> failure(error, ctx)
       end
@@ -218,9 +217,9 @@ defmodule SalixAgent.Tools.History do
   # The first page of a search also lists the best matching compaction
   # summaries that a later compaction replaced. The episode lookup is
   # additive: no match or a failure leaves it out.
-  defp episodes(_ctx, nil, _cursor, _ceiling), do: {nil, []}
-  defp episodes(_ctx, _terms, cursor, _ceiling) when not is_nil(cursor), do: {nil, []}
-  defp episodes(_ctx, _terms, nil, ceiling) when ceiling <= 0, do: {nil, []}
+  defp episodes(_ctx, nil, _cursor, _ceiling), do: nil
+  defp episodes(_ctx, _terms, cursor, _ceiling) when not is_nil(cursor), do: nil
+  defp episodes(_ctx, _terms, nil, ceiling) when ceiling <= 0, do: nil
 
   defp episodes(ctx, terms, nil, ceiling) do
     kind = Episodes.kind()
@@ -230,12 +229,8 @@ defmodule SalixAgent.Tools.History do
          {:ok, cold} <-
            Worker.cold().summaries(ctx.agent_id, ctx.session_id, kind, terms, ceiling, limit) do
       case Episodes.rank(hot ++ cold, terms) do
-        [] ->
-          {nil, []}
-
-        ranked ->
-          {Enum.map(ranked, &Map.delete(&1, "label")),
-           Enum.map(ranked, &%{"label" => &1["label"]})}
+        [] -> nil
+        ranked -> ranked
       end
     else
       error ->
@@ -244,12 +239,12 @@ defmodule SalixAgent.Tools.History do
             "agent=#{ctx[:agent_id]} session=#{ctx[:session_id]}"
         )
 
-        {nil, []}
+        nil
     end
   rescue
     exception ->
       Logger.warning("history episodes skipped exception=#{inspect(exception.__struct__)}")
-      {nil, []}
+      nil
   end
 
   def get(args, ctx) do
@@ -276,7 +271,7 @@ defmodule SalixAgent.Tools.History do
           "next_offset" => if(offset + 8000 < length, do: offset + 8000)
         }
 
-        labelled(result, [%{"label" => Document.label(record)}], ctx)
+        Jason.encode!(result)
       else
         error -> failure(error, ctx)
       end
@@ -330,24 +325,6 @@ defmodule SalixAgent.Tools.History do
 
   defp encode_cursor(q, c, last),
     do: Jason.encode!([q, c, last["seq"], last["part"]]) |> Base.url_encode64(padding: false)
-
-  defp labelled(result, rows, ctx) do
-    content = Jason.encode!(result)
-
-    if is_map(ctx[:ifc]) do
-      labels = Enum.map(rows, & &1["label"])
-      joined = Enum.reduce(labels, ["public"], &SalixAgent.IFC.FileLabels.join_encoded/2)
-
-      items =
-        labels
-        |> Enum.with_index()
-        |> Enum.map(fn {label, index} -> %{"index" => index, "label" => label} end)
-
-      {:tool_ifc, content, [], %{"label" => joined, "items" => items}}
-    else
-      content
-    end
-  end
 
   # Hot and cold index stores return their own errors; the stage names which one failed.
   defp stage({:error, reason}, failed), do: {:error, {failed, reason}}

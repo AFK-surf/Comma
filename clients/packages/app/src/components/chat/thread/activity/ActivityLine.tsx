@@ -17,6 +17,7 @@ import type { ChatActivity, ChatParticipantStatus } from "@comma/core/chat";
 import { FocusComputerUseScreen } from "../../../remote-screen/WorkerComputerUseScreen";
 import { useRouterDisplayName } from "../../../router-identity/RouterIdentityProvider";
 import { routerDisplayName } from "../../../router-identity/routerDisplayName";
+import { useIsTeamWorkspace, useWorkspaces } from "../../../activeWorkspace";
 import { withRouterNameSpacing } from "../../../router-identity/routerNameSpacing";
 import type { ActivityFocus, ActivityFocusTask } from "./activityFocus";
 import {
@@ -273,7 +274,31 @@ export const ParticipantStatusSlot = memo(function ParticipantStatusSlot({
   const switchAction = onSwitchRun
     ? { label: messages.task_run_switch(), run: onSwitchRun }
     : undefined;
-  const stoppedNotice = stopped && stopNotice(stopped, locale);
+  const workspacesValue = useWorkspaces(Boolean(stopped?.issueDetail?.workspaceId));
+  const activeIsTeam = useIsTeamWorkspace(Boolean(stopped));
+  const stoppedWorkspaceKind = stopped?.issueDetail?.workspaceId
+    ? workspacesValue?.workspaces.find((w) => w.id === stopped.issueDetail?.workspaceId)
+        ?.kind
+    : undefined;
+  const stoppedIsTeam =
+    Boolean(stopped?.issueDetail?.exhaustionScope) ||
+    (stoppedWorkspaceKind !== undefined
+      ? stoppedWorkspaceKind === "team"
+      : activeIsTeam);
+  const stoppedNotice =
+    stopped &&
+    stopNotice(
+      stopped,
+      locale,
+      stoppedIsTeam
+        ? {
+            isTeamWorkspace: true,
+            ...(stopped.issueDetail?.exhaustionScope
+              ? { exhaustionScope: stopped.issueDetail.exhaustionScope }
+              : {}),
+          }
+        : undefined
+    );
   // A Task's Worker stopped on its model: switching this run's model is the
   // way out, in place of a same-named one that opens settings.
   const notice =

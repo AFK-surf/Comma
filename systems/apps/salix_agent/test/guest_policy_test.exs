@@ -28,9 +28,11 @@ defmodule SalixAgent.GuestPolicyTest do
 
     assert GuestPolicy.allowed_tool?(guest, "web.search")
     assert GuestPolicy.allowed_tool?(guest, "im_api.internal.send_message")
+    assert GuestPolicy.allowed_tool?(guest, "im_api.imessage.send_message")
+    assert GuestPolicy.allowed_tool?(guest, "im_api.telegram.send_message")
 
     for denied <-
-          ~w(agent.create_worker env.exec plugin.definition_create plugin.enable mcp_manager.definition_create im_api.internal.task.create composio.connect ssh.exec) do
+          ~w(agent.create_worker env.exec plugin.definition_create plugin.enable mcp_manager.definition_create im_api.internal.task.create im_api.slack.post_message im_api.imessage.send_file im_api.telegram.send_document composio.connect ssh.exec) do
       refute GuestPolicy.allowed_tool?(guest, denied), denied
     end
 

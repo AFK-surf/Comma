@@ -46,7 +46,7 @@ defmodule SalixVerifiedKernel.NativeStackTest do
     assert Enum.map(projected, & &1["content"]) == Enum.map(1..12_000, &Integer.to_string/1)
   end
 
-  test "compaction preserves a long settled prefix before unfinished input" do
+  test "a handover preserves a long settled prefix before unfinished input" do
     original = Session.new("agent", "session") |> Session.export()
     settled = for id <- 1..12_000, do: %{id: id, seq: id, role: "user", content: "#{id}"}
     unfinished = %{id: 12_001, seq: 12_001, role: "user", content: "new input"}
@@ -60,9 +60,11 @@ defmodule SalixVerifiedKernel.NativeStackTest do
           last_ack_message_id: 12_000
       })
 
-    assert {:summarize, plan} = Session.query(session, :compaction_prepare, {:compact, %{}})
-    assert plan["last_id"] == 12_000
-    assert plan["live"] == settled
+    assert {:done, %{"status" => "handed_over"}, [event | _]} =
+             Session.query(session, :compaction_prepare, {:handover, %{}})
+
+    assert event["compacted_through"] == 12_000
+    assert event["handover"]["user_message_count"] == 12_000
     assert List.last(Session.get(session, :messages)) == unfinished
   end
 
@@ -215,7 +217,7 @@ defmodule SalixVerifiedKernel.NativeStackTest do
     assert Session.get(session, :queue_ack_id) == 0
   end
 
-  test "handoff_window and handoff compaction_prepare stay stackless over a wide transcript" do
+  test "a handover decision stays stackless over a wide transcript" do
     original = Session.new("agent", "session") |> Session.export()
 
     settled =
@@ -224,48 +226,33 @@ defmodule SalixVerifiedKernel.NativeStackTest do
         %{id: id, seq: id, role: role, content: "msg-#{id}"}
       end
 
+    tools =
+      for id <- 4_001..8_000 do
+        if rem(id, 2) == 1,
+          do: %{
+            id: id,
+            seq: id,
+            role: "assistant",
+            content: "",
+            tool_calls: [%{"id" => "c#{id}"}]
+          },
+          else: %{id: id, seq: id, role: "tool", tool_call_id: "c#{id - 1}", content: "r"}
+      end
+
     session =
       Session.open(%{
         original
-        | messages: settled,
-          last_seq: 4_000,
-          next_message_id: 4_001,
-          last_ack_message_id: 4_000
+        | messages:
+            settled ++ tools ++ [%{id: 8_001, seq: 8_001, role: "assistant", content: "done"}],
+          last_seq: 8_001,
+          next_message_id: 8_002,
+          last_ack_message_id: 8_001
       })
 
-    win =
-      Session.query(session, :handoff_window, %{
-        covered: 0,
-        max_bytes: 262_144,
-        window_tokens: 128_000,
-        ratio: 0.85
-      })
+    assert {:done, %{"status" => "handed_over"}, [event | _]} =
+             Session.query(session, :compaction_prepare, {:handover, %{}})
 
-    assert win.through == 3_998
-    assert is_binary(win.prefix_digest) and byte_size(win.prefix_digest) == 64
-
-    facts = %{
-      "threshold" => 100,
-      "context_tokens" => 128_000,
-      "config" => %{
-        "protocol" => "openai",
-        "model" => "gpt-test",
-        "context_tokens" => 128_000,
-        "handoff" => %{
-          "summary" => "- Wide summary",
-          "covered_message_id" => win.through,
-          "base_summary_sequence" => 0,
-          "base_compacted_through" => 0,
-          "prefix_digest" => win.prefix_digest
-        }
-      }
-    }
-
-    assert {:summarize, plan} =
-             Session.query(session, :compaction_prepare, {:maybe_compact, facts})
-
-    assert plan["last_id"] == 3_998
-    assert length(plan["live"]) == 3_998
-    assert plan["handoff"] == "<compacted-context>\n- Wide summary\n</compacted-context>"
+    assert event["compacted_through"] == 8_001
+    assert event["handover"]["long_chat"] == true
   end
 end

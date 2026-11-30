@@ -64,6 +64,7 @@ import {
   useOptionalRegisterChatSidebarHost,
 } from "../chat-sidebar/ChatSidebarContext";
 import { isStaleChatSessionError, useChatRegistry } from "../chat/ChatProvider";
+import { useActiveWorkspaceId } from "../activeWorkspace";
 import { resolveWorkspaceChat } from "../chat/useWorkspaceChat";
 import { useCommaUiThemeName } from "../commaUiTheme";
 import { LabelDot } from "./labelColor";
@@ -906,21 +907,34 @@ export function TasksRoute() {
     );
   }, []);
 
+  const activeWorkspaceId = useActiveWorkspaceId();
   const askComma = useCallback(
     async (selected: readonly TaskViewModel[]) => {
       if (selected.length === 0) return;
       const attempt = registry.beginAttempt();
       try {
         await attempt.run(async (signal) => {
-          let target = registry.getHomeConversationTarget();
+          if (!activeWorkspaceId) {
+            throw new Error(messages.chat_unavailable());
+          }
+          const remembered = registry.getHomeConversationTarget();
+          let target =
+            remembered && remembered.workspaceId === activeWorkspaceId
+              ? remembered
+              : undefined;
           if (!target) {
             const resolution = await resolveWorkspaceChat({
               core: registry.core,
               locale,
               session: registry.productLease,
               signal,
+              workspaceId: activeWorkspaceId,
+              exactWorkspace: true,
             });
-            if (resolution.status !== "ready") {
+            if (
+              resolution.status !== "ready" ||
+              resolution.workspaceId !== activeWorkspaceId
+            ) {
               throw new Error(messages.chat_unavailable());
             }
             target = {
@@ -950,7 +964,7 @@ export function TasksRoute() {
         attempt.release();
       }
     },
-    [locale, messages, navigate, registry]
+    [activeWorkspaceId, locale, messages, navigate, registry]
   );
 
   // Running cards show their Workers' latest steps.

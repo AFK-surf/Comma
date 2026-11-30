@@ -819,21 +819,59 @@ defmodule SalixStore.TriageProductRuntime do
     end
   end
 
+  # The query keeps at most 24 ASCII words and 24 non-ASCII bigrams, each in
+  # the order they first occur in the question. `triage_context_search_terms`
+  # sorts its terms, so a plain slice would let ASCII words crowd out every CJK
+  # bigram. The selected terms go to the entry query as one array parameter,
+  # so the planner estimates `&&` against the GIN index on `search_terms`. An
+  # entry then needs at least two matching terms, or one when the query has
+  # only one.
   defp read_active_context(project_id, limit, query) do
+    with {:ok, terms} <- query_terms(query) do
+      read_matching_context(project_id, limit, terms)
+    end
+  end
+
+  defp query_terms(query) do
     case Repo.query(
            """
-           WITH query AS (SELECT (triage_context_search_terms($3))[1:32] AS terms)
+           SELECT coalesce(array_agg(term ORDER BY ascii, first_at, term), ARRAY[]::text[])
+           FROM (
+             SELECT term, ascii, first_at,
+                    row_number() OVER (PARTITION BY ascii ORDER BY first_at, term) AS rank
+             FROM (
+               SELECT term, term ~ '^[a-z0-9_]+$' AS ascii, strpos(lower($1), term) AS first_at
+               FROM unnest(triage_context_search_terms($1)) AS term
+             ) AS split
+           ) AS ranked
+           WHERE rank <= 24
+           """,
+           [query]
+         ) do
+      {:ok, %{rows: [[terms]]}} -> {:ok, terms}
+      {:error, _reason} -> {:error, :unavailable}
+    end
+  end
+
+  defp read_matching_context(_project_id, _limit, []), do: {:ok, []}
+
+  defp read_matching_context(project_id, limit, terms) do
+    case Repo.query(
+           """
            SELECT entry_id, kind, state, payload, next_check_at, resolved_at,
                   extract(epoch FROM inserted_at) * 1000,
                   extract(epoch FROM updated_at) * 1000
-           FROM triage_context_entries, query
-           WHERE project_id = $1 AND state = 'active' AND search_terms && query.terms
-           ORDER BY
-             (SELECT count(*) FROM unnest(query.terms) AS term WHERE term = ANY(search_terms)) DESC,
-             updated_at DESC, entry_id DESC
+           FROM triage_context_entries,
+                LATERAL (
+                  SELECT count(*) AS hits FROM unnest($3::text[]) AS term
+                  WHERE term = ANY(search_terms)
+                ) AS matched
+           WHERE project_id = $1 AND state = 'active' AND search_terms && $3::text[]
+             AND matched.hits >= LEAST(2, cardinality($3::text[]))
+           ORDER BY matched.hits DESC, updated_at DESC, entry_id DESC
            LIMIT $2
            """,
-           [project_id, limit, query]
+           [project_id, limit, terms]
          ) do
       {:ok, %{rows: rows}} -> {:ok, Enum.map(rows, &context_row/1)}
       {:error, _reason} -> {:error, :unavailable}

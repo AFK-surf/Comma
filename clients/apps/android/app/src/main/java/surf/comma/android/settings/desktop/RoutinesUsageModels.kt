@@ -100,7 +100,10 @@ internal class UsageModel(val scope: WorkspaceScope) {
     val subscription get() = summary?.optJSONObject("active_subscription")
     val usage get() = value.optJSONObject("planUsage")
     val allowance get() = value.optJSONObject("allowance")
-    val credits get() = summary?.int("current_credits") ?: 0
+    val credits: Long get() = summary?.optLong("current_credits", 0L) ?: 0L
+    val managedByOrg: Boolean get() = summary?.optBoolean("managed_by_org", false) == true
+    val orgName: String? get() = summary?.string("org_name")
+    val workspaceKind: String? get() = summary?.string("workspace_kind")
     val unlimited get() = value.optBoolean("unlimited")
     val grants get() = summary?.objects("active_grants").orEmpty()
 

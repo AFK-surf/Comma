@@ -121,11 +121,19 @@ defmodule SalixAgent.Colab.TunnelTransferTest do
       {:ok, port} = :inet.port(listen)
       status_override = Keyword.get(opts, :http_status)
       send_ping? = Keyword.get(opts, :send_ping, false)
+      coalesce_upgrade? = Keyword.get(opts, :coalesce_upgrade, false)
       test_pid = Keyword.get(opts, :test_pid)
+
+      proxy_opts = %{
+        status_override: status_override,
+        send_ping?: send_ping?,
+        coalesce_upgrade?: coalesce_upgrade?,
+        test_pid: test_pid
+      }
 
       pid =
         spawn(fn ->
-          accept_loop(listen, ssh_port, daemon_name, status_override, send_ping?, test_pid)
+          accept_loop(listen, ssh_port, daemon_name, proxy_opts)
         end)
 
       %{port: port, listen: listen, pid: pid}
@@ -137,35 +145,33 @@ defmodule SalixAgent.Colab.TunnelTransferTest do
       :ok
     end
 
-    defp accept_loop(listen, ssh_port, daemon_name, status_override, send_ping?, test_pid) do
+    defp accept_loop(listen, ssh_port, daemon_name, proxy_opts) do
       case :gen_tcp.accept(listen) do
         {:ok, sock} ->
           client_pid =
             spawn(fn ->
               receive do
                 :socket_ready ->
-                  handle_client(
-                    sock,
-                    ssh_port,
-                    daemon_name,
-                    status_override,
-                    send_ping?,
-                    test_pid
-                  )
+                  handle_client(sock, ssh_port, daemon_name, proxy_opts)
               end
             end)
 
           :ok = :gen_tcp.controlling_process(sock, client_pid)
           send(client_pid, :socket_ready)
 
-          accept_loop(listen, ssh_port, daemon_name, status_override, send_ping?, test_pid)
+          accept_loop(listen, ssh_port, daemon_name, proxy_opts)
 
         {:error, _} ->
           :ok
       end
     end
 
-    defp handle_client(sock, ssh_port, daemon_name, status_override, send_ping?, test_pid) do
+    defp handle_client(sock, ssh_port, daemon_name, %{
+           status_override: status_override,
+           send_ping?: send_ping?,
+           coalesce_upgrade?: coalesce_upgrade?,
+           test_pid: test_pid
+         }) do
       {:ok, req} = read_http_request(sock, "")
       [request_line | header_lines] = String.split(req, "\r\n", trim: true)
       ["GET", path, _ver] = String.split(request_line, " ", parts: 3)
@@ -212,19 +218,36 @@ defmodule SalixAgent.Colab.TunnelTransferTest do
         ws_key = Map.fetch!(headers, "sec-websocket-key")
         accept = :crypto.hash(:sha, ws_key <> @ws_guid) |> Base.encode64()
 
-        :gen_tcp.send(
-          sock,
+        upgrade_resp =
           "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: #{accept}\r\n\r\n"
-        )
 
-        {:ok, ssh_sock} =
-          :gen_tcp.connect({127, 0, 0, 1}, ssh_port, [:binary, active: true], 5_000)
+        ssh_sock =
+          if coalesce_upgrade? do
+            {:ok, ssh_sock} =
+              :gen_tcp.connect({127, 0, 0, 1}, ssh_port, [:binary, active: false], 5_000)
 
-        :ok = :inet.setopts(sock, active: true)
+            {:ok, banner} = :gen_tcp.recv(ssh_sock, 0, 5_000)
+            ping_frame = if send_ping?, do: encode_server_frame(0x9, "hi"), else: <<>>
+            banner_frame = encode_server_frame(0x2, banner)
 
-        if send_ping? do
-          :gen_tcp.send(sock, encode_server_frame(0x9, "hi"))
-        end
+            :ok = :gen_tcp.send(sock, [upgrade_resp, ping_frame, banner_frame])
+            :ok = :inet.setopts(ssh_sock, active: true)
+            :ok = :inet.setopts(sock, active: true)
+            ssh_sock
+          else
+            :gen_tcp.send(sock, upgrade_resp)
+
+            {:ok, ssh_sock} =
+              :gen_tcp.connect({127, 0, 0, 1}, ssh_port, [:binary, active: true], 5_000)
+
+            :ok = :inet.setopts(sock, active: true)
+
+            if send_ping? do
+              :gen_tcp.send(sock, encode_server_frame(0x9, "hi"))
+            end
+
+            ssh_sock
+          end
 
         bridge_loop(sock, ssh_sock, <<>>, test_pid)
       end
@@ -719,5 +742,37 @@ defmodule SalixAgent.Colab.TunnelTransferTest do
              Transfer.upload(conn, ctx, "/drive/inputs/unknown_len.bin", unknown_dst, false)
 
     assert File.read!(unknown_dst) == unknown_payload
+  end
+
+  test "drains trailing WebSocket frames coalesced with HTTP 101 upgrade response", %{
+    tenant: tenant,
+    group: group,
+    daemon_name: daemon_name,
+    ssh_port: ssh_port,
+    remote_dir: remote_dir
+  } do
+    proxy =
+      FakeWsProxy.start(ssh_port, daemon_name,
+        send_ping: true,
+        coalesce_upgrade: true,
+        test_pid: self()
+      )
+
+    on_exit(fn -> FakeWsProxy.stop(proxy) end)
+
+    proxy_url = "http://127.0.0.1:#{proxy.port}"
+    lease = insert_active_lease!(tenant, group, "session:a:coalesced", proxy_url)
+    on_exit(fn -> Tunnels.drop(lease.vm_id) end)
+
+    assert {:ok, conn} =
+             Tunnels.get_or_connect(lease.vm_id, lease.generation, %{
+               proxy_url: proxy_url,
+               proxy_token: "ptok-coalesced"
+             })
+
+    assert_received {:ws_pong_seen, "hi"}
+
+    assert {:ok, %{"exit_status" => 0, "stdout" => "ok\n"}} =
+             Transfer.exec(conn, "printf 'ok\\n'", cwd: remote_dir, timeout_ms: 5_000)
   end
 end

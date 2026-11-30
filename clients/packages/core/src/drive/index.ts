@@ -158,6 +158,7 @@ export class DriveFiles {
   readonly #skills: Skills;
   readonly #lock = Semaphore.makeUnsafe(1);
   #status: DriveValue["node"];
+  #useNode: boolean;
   #state: LocalDriveState | null = null;
   #nodeSpaces: DriveSpace[] = [];
   #nodeFiles: DriveFile[] = [];
@@ -187,7 +188,10 @@ export class DriveFiles {
    * or when `#serverDue` says so (a refresh, the 20 s timer, a System File changed): the node changing changes none.
    */
   #serverFor: string | null = null;
+  #lastSeenWorkspaceKey: string | null = null;
   #serverDue = true;
+  /** Monotonic counter incremented on workspace/account switches to drop stale in-flight loads. */
+  #loadEpoch = 0;
   /** A read is under way that has not yet seen which Workspace it reads for: a change of the list now is its. */
   #resolving = false;
   #worker: { scope: Scoped; wakes: Queue.Queue<Wake> } | null = null;
@@ -199,11 +203,13 @@ export class DriveFiles {
     this.#workspaces = workspaces;
     this.#skills = skills;
     this.#status = { status: this.#node ? "starting" : "off" };
+    this.#useNode = Boolean(this.#node);
     this.#transfers = new DriveTransfers({
       nodeFile: (id) =>
-        this.#node ? this.#nodeFiles.find((entry) => entry.id === id) : undefined,
+        this.#useNode ? this.#nodeFiles.find((entry) => entry.id === id) : undefined,
       file: (id) => this.#file(id),
-      read: (id) => this.#read(id),
+      hostedGroup: () => this.#hostedGroup(),
+      read: (id, expectedGroupId) => this.#read(id, expectedGroupId),
       writable: (space) => this.#writable(space),
       run: (node, op, input) => this.#run(node, op, input),
       node: this.#node,
@@ -226,6 +232,7 @@ export class DriveFiles {
       if (key === this.#accountKey) return;
       // Another account (or none): nothing of the one before is shown.
       this.#accountKey = key;
+      this.#loadEpoch += 1;
       this.#hosted = empty;
       this.#system = null;
       this.#taskFiles = null;
@@ -233,16 +240,22 @@ export class DriveFiles {
       this.#versions.clear();
       this.#enrolled = false;
       this.#serverFor = null;
-      ctx.runner.fork(this.#transfers.clear());
+      this.#lastSeenWorkspaceKey = this.#workspaceKey(workspaces.resolve(""));
+      this.#transfers.clearSync();
       this.#changed();
       this.#wake("refresh");
     });
-    // Another Workspace, or one first known: its sources are read. A list read again that names the same one changes
-    // none of them.
+    // Another Workspace, or one first known: synchronously clear previous workspace's projections and transfers,
+    // advance the epoch so in-flight loads cannot write back stale data, then refresh for the new workspace.
     workspaces.onChange(() => {
       if (this.#resolving) return;
-      if (this.#workspaceKey(workspaces.resolve("")) !== this.#serverFor)
-        this.#wake("change");
+      const resolved = workspaces.resolve("");
+      const nextKey = this.#workspaceKey(resolved);
+      if (nextKey !== this.#lastSeenWorkspaceKey) {
+        this.#lastSeenWorkspaceKey = nextKey;
+        this.#resetForWorkspaceSwitch(resolved);
+        this.#wake("refresh");
+      }
     });
     this.#registerCalls();
   }
@@ -556,7 +569,7 @@ export class DriveFiles {
   // ---- the value
 
   #value(): DriveValue {
-    const source = this.#node
+    const source = this.#useNode
       ? { spaces: this.#nodeSpaces, files: this.#nodeFiles }
       : this.#hosted;
     const system = this.#system;
@@ -662,10 +675,37 @@ export class DriveFiles {
     );
   }
 
+  #resetForWorkspaceSwitch(resolved: ReturnType<Workspaces["resolve"]>): void {
+    this.#loadEpoch += 1;
+    this.#hosted = empty;
+    this.#system = null;
+    this.#taskFiles = null;
+    this.#nodeFiles = [];
+    this.#nodeSpaces = [];
+    this.#devices = [];
+    this.#origin = null;
+    this.#history = [];
+    this.#state = null;
+    this.#versions.clear();
+    this.#restartDue = false;
+    this.#serverFor = null;
+    this.#serverDue = true;
+    const workspace = resolved.status === "ready" ? resolved.workspace : null;
+    const isStandard = !workspace || (workspace.kind ?? "standard") === "standard";
+    this.#useNode = Boolean(this.#node && isStandard);
+    if (this.#node && !isStandard) {
+      this.#status = { status: "off" };
+    }
+    this.#transfers.clearSync();
+    this.#changed();
+  }
+
   /** Reads the node, and the server's sources when they are due (`#serverFor`); one that fails keeps what it showed. */
   #loadAll(): Effect.Effect<void> {
     return Effect.gen({ self: this }, function* () {
+      const epoch = this.#loadEpoch;
       const account = yield* this.#ctx.session.account().pipe(Effect.option);
+      if (epoch !== this.#loadEpoch) return;
       if (Option.isNone(account)) {
         this.#nodeFiles = [];
         this.#nodeSpaces = [];
@@ -682,22 +722,43 @@ export class DriveFiles {
             Effect.ignore,
             Effect.ensuring(Effect.sync(() => (this.#resolving = false)))
           );
+        if (epoch !== this.#loadEpoch) return;
         resolved = this.#workspaces.resolve("");
       }
       const workspace = resolved.status === "ready" ? resolved.workspace : null;
       const key = this.#workspaceKey(resolved);
-      if (this.#node) yield* this.#loadNode(this.#node);
+      const isStandard = !workspace || (workspace.kind ?? "standard") === "standard";
+      const useNode = Boolean(this.#node && isStandard);
+      this.#useNode = useNode;
+      if (useNode && this.#node) {
+        yield* this.#loadNode(this.#node, epoch);
+        if (epoch !== this.#loadEpoch) return;
+      } else if (this.#node && !isStandard) {
+        this.#nodeFiles = [];
+        this.#nodeSpaces = [];
+        this.#devices = [];
+        this.#origin = null;
+        this.#history = [];
+        this.#state = null;
+        this.#restartDue = false;
+        this.#setStatus({ status: "off" });
+      }
       if (!this.#serverDue && key === this.#serverFor) {
         this.#changed();
         return;
       }
       this.#serverDue = false;
       this.#serverFor = key;
+      this.#lastSeenWorkspaceKey = key;
       if (workspace) {
-        if (!this.#node) yield* this.#loadHosted(account.value, workspace.groupId);
-        yield* this.#loadSystem(account.value, workspace.id, workspace.groupId);
-        yield* this.#loadTaskFiles(account.value, workspace.groupId);
+        if (!useNode) yield* this.#loadHosted(account.value, workspace.groupId, epoch);
+        if (epoch !== this.#loadEpoch) return;
+        yield* this.#loadSystem(account.value, workspace.id, workspace.groupId, epoch);
+        if (epoch !== this.#loadEpoch) return;
+        yield* this.#loadTaskFiles(account.value, workspace.groupId, epoch);
+        if (epoch !== this.#loadEpoch) return;
       } else if (resolved.status === "ready") {
+        this.#hosted = empty;
         this.#system = null;
         this.#taskFiles = null;
       }
@@ -713,9 +774,10 @@ export class DriveFiles {
       : "";
   }
 
-  #loadNode(node: LocalDrivePorts): Effect.Effect<void> {
+  #loadNode(node: LocalDrivePorts, epoch: number): Effect.Effect<void> {
     return Effect.gen({ self: this }, function* () {
       const read = yield* node.state.pipe(Effect.result);
+      if (epoch !== this.#loadEpoch) return;
       if (Result.isFailure(read)) {
         this.#setStatus({ status: "error", reason: read.failure.message });
         return;
@@ -745,6 +807,7 @@ export class DriveFiles {
       if (!this.#enrolled) {
         this.#enrolled = true;
         const named = yield* this.#enroll(node, state).pipe(Effect.option);
+        if (epoch !== this.#loadEpoch) return;
         if (Option.isSome(named) && named.value) {
           state = named.value;
           this.#state = state;
@@ -756,6 +819,7 @@ export class DriveFiles {
         }
       }
       const listed = yield* this.#listNode(node, state).pipe(Effect.result);
+      if (epoch !== this.#loadEpoch) return;
       if (Result.isFailure(listed)) {
         this.#setStatus({ status: "error", reason: listed.failure.message });
         return;
@@ -900,7 +964,7 @@ export class DriveFiles {
     });
   }
 
-  #loadHosted(account: Account, groupId: string): Effect.Effect<void> {
+  #loadHosted(account: Account, groupId: string, epoch: number): Effect.Effect<void> {
     return this.#ctx.api
       .request(
         account,
@@ -910,6 +974,7 @@ export class DriveFiles {
       )
       .pipe(
         Effect.map((tree) => {
+          if (epoch !== this.#loadEpoch) return;
           this.#hosted = share(this.#hosted, {
             spaces: [
               {
@@ -942,14 +1007,19 @@ export class DriveFiles {
             }),
           });
         }),
-        Effect.ignore
+        Effect.catch(() =>
+          Effect.sync(() => {
+            if (epoch === this.#loadEpoch) this.#hosted = empty;
+          })
+        )
       );
   }
 
   #loadSystem(
     account: Account,
     workspaceId: string,
-    groupId: string
+    groupId: string,
+    epoch: number
   ): Effect.Effect<void> {
     return this.#skills.list(workspaceId).pipe(
       Effect.orElseSucceed(() => []),
@@ -957,21 +1027,28 @@ export class DriveFiles {
         loadSystemFiles(this.#ctx, account, { groupId, workspaceId, skills })
       ),
       Effect.map((files) => {
+        if (epoch !== this.#loadEpoch) return;
         this.#system = share(this.#system, { groupId, files });
       }),
       Effect.ignore
     );
   }
 
-  #loadTaskFiles(account: Account, groupId: string): Effect.Effect<void> {
+  #loadTaskFiles(
+    account: Account,
+    groupId: string,
+    epoch: number
+  ): Effect.Effect<void> {
     return loadTaskFiles(this.#ctx, account, groupId).pipe(
       Effect.map((files) => {
+        if (epoch !== this.#loadEpoch) return;
         this.#taskFiles = share(this.#taskFiles, { groupId, files });
       }),
       // A failed read keeps what this Group showed, never another Group's files.
       Effect.catch(() =>
         Effect.sync(() => {
-          if (this.#taskFiles?.groupId !== groupId) this.#taskFiles = null;
+          if (epoch === this.#loadEpoch && this.#taskFiles?.groupId !== groupId)
+            this.#taskFiles = null;
         })
       )
     );
@@ -1198,7 +1275,8 @@ export class DriveFiles {
   }
 
   #read(
-    id: string
+    id: string,
+    expectedGroupId?: string
   ): Effect.Effect<{ bytes: Uint8Array; mediaType: string }, CoreError> {
     return Effect.gen({ self: this }, function* () {
       const file = this.#file(id) ?? this.#unlisted(id);
@@ -1239,10 +1317,11 @@ export class DriveFiles {
           return yield* Effect.fail(
             new CoreError("too_large", "This file is too large to read here.")
           );
+        const groupId = expectedGroupId ?? this.#hostedGroup();
         const response = yield* this.#ctx.api.raw(
           account,
           "GET",
-          `${route`/v1/comma/groups/${this.#hostedGroup()}/drive/file`}?path=${encodeURIComponent(fullPath(file))}`
+          `${route`/v1/comma/groups/${groupId}/drive/file`}?path=${encodeURIComponent(fullPath(file))}`
         );
         const bytes = response.body ?? new Uint8Array();
         if (bytes.length > HOSTED_READ_MAX)
@@ -1296,9 +1375,9 @@ export class DriveFiles {
     });
   }
 
-  /** A file of the hosted Drive: listed while there is no node (the node's own space has the same id). */
+  /** A file of the hosted Drive: listed whenever the local node is not used (web, or team workspace on desktop). */
   #hostedFile(file: DriveFile): boolean {
-    return !this.#node && file.spaceId === HOSTED_SPACE;
+    return !this.#useNode && file.spaceId === HOSTED_SPACE;
   }
 
   #hostedGroup(): string {

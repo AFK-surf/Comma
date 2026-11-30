@@ -2,6 +2,7 @@
 // thread/resume, turn/start, turn/steer, turn/interrupt, thread/unsubscribe, model/list, account/rateLimits/read) and the
 // notifications of a turn (turn/started, item/*, turn/completed), driven by what the input says:
 //   say:<text>    a reply                       fail:auth|rate|model   turn/completed failed with codexErrorInfo
+//   fail:login    turn/completed failed as a refused ChatGPT login (no codexErrorInfo)
 //   slow:<n>      n deltas, 50 ms apart          cmd                    a command with output, then a reply
 //   again         a reply, then a turn of its own                      ask   asks the client something first
 //   mcp           a reply of the thread's MCP status: failed when it was loaded with an MCP url on port 1 (closed), kept
@@ -89,6 +90,8 @@ async function runTurn(threadId, text) {
   t.interrupted = false;
   notify("turn/started", { threadId, turn: { id: t.turn, status: "inProgress", items: [] } });
   if (text === "fail:auth") return completed(threadId, t, "failed", { message: "unauthorized: token expired", codexErrorInfo: "unauthorized" });
+  // As Codex 0.163 says a ChatGPT login refused before its first request: no codexErrorInfo.
+  if (text === "fail:login") return completed(threadId, t, "failed", { message: "workspace routing discovery unauthorized (401)" });
   if (text === "fail:rate") return completed(threadId, t, "failed", { message: "usage limit reached", codexErrorInfo: { usageLimitExceeded: {} } });
   if (text === "fail:model") return completed(threadId, t, "failed", { message: "model not supported", codexErrorInfo: { badRequest: null } });
   if (text === "exit") {

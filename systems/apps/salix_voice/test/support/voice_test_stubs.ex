@@ -59,12 +59,12 @@ defmodule SalixVoice.TestStubs do
 
   defmodule Persona do
     @moduledoc false
-    # Stands in for `SalixVoice.RouterPersona.resolve/2`: reports the request
+    # Stands in for `SalixVoice.RouterPersona.resolve/1`: reports the request
     # and returns `:test_persona`.
-    def resolve(group_id, audience) do
+    def resolve(group_id) do
       SystemsRuntime.Proc.send(
         SystemsRuntime.fetch_env!(:salix_voice, :test_pid),
-        {:persona_resolve, group_id, audience}
+        {:persona_resolve, group_id}
       )
 
       SystemsRuntime.get_env(:salix_voice, :test_persona, {:error, "router_unavailable"})

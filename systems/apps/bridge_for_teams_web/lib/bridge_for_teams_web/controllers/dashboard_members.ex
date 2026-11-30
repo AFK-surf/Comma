@@ -10,22 +10,67 @@ defmodule BridgeForTeamsWeb.DashboardMembers do
   """
   use Gettext, backend: BridgeForTeamsWeb.Gettext
 
-  alias BridgeForTeams.{Accounts, Memberships, Observability}
+  alias BillingCore.{TeamsAccess, TeamWorkspacePools}
+  alias BridgeForTeams.{Accounts, Memberships, Observability, TeamWorkspaceBindings}
 
   @roles ~w(owner admin member)
   @admin_roles ~w(owner admin)
   @email_pattern ~r/^[^\s@]+@[^\s@]+$/
 
-  @doc "The Members page payload: the caller's permissions and the member list."
+  @doc "The Members page payload: the caller's permissions, pool summary, and member list."
   def page(org, user, role) do
+    now = SystemsClock.utc_now()
+    memberships = Memberships.list_org_members(org.id)
+    bindings_by_user = TeamWorkspaceBindings.list_org_bindings_by_user(org.id)
+    snapshot = safe_org_usage_snapshot(org.id, now)
+    admin? = role in @admin_roles
+    member_count = length(memberships)
+
+    bound_member_count =
+      Enum.count(bindings_by_user, fn {_uid, b} ->
+        b.status in ~w(pending_signup pending_acceptance provisioning active)
+      end)
+
+    purchased_seats =
+      case TeamsAccess.coverage(org.billing_account_id, now) do
+        {:ok, %{active: true, licensed_seats: seats}} when is_integer(seats) -> seats
+        _ -> 0
+      end
+
+    pool = snapshot.pool
+
+    team_workspace_pool =
+      %{
+        "exists" => pool.exists,
+        "pool_billing_account_id" => pool.pool_billing_account_id,
+        "purchased_seats" => purchased_seats,
+        "member_count" => member_count,
+        "bound_member_count" => bound_member_count,
+        "over_purchased_seats" => purchased_seats > 0 and member_count > purchased_seats,
+        "cft_billed_separately" => true,
+        "default_member_cap_credits" => pool.default_member_cap_credits,
+        "credits_per_seat" => pool.credits_per_seat,
+        "window_id" => pool.window_id,
+        "period_start" => format_iso8601(pool.period_start),
+        "period_end" => format_iso8601(pool.period_end)
+      }
+      |> maybe_put_pool_credits(admin?, pool)
+
     %{
       "viewer" => %{
         "user_id" => user.id,
         "role" => role,
-        "can_manage" => role in @admin_roles,
+        "can_manage" => admin?,
         "can_grant_owner" => role == "owner"
       },
-      "members" => org.id |> Memberships.list_org_members() |> Enum.map(&public_member/1)
+      "team_workspace_pool" => team_workspace_pool,
+      "members" =>
+        Enum.map(memberships, fn m ->
+          binding = Map.get(bindings_by_user, m.user_id)
+          usage = Map.get(snapshot.members_by_bft_user_id, m.user_id)
+          can_view_credits? = admin? or m.user_id == user.id
+          public_member(m, binding, usage, can_view_credits?)
+        end)
     }
   end
 
@@ -59,12 +104,6 @@ defmodule BridgeForTeamsWeb.DashboardMembers do
                Memberships.put_org_member(org.id, invitee.id, new_role, audit_opts(user)) do
           :ok
         else
-          {:error, :teams_seat_limit} ->
-            {:error, 409, "teams_seat_limit",
-             gettext(
-               "All purchased Teams seats are in use. Add seats before inviting another member."
-             ), %{}}
-
           {:error, :teams_subscription_required} ->
             {:error, 402, "teams_subscription_required",
              gettext("Renew the Teams subscription before inviting another member."), %{}}
@@ -111,10 +150,106 @@ defmodule BridgeForTeamsWeb.DashboardMembers do
          {:ok, member_role} <- member_role(org, target_user_id),
          :ok <- authorize_owner_change(role, member_role, nil),
          :ok <- ensure_owner_remains(org, member_role, nil) do
-      case Memberships.remove_org_member(org.id, target_user_id, audit_opts(user)) do
+      opts = Keyword.put(audit_opts(user), :return_sync_status, true)
+
+      case Memberships.remove_org_member(org.id, target_user_id, opts) do
+        {:ok, :pending_sync} -> {:ok, "pending_sync"}
+        {:ok, :converged} -> {:ok, "converged"}
         :ok -> :ok
         {:error, :not_found} -> member_not_found()
         {:error, _reason} -> write_failed(gettext("Couldn't remove member."))
+      end
+    end
+  end
+
+  @doc "Bind (or rebind) an org member to a Comma email for a Team Comma Workspace."
+  def bind_comma(org, user, role, target_user_id, params) do
+    comma_email = params["comma_email"] || params["email"]
+
+    with :ok <-
+           authorize_write(org, user, role, "org_member.comma_bound", target_user_id, %{
+             "target_user_id_configured" => present?(target_user_id)
+           }),
+         {:ok, _member_role} <- member_role(org, target_user_id) do
+      # Never accept client-supplied comma_user_id from HTTP requests.
+      case TeamWorkspaceBindings.bind_member(org, target_user_id, comma_email, audit_opts(user)) do
+        {:ok, _binding, :pending_sync} ->
+          {:ok, "pending_sync"}
+
+        {:ok, _binding, _outcome} ->
+          {:ok, "converged"}
+
+        {:error, :invalid_email} ->
+          {:error, 422, "invalid_email", gettext("Enter a valid email address."), %{}}
+
+        {:error, :member_not_found} ->
+          member_not_found()
+
+        {:error, %Ecto.Changeset{}} ->
+          {:error, 409, "comma_account_already_bound",
+           gettext("That Comma account is already bound to another member in this organization."),
+           %{}}
+
+        {:error, _reason} ->
+          write_failed(gettext("Couldn't bind Comma workspace."))
+      end
+    end
+  end
+
+  @doc "Unbind an org member from their Team Comma Workspace."
+  def unbind_comma(org, user, role, target_user_id) do
+    with :ok <-
+           authorize_write(org, user, role, "org_member.comma_unbound", target_user_id, %{
+             "target_user_id_configured" => present?(target_user_id)
+           }),
+         {:ok, _member_role} <- member_role(org, target_user_id) do
+      case TeamWorkspaceBindings.unbind_member(org, target_user_id, audit_opts(user)) do
+        {:ok, _binding, :pending_sync} ->
+          {:ok, "pending_sync"}
+
+        {:ok, _binding, _outcome} ->
+          {:ok, "converged"}
+
+        {:error, :not_found} ->
+          {:error, 404, "binding_not_found", gettext("Binding not found."), %{}}
+
+        {:error, _reason} ->
+          write_failed(gettext("Couldn't unbind Comma workspace."))
+      end
+    end
+  end
+
+  @doc "Update a bound org member's monthly Team Comma Workspace credit cap."
+  def update_credit_cap(org, user, role, target_user_id, params) do
+    with :ok <-
+           authorize_write(org, user, role, "org_member.credit_cap_updated", target_user_id, %{
+             "target_user_id_configured" => present?(target_user_id)
+           }),
+         {:ok, _member_role} <- member_role(org, target_user_id) do
+      case TeamWorkspaceBindings.update_member_credit_cap(
+             org,
+             target_user_id,
+             params,
+             audit_opts(user)
+           ) do
+        {:ok, _cap} ->
+          :ok
+
+        {:error, :not_found} ->
+          {:error, 404, "cap_not_found",
+           gettext("Member does not have an active Team Comma Workspace."), %{}}
+
+        {:error, :invalid_cap} ->
+          {:error, 422, "invalid_cap", gettext("Credit cap must be a non-negative number."), %{}}
+
+        {:error, :member_not_found} ->
+          member_not_found()
+
+        {:error, {:transient, _reason}} ->
+          {:error, 503, "service_unavailable", gettext("Couldn't update credit cap."), %{}}
+
+        {:error, _reason} ->
+          write_failed(gettext("Couldn't update credit cap."))
       end
     end
   end
@@ -127,8 +262,20 @@ defmodule BridgeForTeamsWeb.DashboardMembers do
 
     message =
       case action do
-        "org_member.role_changed" -> gettext("Only organization admins can change roles.")
-        _removed -> gettext("Only organization admins can remove members.")
+        "org_member.role_changed" ->
+          gettext("Only organization admins can change roles.")
+
+        "org_member.comma_bound" ->
+          gettext("Only organization admins can bind Comma workspaces.")
+
+        "org_member.comma_unbound" ->
+          gettext("Only organization admins can unbind Comma workspaces.")
+
+        "org_member.credit_cap_updated" ->
+          gettext("Only organization admins can update credit caps.")
+
+        _removed ->
+          gettext("Only organization admins can remove members.")
       end
 
     forbidden(message)
@@ -191,7 +338,7 @@ defmodule BridgeForTeamsWeb.DashboardMembers do
     end
   end
 
-  defp public_member(membership) do
+  defp public_member(membership, binding, usage, can_view_credits?) do
     user = membership.user
     identity = primary_sso_identity(user)
 
@@ -203,7 +350,107 @@ defmodule BridgeForTeamsWeb.DashboardMembers do
       "role" => membership.role,
       "joined_at" => membership.created_at,
       "sso" => not is_nil(identity),
-      "sso_provider" => identity && identity.provider
+      "sso_provider" => identity && identity.provider,
+      "team_workspace" => public_team_workspace(binding, usage, can_view_credits?)
+    }
+  end
+
+  defp maybe_put_pool_credits(map, true, pool) do
+    Map.merge(map, %{
+      "granted_credits" => pool.granted_credits,
+      "used_credits" => pool.used_credits,
+      "remaining_credits" => pool.remaining_credits
+    })
+  end
+
+  defp maybe_put_pool_credits(map, false, _pool), do: map
+
+  defp safe_org_usage_snapshot(org_id, now) do
+    {:ok, snapshot} = TeamWorkspacePools.get_org_usage_snapshot(org_id, now)
+    snapshot
+  rescue
+    _ -> fallback_usage_snapshot(org_id)
+  catch
+    _kind, _reason -> fallback_usage_snapshot(org_id)
+  end
+
+  defp fallback_usage_snapshot(org_id) do
+    %{
+      pool: %{
+        org_id: org_id,
+        exists: false,
+        pool_billing_account_id: TeamWorkspacePools.pool_billing_account_id(org_id),
+        org_billing_account_id: TeamWorkspacePools.org_billing_account_id(org_id),
+        default_member_cap_credits: TeamWorkspacePools.default_member_cap_credits(),
+        credits_per_seat: TeamWorkspacePools.default_credits_per_seat(),
+        window_id: nil,
+        period_start: nil,
+        period_end: nil,
+        granted_credits: 0,
+        remaining_credits: 0,
+        used_credits: 0
+      },
+      members_by_bft_user_id: %{}
+    }
+  end
+
+  defp format_iso8601(%DateTime{} = dt), do: DateTime.to_iso8601(dt)
+  defp format_iso8601(_), do: nil
+
+  defp public_team_workspace(_binding, _usage, false), do: nil
+  defp public_team_workspace(nil, nil, true), do: nil
+
+  defp public_team_workspace(%{status: "unbound"} = binding, _usage, true) do
+    %{
+      "binding_id" => binding.id,
+      "binding_version" => binding.binding_version,
+      "status" => "unbound"
+    }
+  end
+
+  defp public_team_workspace(%{status: status} = binding, usage, true)
+       when status in ~w(pending_signup pending_acceptance provisioning) do
+    same_version? = is_map(usage) and usage.binding_version == binding.binding_version
+
+    %{
+      "binding_id" => binding.id,
+      "binding_version" => binding.binding_version,
+      "status" => status,
+      "team_workspace_id" => binding.team_workspace_id,
+      "comma_email" => binding.comma_email,
+      "comma_user_id" => binding.comma_user_id,
+      "cap_credits" => if(same_version?, do: usage.cap_credits, else: nil),
+      "cap_is_custom" => if(same_version?, do: usage.cap_is_custom, else: false),
+      "used_credits" => (usage && usage.used_credits) || 0,
+      "remaining_credits" => if(same_version?, do: usage.member_remaining_credits, else: nil),
+      "effective_remaining_credits" =>
+        if(same_version?, do: usage.effective_remaining_credits, else: nil)
+    }
+  end
+
+  defp public_team_workspace(binding, usage, true) do
+    same_version? =
+      is_nil(binding) or (is_map(usage) and usage.binding_version == binding.binding_version)
+
+    %{
+      "binding_id" => binding && binding.id,
+      "binding_version" => binding && binding.binding_version,
+      "status" => (binding && binding.status) || (usage && usage.status),
+      "team_workspace_id" =>
+        (binding && binding.team_workspace_id) ||
+          if(same_version?, do: usage && usage.workspace_id, else: nil),
+      "comma_email" => binding && binding.comma_email,
+      "comma_user_id" =>
+        (binding && binding.comma_user_id) ||
+          if(same_version?, do: usage && usage.comma_user_id, else: nil),
+      "cap_credits" => if(same_version?, do: usage && usage.cap_credits, else: nil),
+      "cap_is_custom" =>
+        if(same_version?, do: (usage && usage.cap_is_custom) || false, else: false),
+      "used_credits" => (usage && usage.used_credits) || 0,
+      "remaining_credits" =>
+        if(same_version?, do: usage && usage.member_remaining_credits, else: nil),
+      "effective_remaining_credits" =>
+        if(same_version?, do: usage && usage.effective_remaining_credits, else: nil)
     }
   end
 

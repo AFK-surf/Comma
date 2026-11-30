@@ -34,9 +34,11 @@ defmodule SalixIM.TaskPlacement do
     * A Mini App build (`mini_app {"app_id": ...}`) is a coding Task on the
       app's own repository: only with `runs_on {"kind": "sandbox"}` and a
       `repo` that is the app's (`SalixIM.MiniApps.repo/2`).
-    * A Loop Task runs inside Salix: the Group's default place does not apply
-      to it, and a station or the Cloud VM, named or bound, or a model of kind
-      runtime refuses it.
+    * A Loop Task runs inside Salix or on a sandbox (`runs_on {"kind": "sandbox"}`,
+      explicit or via Worker binding, with a matching runtime model). Non-sandbox
+      stations and the Cloud VM, named or bound, still refuse it; the Group's
+      default place (including `sandbox`) gives way to Salix so routine Loop Tasks
+      do not consume sandbox slots unless explicitly requested or bound.
     * With no model, a Task inside Salix runs the Group's default Task model
       (`SalixIM.TaskConversationInput`) and a station its own default model.
 
@@ -402,12 +404,12 @@ defmodule SalixIM.TaskPlacement do
   # binding: the same place, and a model of the same runtime. A binding
   # without a model id leaves the station's default model of its runtime
   # (`bound_model`): a station bound to is not asked, a new sandbox is
-  # (`bound_runtime_runs/3`). A Loop Task runs
-  # inside Salix (`loop_place/3`), so a bound Worker refuses it first.
+  # (`bound_runtime_runs/3`). A Loop Task runs inside Salix or on a sandbox
+  # (`loop_place/3`), so a Worker bound to a non-sandbox station refuses it first.
   defp station_binding(target_agent_id, params, loop?) do
     case GroupDirectory.get_agent(target_agent_id) do
-      {:ok, %{"station_binding" => %{"runs_on" => %{}, "model" => model}}}
-      when loop? and is_map(model) and is_map_key(model, "provider") ->
+      {:ok, %{"station_binding" => %{"runs_on" => %{"kind" => kind}, "model" => model}}}
+      when loop? and kind != "sandbox" and is_map(model) and is_map_key(model, "provider") ->
         {:error, {:runs_on, :station_for_loop, :binding}}
 
       {:ok, %{"station_binding" => %{"runs_on" => %{} = bound, "model" => model}}}
@@ -507,14 +509,20 @@ defmodule SalixIM.TaskPlacement do
 
   defp automatic_machine(_scope, placed), do: {:ok, placed, :salix}
 
-  # A Loop Task runs inside Salix. Its Worker gives the Task's Loop its
-  # program with loop.build and loop.create, which need a Worker Session
-  # inside Salix: a station's Session has no Salix tools, so the Loop would
-  # stay pending. The Group's default place gives way to Salix; a place the
-  # Router names refuses the Task. A runtime model runs only on a station, so
-  # it refuses the Task too, wherever the Task would run.
+  # A Loop Task runs inside Salix or on a sandbox (`runs_on {"kind": "sandbox"}`,
+  # explicit or via Worker binding). Its Worker gives the Task's Loop its program
+  # with loop.build and loop.create: inside Salix directly, or from a sandbox
+  # through `SalixAgent.StationToolCalls`. A non-sandbox station's Session (and
+  # the Group Cloud VM's) has no Salix tools, so a named non-sandbox station or
+  # Cloud VM refuses the Task. The Group's default place (including `sandbox`)
+  # gives way to Salix so routine Loop Tasks do not consume sandbox slots unless
+  # explicitly requested or bound. A runtime model without a sandbox place refuses
+  # the Task too.
   defp loop_place(placed, source, true) do
     cond do
+      match?(%{"runs_on" => %{"kind" => "sandbox"}}, placed) and source in [:requested, :binding] ->
+        {:ok, placed, source}
+
       match?(%{"runs_on" => %{}}, placed) and source not in [:default, :automatic] ->
         {:error, {:runs_on, :station_for_loop, source}}
 
@@ -555,8 +563,7 @@ defmodule SalixIM.TaskPlacement do
                TaskCreate.runs_on(
                  Map.put(scope, :agent_id, target_agent_id),
                  request
-               ),
-             :ok <- machine_flow(scope, runs_on) do
+               ) do
           {:ok, runs_on}
         else
           {:error, reason} -> {:error, {:runs_on, reason, source}}
@@ -567,42 +574,22 @@ defmodule SalixIM.TaskPlacement do
     end
   end
 
-  # Handing a Task to a machine hands it the Task's content. A sandbox of the
-  # Task's own is read by the Task's person, as the Task is
-  # (`SalixAgent.StationToolCalls`), so it adds no reader. A station or the
-  # Cloud VM is the `station.session` egress, a public destination until a
-  # station's audience can be resolved (`SalixAgent.IFC.Destination`): where
-  # the Group enforces IFC, a Task an agent makes (`ifc_sources`, the sources
-  # its `task.create` declared) goes there only from public sources. A Task a
-  # person makes in a product carries no agent's flow.
-  defp machine_flow(_scope, %{"kind" => "sandbox"}), do: :ok
-
-  defp machine_flow(%{ifc_sources: sources} = scope, _runs_on) do
-    if SalixAgent.IFC.mode_for(scope.tenant_id, scope.group_id) != :enforce or
-         public_sources?(sources),
-       do: :ok,
-       else: {:error, :private_sources_to_machine}
-  end
-
-  defp machine_flow(_scope, _runs_on), do: :ok
-
-  defp public_sources?(encoded) when is_list(encoded) do
-    encoded
-    |> SalixIFC.Codec.decode_label(SalixIFC.Label.new([:agent_private]))
-    |> SalixIFC.Label.public?() == true
-  rescue
-    _ -> false
-  end
-
-  defp public_sources?(_sources), do: false
-
+  # A create made again under a reservation whose Task was not made
+  # (`reserved_conversation_id`): the sandbox that Task may hold already is
+  # its own, not another under the Group's limit.
   defp sandbox(scope, target_agent_id, request, source) do
+    product_scope =
+      %{tenant_id: scope.tenant_id, group_id: scope.group_id, agent_id: target_agent_id}
+      |> then(fn product_scope ->
+        case scope[:reserved_conversation_id] do
+          id when is_binary(id) -> Map.put(product_scope, :reserved_conversation_id, id)
+          _none -> product_scope
+        end
+      end)
+
     with {:ok, _agent} <- GroupDirectory.get_agent(target_agent_id),
          {:ok, %{"kind" => "sandbox"} = runs_on} <-
-           TaskCreate.runs_on(
-             %{tenant_id: scope.tenant_id, group_id: scope.group_id, agent_id: target_agent_id},
-             request
-           ) do
+           TaskCreate.runs_on(product_scope, request) do
       {:ok, runs_on}
     else
       {:ok, _other} -> {:error, {:runs_on, :runs_on_unsupported, source}}
@@ -744,28 +731,28 @@ defmodule SalixIM.TaskPlacement do
   defp runs_on_refusal(:station_for_loop, :binding),
     do:
       "this Worker runs its Tasks on a station (its station binding), and a Loop Task " <>
-        "runs inside Salix, where its Worker creates the Loop. Give agent_id of a Worker " <>
-        "that runs inside Salix. The Task was not made."
+        "runs inside Salix or on a sandbox, where its Worker creates the Loop. Give agent_id of a Worker " <>
+        "that runs inside Salix or on a sandbox. The Task was not made."
 
   defp runs_on_refusal(:station_for_loop, :model),
     do:
-      "a Loop Task runs inside Salix, where its Worker creates the Loop, and a model of " <>
-        "kind runtime runs only on a station. Omit model or give one not of kind runtime. " <>
+      "a Loop Task runs inside Salix or on a sandbox, where its Worker creates the Loop, and a model of " <>
+        "kind runtime runs only on a machine. Give runs_on {kind: sandbox}. Omit model or give one not of kind runtime. " <>
         "The Task was not made."
 
-  # A Loop Task made on a station before Loop Tasks ran only inside Salix:
-  # its station Worker cannot create a new Loop.
+  # A Loop Task made on a non-sandbox station: its station Worker has no Salix tools
+  # to create a new Loop.
   defp runs_on_refusal(:station_for_loop, :task),
     do:
-      "this Task runs on a station, and a Loop runs only inside Salix, where its Worker " <>
+      "this Task runs on a station, and a Loop runs only inside Salix or on a sandbox, where its Worker " <>
         "creates it, so this Task cannot get a new Loop. Create a new Loop Task with " <>
-        "task.create with runs_on {kind: salix}."
+        "task.create with runs_on {kind: salix} or {kind: sandbox}."
 
   defp runs_on_refusal(:station_for_loop, _source),
     do:
-      "a Loop Task runs inside Salix, where its Worker creates the Loop; a Task on a " <>
-        "machine cannot. Give runs_on {kind: default} or {kind: salix}, and omit a model of " <>
-        "kind runtime. The Task was not made."
+      "a Loop Task runs inside Salix or on a sandbox, where its Worker creates the Loop; a Task on a " <>
+        "station or Cloud VM cannot. Give runs_on {kind: default}, {kind: salix}, or {kind: sandbox}, and omit a model of " <>
+        "kind runtime unless using a sandbox. The Task was not made."
 
   # The Group's default place is the retired Cloud VM: {kind: default} would
   # come back here. The Router names a place; the user changes the default.
@@ -821,13 +808,6 @@ defmodule SalixIM.TaskPlacement do
 
   defp runs_on_refusal(:mini_apps_unavailable, _source),
     do: "apps are not set up here; omit mini_app. The Task was not made."
-
-  defp runs_on_refusal(:private_sources_to_machine, _source),
-    do:
-      "this Group enforces information-flow checks, and a station or the Cloud VM is a " <>
-        "public destination: a Task made from sources that are not public cannot run there. " <>
-        "Give runs_on {kind: sandbox} (a sandbox of the Task's own, read only by the person " <>
-        "the Task is for) or {kind: salix}. The Task was not made."
 
   defp runs_on_refusal(:sandbox_unavailable, _source),
     do: "sandboxes are not set up here; give another place. The Task was not made."
@@ -986,10 +966,10 @@ defmodule SalixIM.TaskPlacement do
 
   defp model_refusal({:not_on_stillfail, models}),
     do:
-      "that still.fail workspace does not run this model; its task_models are #{Jason.encode!(models)}. " <>
+      "that Monoid (still.fail) workspace does not run this model; its task_models are #{Jason.encode!(models)}. " <>
         "Omit model to run the workspace's own default model, or give model {kind: runtime, provider} with " <>
         "a runtime it lists and a model id only from its list (a runtime listed with no model ids runs its " <>
-        "default). Do not do this work with env.exec: a still.fail station runs no command. The Task was not made."
+        "default). Do not do this work with env.exec: a Monoid (still.fail) station runs no command. The Task was not made."
 
   defp model_refusal(reason),
     do: "model is not usable here: #{inspect(reason)}; check agent.models"

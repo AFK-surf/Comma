@@ -17,7 +17,7 @@ defmodule SalixAgent.TerminalReply do
   requests. Several requests of one thread answer there, and their last person
   owns the reply. Unknown carriers and requests of several places fail closed. This
   `source_message_id` and `trusted_origin` identify that request and destination.
-  `context_source_message_ids` retains all execution sources for IFC and tool
+  `context_source_message_ids` retains all execution sources for tool
   checks. This projection is not a capability token or a second source ledger.
   FORMAL-SPEC: tla/salix/TerminalReplySettlement.tla Allowed / ExactSource.
   """

@@ -54,7 +54,7 @@ defmodule SalixWeb.LocalAccountChoice do
            SalixAgent.Control.get_record(agent_id),
          conversation when is_binary(conversation) <-
            origin["conversation_id"] || {:error, :confirmation_required},
-         {:comma_user, owner} <- SalixAgent.IFC.principal(origin) || {:error, :not_owner},
+         {:comma_user, owner} <- SalixAgent.Principal.from_origin(origin) || {:error, :not_owner},
          {:ok, device} <- owned_device(device_id, group_id, tenant_id, owner),
          :ok <- takes_request(device) do
       words = %{device: device["name"] || device_id, runtime: runtime_name(runtime)}

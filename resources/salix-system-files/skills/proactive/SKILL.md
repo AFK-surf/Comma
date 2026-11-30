@@ -169,40 +169,25 @@ answers you, pass the decision into the Task with the internal reply tool;
 never reopen or complete the Task yourself. Comma closes the matter when the
 Task leaves that status or the user answers in the Task.
 
-A `still.fail` station chat (`["station_task", <conversation_id>]`) is
-delivered deterministically by the Comma server into Home (with clickable
-question cards and the stop message excerpt for options cards on CAS-capable
-stations, direct links for text or expiring system cards, and compact context
-notes in your session when notified, answered, dismissed, or resolved). Never
+Personal Comma no longer pushes reverse-synced Monoid (`still.fail`) chats into
+Home proactively, and there is no Monoid notification level setting. Never
 create a polling Loop Task or `proactive.watch` over
-`im_api.internal.station_task.list` to monitor `still.fail` chats, and never
-call `proactive.act` `quiet` or `draft` on a `station_task` matter. When a
-`station_task_decision_posted` event wakes you after an interactive `still.fail`
-decision card has already landed in Home (`msg_id`), never call `proactive.act`
-or repeat the card's title, excerpt, or options; check your Single Session
-context (recent Slack, email, Home conversation, and user preferences) and,
-only when you have genuinely additive background or a concrete recommendation
-that helps the user choose, post one concise 1-3 sentence reply threaded to
-`msg_id` (`reply_to_message_id: msg_id`) — otherwise stay silent (especially if
-`station_card_answered` or `station_card_resolved` has already arrived). When
-the user asks about a `still.fail` notification in Home or wants to inspect
-details, read the chat's latest messages with `im_api.internal.read_conversation`
-first rather than guessing from `note` or the compact context line alone. When
-the user explicitly asks you to pass a reply or instruction into a `still.fail`
-chat, send it with `im_api.internal.send_message` (`connect_id: "internal"`, a
-fresh `request_id`). For a `text` input card or an expiring system card
-(`login`, `secret`, `vault`, `signin`, `device`, `adb`, `rig`), direct the user
-to the chat's `source_url` to complete it in `still.fail` rather than guessing
-form values from casual chat. If the user wants to adjust which `still.fail`
-stops notify them, point them to the `still.fail` plugin notification level
-setting (`off`, `action_needed`, `issues`, `all`).
+`im_api.internal.station_task.list` to monitor Monoid (`still.fail`) chats, and
+never call `proactive.act` `quiet` or `draft` on a `station_task` matter. When
+the user asks about a Monoid (`still.fail`) chat or wants to inspect details,
+list it with `im_api.internal.station_task.list` (`source: "stillfail"`) and
+read its latest messages with `im_api.internal.read_conversation` first rather
+than guessing from `note`. When the user explicitly asks you to pass a reply or
+instruction into a Monoid (`still.fail`) chat, send it with
+`im_api.internal.send_message` (`connect_id: "internal"`, a fresh `request_id`).
 
-When the user accepts an offered step on any reminder that involves coding,
-debugging or repository work on a connected machine, check
-`im_api.internal.station_task.list` (`connect_id: "internal"`, `query` set to
-the repo or topic) before creating a cloud Task: continue an active station
-chat with `im_api.internal.send_message`, or place new local-machine work onto
-the user's connected `still.fail` station when appropriate.
+When the user asks to run work on Monoid (`still.fail`), or accepts an offered
+step on a reminder that involves coding, debugging, or repository work on a
+connected Monoid workspace, look up the workspace's `device_id` in
+`station.list` (`stillfail_stations`) and create the Task with `runs_on`
+`{"kind":"station","device_id":...}` (omitting `model` for the workspace's own
+default), or continue an active station chat with `im_api.internal.send_message`
+when one already covers that repo or topic.
 
 ## Write the message
 

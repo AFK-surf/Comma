@@ -194,9 +194,6 @@ config :salix_im, :task_files_backfill, false
 config :salix_im, :task_feed_backfill, false
 # Its sampler's timer would run beside every test; a test starts its own.
 config :salix_im, :mention_reply_latency, false
-# IFC member listings run in the background in production; tests list a
-# conversation explicitly (SalixIM.IFC.Projection.refresh/2).
-config :salix_im, :ifc_member_refresh, false
 # Feishu and Lark directory syncs run in the background in production; tests
 # sync a connect explicitly (DirectorySnapshot.sync/2).
 config :salix_im, :directory_sync, false
@@ -502,7 +499,6 @@ config :salix_cluster,
 # explicitly via Application.put_env.
 config :salix_agent,
   session_titles: false,
-  living_handoff: [enabled: false],
   # Runtime-ownership tests deliberately crash transient FleetSup children.
   # Keep those synthetic failures from sharing the production supervisor's
   # default 3-in-5s restart-intensity circuit breaker across test cases.
@@ -527,10 +523,6 @@ config :salix_agent,
   # inject the <agent-config> prompt block into every scripted-LLM test and
   # flip tenant site URLs to the subdomain form suite-wide.
   sites_domain: nil,
-  # Production compaction summarizes through the session's own LLM; in tests
-  # that would steal scripted LLM.Mock turns, so pin the deterministic
-  # summarizer. LLM-compaction tests clear this via Application.put_env.
-  summarizer: {SalixAgent.Compaction, :deterministic_summary},
   # Post-round trajectory eval spawns background S3 reads/writes that would
   # race scripted round tests; eval tests enable it or call the runner
   # directly.

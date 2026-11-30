@@ -27,7 +27,12 @@ defmodule SalixWeb.CodingSandboxes do
       for a reply and restarts nothing; an idle Session (nothing running,
       nothing pending, `task.status`) of a Task in review or ended for 3
       minutes, or of any Task for 2 hours, has its sandbox stopped
-      (`stopped`). Shutdown leaves
+      (`stopped`). A Session the station reports idle without a time (not
+      loaded since the station restarted) or no longer holds (`gone`) is
+      timed from the check that first saw it so. Sessions whose standing
+      cannot be read stop nothing by that alone: their sandbox ends once its
+      Task ended or is gone, and is timed as quiet once no Session of the
+      Task is bound to it. Shutdown leaves
       the repository unchanged and reports uncommitted or unpushed work on
       the sandbox disk. A Task going into review is checked at once (`task_status/3`). A GitHub token that
       expires is replaced in L4ES 45 s before it does, once the credential
@@ -304,7 +309,7 @@ defmodule SalixWeb.CodingSandboxes do
   else the Comma user who asked for it (`source_refs.ifc_requester`). A Task
   the Router made from a person's message names no owner; the server writes
   who asked when it makes the Task, and no agent can change it
-  (`SalixIM.IFCSourceRefs`). A provider user who asked in a Slack or Feishu
+  (`SalixIM.TaskRequesterRefs`). A provider user who asked in a Slack or Feishu
   chat is no Comma user: no one is shown the screen. Nil when no one is.
   This names the person; `show_screen/4` still checks their role at each ask.
   """
@@ -316,7 +321,7 @@ defmodule SalixWeb.CodingSandboxes do
 
   def screen_owner(_spec, %{"source_refs" => %{"ifc_requester" => principal}})
       when is_binary(principal) do
-    case SalixIFC.Codec.decode_principal(principal) do
+    case SalixAgent.Principal.decode(principal) do
       {:ok, {:comma_user, user}} -> user
       _other -> nil
     end
@@ -2645,8 +2650,9 @@ defmodule SalixWeb.CodingSandboxes do
   """
   def appended(group, conversation) do
     with {:ok, tenant} <- tenant_of(group),
-         {:ok, workload} <- Store.get_by_conversation(tenant, conversation) do
-      wake(group, workload.spec["device_id"])
+         {:ok, %{spec: spec}} <- Store.get_by_conversation(tenant, conversation),
+         false <- spec["invited"] == true do
+      wake(group, spec["device_id"])
     end
 
     :ok
@@ -3378,30 +3384,151 @@ defmodule SalixWeb.CodingSandboxes do
 
   # Stop an idle sandbox only when ALL active Sessions are `:idle` with
   # `pending == 0` and `min(for_ms) >= stop_after` (3 minutes for a Task in
-  # review or ended, otherwise 2 hours). Never stops on `:unknown`.
+  # review or ended, otherwise 2 hours). `:unknown` alone stops nothing
+  # (`unknown_check/1`).
+  #
+  # A station gives no `for_ms` for a Session it has not loaded since it
+  # started (its runtime restarted or updated, and no Message came since),
+  # and `:gone` for a Task it holds no Session of. Both are quiet with
+  # nothing pending, but carry no clock: Salix times them from the first
+  # check that saw them so (`quiet_at`), and any other answer starts that
+  # clock again, as does a turn's end (`turn_ended/2`). A Session of the Task
+  # whose station gives its time still bounds it (`quiet_ms/2`). Without it
+  # such a sandbox ran until its Task ended.
   defp idle_check(%{spec: spec} = workload) do
     case StationTasks.session_statuses(spec["group_id"], spec["conversation_id"]) do
-      {:ok, %{state: :idle, pending: 0, for_ms: for_ms} = status} when is_integer(for_ms) ->
-        stop_after = if resting?(spec), do: @resting_idle_ms, else: @idle_stop_ms
-
-        if for_ms >= stop_after do
-          notice_unsaved(workload, status)
-          stop(workload, "stopped", nil)
-          :stopped
-        else
-          next(workload, min(@ready_check_ms, stop_after - for_ms))
+      {:ok, %{state: state, pending: 0, for_ms: for_ms} = status}
+      when state == :gone or (state == :idle and is_nil(for_ms)) ->
+        case quiet_since(workload) do
+          {:ok, at, workload} -> idle_for(workload, status, quiet_ms(status, now_ms() - at))
+          :error -> next(workload, @ready_check_ms)
         end
 
-      _busy_or_unknown ->
-        next(workload, @ready_check_ms)
+      {:ok, %{state: :idle, pending: 0, for_ms: for_ms} = status} when is_integer(for_ms) ->
+        workload |> unquiet() |> idle_for(status, for_ms)
+
+      {:ok, _busy} ->
+        workload |> unquiet() |> next(@ready_check_ms)
+
+      :unknown ->
+        unknown_check(workload)
     end
   end
 
+  # Where its Sessions stand is unknown, which alone stops nothing. Two facts
+  # Salix holds itself still decide: a Task that ended or is gone ends its
+  # sandbox, as `task_status/3` would have; and a sandbox no Session of the
+  # Task is bound to any more (the station said the Task was gone, or it moved
+  # elsewhere) is quiet, timed as a `gone` answer. Neither read: as before.
+  defp unknown_check(%{spec: spec} = workload) do
+    case StationTasks.current_status(spec["group_id"], spec["conversation_id"]) do
+      {:ok, status} when status in @ended ->
+        stop(workload, "ended", nil)
+        :stopped
+
+      {:error, :not_found} ->
+        stop(workload, "ended", nil)
+        :stopped
+
+      _active_or_unread ->
+        if spec["invited"] == true and unbound?(spec) do
+          case quiet_since(workload) do
+            {:ok, at, workload} ->
+              idle_for(workload, %{state: :gone, pending: 0}, max(now_ms() - at, 0))
+
+            :error ->
+              next(workload, @ready_check_ms)
+          end
+        else
+          workload |> unquiet() |> next(@ready_check_ms)
+        end
+    end
+  end
+
+  defp unbound?(spec) do
+    case SalixStore.StationTaskSessions.of_task(spec["group_id"], spec["conversation_id"]) do
+      {:ok, rows} -> not Enum.any?(rows, &(&1.device_id == spec["device_id"]))
+      _ -> false
+    end
+  end
+
+  defp idle_for(%{spec: spec} = workload, status, for_ms) do
+    stop_after = if resting?(spec), do: @resting_idle_ms, else: @idle_stop_ms
+
+    if for_ms >= stop_after do
+      notice_unsaved(workload, status)
+      stop(workload, "stopped", nil)
+      :stopped
+    else
+      next(workload, min(@ready_check_ms, stop_after - for_ms))
+    end
+  end
+
+  defp quiet_since(%{spec: %{"quiet_at" => at}} = workload) when is_integer(at),
+    do: {:ok, at, workload}
+
+  defp quiet_since(workload) do
+    at = now_ms()
+
+    case update(workload, &Map.put(&1, "quiet_at", at)) do
+      {:ok, workload} -> {:ok, at, workload}
+      :error -> :error
+    end
+  end
+
+  @doc false
+  # How long a Task whose station gives no time for some of its Sessions has
+  # been quiet: Salix's own count, at most the shortest time a Session of it
+  # reports. A slot not loaded must not hide another slot's turn just ended.
+  def quiet_ms(status, salix_ms) do
+    known = for %{for_ms: ms} <- Map.get(status, :slots) || [], is_integer(ms), do: ms
+    Enum.min([max(salix_ms, 0) | known])
+  end
+
+  defp unquiet(%{spec: %{"quiet_at" => at}} = workload) when is_integer(at) do
+    case update(workload, &Map.delete(&1, "quiet_at")) do
+      {:ok, workload} -> workload
+      :error -> workload
+    end
+  end
+
+  defp unquiet(workload), do: workload
+
   defp resting?(spec) do
-    match?(
-      {:ok, status} when status in @resting,
-      StationTasks.current_status(spec["group_id"], spec["conversation_id"])
-    )
+    case StationTasks.current_status(spec["group_id"], spec["conversation_id"]) do
+      {:ok, status} when status in @resting ->
+        true
+
+      {:ok, "active"} ->
+        requested_loop_resting?(spec)
+
+      _ ->
+        false
+    end
+  end
+
+  defp requested_loop_resting?(spec) do
+    with {:ok, view} <- SalixIM.TaskLoop.get(spec["group_id"], spec["conversation_id"]),
+         true <- SalixIM.TaskLoop.running?(view),
+         router_id = task_router_agent_id(spec["group_id"], spec["conversation_id"]),
+         {:ok, false} <-
+           StationTasks.worker_owes_answer?(
+             spec["group_id"],
+             spec["conversation_id"],
+             spec["agent_id"],
+             ignore_router_notes_from: router_id
+           ) do
+      true
+    else
+      _ -> false
+    end
+  end
+
+  defp task_router_agent_id(group, conversation) do
+    case StationTasks.task(group, conversation) do
+      {:ok, %{"created_by_agent_id" => id}} when is_binary(id) and id != "" -> id
+      _ -> nil
+    end
   end
 
   defp reopen_decided(workload) do
@@ -3484,6 +3611,7 @@ defmodule SalixWeb.CodingSandboxes do
         "remade_at" => nil,
         "ready_at" => nil,
         "unheard_at" => nil,
+        "quiet_at" => nil,
         "github_expires_at" => nil,
         "leftover" => leftover,
         "next_check_at" =>
@@ -3635,8 +3763,21 @@ defmodule SalixWeb.CodingSandboxes do
   """
   def turn_ended(group, conversation) do
     SystemsRuntime.TaskSupervisor.start_child(SalixWeb.StationTasks.Supervisor, fn ->
+      forget_quiet(group, conversation)
       read_facts(group, conversation)
     end)
+
+    :ok
+  end
+
+  # A turn ended: the Task was not quiet, whatever a station that restarted
+  # since says (`idle_check/1`).
+  defp forget_quiet(group, conversation) do
+    with {:ok, tenant} <- tenant_of(group),
+         {:ok, %{spec: %{"quiet_at" => at}} = workload} when is_integer(at) <-
+           Store.get_by_conversation(tenant, conversation) do
+      Store.update(workload.id, &{:ok, Map.delete(&1.spec, "quiet_at")})
+    end
 
     :ok
   end
@@ -3733,12 +3874,36 @@ defmodule SalixWeb.CodingSandboxes do
   `pull_request`, each `{:ok, value}`; anything else leaves its part as it
   is. A part a later read kept already stays. Each part is kept with when
   its read started: `%{"at" => iso8601, "value" => value}`.
+
+  A usage that names accounts (`accounts`, by the station's profile id, each
+  with its calls and tokens) is kept with what each one is
+  (`SalixWeb.StationProfiles.account_kinds/1`): `kind` and, for a workspace
+  account, `source`.
   """
   def remember(tenant, conversation, parts, %DateTime{} = at) do
     with {:ok, workload} <- Store.get_by_conversation(tenant, conversation) do
+      # Read before the update: what the usage's accounts are, when it names
+      # one the kept usage does not say yet.
+      kinds =
+        case parts["usage"] do
+          {:ok, %{"accounts" => %{} = accounts}} ->
+            said = get_in(workload.spec, ["facts", "usage", "value", "accounts"])
+
+            if Enum.all?(Map.keys(accounts), &said?(said, &1)),
+              do: %{},
+              else: SalixWeb.StationProfiles.account_kinds(tenant)
+
+          _ ->
+            %{}
+        end
+
       Store.update(workload.id, fn w ->
         facts = w.spec["facts"] || %{}
-        kept = Enum.reduce(parts, facts, &keep(&1, &2, at))
+
+        kept =
+          parts
+          |> Enum.reduce(facts, &keep(&1, &2, at))
+          |> label_accounts(kinds)
 
         if kept == facts,
           do: {:error, :unchanged},
@@ -3748,6 +3913,24 @@ defmodule SalixWeb.CodingSandboxes do
 
     :ok
   end
+
+  # Says of each account of the kept usage what it is (`kinds`, by profile id):
+  # a workspace subscription or API key, or the platform's model. One that
+  # `kinds` does not name keeps what was said of it before.
+  defp label_accounts(%{"usage" => %{"value" => %{"accounts" => %{} = accounts}}} = facts, kinds)
+       when map_size(kinds) > 0 do
+    labelled =
+      Map.new(accounts, fn {id, counts} ->
+        {id, if(is_map(counts), do: Map.merge(counts, Map.get(kinds, id, %{})), else: counts)}
+      end)
+
+    put_in(facts, ["usage", "value", "accounts"], labelled)
+  end
+
+  defp label_accounts(facts, _kinds), do: facts
+
+  defp said?(%{} = said, id), do: match?(%{"kind" => kind} when is_binary(kind), said[id])
+  defp said?(_said, _id), do: false
 
   defp keep({"usage", {:ok, value}}, facts, at) do
     existing_at = get_in(facts, ["usage", "at"])
@@ -3830,7 +4013,9 @@ defmodule SalixWeb.CodingSandboxes do
                   _ -> "__legacy_primary__"
                 end
 
-            legacy_usage = Map.take(existing, @usage_numeric_keys ++ ["model", "models"])
+            legacy_usage =
+              Map.take(existing, @usage_numeric_keys ++ ["model", "models", "accounts"])
+
             Map.put(acc, legacy_sid, legacy_usage)
           else
             acc
@@ -3967,6 +4152,22 @@ defmodule SalixWeb.CodingSandboxes do
         end
       end)
 
+    # What each account used, summed over the sessions as the models are. An
+    # entry keeps what was said of the account before (`label_accounts/2`).
+    accounts =
+      all_usages
+      |> Enum.flat_map(&account_entries/1)
+      |> Enum.reduce(%{}, fn {account, counts}, acc ->
+        counts = Map.take(counts, @usage_numeric_keys)
+        Map.update(acc, account, counts, &sum_usage_counters(&1, counts))
+      end)
+      |> Map.new(fn {account, counts} ->
+        said =
+          Map.drop(map_or_empty(get_in(existing, ["accounts", account])), @usage_numeric_keys)
+
+        {account, Map.merge(said, counts)}
+      end)
+
     totals =
       Enum.reduce(all_usages, %{}, fn u, acc -> sum_usage_counters(acc, u) end)
 
@@ -3977,6 +4178,11 @@ defmodule SalixWeb.CodingSandboxes do
       |> Map.put("by_slot", merged_slots)
       |> Map.put("sessions", merged_sessions)
       |> Map.put("models", models)
+      |> then(fn m ->
+        if map_size(accounts) > 0,
+          do: Map.put(m, "accounts", accounts),
+          else: Map.delete(m, "accounts")
+      end)
       |> Map.delete("prior_floor")
       |> then(fn m ->
         if map_size(retired_sessions) > 0,
@@ -4015,17 +4221,28 @@ defmodule SalixWeb.CodingSandboxes do
         end
       end)
 
-    if is_map(cur["models"]) or is_map(inc["models"]) do
-      models =
-        Map.merge(cur["models"] || %{}, inc["models"] || %{}, fn _k, m1, m2 ->
-          merge_usage_counters(m1 || %{}, m2 || %{})
-        end)
+    Enum.reduce(~w(models accounts), merged, fn part, acc ->
+      if is_map(cur[part]) or is_map(inc[part]) do
+        breakdown =
+          Map.merge(map_or_empty(cur[part]), map_or_empty(inc[part]), fn _k, m1, m2 ->
+            merge_usage_counters(m1 || %{}, m2 || %{})
+          end)
 
-      Map.put(merged, "models", models)
-    else
-      merged
-    end
+        Map.put(acc, part, breakdown)
+      else
+        acc
+      end
+    end)
   end
+
+  defp map_or_empty(%{} = map), do: map
+  defp map_or_empty(_other), do: %{}
+
+  # A usage's accounts whose entries are maps: `{profile id, counts}`.
+  defp account_entries(%{"accounts" => %{} = accounts}),
+    do: Enum.filter(accounts, fn {id, counts} -> is_binary(id) and is_map(counts) end)
+
+  defp account_entries(_usage), do: []
 
   defp sum_usage_counters(acc, u) do
     Enum.reduce(@usage_numeric_keys, acc, fn key, m ->

@@ -241,30 +241,6 @@ defmodule SalixAgent.FileBackend do
       not RuntimeFiles.matches?(path) and not SkillProjection.matches?(path) and
         not DriveMount.matches?(path)
 
-  @doc """
-  The audience a visible file carries, as encoded atoms, or `nil` when it has
-  none (`docs/verification.md` §8).
-
-  Only workspace files are labelled. A skill file and a runtime session file
-  are the runtime's own text rather than something a write carried into the
-  workspace, so neither has a source audience to record. A Drive file is the
-  user's own data with no recorded audience either; `nil` makes a read of it
-  agent-private, which is the fail-closed reading.
-  """
-  @spec label(ctx(), String.t()) :: [String.t()] | nil
-  def label(ctx, path) do
-    ctx = normalize_ctx(ctx)
-
-    if SkillProjection.matches?(path) or RuntimeFiles.matches?(path) or
-         DriveMount.matches?(path) do
-      nil
-    else
-      AgentWorkspace.label(ctx_agent_id(ctx), path)
-    end
-  rescue
-    _ -> nil
-  end
-
   # The Drive mount applies its change as the tool runs and returns no event.
   defp journal(nil), do: []
   defp journal(event), do: [event]

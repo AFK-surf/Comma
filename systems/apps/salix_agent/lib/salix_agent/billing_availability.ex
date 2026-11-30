@@ -3,17 +3,37 @@ defmodule SalixAgent.BillingAvailability do
 
   @denials ~w(insufficient_credits account_inactive missing_account sandbox_restricted)
 
-  def error({:billing_unavailable, decision}), do: error(decision)
+  def error(decision, opts \\ [])
 
-  def error(decision) when is_map(decision) do
+  def error({:billing_unavailable, decision}, opts), do: error(decision, opts)
+
+  def error(decision, opts) when is_map(decision) do
     reason = Map.get(decision, :reason) || Map.get(decision, "reason") || "fee_control_error"
+    guest? = Keyword.get(opts, :guest?, false)
+
+    exhaustion_scope =
+      normalize_scope(
+        Map.get(decision, :exhaustion_scope) || Map.get(decision, "exhaustion_scope")
+      )
+
+    workspace_id =
+      Map.get(decision, :workspace_id) || Map.get(decision, "workspace_id") ||
+        workspace_id_from_billing_account(decision)
+
+    funding =
+      %{}
+      |> put_optional("exhaustion_scope", exhaustion_scope)
+      |> put_optional("workspace_id", workspace_id)
 
     %{
       "error_class" => "billing_unavailable",
       "reason" => reason,
       "retryable" => reason not in @denials,
-      "message" => message(reason)
+      "message" => message(reason, guest?, exhaustion_scope)
     }
+    |> put_optional("exhaustion_scope", exhaustion_scope)
+    |> put_optional("workspace_id", workspace_id)
+    |> then(&if(funding == %{}, do: &1, else: Map.put(&1, "funding", funding)))
   end
 
   def denied?({:error, reason}), do: denied?(reason)
@@ -26,12 +46,57 @@ defmodule SalixAgent.BillingAvailability do
 
   def denied?(_), do: false
 
-  defp message("insufficient_credits"), do: "Not enough credits. Add credits and try again."
-  defp message("account_inactive"), do: "This billing account is unavailable."
-  defp message("missing_account"), do: "This operation has no billing account."
+  defp normalize_scope(scope) when is_atom(scope) and not is_nil(scope),
+    do: Atom.to_string(scope)
 
-  defp message("sandbox_restricted"),
+  defp normalize_scope(scope) when is_binary(scope) and scope != "", do: scope
+  defp normalize_scope(_), do: nil
+
+  defp workspace_id_from_billing_account(decision) do
+    row_ctx = Map.get(decision, :row_context) || Map.get(decision, "row_context")
+
+    ba_id =
+      Map.get(decision, :billing_account_id) || Map.get(decision, "billing_account_id") ||
+        (is_map(row_ctx) && Map.get(row_ctx, "billing_account_id"))
+
+    case ba_id do
+      "ba_team_ws_" <> ws_id when ws_id != "" -> ws_id
+      _ -> nil
+    end
+  end
+
+  defp put_optional(map, _key, nil), do: map
+  defp put_optional(map, _key, ""), do: map
+  defp put_optional(map, key, value), do: Map.put(map, key, value)
+
+  defp message("insufficient_credits", true, _scope),
+    do: "You've reached the preview limit — create a free Comma account to keep chatting."
+
+  defp message("insufficient_credits", _guest?, "team_member_cap"),
+    do:
+      "Monthly team workspace credit limit reached. Contact your organization admin to increase your limit."
+
+  defp message("insufficient_credits", _guest?, scope)
+       when scope in ["team_pool", "team_pool_exhausted"],
+       do:
+         "Organization team workspace credit pool is exhausted. Contact your organization admin."
+
+  defp message("insufficient_credits", _guest?, _scope),
+    do: "Not enough credits. Add credits and try again."
+
+  defp message("account_inactive", true, _scope),
+    do: "Preview is temporarily unavailable — create a free Comma account to continue."
+
+  defp message("account_inactive", _guest?, _scope), do: "This billing account is unavailable."
+
+  defp message("missing_account", true, _scope),
+    do: "Preview is temporarily unavailable — create a free Comma account to continue."
+
+  defp message("missing_account", _guest?, _scope), do: "This operation has no billing account."
+
+  defp message("sandbox_restricted", _guest?, _scope),
     do: "Managed sandboxes are not available for this account. Run the Task on your own station."
 
-  defp message(_), do: "Billing is temporarily unavailable. Try again later."
+  defp message(_, true, _scope), do: "Temporarily unavailable. Try again in a moment."
+  defp message(_, _guest?, _scope), do: "Billing is temporarily unavailable. Try again later."
 end

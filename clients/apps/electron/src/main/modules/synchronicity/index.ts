@@ -74,6 +74,7 @@ export interface SynchronicityProvider {
   ): Promise<SynchronicityOpenStreamResult>;
   /** Answers a `comma-drive:` request for a stream `openStream` handed out. */
   serveStream(request: Request): Promise<Response>;
+  abortStreams?(): void;
   openLocalRoot(input: void): Promise<SynchronicityOpenLocalRootResult>;
   versions(input: SynchronicityVersionsInput): Promise<SynchronicityVersionsResult>;
   write(input: SynchronicityWriteInput): Promise<SynchronicityMutationResult>;
@@ -634,6 +635,10 @@ export class SynchronicityNodeService implements SynchronicityProvider {
 
   serveStream(request: Request): Promise<Response> {
     return this.#streams.serve(request, this.#streamSource);
+  }
+
+  abortStreams(): void {
+    this.#streams.abortAll();
   }
 
   async openLocalRoot(): Promise<SynchronicityOpenLocalRootResult> {

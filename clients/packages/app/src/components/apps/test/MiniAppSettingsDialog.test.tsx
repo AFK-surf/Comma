@@ -37,10 +37,17 @@ const app = {
   updated_at: "",
 };
 
+const teamWorkspaces = {
+  status: "ready",
+  activeWorkspaceId: "wsp",
+  workspaces: [{ id: "wsp", groupId: "grp", name: "Acme", kind: "team" }],
+};
+
 function render(
   ui: ReactNode,
   link: { token: string; url: string } | null = null,
-  screenshots: string[] = []
+  screenshots: string[] = [],
+  workspaces: unknown = undefined
 ) {
   const images: Record<string, unknown>[] = [];
   const core = createScriptedCore({
@@ -58,7 +65,15 @@ function render(
               link,
               error: null,
             }
-          : undefined,
+          : topic.topic === "workspaces"
+            ? workspaces
+            : topic.topic === "workspace" && workspaces
+              ? {
+                  status: "ready",
+                  selected: true,
+                  workspace: teamWorkspaces.workspaces[0],
+                }
+              : undefined,
   });
   baseRender(ui, {
     wrapper: ({ children }: { children: ReactNode }) => core.wrap(children),
@@ -117,6 +132,27 @@ describe("an app's settings", () => {
     );
     await chooseLinkVisibility();
     await waitFor(() => expect(core.sentTo("miniApps.update")).toHaveLength(1));
+    expect(core.sentTo("miniApps.link.publish")).toEqual([]);
+  });
+
+  it("offers no public link for a team workspace's app, and says why", async () => {
+    const core = render(
+      <MiniAppSettingsDialog appId="a1" onClose={() => {}} workspaceId="wsp" />,
+      null,
+      [],
+      teamWorkspaces
+    );
+    const dialog = await screen.findByRole("dialog");
+    expect(
+      await within(dialog).findByText(
+        "Public links aren't available in team workspaces."
+      )
+    ).toBeVisible();
+    await userEvent
+      .setup()
+      .click(within(dialog).getByRole("button", { name: /Visibility/ }));
+    expect(await screen.findByRole("option", { name: "Workspace" })).toBeVisible();
+    expect(screen.queryByRole("option", { name: "Anyone with the link" })).toBeNull();
     expect(core.sentTo("miniApps.link.publish")).toEqual([]);
   });
 });

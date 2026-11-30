@@ -205,3 +205,115 @@ it("creates a new guest tenant after an explained confirmation", async () => {
     })
   );
 });
+
+const loadedWithIm: GuestModePolicy = {
+  ...loaded,
+  im_enabled: false,
+  imessage_guest_enabled: true,
+  telegram_guest_enabled: true,
+  im_pause_existing_when_disabled: true,
+  telegram_require_entry_token: false,
+  im_daily_creation_limit: 500,
+  im_hourly_creation_limit: 60,
+  im_trial_credits: 1_000_000,
+  telegram_trial_credits: 250_000,
+  telegram_verified_trial_credits: 1_000_000,
+  telegram_premium_trial_credits: 1_000_000,
+  imessage_daily_budget_credits: 20_000_000,
+  telegram_daily_budget_credits: 10_000_000,
+  telegram_verified_daily_budget_credits: 20_000_000,
+};
+
+it("shows an upgrade notice without sending IM fields against an older backend", async () => {
+  await mountGuestMode({
+    getGuestMode: Effect.suspend(vi.fn(() => ok(loaded))),
+  });
+
+  const imSection = screen.getByRole("region", {
+    name: "IM guest preview (iMessage & Telegram)",
+  });
+  expect(
+    within(imSection).getByText(
+      /This backend does not expose IM guest policy fields yet/
+    )
+  ).toBeVisible();
+});
+
+it("edits, validates, and saves IM guest settings with exact micro-credit conversion", async () => {
+  const update = vi.fn((settings: GuestModeSettings) =>
+    ok({ ...loadedWithIm, ...settings, revision: settings.revision + 1 })
+  );
+  await mountGuestMode({
+    getGuestMode: Effect.suspend(vi.fn(() => ok(loadedWithIm))),
+    updateGuestMode: update,
+  });
+  const user = userEvent.setup({ delay: null });
+
+  const imSection = screen.getByRole("region", {
+    name: "IM guest preview (iMessage & Telegram)",
+  });
+  const scope = within(imSection);
+  const imEnabled = scope.getByRole("switch", { name: "IM guest preview enabled" });
+  const tgTrial = scope.getByRole("textbox", {
+    name: "Telegram organic trial credits (USD)",
+  });
+  const tgBudget = scope.getByRole("textbox", {
+    name: "Telegram organic daily budget (USD)",
+  });
+  expect(imEnabled).not.toBeChecked();
+  expect(tgTrial).toHaveValue("0.25");
+  expect(tgBudget).toHaveValue("10");
+
+  await user.click(imEnabled);
+  await user.clear(tgTrial);
+  await user.type(tgTrial, "25");
+  expect(
+    scope.getByText("Enter a dollar amount from 0 to 20 (up to 6 decimal places).")
+  ).toBeVisible();
+  expect(saveButton()).toBeDisabled();
+
+  await user.clear(tgTrial);
+  await user.type(tgTrial, "0.5");
+  await user.clear(tgBudget);
+  await user.type(tgBudget, "15.25");
+
+  await user.click(saveButton());
+  await settle();
+  const dialog = screen.getByRole("dialog", { name: "Save guest mode?" });
+  expect(dialog).toHaveTextContent("Telegram organic trial credits (USD)$0.25→$0.5");
+  expect(dialog).toHaveTextContent("Telegram organic daily budget (USD)$10→$15.25");
+  await review(user, "Save guest mode?", "Enable TG staging", "guest mode");
+
+  expect(update).toHaveBeenCalledWith(
+    expect.objectContaining({
+      im_enabled: true,
+      telegram_trial_credits: 500_000,
+      telegram_daily_budget_credits: 15_250_000,
+      revision: 3,
+    }),
+    expect.objectContaining({
+      confirmation: "update-guest-policy:comma",
+      reason: "Enable TG staging",
+    })
+  );
+});
+
+it("blocks enabling IM guest preview until a guest tenant exists", async () => {
+  await mountGuestMode({
+    getGuestMode: Effect.suspend(
+      vi.fn(() => ok({ ...loadedWithIm, salix_tenant_id: null }))
+    ),
+  });
+  const user = userEvent.setup({ delay: null });
+
+  const imSection = screen.getByRole("region", {
+    name: "IM guest preview (iMessage & Telegram)",
+  });
+  await user.click(
+    within(imSection).getByRole("switch", { name: "IM guest preview enabled" })
+  );
+  expect(within(imSection).getByRole("alert")).toHaveTextContent(
+    "Create a guest tenant before you enable guest mode."
+  );
+  expect(saveButton()).toBeDisabled();
+});

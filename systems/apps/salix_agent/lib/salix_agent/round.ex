@@ -497,28 +497,13 @@ defmodule SalixAgent.Round do
           ])
         )
 
-      specs =
-        SalixAgent.IFC.Declaration.for_mode(
-          session_config.tool_specs,
-          SalixAgent.IFC.mode_for(session_config.tenant_id, session_config.group_id)
-        )
+      specs = session_config.tool_specs
 
       # Activity v2 cannot mint or infer its own response identity. The actor
       # durably installs this exact scope before Round starts, so the first
       # Thinking frame and every later frame share the visible-reply identity.
       unless context[:persistence_gate],
         do: ActivityEvent.thinking(context.agent_id, session_id, nil, visible_reply_scope)
-
-      # A streaming draft reaches the conversation's audience while the model is
-      # still writing, which is necessarily before it has finished declaring
-      # what the reply drew on — so nothing can have authorized it yet, and the
-      # dispatch check that refuses the completed send (§9) arrives after the
-      # text has been seen. Clearing a draft does not unsee it, so under
-      # `enforce` the draft waits for the decision.
-      ifc_withholds_draft? =
-        not SalixAgent.IFC.draft_before_decision?(
-          SalixAgent.IFC.mode_for(session_config.tenant_id, session_config.group_id)
-        )
 
       inspector_withholds_draft? =
         SalixAgent.InspectorPolicy.restricted?(%{tool_disclosure: session_config.tool_disclosure})
@@ -544,7 +529,7 @@ defmodule SalixAgent.Round do
       on_tool_delta = fn fragment ->
         record_first_delta(fragment[:fragment])
 
-        unless repair_request? or not is_map(visible_reply_scope) or ifc_withholds_draft? or
+        unless repair_request? or not is_map(visible_reply_scope) or
                  inspector_withholds_draft? do
           if persistence_ready?(gate) do
             stream =
@@ -650,11 +635,6 @@ defmodule SalixAgent.Round do
           archive_identity
         )
 
-      specs =
-        if get_in(config, ["ifc_projection", :finish_only]),
-          do: SalixAgent.IFC.HardConvergence.tools(specs),
-          else: specs
-
       {:request, config,
        %{
          context: context,
@@ -677,7 +657,6 @@ defmodule SalixAgent.Round do
          stream_opts: stream_opts,
          archive_identity: archive_identity,
          image_ctx: image_ctx,
-         ifc_projection: config["ifc_projection"],
          protocol: protocol
        }}
     else
@@ -829,7 +808,6 @@ defmodule SalixAgent.Round do
           pending = %{
             session_id: session_id,
             facts: facts,
-            ifc_projection: prep[:ifc_projection],
             id_snapshot: id_snapshot,
             next_queue_id_snapshot: InternalSession.get(session, :next_queue_id) || 1,
             llm_opts: llm_opts,
@@ -942,26 +920,6 @@ defmodule SalixAgent.Round do
          stream_opts,
          archive_identity
        ) do
-    {source, origin} =
-      current_turn_source(session, InternalSession.current_source_message_ids(session))
-
-    projection =
-      SalixAgent.IFC.ProjectionRequest.prepare(session, activation_delta, session_config, %{
-        agent_id: context.agent_id,
-        session_id: session_id,
-        tenant_id: session_config.tenant_id,
-        group_id: session_config.group_id,
-        role: session_config.role,
-        trusted_origin: origin,
-        trusted_origins:
-          current_turn_trusted_origins(
-            session,
-            InternalSession.current_source_message_ids(session)
-          ),
-        source_message_id: source,
-        source_message_ids: InternalSession.current_source_message_ids(session)
-      })
-
     {protocol, cfg, images?} = LLM.request_config(stream_opts, archive_identity)
 
     image_ctx = %{
@@ -970,7 +928,6 @@ defmodule SalixAgent.Round do
       tenant_id: session_config.tenant_id,
       group_id: session_config.group_id,
       model_supports_images: images?,
-      ifc_projection: projection,
       async_result_resolver: fn seq ->
         resolve_async_result_for_request(context.agent_id, session_id, session, seq)
       end
@@ -984,14 +941,9 @@ defmodule SalixAgent.Round do
       "guard_config" => true,
       "nonce" => SystemsRuntime.Proc.unique_integer([:positive]),
       "delta" => activation_delta,
-      "ifc_projection" => projection,
       "protocol" => protocol,
       "cfg" => cfg,
-      "tools" =>
-        if(projection && projection[:finish_only],
-          do: SalixAgent.IFC.HardConvergence.tools(session_config.tool_specs),
-          else: session_config.tool_specs
-        ),
+      "tools" => session_config.tool_specs,
       "mode" => "stream"
     }
 
@@ -1218,7 +1170,6 @@ defmodule SalixAgent.Round do
         |> Map.put(:role, pending[:role] || "worker")
         |> Map.put(:tool_disclosure, pending[:tool_disclosure] || %{}),
       response: response,
-      ifc_projection: pending[:ifc_projection],
       duration_ms: duration_ms,
       meter_meta: meter_meta
     })
@@ -1679,14 +1630,14 @@ defmodule SalixAgent.Round do
   # The kernel builds the record (`LoopHost.loopRecord`): the activation's
   # runtime messages, the assistant event at the next id after them, and for a
   # tool turn the intent and its terminal-reply scope. The host adds its facts
-  # (trace, model, IFC label) and plans admission and speculation.
+  # (trace, model) and plans admission and speculation.
   defp build_record(host, spec) do
     session = loop_state(host.context)
 
     case spec["mode"] do
       "final" ->
         %{"record" => record} =
-          InternalSession.query(session, :loop_record, {spec, record_facts(host, nil)})
+          InternalSession.query(session, :loop_record, {spec, record_facts(host)})
 
         {host, record}
 
@@ -1694,13 +1645,9 @@ defmodule SalixAgent.Round do
         ctx = tool_context(host, session, spec["decision_outcome"])
         calls = spec["calls"]
 
-        # What the model wrote this round is labelled by what it says it drew
-        # on: the join of the sources declared on this round's effects (§3.3,
-        # last row). An undeclared transcript joins the whole context, even
-        # when tool parameter validation refuses its outgoing call.
         facts =
           host
-          |> record_facts(SalixAgent.IFC.Check.round_label(calls, ctx))
+          |> record_facts()
           |> Map.merge(%{
             "role" => ctx[:role],
             "canonical_router" =>
@@ -1729,14 +1676,6 @@ defmodule SalixAgent.Round do
           |> Map.put(:terminal_reply_context, scope)
           |> Map.put(:assistant_message_id, aid)
 
-        # Planning the batch and running it both pass the dispatch boundary;
-        # the information-flow verdict is reached once and carried in `ctx`.
-        ctx =
-          SessionToolDispatch.decide_ifc_once(
-            calls |> Enum.with_index() |> Enum.map(fn {call, i} -> put_call_index(call, i) end),
-            ctx
-          )
-
         {admission, ctx} =
           case plan_tool_admission(session, record["intent"], calls, ctx, aid) do
             {:ok, events, hwm} ->
@@ -1763,25 +1702,33 @@ defmodule SalixAgent.Round do
   end
 
   # The host's facts for a record: the activation's runtime payloads, the trace
-  # and model of this request, the provider states it adopted, and the label.
-  defp record_facts(host, ifc_label) do
+  # and model of this request, and the provider states it adopted.
+  defp record_facts(host) do
     delta = host.activation_delta
 
     %{
       "leading" => if(is_map(delta), do: delta.messages, else: []),
       "trace" => host.trace_ctx,
       "model" => llm_opt(host.llm_opts, :model),
-      "provider_states" => ContextProviders.adopted_provider_state(delta),
-      "ifc_label" => ifc_label,
-      "ifc_view_label" => get_in(host, [:ifc_projection, :label])
+      # The profile and protocol of this request: a handover reads them to
+      # notice that the next request goes to another prompt cache.
+      "profile_id" => text_opt(llm_opt(host.llm_opts, :profile_id)),
+      "protocol" => text_opt(llm_opt(host.llm_opts, :protocol)),
+      "provider_states" => ContextProviders.adopted_provider_state(delta)
     }
   end
+
+  defp text_opt(value) when is_binary(value) and value != "", do: value
+
+  defp text_opt(value) when is_atom(value) and not is_nil(value) and not is_boolean(value),
+    do: Atom.to_string(value)
+
+  defp text_opt(_value), do: nil
 
   defp tool_context(host, session, terminal_decision_outcome) do
     config = host.guard_tool_config
     source_message_ids = host.source_message_ids
     {source_message_id, trusted_origin} = current_turn_source(session, source_message_ids)
-    ifc_mode = SalixAgent.IFC.mode_for(config[:tenant_id], config[:group_id])
 
     %{
       model_supports_images: llm_opt(host.llm_opts, :supports_images) == true,
@@ -1801,24 +1748,12 @@ defmodule SalixAgent.Round do
       # reply: only answering, delegating or ending runs (`QueueYieldGuard`).
       queued_people_after_answer: SalixAgent.QueueYieldGuard.check(session, config[:role]),
       triage_scopes:
-        SalixAgent.IFC.Context.organization_scopes(
+        SalixAgent.OrganizationScopes.of(
           session,
           source_message_ids,
           "triage_investigation"
         ),
-      organization_scopes:
-        SalixAgent.IFC.Context.organization_scopes(session, source_message_ids),
-      # The complete source index remains available to the effect kernel.
-      # Request visibility uses a separate projection and local ref mapping.
-      ifc_mode: ifc_mode,
-      ifc_view_label: get_in(host, [:ifc_projection, :label]),
-      ifc:
-        ifc_mode != :off &&
-          SalixAgent.IFC.Context.build(session,
-            source_message_id: source_message_id,
-            source_message_ids: source_message_ids,
-            trusted_origin: trusted_origin
-          ),
+      organization_scopes: SalixAgent.OrganizationScopes.of(session, source_message_ids),
       tenant_id: config[:tenant_id],
       group_id: config[:group_id],
       skill_projection_revision: config[:skill_projection_revision],
@@ -2298,7 +2233,7 @@ defmodule SalixAgent.Round do
         tool_messages =
           session
           |> InternalSession.apply_events(stored_events ++ result_events)
-          |> SalixAgent.Compaction.context_where({:tool_ids, tool_message_ids})
+          |> SalixAgent.Handover.context_where({:tool_ids, tool_message_ids})
 
         %{"tool_results" => tool_messages}
 

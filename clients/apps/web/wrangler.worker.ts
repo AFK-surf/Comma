@@ -16,6 +16,7 @@ const commaApiPrefix = "/v1";
 const publicSharePath = /^\/s\/[^/]+\/?$/;
 const collabGuestPath = /^\/c\/[^/]+\/?$/;
 const miniAppLinkPath = /^\/a\/[^/]+\/?$/;
+const imClaimPath = /^\/im-claim\/[^/]+\/?$/;
 // Only production is for search. Staging and preview hosts stay out of indexes.
 const indexedHost = "app.comma.surf";
 const appLinkHosts = new Set([indexedHost, "app-staging.comma.surf"]);
@@ -127,7 +128,7 @@ function serve(request: Request, pathname: string, env: Env): Promise<Response> 
   if (pathname === miniAppWebRuntimePath) {
     return Promise.resolve(serveMiniAppRuntime());
   }
-  if (miniAppLinkPath.test(pathname)) {
+  if (miniAppLinkPath.test(pathname) || imClaimPath.test(pathname)) {
     return serveMiniAppLink(request, env);
   }
   return env.ASSETS.fetch(request);

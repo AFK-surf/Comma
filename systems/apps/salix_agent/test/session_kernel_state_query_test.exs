@@ -479,11 +479,6 @@ defmodule SalixAgent.SessionKernelStateQueryTest do
     assert answer.("activation retry consumed", :materialize_pending_input_events) ==
              {[], false, 0}
 
-    assert ask(fixture("context bytes live"), :should_compact?, {nil, 8}) == false
-    assert ask(fixture("context bytes live"), :should_compact?, {nil, 4_096}) == false
-    assert ask(fixture("context bytes live"), :should_compact?, {10_000_000, nil}) == false
-    assert ask(fixture("repair required"), :should_compact?, {0, nil}) == false
-
     assert ask(fixture("async completed"), :lookup_async_call, "call-1") ==
              {:ok,
               %{

@@ -687,11 +687,50 @@ test("Salix reads the execution history of the Session taking part in its Task, 
   assert.equal(all.total, 4);
   assert.deepEqual(all.entries.map((e: Json) => [e.kind, e.tool ?? null]), [["user", null], ["tool_call", "Bash"], ["tool_result", null], ["assistant", null]]);
   assert.equal(all.entries[1].callId, all.entries[2].callId);
-  assert.deepEqual(all.usage, { modelCalls: 2, inputTokens: 280, cachedTokens: 80, outputTokens: 14, model: "claude-opus-5-5" });
+  // The token use in all, and what each model and each account (the profile the runtime session runs on) used of it.
+  const counts = { modelCalls: 2, inputTokens: 280, cachedTokens: 80, outputTokens: 14 };
+  assert.deepEqual(all.usage, { ...counts, model: "claude-opus-5-5", models: { "claude-opus-5-5": counts }, accounts: { [row.profile]: counts } });
   // The latest first: a page before an entry, as long as asked.
   assert.deepEqual(await history({ before: 3, limit: 2 }).then((p) => [p.start, p.entries.map((e: Json) => e.kind)]), [1, ["tool_call", "tool_result"]]);
   // Only a Salix host asks it.
   assert.deepEqual((await tasks.handle("B", { method: "task.history", task: "cnv_1" })).total, 0);
+  await b.close();
+});
+
+test("a Session that went on with another account says what each account used", async () => {
+  const b = new Rig();
+  const tasks = new Tasks(b.hub, () => null);
+  b.hub.setTasks(tasks);
+  tasks.attachHost("salix", async (request: Json): Promise<Json> => (request.method === "task.hello" ? {} : { seq: 2 }));
+  const { session } = await tasks.handle("salix", { method: "task.invite", task: "cnv_1", start: { requester: "ann@example.com", runtime: "claude" } });
+  const row = b.store.getSession(session)!;
+  const home = b.hub.config().profiles.find((p) => p.id === row.profile)!.home;
+  mkdirSync(join(home, "projects", "-w"), { recursive: true });
+  const call = (id: string, model: string, input: number, read: number, output: number) =>
+    JSON.stringify({ type: "assistant", message: { id, model, usage: { input_tokens: input, cache_read_input_tokens: read, output_tokens: output }, content: [{ type: "text", text: "ok" }] } });
+  const transcript = (id: string, lines: string[]) => writeFileSync(join(home, "projects", "-w", `${id}.jsonl`), lines.join("\n") + "\n");
+  // Three runtime sessions, the first first: one on a subscription, one whose account was not recorded, and the
+  // current one on another account, which used two models.
+  const [first, unknown, current] = ["33333333-aaaa-bbbb-cccc-000000000001", "33333333-aaaa-bbbb-cccc-000000000002", "33333333-aaaa-bbbb-cccc-000000000003"];
+  b.store.ranIn(session, first, "subscription-a");
+  transcript(first, [call("a1", "claude-opus-5-5", 100, 40, 7)]);
+  b.store.ranIn(session, unknown, null);
+  transcript(unknown, [call("u1", "claude-opus-5-5", 10, 0, 1)]);
+  b.store.ranIn(session, current, "platform-b");
+  b.store.setRuntimeSessionId(session, current);
+  transcript(current, [call("b1", "claude-opus-5-5", 20, 5, 2), call("b2", "claude-sonnet-5-5", 30, 0, 3)]);
+
+  const { usage } = await tasks.handle("salix", { method: "task.history", task: "cnv_1", limit: 1 });
+  assert.deepEqual([usage.modelCalls, usage.inputTokens, usage.cachedTokens, usage.outputTokens], [4, 205, 45, 13]);
+  assert.deepEqual(usage.accounts, {
+    "subscription-a": { modelCalls: 1, inputTokens: 140, cachedTokens: 40, outputTokens: 7 },
+    "platform-b": { modelCalls: 2, inputTokens: 55, cachedTokens: 5, outputTokens: 5 },
+  });
+  // The call of the runtime session with no account recorded is in the total and in its model, and in no account.
+  assert.deepEqual(usage.models, {
+    "claude-opus-5-5": { modelCalls: 3, inputTokens: 175, cachedTokens: 45, outputTokens: 10 },
+    "claude-sonnet-5-5": { modelCalls: 1, inputTokens: 30, cachedTokens: 0, outputTokens: 3 },
+  });
   await b.close();
 });
 

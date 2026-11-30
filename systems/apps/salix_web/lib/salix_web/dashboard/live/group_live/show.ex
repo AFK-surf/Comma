@@ -1875,8 +1875,7 @@ defmodule SalixWeb.Dashboard.GroupLive.Show do
           <:title>Create inbound API key</:title>
           <p class="mb-3 text-xs text-neutral-500">
             An inbound API key lets an external service post a message to this group's Router.
-            It can send messages and nothing else. Keys created here act as <code>system</code>
-            under information-flow checking.
+            It can send messages and nothing else. Keys created here act as <code>system</code>.
           </p>
           <form id="group-api-key-form" phx-submit="create-api-key" class="flex flex-wrap items-end gap-2">
             <.input name="name" label="Name" placeholder="Zendesk" class="w-56" />

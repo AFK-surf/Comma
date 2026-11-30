@@ -703,13 +703,6 @@ function DepartmentDialog({
             {...(department ? { excludeDepartmentId: department.id } : {})}
             offerSelfDepartment
             onChange={setTargets}
-            searcherIfcOff={
-              department
-                ? catalogSwarms.some(
-                    (swarm) => swarm.department_id === department.id && !swarm.ifc_on
-                  )
-                : false
-            }
             value={targets}
           />
         </div>

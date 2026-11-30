@@ -27,7 +27,16 @@ defmodule Comma.GuestMode do
   @claim_ttl_seconds 60 * 60
   @operation_type "guest_import"
   @owner_type "comma_user"
-  @policy_columns ~w(enabled salix_tenant_id daily_creation_limit tenant_concurrency session_ttl_seconds pow_difficulty revision)
+  @policy_columns ~w(
+    enabled salix_tenant_id daily_creation_limit tenant_concurrency
+    session_ttl_seconds pow_difficulty revision
+    im_enabled imessage_guest_enabled telegram_guest_enabled im_pause_existing_when_disabled
+    im_daily_creation_limit im_hourly_creation_limit
+    im_trial_credits telegram_trial_credits telegram_verified_trial_credits
+    telegram_premium_trial_credits imessage_daily_budget_credits
+    telegram_daily_budget_credits telegram_verified_daily_budget_credits
+    telegram_require_entry_token
+  )
 
   def placeholder_domain, do: @placeholder_domain
   def operation_type, do: @operation_type
@@ -77,7 +86,7 @@ defmodule Comma.GuestMode do
 
         next = Map.merge(current, changes)
 
-        if next["enabled"] and is_nil(next["salix_tenant_id"]),
+        if (next["enabled"] or next["im_enabled"]) and is_nil(next["salix_tenant_id"]),
           do: Repo.rollback(:guest_tenant_required)
 
         # Every Salix node reads the concurrency override from the Tenant profile.
@@ -302,6 +311,52 @@ defmodule Comma.GuestMode do
 
   def import_status(_user, _import_id), do: {:error, :not_found}
 
+  @doc false
+  def im_available?(policy),
+    do: policy["im_enabled"] == true and is_binary(policy["salix_tenant_id"])
+
+  @doc false
+  def im_channel_available?(policy, "imessage"),
+    do: im_available?(policy) and policy["imessage_guest_enabled"] != false
+
+  def im_channel_available?(policy, "telegram"),
+    do: im_available?(policy) and policy["telegram_guest_enabled"] != false
+
+  def im_channel_available?(_policy, _provider), do: false
+
+  @doc false
+  def insert_im_guest_user! do
+    insert_guest!(nil)
+  end
+
+  @doc false
+  def enqueue_guest_import_multi(guest_id, target_user_id)
+      when is_binary(guest_id) and is_binary(target_user_id) do
+    operation_id = import_operation_id()
+
+    Operations.create_with_job(
+      Multi.new(),
+      %{
+        operation_id: operation_id,
+        operation_type: @operation_type,
+        owner_type: @owner_type,
+        owner_id: guest_id,
+        generation: 1,
+        status: "pending",
+        attempt: 0,
+        external_idempotency_key: "guest_import:" <> guest_id,
+        metadata: %{"target_user_id" => target_user_id}
+      },
+      Comma.Workers.GuestImport.new(%{"operation_id" => operation_id})
+    )
+  end
+
+  @doc false
+  def public_import_view(operation), do: public_import(operation)
+
+  @doc false
+  def existing_import_for_guest(guest_id, user_id), do: import_for_guest(guest_id, user_id)
+
   ## Internals
 
   defp available?(policy),
@@ -363,13 +418,33 @@ defmodule Comma.GuestMode do
 
     Repo.one(
       from(user in User,
-        where: user.kind == "guest" and user.created_at >= ^day_start,
+        left_join: im_peer in Comma.Data.IMGuestPeer,
+        on: im_peer.guest_user_id == user.id,
+        where: user.kind == "guest" and user.created_at >= ^day_start and is_nil(im_peer.peer_id),
         select: count(user.id)
       )
     )
   end
 
-  defp with_created_today(policy), do: Map.put(policy, "created_today", created_today())
+  defp with_created_today(policy) do
+    policy
+    |> Map.put("created_today", created_today())
+    |> Map.put("im_created_today", im_created_today())
+  end
+
+  defp im_created_today do
+    day_start =
+      SystemsClock.utc_now()
+      |> DateTime.to_date()
+      |> DateTime.new!(~T[00:00:00], "Etc/UTC")
+
+    Repo.one(
+      from(peer in Comma.Data.IMGuestPeer,
+        where: peer.inserted_at >= ^day_start,
+        select: count(peer.guest_user_id)
+      )
+    )
+  end
 
   defp lock_user!(user_id) do
     case Repo.one(from(row in User, where: row.id == ^user_id, lock: "FOR UPDATE")) do
@@ -390,6 +465,14 @@ defmodule Comma.GuestMode do
       UPDATE comma_guest_policy
       SET enabled = $1, salix_tenant_id = $2, daily_creation_limit = $3,
           tenant_concurrency = $4, session_ttl_seconds = $5, pow_difficulty = $6,
+          im_enabled = $7, imessage_guest_enabled = $8, telegram_guest_enabled = $9,
+          im_pause_existing_when_disabled = $10,
+          im_daily_creation_limit = $11, im_hourly_creation_limit = $12,
+          im_trial_credits = $13, telegram_trial_credits = $14,
+          telegram_verified_trial_credits = $15, telegram_premium_trial_credits = $16,
+          imessage_daily_budget_credits = $17, telegram_daily_budget_credits = $18,
+          telegram_verified_daily_budget_credits = $19,
+          telegram_require_entry_token = $20,
           revision = revision + 1
       WHERE id = 1
       """,
@@ -399,7 +482,21 @@ defmodule Comma.GuestMode do
         next["daily_creation_limit"],
         next["tenant_concurrency"],
         next["session_ttl_seconds"],
-        next["pow_difficulty"]
+        next["pow_difficulty"],
+        next["im_enabled"],
+        next["imessage_guest_enabled"],
+        next["telegram_guest_enabled"],
+        next["im_pause_existing_when_disabled"],
+        next["im_daily_creation_limit"],
+        next["im_hourly_creation_limit"],
+        next["im_trial_credits"],
+        next["telegram_trial_credits"],
+        next["telegram_verified_trial_credits"],
+        next["telegram_premium_trial_credits"],
+        next["imessage_daily_budget_credits"],
+        next["telegram_daily_budget_credits"],
+        next["telegram_verified_daily_budget_credits"],
+        next["telegram_require_entry_token"]
       ]
     )
 
@@ -428,7 +525,21 @@ defmodule Comma.GuestMode do
       {"daily_creation_limit", &(is_integer(&1) and &1 in 0..100_000)},
       {"tenant_concurrency", &(is_integer(&1) and &1 in 1..512)},
       {"session_ttl_seconds", &(is_integer(&1) and &1 in 3_600..2_592_000)},
-      {"pow_difficulty", &(is_integer(&1) and &1 in 8..24)}
+      {"pow_difficulty", &(is_integer(&1) and &1 in 8..24)},
+      {"im_enabled", &is_boolean/1},
+      {"imessage_guest_enabled", &is_boolean/1},
+      {"telegram_guest_enabled", &is_boolean/1},
+      {"im_pause_existing_when_disabled", &is_boolean/1},
+      {"im_daily_creation_limit", &(is_integer(&1) and &1 in 0..100_000)},
+      {"im_hourly_creation_limit", &(is_integer(&1) and &1 in 0..100_000)},
+      {"im_trial_credits", &(is_integer(&1) and &1 in 0..20_000_000)},
+      {"telegram_trial_credits", &(is_integer(&1) and &1 in 0..20_000_000)},
+      {"telegram_verified_trial_credits", &(is_integer(&1) and &1 in 0..20_000_000)},
+      {"telegram_premium_trial_credits", &(is_integer(&1) and &1 in 0..20_000_000)},
+      {"imessage_daily_budget_credits", &(is_integer(&1) and &1 in 0..1_000_000_000)},
+      {"telegram_daily_budget_credits", &(is_integer(&1) and &1 in 0..1_000_000_000)},
+      {"telegram_verified_daily_budget_credits", &(is_integer(&1) and &1 in 0..1_000_000_000)},
+      {"telegram_require_entry_token", &is_boolean/1}
     ]
 
     Enum.reduce_while(specs, {:ok, %{}}, fn {key, valid?}, {:ok, changes} ->

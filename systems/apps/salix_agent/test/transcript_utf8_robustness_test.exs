@@ -65,7 +65,7 @@ defmodule SalixAgent.TranscriptUtf8RobustnessTest do
     # JSON-encodable again after a fresh read of the persisted state.
     assert {:ok, reread} = InternalSessionStore.read(agent_id, @session)
     assert {:ok, _} = Jason.encode(SalixAgent.InternalSession.get(reread, :system_prompt))
-    assert {:ok, _} = Jason.encode(SalixAgent.Compaction.context(reread))
+    assert {:ok, _} = Jason.encode(SalixAgent.Handover.context(reread))
 
     assert {:ok, _} = InternalSessionStore.prepare_create(agent_id, @activation_session, %{})
 

@@ -53,8 +53,8 @@ defmodule SalixWeb.StillfailWorkspaceConnectTest do
     {:ok, tenant_id: tenant_id, group_id: group["group_id"]}
   end
 
-  defp token(group_id, tenant_id) do
-    {:ok, "comma " <> rest} = StillfailDevices.connect_line(group_id, tenant_id)
+  defp token(group_id, tenant_id, meta \\ %{}) do
+    {:ok, "comma " <> rest} = StillfailDevices.connect_line(group_id, tenant_id, meta)
     [_server, token] = String.split(rest, " ")
     token
   end
@@ -237,5 +237,50 @@ defmodule SalixWeb.StillfailWorkspaceConnectTest do
              "station" => "mac",
              "station_count" => 1
            }
+  end
+
+  test "connected frame reports product, tenant_name, and group_name for CFT and personal Comma" do
+    {:ok, cft_tenant} =
+      Salix.Control.Tenants.create_preallocated(
+        %{"name" => "Acme Org", "product" => "cft"},
+        SalixStore.Ids.new_tenant_id()
+      )
+
+    {:ok, cft_group} =
+      Salix.Control.Groups.create(%{"name" => "Core Swarm"}, cft_tenant["tenant_id"])
+
+    assert {:ok, cft_connected} =
+             connect(
+               token(cft_group["group_id"], cft_tenant["tenant_id"], %{"product" => "cft"}),
+               "ws_cft_meta"
+             )
+
+    assert cft_connected["product"] == "cft"
+    assert cft_connected["tenant_name"] == "Acme Org"
+    assert cft_connected["group_name"] == "Core Swarm"
+    assert cft_connected["owner_user_id"] == nil
+
+    {:ok, personal_tenant} =
+      Salix.Control.Tenants.create_preallocated(
+        %{"name" => "Lin's Workspace", "product" => "comma"},
+        SalixStore.Ids.new_tenant_id()
+      )
+
+    {:ok, personal_group} =
+      Salix.Control.Groups.create(%{"name" => "Default"}, personal_tenant["tenant_id"])
+
+    assert {:ok, personal_connected} =
+             connect(
+               token(personal_group["group_id"], personal_tenant["tenant_id"], %{
+                 "owner_user_id" => "usr_lin",
+                 "workspace_id" => "ws_lin"
+               }),
+               "ws_personal_meta"
+             )
+
+    assert personal_connected["product"] == "comma"
+    assert personal_connected["tenant_name"] == "Lin's Workspace"
+    assert personal_connected["group_name"] == "Default"
+    assert personal_connected["owner_user_id"] == "usr_lin"
   end
 end

@@ -4,7 +4,6 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startChatSmokeStub } from "../../../e2e/p0/chat-stub";
-import { startSessionProjectionStub } from "../../../e2e/helpers/session-fixture";
 
 /**
  * Drive over the node, end to end through the production renderer, the
@@ -17,19 +16,10 @@ import { startSessionProjectionStub } from "../../../e2e/helpers/session-fixture
  */
 const DRIVE_E2E_EMAIL = "drive-node-e2e@example.com";
 const DRIVE_E2E_LARGE_BYTES = 10_000_001;
-let sessionStub: Awaited<ReturnType<typeof startSessionProjectionStub>>;
 
 test.describe("drive over the node", () => {
   let testDirectory: string;
   test.use({ sharedElectronEnv: { COMMA_ELECTRON_E2E_SYNCHRONICITY_MODE: "fake" } });
-
-  test.beforeAll(async () => {
-    sessionStub = await startSessionProjectionStub({ email: DRIVE_E2E_EMAIL });
-  });
-
-  test.afterAll(async () => {
-    await sessionStub.close();
-  });
 
   test.beforeEach(async () => {
     testDirectory = await mkdtemp(join(tmpdir(), "comma-drive-node-e2e-"));
@@ -126,9 +116,10 @@ test.describe("drive over the node", () => {
     "shows the node's tree, reads, writes, settles and pins through it",
     { tag: "@shared-app" },
     async ({ sharedElectron: { app, mainWindow, signIn, useApi } }) => {
-      useApi(sessionStub.server);
-      await signIn({ email: DRIVE_E2E_EMAIL, userId: sessionStub.userId });
-      {
+      const stub = await startChatSmokeStub({ sessionEmail: DRIVE_E2E_EMAIL });
+      try {
+        useApi(stub.server);
+        await signIn({ email: DRIVE_E2E_EMAIL, userId: stub.userId });
         const page = await openDrive(mainWindow);
         const previewText = page.getByTestId("drive-preview-panel").locator("pre");
 
@@ -322,6 +313,8 @@ test.describe("drive over the node", () => {
             (entry) => entry.path === "uploaded.txt"
           )
         ).toBe(false);
+      } finally {
+        await stub.close();
       }
     }
   );

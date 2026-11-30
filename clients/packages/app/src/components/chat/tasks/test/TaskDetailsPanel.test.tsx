@@ -998,6 +998,45 @@ describe("TaskDetailsPanel Activity", () => {
     render(<TaskDetailsPanel conversation={conversation} groupId={GROUP} open />);
     expect(screen.queryByTestId("task-panel-activity")).toBeNull();
   });
+
+  it("shows a sandbox Task's token use above its Activity when the Task has no repository", () => {
+    const usage = {
+      modelCalls: 14,
+      inputTokens: 474_903,
+      cachedTokens: 429_327,
+      outputTokens: 5_542,
+      model: "claude-sonnet-5-5",
+    };
+    const { rerender } = render(
+      <TaskDetailsPanel
+        activity={activity}
+        conversation={conversation}
+        groupId={GROUP}
+        open
+        run={{ place: { kind: "sandbox", state: "ended" }, facts: { usage } }}
+      />
+    );
+    const execution = screen.getByTestId("task-panel-execution");
+    expect(within(execution).getByRole("heading")).toHaveTextContent("Execution");
+    expect(within(execution).getByTestId("task-panel-usage-line")).toHaveTextContent(
+      "480K tokens · 14 model calls"
+    );
+    // The Task's milestones stay its Activity.
+    expect(screen.getByTestId("task-panel-activity")).toBeVisible();
+
+    // Before the sandbox answers any token use, the panel shows none.
+    rerender(
+      <TaskDetailsPanel
+        activity={activity}
+        conversation={conversation}
+        groupId={GROUP}
+        open
+        run={{ place: { kind: "sandbox", state: "starting" }, facts: {} }}
+      />
+    );
+    expect(screen.queryByTestId("task-panel-execution")).toBeNull();
+    expect(screen.getByTestId("task-panel-activity")).toBeVisible();
+  });
 });
 
 function atLocal(days: number, hour: number, minute: number) {

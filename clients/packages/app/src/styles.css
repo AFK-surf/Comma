@@ -10,6 +10,7 @@
 @import "./components/nearby/nearbyConnect.css";
 @import "./components/onboarding/window/onboardingWindow.css";
 @import "./components/web-intro/webIntro.css";
+@import "./components/im-claim/imClaim.css";
 @import "./components/commaSurfacePause.css";
 
 @source "./";

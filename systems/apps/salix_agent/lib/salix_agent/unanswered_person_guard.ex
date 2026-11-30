@@ -23,8 +23,7 @@ defmodule SalixAgent.UnansweredPersonGuard do
     hand the work on: no message-sending call (a provider send or reply, a
     Comma message, a Task card or topic, an `end_turn` carrying a reply),
     no `im_api.internal.task.create`, no `wait_for`, and no async call still
-    running. A refused or failed attempt counts, since the IFC help and the
-    `end_turn` contract tell the model to settle after a refused explanation.
+    running. A refused or failed attempt counts.
 
   It fails open when it cannot see the whole activation: when compaction
   covers a message after the ACK, or the transcript cannot be read.

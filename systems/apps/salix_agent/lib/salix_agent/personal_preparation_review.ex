@@ -3,7 +3,6 @@ defmodule SalixAgent.PersonalPreparationReview do
 
   alias SalixAgent.{
     AsyncToolResults,
-    IFC,
     InternalSession,
     InternalSessionStore,
     LLM,
@@ -415,11 +414,11 @@ defmodule SalixAgent.PersonalPreparationReview do
     Enum.reduce_while(refs, {:ok, [], [], [], 0, MapSet.new()}, fn
       ref, {:ok, acc, labels, files, bytes, seen} ->
         with true <- is_binary(ref) and ref != "",
-             {:ok, result, index, evidence} <-
+             {:ok, result, evidence} <-
                original_source(InternalSession.get(session, :messages), ref, ctx),
              true <-
                evidence["tool"] in ~w(meeting.preparation.read_recipient meeting.preparation.read_shared_source),
-             {:ok, label} <- public_source_label(result, index),
+             {:ok, label} <- public_source_label(result),
              {:ok, source_files} <- public_source_files(evidence, label) do
           dedup_key = {evidence["tool"], :crypto.hash(:sha256, evidence["content"])}
 
@@ -445,7 +444,6 @@ defmodule SalixAgent.PersonalPreparationReview do
         evidence = %{
           "sources_label" => labels |> Enum.uniq() |> Enum.sort(),
           "source_files" => files |> Enum.reverse() |> Enum.uniq(),
-          "declassified" => [],
           "decision" => %{"sources" => Enum.map(refs, &%{"ref" => &1})}
         }
 
@@ -484,11 +482,14 @@ defmodule SalixAgent.PersonalPreparationReview do
     end
   end
 
-  defp public_source_label(result, index) do
-    with block when is_map(block) <- field(result, :ifc),
-         true <- field(block, :declassified) in [nil, []],
-         label when is_list(label) <- field(block, :label),
-         {:ok, label} <- selected_label(block, label, index),
+  # A meeting preparation read says whose content it returned in its own
+  # result (`source_label`); the stored original is the authority, not the
+  # report's parameters. A page comes from one place, so one message of it has
+  # the page's label.
+  defp public_source_label(result) do
+    with content when is_binary(content) <- field(result, :content),
+         {:ok, %{"source_label" => label}} when is_list(label) and label != [] <-
+           Jason.decode(content),
          true <- Enum.all?(label, &is_binary/1) do
       {:ok, label}
     else
@@ -496,55 +497,39 @@ defmodule SalixAgent.PersonalPreparationReview do
     end
   end
 
-  defp selected_label(_block, label, []), do: {:ok, label}
-
-  defp selected_label(block, _label, [index]) do
-    with {index, ""} when index >= 0 <- Integer.parse(index),
-         items when is_list(items) <- field(block, :items),
-         item when is_map(item) <- Enum.find(items, &(is_map(&1) and field(&1, :index) == index)),
-         true <- field(item, :declassified) in [nil, []],
-         label when is_list(label) <- field(item, :label) do
-      {:ok, label}
-    else
-      _ -> {:error, :personal_review_source_unavailable}
-    end
-  end
-
+  # A source is the id of the tool call that read it, with `#<index>` for one
+  # message of a page. Its result is read back from this session: the stored
+  # result of an async or large call, else the call's own tool message.
   defp original_source(messages, ref, ctx) do
-    [base | index] = String.split(ref, "#", parts: 2)
+    [id | index] = String.split(ref, "#", parts: 2)
 
-    with message when is_map(message) <- Enum.find(messages, &(message_ref(&1) == base)),
-         {:ok, result} <- original_result(message, ctx),
+    with {:ok, result} <- original_result(messages, id, ctx),
          {:ok, result} <- full_result(result, ctx, 0),
          false <- field(result, :error) == true,
          name when is_binary(name) <- field(result, :name),
          content when is_binary(content) <- field(result, :content),
          {:ok, content} <- select_content(content, index) do
-      {:ok, result, index, %{"tool" => name, "content" => content}}
+      {:ok, result, %{"tool" => name, "content" => content}}
     else
       _ -> {:error, :personal_review_source_unavailable}
     end
   end
 
-  defp original_result(message, ctx) do
-    case field(message, :role) do
-      role when role in [:runtime, "runtime"] ->
-        with {:ok, notification} <- Jason.decode(field(message, :content)),
-             "tool_call_completed" <- notification["type"],
-             id when is_binary(id) <- notification["tool_call_id"] do
-          stored_result(id, ctx)
-        end
+  defp original_result(messages, id, ctx) do
+    case stored_result(id, ctx) do
+      {:ok, result} ->
+        {:ok, result}
 
-      role when role in [:tool, "tool"] ->
-        case stored_result(field(message, :tool_call_id) || field(message, :id), ctx) do
-          {:ok, result} -> {:ok, result}
-          {:error, _} -> {:ok, message}
+      {:error, _} ->
+        case Enum.find(messages, &tool_message?(&1, id)) do
+          nil -> {:error, :personal_review_source_unavailable}
+          message -> {:ok, message}
         end
-
-      _ ->
-        {:error, :personal_review_requires_original_tool_result}
     end
   end
+
+  defp tool_message?(message, id),
+    do: field(message, :role) in [:tool, "tool"] and field(message, :tool_call_id) == id
 
   defp stored_result(id, ctx) do
     with {:ok, record} <- InternalSessionStore.fetch_result(ctx.agent_id, ctx.session_id, id),
@@ -600,19 +585,6 @@ defmodule SalixAgent.PersonalPreparationReview do
             false
         end
     end)
-  end
-
-  defp message_ref(message) do
-    case field(message, :role) do
-      role when role in [:tool, "tool"] ->
-        IFC.result_ref(field(message, :tool_call_id) || field(message, :id))
-
-      role when role in [:runtime, "runtime"] ->
-        IFC.assistant_ref(field(message, :id))
-
-      _ ->
-        nil
-    end
   end
 
   defp reviewed_report(result) when is_tuple(result) do

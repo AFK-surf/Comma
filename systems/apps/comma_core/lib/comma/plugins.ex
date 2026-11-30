@@ -36,6 +36,54 @@ defmodule Comma.Plugins do
     end
   end
 
+  @doc """
+  The Workspace's product plugins as its Router sees them, for a server-side
+  caller that already resolved `workspace` from the Router's own Group (no
+  member authorization): `{:ok, plugins}` with the fields of `list/4` plus
+  `"device_local"` (it installs on the member's own computer) and
+  `"mcp_ids"`. Reads the cached Salix catalog and one indexed query of
+  `Comma.PluginInstallations`.
+  """
+  def router_catalog(workspace) when is_map(workspace) do
+    with {:ok, definitions} <- list_definitions(workspace),
+         {:ok, enablements} <- list_enablements(workspace),
+         {:ok, installed_plugin_ids} <-
+           PluginInstallations.installed_plugin_ids(workspace["id"]) do
+      enablement_by_id = Map.new(enablements, &{&1["plugin_id"], &1})
+
+      plugins =
+        definitions
+        |> Enum.filter(&product_plugin?/1)
+        |> Enum.map(fn definition ->
+          plugin = public_plugin(definition, enablement_by_id, installed_plugin_ids)
+
+          plugin
+          |> Map.put("device_local", device_local?(definition))
+          |> Map.put("mcp_ids", mcp_ids(definition, plugin))
+        end)
+
+      {:ok, plugins}
+    end
+  end
+
+  defp mcp_ids(definition, plugin) do
+    setup_ids =
+      definition
+      |> get_in(["setup", "mcps"])
+      |> List.wrap()
+      |> Enum.map(&(is_map(&1) && &1["mcp_id"]))
+      |> Enum.filter(&is_binary/1)
+
+    Enum.uniq(Enum.map(plugin["mcps"], & &1["id"]) ++ setup_ids)
+  end
+
+  defp device_local?(definition) do
+    definition
+    |> get_in(["setup", "connections"])
+    |> List.wrap()
+    |> Enum.any?(&match?(%{"kind" => "device_client"}, &1))
+  end
+
   @doc "`:ok` when the plugin is offered to `client`; not found otherwise."
   def offered(user, session, workspace_id, plugin_id, client) do
     with {:ok, workspace} <- Workspaces.authorize(user, session, workspace_id),
@@ -53,8 +101,55 @@ defmodule Comma.Plugins do
   def install(user, session, workspace_id, plugin_id) do
     with :ok <- ensure_legacy_install_preconditions(user, session, workspace_id, plugin_id),
          {:ok, plugin} <- install_record_only(user, session, workspace_id, plugin_id) do
-      end_install_requests(workspace_id, plugin_id)
+      settle_install_requests(workspace_id, plugin_id)
       {:ok, plugin}
+    end
+  end
+
+  @deferred_settlements {__MODULE__, :deferred_install_settlements}
+
+  @doc """
+  Runs `transaction`, a function that runs one `Comma.Repo` transaction and
+  returns its result. An `install/4` inside it ends the waiting
+  `plugin.request_install` calls only after that transaction committed
+  (`{:ok, _}`), so a woken Router reads the committed installation; a rolled
+  back transaction ends none. Called inside another `Comma.Repo` transaction,
+  it cannot see the commit, so installs end the calls at once as before.
+  """
+  def settling_installs_after_commit(transaction) when is_function(transaction, 0) do
+    if Process.get(@deferred_settlements) != nil or Comma.Repo.in_transaction?() do
+      transaction.()
+    else
+      Process.put(@deferred_settlements, [])
+
+      try do
+        result = transaction.()
+        deferred = Process.get(@deferred_settlements, [])
+        Process.delete(@deferred_settlements)
+
+        if match?({:ok, _}, result) do
+          deferred
+          |> Enum.reverse()
+          |> Enum.uniq()
+          |> Enum.each(fn {workspace_id, plugin_id} ->
+            end_install_requests(workspace_id, plugin_id)
+          end)
+        end
+
+        result
+      after
+        Process.delete(@deferred_settlements)
+      end
+    end
+  end
+
+  defp settle_install_requests(workspace_id, plugin_id) do
+    case Process.get(@deferred_settlements) do
+      deferred when is_list(deferred) ->
+        Process.put(@deferred_settlements, [{workspace_id, plugin_id} | deferred])
+
+      nil ->
+        end_install_requests(workspace_id, plugin_id)
     end
   end
 

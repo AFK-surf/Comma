@@ -133,11 +133,7 @@ defmodule SalixIM.ProviderThreadTaskBinding do
          true <- Ids.valid_agent_id?(worker_agent_id) || {:error, :task_worker_missing},
          {:ok, participant} <- ensure_participant(provider, connect, binding),
          {:ok, staged, failed} <-
-           ProviderAttachments.stage(
-             worker_agent_id,
-             List.wrap(attrs["attachments"]),
-             ProviderAttachments.ingress_label(group_id, attrs["metadata"] || %{})
-           ),
+           ProviderAttachments.stage(worker_agent_id, List.wrap(attrs["attachments"])),
          message =
            %{
              "kind" => "message",
@@ -212,7 +208,7 @@ defmodule SalixIM.ProviderThreadTaskBinding do
     end
   end
 
-  # The IFC destination is the chat the call names, so the named message must
+  # The call writes to the chat it names, so the named message must
   # really be of that chat and that thread before anything is written. Its
   # thread's root is what a reply of the Task answers.
   defp verify_address(provider, connect, message_id, chat_id, thread_id) do

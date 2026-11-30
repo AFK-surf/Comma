@@ -77,7 +77,7 @@ defmodule CommaWeb.ProactiveCheck do
 
     with %RecommendationProfile{} = profile <- Repo.get(RecommendationProfile, profile_id),
          {:ok, %{"status" => "active"} = user} <- Comma.Accounts.get_user(profile.user_id),
-         {:ok, workspace} <- Comma.Workspaces.authorize(user, %{}, profile.workspace_id),
+         {:ok, workspace} <- Comma.Workspaces.authorize_standard(user, %{}, profile.workspace_id),
          true <- workspace["owner_user_id"] == profile.user_id,
          {:ok, workspace, ctx, home} <-
            HomeMail.context(user, %{}, workspace["default_group_id"]) do

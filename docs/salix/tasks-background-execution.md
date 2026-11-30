@@ -9,7 +9,7 @@ Clients show an `escalated` Task as Needs input. A Worker's question card reache
 
 A Router prompt notice ends the source reply with each Task's confirmed status and its consequence. If the reply is already sent, follow up promptly.
 Report failed writes truthfully, suppress same-status retries, and explain reopening.
-Terminal Slack notices keep exact source/target, Session, installation and IFC checks. They add no internal-write authority and no exactly-once delivery.
+Terminal Slack notices keep exact source/target, Session and installation checks. They add no internal-write authority and no exactly-once delivery.
 
 ## Ordinary Tasks
 
@@ -24,7 +24,7 @@ Provider cards and client timeouts cannot complete, cancel, or reopen Tasks. Tel
 
 ### Multi-session Tasks
 
-A Router may create a multi-session Task (`sessions` 1..6, `initial_wake`: `primary | all`, `human_wakeup_policy`: `primary_only | all_sessions`), add a secondary Session (`im_api.internal.task.add_session`, Router-only, IFC-registered), or toggle `human_wakeup_policy` (`im_api.internal.task.update`).
+A Router may create a multi-session Task (`sessions` 1..6, `initial_wake`: `primary | all`, `human_wakeup_policy`: `primary_only | all_sessions`), add a secondary Session (`im_api.internal.task.add_session`, Router-only), or toggle `human_wakeup_policy` (`im_api.internal.task.update`).
 Exclusions in v1: Loop (including ended), Collaborative (`People`), Triage, Scheduled, legacy Task Graph, and `TaskRun.switch` on multi-session Tasks return `:bad_request`. `TaskRun.switch` vs `add_session` exclusion is enforced at the ConversationActor commit boundary with an in-memory switch guard (not a cross-system 2PC lock); an owner restart mid-switch falls back to Station `gone` cleanup.
 Primary uses `target_key: nil` (`"lead"` alias) and `notification_filter.messages: "all"`; secondaries use unique slug `target_key` (`^[a-z0-9][a-z0-9_-]{0,31}$`, excluding `all`, `router`, `delegator`, `lead`) and `notification_filter.messages: "mentioned"`.
 `ConversationActor` keeps visibility in `delivery_filter`/explicit `mentions` and freezes `metadata.wake_targets` (leading `@slot` only; `@all` Human/Router only; unaddressed secondary routes to Lead only, never `TaskContinuation` or `TaskCardProjection`).
@@ -51,84 +51,66 @@ Unreadable standing is logged and rechecked after `recheck_ms`. For `idle_no_rep
 
 ## Continuation and containment
 
-Follow-ups use the intended Task, not the latest active. Resumed Tasks keep the new request's authority and audience.
-Private input or a scheduled result does not become public because the Task already has a public reply.
-See [IFC](../verification.md) for source and destination checks.
+Follow-ups use the intended Task, not the latest active. Resumed Tasks keep the new request's authority.
 
 Schedules create bounded work through existing owners. Keep schedule identity, trigger occurrence and Task activation distinct for retries.
-An overdue trigger must not cause unbounded synchronous fan-out. The scheduler cannot widen the original disclosure audience.
+An overdue trigger must not cause unbounded synchronous fan-out.
 A Task that is not `active` skips its windows and keeps its Schedule; only an ended Task or an unbound Schedule deletes it ([rules](../observability.md#task-schedule-lifecycle)).
 
 ## Background loops
 
-A Loop is Agent-owned C that spinfoam runs on its lease holder. It is not a Schedule, Session, or Task, and has no occurrences or history.
-Timers, events, and host capabilities drive it. Only `agent.notify` wakes its target Session. It uses `loop:<id>:<dedup_key>` to deduplicate guest retries.
+A Loop is Agent-owned C that spinfoam runs on its lease holder (not a Schedule, Session, or Task; no occurrences or history).
+Timers, events, and host capabilities drive it. Only `agent.notify` wakes its Session, deduplicating retries by `loop:<id>:<dedup_key>`.
 
-`loop.create` records its path, SHA-256, config and creator authority. Each load checks the hash. Changed or deleted files fail.
+`loop.create` records path, SHA-256, config, and creator authority; each load checks the hash and fails on change or deletion.
 
-The next sweep restarts the owner Server of a stranded active Loop, one page per node per minute.
-Every load bumps the incarnation. Host calls require the current one.
-A `loop.state.put` checkpoint returns as `config.state` on the next load.
-A Loop that returns is `paused(exited)`. A fault reloads its checkpoint at most three times an hour, then it is `failed`.
-Each terminal outcome notifies the Session once. Archive pauses Loops (`archive`); unarchive resumes them.
-`loop.pause` with `until_device_id` lasts until that device connects.
-A Loop a Worker creates in a Task belongs to it (one per Task). Only that Task's rounds manage it, and the Task's end deletes it.
-The Task keeps its row (trigger, limits, runs, checkpoint). `loop.create` there again replaces the program and restarts it, except after its end or an archive pause.
-A [Loop Task](../architecture/DOMAIN_CONCEPTS.md#loop-tasks)'s Loop is written `pending` by the Task's request and gets its program from the Worker. The Task's end or archive ends it and keeps the row as `ended`.
+The minute sweep restarts stranded active Loops' owner Servers (one page/node/min). Every load bumps `incarnation`; host calls require the current one.
+`loop.state.put` returns as `config.state` on reload. Returning sets `paused(exited)`; faults reload at most 3x/hour, then `failed`.
+Each terminal outcome notifies the Session once. Archive pauses Loops (`archive`); unarchive resumes them. `loop.pause` with `until_device_id` waits until that device connects.
+A Worker's Task Loop belongs to that Task (one per Task); only its rounds manage it, and Task end deletes it.
+The Task keeps its row (trigger, limits, runs, checkpoint); `loop.create` replaces and restarts it unless ended or archive-paused.
+A [Loop Task](../architecture/DOMAIN_CONCEPTS.md#loop-tasks)'s Loop starts `pending`, gets its program from the Worker, and ends (`ended`) on Task end or archive.
 
-A Loop's row may hold a trigger (`every_minutes`, or `cron` with an IANA `timezone`) and limits (`max_runs`, `ends_at`, `stop_condition`).
-`loop.next_run` records the trigger's next time (in its timezone) after `after_ms`, default the unreached `next_run_at`, as `next_run_at`; after missed ones, the latest.
-Each delivered `agent.notify` is one run (`run_count`). The run that reaches `max_runs` ends the Loop.
-The first wake, `loop.next_run` or load at or after `ends_at` ends the Loop, and each node's minute sweep ends one page of the rest.
-A guest wait returns after at most 24 hours.
+A Loop's row may hold a trigger (`every_minutes`, or `cron` + IANA `timezone`) and limits (`max_runs`, `ends_at`, `stop_condition`).
+`loop.next_run` records the trigger's next time after `after_ms` (default unreached `next_run_at`; after missed ones, the latest).
+Each delivered `agent.notify` increments `run_count`; reaching `max_runs` ends the Loop.
+The first wake, `loop.next_run`, or load at/after `ends_at` ends it; each node's minute sweep ends one page of the rest. Guest waits return after at most 24h.
 
-Capabilities are a closed allowlist: `agent.notify`, `loop.state.put`, `loop.state.get`, `loop.ack`, `loop.log`, `loop.next_run`, registry tools classified `safety: read`, environment tools (`env.*`, `device.*`), SSH tools (`ssh.*`), `im_api.internal.read_conversation`, `composio.execute`, `web.http_request`, `decide`, and `im_api.internal.task.create` once the Cloud VM retires ([Loop Tasks](../architecture/DOMAIN_CONCEPTS.md#loop-tasks)).
-Spinfoam admits only allowlisted calls. Product Loops also enforce pinned source and consent.
-`composio.execute` permits provider writes; SSH tools permit commands, terminal interaction, file transfers and host trust changes; `ssh.download` only to `/drive`. No other writes are available.
-Tools run through the same dispatch and IFC boundary as a round, with the Loop's sealed origin and the creator's tool disclosure.
-A Loop acts with its creator's authority through the delegated principal `schedule|loop:<id>|<creator>`.
-`agent.notify` admits six wakes per ten minutes per Loop. One hour of continuous limiting pauses the Loop with reason `budget`.
-The built-ins bypass dependency admission, so a full Tenant cannot refuse a checkpoint or a wake. Each guest has at most one host call in flight.
-Tool calls still take a `tool` slot.
-`loop.get` shows a running Loop's last failed host call (`runtime.last_host_error`); a non-zero exit records it in `failure` and the exit notice.
+Capabilities are a closed allowlist: `agent.notify`, `loop.state.put`, `loop.state.get`, `loop.ack`, `loop.log`, `loop.next_run`, `safety: read` tools, `env.*`/`device.*`, `ssh.*`, `im_api.internal.read_conversation`, `composio.execute`, `web.http_request`, `decide`, and `im_api.internal.task.create` once the Cloud VM retires ([Loop Tasks](../architecture/DOMAIN_CONCEPTS.md#loop-tasks)).
+Spinfoam admits only allowlisted calls; Product Loops also enforce pinned source and consent.
+`composio.execute` permits provider writes; `ssh.*` permits commands, terminal I/O, transfers, and host trust changes (`ssh.download` only to `/drive`). No other writes exist.
+Tools run through the normal dispatch boundary with the Loop's sealed origin, creator's tool disclosure, and delegated principal `schedule|loop:<id>|<creator>`.
+`agent.notify` admits 6 wakes/10m per Loop; 1h of continuous limiting pauses it (`budget`).
+Built-ins bypass dependency admission (full Tenant cannot refuse checkpoint/wake). Each guest has <= 1 in-flight host call; tool calls take a `tool` slot.
+`loop.get` exposes `runtime.last_host_error`; non-zero exits record it in `failure` and the exit notice.
 
-External events reach a Loop through `POST /v1/agent-groups/:group_id/loops/:loop_id/events` with a group API key.
+External events reach a Loop via `POST /v1/agent-groups/:group_id/loops/:loop_id/events` (group API key).
 `202` means PostgreSQL kept the event, not that the guest ran it.
-The guest calls `loop.ack` after a quiet decision or a durable downstream handoff. ACK insertion and pending removal share one transaction, fenced by the current incarnation.
-Event payloads are data: they carry no authority and cannot widen the allowlist.
+The guest calls `loop.ack` after a quiet decision or durable downstream handoff (ACK + pending removal share one incarnation-fenced transaction).
+Event payloads are data: no authority and cannot widen the allowlist.
 
-`loop.webhook` enables, rotates, or revokes one secret inbound URL per Loop; `enable` keeps an existing URL.
-Only the owning Agent manages it and reads it in `loop.list`/`loop.get`. The row keeps a random 256-bit secret.
-The secret authorizes event submission to that Loop only. Unknown or revoked secrets get `404`.
-Keep the URL private. Rotation or revocation rejects later admissions, not an event already admitted.
-Deletion removes the URL; pause and archive keep it but reject events (`409`).
+`loop.webhook` enables/rotates/revokes a Loop's secret URL (`enable` keeps an existing URL); only the owning Agent manages or reads it (`loop.list`/`loop.get`). The 256-bit secret authorizes that Loop only; unknown/revoked secrets get `404`. Rotation/revocation affects later admissions only. Deletion removes it; pause/archive keep it (`409`).
 
-Send `POST /v1/loop-webhooks/:secret` with `Content-Type: application/json` and a JSON object, without an Authorization header.
-The event topic is `webhook`, and its payload is the full object.
-`Idempotency-Key` supplies an optional event ID of at most 128 bytes, else each request gets a fresh ID.
-The group-key endpoint keeps its event envelope and payload-hash default.
-Each Loop keeps up to 32 pending 16 KiB events. Repeated IDs keep the original payload and deadline.
-The Reconciler replays the same IDs after adoption and each minute. Replay cannot restart a failed call in the same object, so guests own bounded provider and model retries.
-After 15 minutes without ACK, the next owner sweep fails the Loop and keeps pending events.
-Explicit resume, not a process restart, grants 15 more minutes. Pause keeps pending work; deletion discards it.
-Active Group payloads total at most 50 MiB, excluding metadata and paused Loops.
-ACK, Session admission, visible Message append, and external delivery are separate facts. Use stable downstream dedup keys; external effects are not exactly once.
+`POST /v1/loop-webhooks/:secret` (`application/json`, JSON object <= 2 MiB, no Authorization header; Composio <= 512 KiB).
+Topic is `webhook`. Top-level `_webhook` is server-reserved (stripped on ingress). Objects pass through when the full envelope fits <= 16 KiB (adding `serde_json` expansion margin only for scientific-notation floats and out-of-64-bit ints), depth <= 32, and <= 4000 payload nodes (attaching `_webhook.headers` when routing headers fit); else webhook/Composio payloads compact to <= 12 KiB / 1024 nodes with `_webhook` (`truncated`, re-encoded `original_bytes`, allowlisted `headers`).
+Event ID uses `Idempotency-Key` (trimmed, <= 128B), else `X-GitHub-Delivery` / `X-Delivery-Id` (HTTP OWS `SP`/`HTAB` trimmed only, <= 128B; invalid/multi-value/whitespace/comma returns `422`; GitHub Redeliver reuses its GUID), else a fresh ID. Non-webhook ingress (`loop.send`/Group-key/product) and historical pending replay keep original payloads without truncation (Group-key 64 KiB HTTP cap, 16 KiB payload).
+Each Loop keeps <= 32 pending 16 KiB-envelope events; repeated IDs keep original payload/deadline. New or pending duplicate events trigger best-effort immediate wake (locally when owned and served, else per-Agent coalesced `Placement.ensure_started` + `run_on_owner` `Reconciler.adopt`, 64 concurrent wakes/node; congestion/transient faults fall back to pending same-key retry or minute sweep). Replay cannot restart a failed call in the same object; guests own bounded retries.
+After 15m without ACK, the next owner sweep fails the Loop and keeps pending events. Explicit resume, not a process restart, grants 15m more. Pause keeps pending work; deletion discards it. Active Group payloads total <= 50 MiB, excluding metadata and paused Loops.
+ACK, Session admission, Message append, and external delivery are separate facts; use stable downstream dedup keys; external effects are not exactly once.
 
-Shared Redis admits 60 requests per Loop and 6,000 globally per minute; the global check runs before secret lookup.
-Limiting and full mailboxes return `429` with `Retry-After`. Limiter or storage outages return `503`.
-Telemetry excludes URL secrets. Forward repair must keep pending events and ACKs.
+Redis admits 60 req/min per Loop and 6,000 globally (before secret lookup); limiting/full mailbox returns `429` (`Retry-After`), outages `503`. Telemetry excludes secrets; forward repair keeps pending events and ACKs.
 
 See [Composio triggers](../identity-security.md#composio-trigger-authorization).
 
-`loop.subscribe` subscribes a Loop to a product event, now `meeting.completed`: one per finished meeting, ids and counts only ([Loop Tasks](../architecture/DOMAIN_CONCEPTS.md#loop-tasks)).
+`loop.subscribe` subscribes to a product event (`meeting.completed`: one per finished meeting, ids/counts only; [Loop Tasks](../architecture/DOMAIN_CONCEPTS.md#loop-tasks)).
 
-Each transition into `active` (create, resume, unarchive) is admitted atomically under the Group's lock. An unarchived Loop that the quota refuses stays `paused(quota)`.
-The spinfoam child restarts with backoff at most five times an hour, then the node reports Loops unavailable.
+Each transition into `active` (create/resume/unarchive) is admitted atomically under the Group's lock; quota refusal keeps an unarchived Loop `paused(quota)`.
+The spinfoam child restarts with backoff <= 5x/hour, then reports Loops unavailable.
 Code: [SalixAgent.Loops](../../systems/apps/salix_agent/lib/salix_agent/loops.ex), [loops/](../../systems/apps/salix_agent/lib/salix_agent/loops/).
 
 ## Scripts
 
-`salix.call` runs any canonical tool through the calling round's session tool dispatch. Disclosure, IFC, and dependency admission apply as for a direct call.
+`salix.call` runs any canonical tool through the calling round's session tool dispatch. Disclosure and dependency admission apply as for a direct call.
 
 ## Decision capability design
 
@@ -141,10 +123,9 @@ An explicit `none` choice means no suitable candidate. Uncertainty is a successf
 ### Dispatch and authority
 
 The canonical registry tool is `decide`. Scripts reach it through `salix.call`. Loops call it through their allowlist and ordinary session tool dispatch.
-Agent disclosure, IFC, Loop incarnation checks, and dependency admission stay authoritative.
+Agent disclosure, Loop incarnation checks, and dependency admission stay authoritative.
 The capability adds no entity, persistent decision record, permission grant, or speculative replay eligibility.
-Provider egress follows the public-egress policy. Restricted sources require the authorized flow before any provider request. By owner decision, the server-side [voice profile](../messaging-voice.md#voice-profile) sends Router session text without IFC filtering.
-A decision keeps its source dependencies. It cannot authorize access or remove source restrictions.
+A decision cannot authorize access.
 
 The provider endpoint, model, and key are operator configuration, never tool arguments.
 The server loads `decide.api_key`, `endpoint`, `model`, and `provider` from `config.json` at startup.

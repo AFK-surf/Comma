@@ -552,21 +552,51 @@ defmodule Comma.Stations do
 
     result =
       with :ok <- available(),
-           {:ok, workspace, _role} <- member(user, session, workspace_id),
-           {:ok, issued} <-
-             Roster.issue_credential(
-               workspace.salix_tenant_id,
-               workspace.salix_group_id,
-               user,
-               attrs["device"],
-               session
-             ) do
-        {:ok, Map.put(issued, "relay_urls", Config.relay_urls())}
+           {:ok, workspace, _role} <- member(user, session, workspace_id) do
+        Comma.Stations.Members.with_credential_lock(workspace.salix_group_id, fn ->
+          with :ok <- verify_session_active(user, session),
+               {:ok, locked_workspace, _role} <- member(user, session, workspace_id),
+               {:ok, issued} <-
+                 Roster.issue_credential(
+                   locked_workspace.salix_tenant_id,
+                   locked_workspace.salix_group_id,
+                   user,
+                   attrs["device"],
+                   session
+                 ) do
+            {:ok, Map.put(issued, "relay_urls", Config.relay_urls())}
+          end
+        end)
       end
 
     emit(:station_credential, result, started)
     result
   end
+
+  defp verify_session_active(user, session) when is_map(user) and is_map(session) do
+    now = SystemsClock.timestamp(:utc_datetime_usec)
+    user_id = user["id"]
+    session_id = session["id"]
+
+    with true <- is_binary(user_id) and is_binary(session_id),
+         {:ok, _uuid} <- Ecto.UUID.cast(session_id),
+         %User{status: "active", deletion_scheduled_at: nil, auth_epoch: epoch} <-
+           Repo.get(User, user_id),
+         %Comma.Accounts.AuthSession{
+           user_id: ^user_id,
+           revoked_at: nil,
+           expires_at: expires_at,
+           user_auth_epoch: session_epoch
+         } <- Repo.get(Comma.Accounts.AuthSession, session_id),
+         true <- DateTime.compare(expires_at, now) == :gt,
+         true <- is_nil(session_epoch) or session_epoch == epoch do
+      :ok
+    else
+      _ -> {:error, :unauthorized}
+    end
+  end
+
+  defp verify_session_active(_user, _session), do: {:error, :unauthorized}
 
   @doc "The account and its Workspaces as station clients see them (contract §5)."
   def me(user, session) do

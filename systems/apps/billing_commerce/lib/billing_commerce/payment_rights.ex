@@ -131,6 +131,27 @@ defmodule BillingCommerce.PaymentRights do
             end)
           end
 
+          case BillingCore.TeamWorkspacePools.org_id_from_teams_account(account) do
+            {:ok, org_id} ->
+              provider =
+                if String.starts_with?(payment_intent_id, "m2square:"),
+                  do: "m2square",
+                  else: "stripe"
+
+              BillingCommerce.TeamWorkspacePool.apply_payment_rights_in_tx(
+                repo,
+                org_id,
+                provider,
+                payment_intent_id,
+                action,
+                event_id,
+                SystemsClock.utc_now()
+              )
+
+            :error ->
+              :ok
+          end
+
           update_purchase(repo, account, payment_intent_id, action)
           %{grants: results, cycles: length(cycles), action: action}
         end)

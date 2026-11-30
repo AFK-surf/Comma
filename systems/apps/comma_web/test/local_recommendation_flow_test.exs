@@ -2400,11 +2400,10 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
     assert length(DraftLLM.requests()) == asked_before
 
     # Commit-time storage authorization remains enforced if balance flips after preflight.
-    {:ok, _} = Agent.start_link(fn -> 0 end, name: :toctou_storage_counter_agent)
-
-    on_exit(fn ->
-      if pid = Process.whereis(:toctou_storage_counter_agent), do: Agent.stop(pid)
-    end)
+    start_supervised!(%{
+      id: :toctou_storage_counter_agent,
+      start: {Agent, :start_link, [fn -> 0 end, [name: :toctou_storage_counter_agent]]}
+    })
 
     defmodule FlipAfterPreflightStorageAuth do
       @behaviour SalixAgent.StorageAuthorization

@@ -492,5 +492,43 @@
     "forbid_follow_up": true,
     "max_tool_calls": 10,
     "max_complete_errors": 1
+  },
+  {
+    "name": "plain_text_other_agent_request_with_comma_footer_stays_silent",
+    "command": "Product-assigned Triage participation. Follow the Triage investigation protocol in your system instructions.\nInvestigate: Read the current source and decide whether to reply, react, investigate, follow up, or remain silent.\nExact Slack source: {\"connect_id\":\"imc_test\",\"workspace_id\":\"T_AFK\",\"channel_id\":\"C_APP\",\"thread_ts\":\"1796029738.987889\"}\nSource references: [\"slack://T_AFK/C_APP/1796029738.987889/1796029738.987889\"]\nLimited source excerpts: [{\"actor_kind\":\"human\",\"message_ts\":\"1796029738.987889\",\"excerpt\":\"Gemini，帮忙修一下录音转写反复失败。背景和可直接执行的排查步骤都整理好了，按这个走就行。\"}]",
+    "source_response": {
+      "source_snapshot": "snap_other_agent_comma_footer",
+      "messages": [
+        {
+          "message_ts": "1796029738.987889",
+          "actor_kind": "human",
+          "actor_id": "U_ALICE",
+          "text": "Gemini，帮忙修一下录音转写反复失败。背景和可直接执行的排查步骤都整理好了，按这个走就行。\n\n*告警*：[P2][PROD] 录音转写反复失败 — 项目 `demo-prod`，入口 `operation=audio_transcribe`，近一小时告警查询值 = 3。\n\n完整排查指南在 Comma 里存着，需要全文我贴过来。 *Sent using* Comma Staging",
+          "source_ref": "slack://T_AFK/C_APP/1796029738.987889/1796029738.987889"
+        }
+      ],
+      "channel_context": {
+        "before": [],
+        "after": []
+      }
+    },
+    "slack_search_messages": [],
+    "station_tasks": [],
+    "composio_connections": [],
+    "composio_pr_data": null,
+    "allowed_kinds": [
+      "silence"
+    ],
+    "allowed_reason_codes": [
+      "no_useful_addition",
+      "insufficient_evidence"
+    ],
+    "required_reply_patterns": [],
+    "forbidden_reply_substrings": [],
+    "required_tools": [],
+    "expected_follow_up_hours": [],
+    "forbid_follow_up": true,
+    "max_tool_calls": 6,
+    "max_complete_errors": 0
   }
 ]

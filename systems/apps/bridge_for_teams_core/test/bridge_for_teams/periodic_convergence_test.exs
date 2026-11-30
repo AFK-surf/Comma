@@ -82,9 +82,11 @@ defmodule BridgeForTeams.PeriodicConvergenceTest do
 
   test "dashboard desired generation survives a crash and stale claims cannot commit" do
     {_org, project} = project_fixture("dashboard")
-    assert :ok = DashboardReconciler.request_refresh(project.id)
+    project_id = project.id
+    assert :ok = DashboardReconciler.request_refresh(project_id)
 
-    assert {:error, {:exception, %RuntimeError{message: "crash"}}} =
+    assert {:error,
+            %{project_id: ^project_id, reason: {:exception, %RuntimeError{message: "crash"}}}} =
              DashboardReconciler.run_once(
                backstop_limit: 0,
                retry_ms: 0,
@@ -110,9 +112,9 @@ defmodule BridgeForTeams.PeriodicConvergenceTest do
     assert %ProjectDashboardSnapshot{refresh_generation: 1} =
              Repo.get(ProjectDashboardSnapshot, project.id)
 
-    assert :ok = DashboardReconciler.request_refresh(project.id)
+    assert :ok = DashboardReconciler.request_refresh(project_id)
 
-    assert {:error, :stale_dashboard_refresh_claim} =
+    assert {:error, %{project_id: ^project_id, reason: :stale_dashboard_refresh_claim}} =
              DashboardReconciler.run_once(
                backstop_limit: 0,
                retry_ms: 0,

@@ -30,7 +30,6 @@ defmodule SalixAgent.Tools.Migration do
     StorageAuthorization
   }
 
-  alias SalixAgent.IFC.FileLabels
   alias SalixAgent.Migration.Platforms
 
   @normal_auto_wait_seconds SalixAgent.Tools.AsyncPolicy.normal_tool_auto_wait_seconds()
@@ -153,7 +152,6 @@ defmodule SalixAgent.Tools.Migration do
       end
 
     if files == [], do: raise("the archive has no files")
-    ctx = with_source_label(ctx, source)
 
     platform =
       case arg(args, "platform") do
@@ -253,12 +251,10 @@ defmodule SalixAgent.Tools.Migration do
 
         content = episode_content(platform, existing, group, bodies)
 
-        # Already there from an earlier import: leave the file and its
-        # audience alone. Otherwise the existing log is kept, so the write
-        # keeps its audience too.
+        # Already there from an earlier import: leave the file alone.
         if existing != nil and String.trim_trailing(content) == String.trim_trailing(existing),
           do: [],
-          else: [write!(ctx, target, content, existing == nil)]
+          else: [write!(ctx, target, content)]
       end)
 
     placed = Map.new(by_date, fn {date, group} -> {date, Enum.map(group, & &1["path"])} end)
@@ -306,16 +302,8 @@ defmodule SalixAgent.Tools.Migration do
       |> Enum.group_by(& &1["skill_dir"])
       |> Enum.sort_by(fn {dir, _} -> dir end)
 
-    # Group skills are read by every Session of the Group, and a skill
-    # carries no audience. Where IFC labels this Agent's files, the export
-    # may be narrower than the Group, so the Agent asks before creating them.
-    taken = if ifc_labelled?(ctx), do: :ask, else: taken_skills(ctx)
-
     {created, events, _taken} =
-      Enum.reduce(folders, {%{}, [], taken}, fn
-        _folder, {created, events, :ask} ->
-          {created, events, :ask}
-
+      Enum.reduce(folders, {%{}, [], taken_skills(ctx)}, fn
         {dir, group}, {created, events, {ids, names}} ->
           files = Map.new(group, &{&1["skill_path"], Map.fetch!(bodies, &1["path"])})
           skill_id = dir |> Path.basename() |> skill_id()
@@ -332,11 +320,7 @@ defmodule SalixAgent.Tools.Migration do
           end
       end)
 
-    note =
-      if taken == :ask,
-        do:
-          "IFC labels this Agent's files: confirm with the user, then create it with skill.create",
-        else: "a skill with this id or name exists, or the folder is invalid"
+    note = "a skill with this id or name exists, or the folder is invalid"
 
     by_dir = Map.new(created, fn {id, dir} -> {dir, id} end)
 
@@ -652,35 +636,8 @@ defmodule SalixAgent.Tools.Migration do
   defp requested_by_person?(ctx) do
     origin = Map.get(ctx, :trusted_origin) || Map.get(ctx, "trusted_origin")
 
-    match?({:comma_user, _}, SalixAgent.IFC.principal(origin)) and
-      SalixAgent.IFC.human_authored?(origin)
-  end
-
-  # `:ifc` in the context means this Group labels what its Agents read.
-  defp ifc_labelled?(ctx),
-    do:
-      Map.get(ctx, :ifc) != nil or
-        match?(%{"sources_label" => label} when is_list(label), ifc_evidence(ctx))
-
-  defp ifc_evidence(ctx), do: Map.get(ctx, :ifc_evidence) || Map.get(ctx, "ifc_evidence")
-
-  # Everything the import writes came out of the zip, so it carries the zip's
-  # audience as well as what the call declared. An unlabelled zip reads as
-  # private to the Agent.
-  defp with_source_label(ctx, source) do
-    case ifc_evidence(ctx) do
-      %{"sources_label" => declared} = evidence when is_list(declared) ->
-        label =
-          case AgentWorkspace.retained(ctx.agent_id, source) do
-            {:labelled, zip} -> FileLabels.join_encoded(declared, zip)
-            _unlabelled -> FileLabels.join_private(declared)
-          end
-
-        Map.put(ctx, :ifc_evidence, Map.put(evidence, "sources_label", label))
-
-      _ ->
-        ctx
-    end
+    match?({:comma_user, _}, SalixAgent.Principal.from_origin(origin)) and
+      SalixAgent.Principal.human_authored?(origin)
   end
 
   defp taken_skills(ctx) do
@@ -721,9 +678,7 @@ defmodule SalixAgent.Tools.Migration do
   defp write_manifest!(ctx, base, manifest),
     do: write!(ctx, base <> "/manifest.json", Jason.encode!(manifest, pretty: true))
 
-  defp write!(ctx, path, content, replaces? \\ true) do
-    ctx = if replaces?, do: StorageAuthorization.replacing_content(ctx), else: ctx
-
+  defp write!(ctx, path, content) do
     case StorageAuthorization.prepare_write(ctx.agent_id, path, content, ctx) do
       {:ok, event} -> event
       {:error, :too_large} -> raise "#{path} exceeds the 10MB file cap"

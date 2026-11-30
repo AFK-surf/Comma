@@ -183,6 +183,14 @@ defmodule SalixIM.PhotonIMessage do
     end
   end
 
+  @doc "True when this Photon project runs in dedicated-line mode."
+  def dedicated_mode? do
+    case request(:get, "/platforms/imessage") do
+      {:ok, %{"mode" => "dedicated"}} -> true
+      _ -> false
+    end
+  end
+
   @doc """
   The line for an attempt that names no handle, chosen by `key`.
   Only a dedicated project has one: a shared project assigns lines per handle.

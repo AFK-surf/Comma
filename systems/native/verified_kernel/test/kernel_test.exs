@@ -46,40 +46,6 @@ defmodule SalixVerifiedKernelTest do
     end
   end
 
-  test "a cold VM decodes receipt continuation instructions and failures" do
-    code = """
-    evidence = %{sources: [{"source", {:receipt, "id"}}]}
-    {:ok, {:ok, {operation, "id", []}}} =
-      SalixVerifiedKernel.invoke(:ifc, :transfer_start, {evidence})
-    IO.puts(Atom.to_string(operation))
-
-    for observation <- [{:ok, false}, {:error, :unavailable}] do
-      {:ok, {:ok, {:error, reason}}} =
-        SalixVerifiedKernel.invoke(:ifc, :transfer_resume, {[], observation})
-      IO.puts(Atom.to_string(reason))
-    end
-    """
-
-    {output, status} =
-      System.cmd(
-        System.find_executable("elixir"),
-        [
-          "--erl",
-          "+S 2:2",
-          "-pa",
-          Path.dirname(to_string(:code.which(Kernel))),
-          "-e",
-          code
-        ],
-        stderr_to_stdout: true
-      )
-
-    assert status == 0, output
-    assert output =~ "consume"
-    assert output =~ "receipt_already_used"
-    assert output =~ "receipt_unavailable"
-  end
-
   test "concurrent calls do not share state or corrupt thread-local allocation" do
     1..16
     |> Task.async_stream(

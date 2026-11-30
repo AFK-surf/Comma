@@ -108,36 +108,6 @@ defmodule SalixAgent.SessionDependencyLivenessTest do
     end
   end
 
-  defmodule DeadlineCompactionLLM do
-    @moduledoc false
-    @behaviour SalixAgent.LLM
-    require SystemsClock
-
-    def set_owner(owner), do: SystemsRuntime.PersistentTerm.put({__MODULE__, :owner}, owner)
-
-    @impl true
-    def complete(_messages, _tools) do
-      owner = SystemsRuntime.PersistentTerm.get({__MODULE__, :owner})
-      SystemsRuntime.Proc.send(owner, {:compaction_llm_started, SystemsRuntime.Proc.self()})
-
-      SystemsClock.vreceive do
-        {:release_compaction_llm, response} -> response
-      after
-        2_000 ->
-          {:final, "<compaction-summary>provider escaped the actor deadline</compaction-summary>"}
-      end
-    end
-
-    @impl true
-    def complete(messages, tools, _opts), do: complete(messages, tools)
-
-    @impl true
-    def complete_stream(messages, tools, _on_delta), do: complete(messages, tools)
-
-    @impl true
-    def complete_stream(messages, tools, _on_delta, _opts), do: complete(messages, tools)
-  end
-
   defmodule SaturatingLLM do
     @moduledoc false
     @behaviour SalixAgent.LLM
@@ -220,7 +190,6 @@ defmodule SalixAgent.SessionDependencyLivenessTest do
       for key <- [
             :llm,
             :llm_resolver,
-            :summarizer,
             :session_actor_idle_ms,
             :dependency_job_timeout_ms,
             :dependency_max_children,
@@ -246,7 +215,6 @@ defmodule SalixAgent.SessionDependencyLivenessTest do
 
     SalixAgent.TestSupport.reset_session_work!()
     SystemsRuntime.put_env(:salix_agent, :llm_resolver, ControlTemplateResolver)
-    SystemsRuntime.delete_env(:salix_agent, :summarizer)
     SystemsRuntime.put_env(:salix_agent, :session_actor_idle_ms, 2_000)
 
     SystemsRuntime.put_env(:salix_agent, :dependency_job_timeout_ms, %{
@@ -260,7 +228,6 @@ defmodule SalixAgent.SessionDependencyLivenessTest do
     SystemsRuntime.put_env(:salix_agent, :agent_observability_mod, ObservabilityCollector)
     ObservabilityCollector.set_owner(SystemsRuntime.Proc.self())
     DeadlineLLM.set_owner(SystemsRuntime.Proc.self())
-    DeadlineCompactionLLM.set_owner(SystemsRuntime.Proc.self())
     SaturatingLLM.set_owner(SystemsRuntime.Proc.self())
     HangingMCPProvider.set_owner(SystemsRuntime.Proc.self())
 
@@ -275,7 +242,6 @@ defmodule SalixAgent.SessionDependencyLivenessTest do
       for module <- [
             ObservabilityCollector,
             DeadlineLLM,
-            DeadlineCompactionLLM,
             SaturatingLLM,
             HangingMCPProvider
           ] do

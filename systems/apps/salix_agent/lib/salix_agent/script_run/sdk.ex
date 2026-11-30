@@ -61,7 +61,7 @@ defmodule SalixAgent.ScriptRun.Sdk do
   | `script.log` | `{"message": text <= 1 KiB}` | `{"status": "logged"}` (at most 256 lines) |
 
   * `salix.call` reaches every tool this session may call, with the same
-    names, arguments, authorization and information-flow rules as a direct
+    names, arguments and authorization rules as a direct
     call; use `help` (`{"tool": "help", "args": {"tool": "fs.read_file"}}`)
     to inspect one. A tool failure is data (`ok == false`, `error` text),
     never a host error, so the program can branch on it. `script.run` and

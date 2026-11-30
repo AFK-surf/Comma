@@ -185,6 +185,17 @@ defmodule BillingCommerce.PaidCycles do
 
         if DateTime.compare(starts, at) != :gt do
           issue_payment_sources(repo, subscription.billing_account_id, id, starts, ends)
+        else
+          # Pre-create windows and `planned` allocations for early renewals
+          # while strictly preserving `issued <= due` (grants only issue once
+          # `window.period_start <= SystemsClock.utc_now()`).
+          BillingCommerce.TeamWorkspacePool.sync_cycle_in_tx(
+            repo,
+            subscription.billing_account_id,
+            id,
+            starts,
+            ends
+          )
         end
       end
 
@@ -198,68 +209,89 @@ defmodule BillingCommerce.PaidCycles do
     repo.transaction(fn ->
       lock_owner(repo, cycle.billing_account_id, cycle.subscription_id)
 
-      Ecto.Adapters.SQL.query!(
-        repo,
-        "SELECT id FROM billing_subscription_cycles WHERE id = $1 FOR UPDATE",
-        [cycle.id]
-      )
+      case Ecto.Adapters.SQL.query!(
+             repo,
+             "SELECT status FROM billing_subscription_cycles WHERE id = $1 FOR UPDATE",
+             [cycle.id]
+           ).rows do
+        [] ->
+          {:skipped, :not_found}
 
-      issue_payment_sources(
-        repo,
-        cycle.billing_account_id,
-        cycle.id,
-        cycle.valid_from,
-        cycle.expires_at
-      )
+        [["replaced"]] ->
+          {:skipped, :replaced}
 
-      %{cycle: %{cycle | status: "issued"}, grant: nil, idempotent: false}
+        [[_status]] ->
+          issue_payment_sources(
+            repo,
+            cycle.billing_account_id,
+            cycle.id,
+            cycle.valid_from,
+            cycle.expires_at
+          )
+
+          %{cycle: %{cycle | status: "issued"}, grant: nil, idempotent: false}
+      end
     end)
   end
 
   def issue_payment_sources(repo, account, id, starts, ends) do
-    [[raw]] =
-      Ecto.Adapters.SQL.query!(
-        repo,
-        "SELECT source_metadata FROM billing_subscription_cycles WHERE id = $1",
-        [id]
-      ).rows
+    case Ecto.Adapters.SQL.query!(
+           repo,
+           "SELECT status, source_metadata FROM billing_subscription_cycles WHERE id = $1",
+           [id]
+         ).rows do
+      [["replaced", _raw]] ->
+        :ok
 
-    sources = Metadata.object(raw)["payment_sources"] || %{}
+      [[_status, raw]] ->
+        sources = Metadata.object(raw)["payment_sources"] || %{}
 
-    Enum.each(sources, fn {invoice, source} ->
-      if source["state"] == "paid" and source["credits"] > 0 do
-        {:ok, package} =
-          PackageCatalog.get_package_version(%{
-            repo: repo,
-            package_code: source["package_code"],
-            version: source["package_version"]
-          })
+        Enum.each(sources, fn {invoice, source} ->
+          if source["state"] == "paid" and source["credits"] > 0 do
+            {:ok, package} =
+              PackageCatalog.get_package_version(%{
+                repo: repo,
+                package_code: source["package_code"],
+                version: source["package_version"]
+              })
 
-        {:ok, _grant} =
-          Credits.issue_grant(%{
-            repo: repo,
-            billing_account_id: account,
-            credits: source["credits"],
-            valid_from: starts,
-            expires_at: ends,
-            source_type: "subscription_cycle",
-            source_id: id,
-            source_event_id: invoice,
-            idempotency_key: "#{source["provider"] || "stripe"}:cycle:#{id}:#{invoice}",
-            package_code: package.package_code,
-            package_version: package.version,
-            package_snapshot: PackageCatalog.package_snapshot(package),
-            policy_snapshot: package.usage_policy,
-            metadata: grant_metadata(id, invoice, source)
-          })
-      end
-    end)
+            {:ok, _grant} =
+              Credits.issue_grant(%{
+                repo: repo,
+                billing_account_id: account,
+                credits: source["credits"],
+                valid_from: starts,
+                expires_at: ends,
+                source_type: "subscription_cycle",
+                source_id: id,
+                source_event_id: invoice,
+                idempotency_key: "#{source["provider"] || "stripe"}:cycle:#{id}:#{invoice}",
+                package_code: package.package_code,
+                package_version: package.version,
+                package_snapshot: PackageCatalog.package_snapshot(package),
+                policy_snapshot: package.usage_policy,
+                metadata: grant_metadata(id, invoice, source)
+              })
+          end
+        end)
 
-    Ecto.Adapters.SQL.query!(
-      repo,
-      "UPDATE billing_subscription_cycles SET status = 'issued', updated_at = now() WHERE id = $1",
-      [id]
-    )
+        Ecto.Adapters.SQL.query!(
+          repo,
+          "UPDATE billing_subscription_cycles SET status = 'issued', updated_at = now() WHERE id = $1 AND status <> 'replaced'",
+          [id]
+        )
+
+        BillingCommerce.TeamWorkspacePool.sync_cycle_in_tx(
+          repo,
+          account,
+          id,
+          starts,
+          ends
+        )
+
+      [] ->
+        :ok
+    end
   end
 
   @spec revoke_payment_source!(Ecto.Repo.t(), binary(), binary(), binary(), map()) ::
@@ -364,6 +396,25 @@ defmodule BillingCommerce.PaidCycles do
         """,
         [cycle_id, updated_metadata, billing_account_id]
       )
+
+      case BillingCore.TeamWorkspacePools.org_id_from_teams_account(billing_account_id) do
+        {:ok, org_id} ->
+          {provider, payment_key} =
+            BillingCommerce.TeamWorkspacePool.payment_identity(allocation_key, source)
+
+          BillingCommerce.TeamWorkspacePool.apply_payment_rights_in_tx(
+            repo,
+            org_id,
+            provider,
+            payment_key,
+            %{type: :refund, full: true},
+            "revoke:#{allocation_key}",
+            SystemsClock.utc_now()
+          )
+
+        :error ->
+          :ok
+      end
 
       :ok
     end

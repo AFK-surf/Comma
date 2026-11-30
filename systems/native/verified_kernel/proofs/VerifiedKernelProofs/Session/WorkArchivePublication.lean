@@ -1,5 +1,4 @@
 import VerifiedKernelProofs.Session.Kernel
-import VerifiedKernelProofs.IFC.Transfer
 import VerifiedKernelProofs.AgentLoop.Dispatch
 import VerifiedKernelProofs.Provider.Dispatch
 import VerifiedKernel.Session.ArchivePublication

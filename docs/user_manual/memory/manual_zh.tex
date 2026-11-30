@@ -199,7 +199,7 @@ Router & Group 的主 Agent（Comma for Teams 中称为 Router Agent）。它接
 Worker & 执行单个任务的 Agent。普通 Worker 不能读写 Router 的记忆文件，只能从任务指令中获得上下文。 \\
 Session & Agent 的运行上下文。上下文过长时，系统会把较早的内容压缩（compaction）为摘要，原文仍然保存。 \\
 任务（Task） & 交给 Agent 的一项工作。任务的消息记录可以被搜索。 \\
-数据策略与受众标签 & 每条信息带有“谁可以看到”的受众标签（信息流控制，IFC）。Comma for Teams 管理员在 \textbf{数据策略} 页面决定 Agent 能否把信息带到原本看不到它的人面前。 \\
+数据策略 & Comma for Teams 管理员在 \textbf{数据策略} 页面决定谁可以让助手修改记忆。 \\
 \bottomrule
 \end{longtable}
 
@@ -233,7 +233,7 @@ Session & Agent 的运行上下文。上下文过长时，系统会把较早的�
 .3 {people.md}\DTcomment{其他人的信息}.
 .3 {glossary.md}\DTcomment{团队术语表}.
 .3 {environments/<alias>.md}\DTcomment{机器、帐号、环境}.
-.2 {scoped/<name>.md}\DTcomment{受众受限的笔记}.
+.2 {scoped/<name>.md}\DTcomment{按主题单独存放的笔记}.
 .2 {episodes/YYYY-MM-DD.md}\DTcomment{每日日志（只追加）}.
 .2 {meetings/<meeting-id>.md}\DTcomment{会议纪要（系统写入，只读）}.
 }
@@ -253,7 +253,7 @@ Session & Agent 的运行上下文。上下文过长时，系统会把较早的�
 \code{/memory/semantic/people.md} & 关于其他人的事实。 \\
 \code{/memory/semantic/glossary.md} & 团队术语表：人名、产品名和术语的正确写法（见第 \ref{sec:glossary} 节）。 \\
 \code{/memory/semantic/environments/<alias>.md} & 机器、帐号和运行环境，每个环境一个文件。 \\
-\code{/memory/scoped/<name>.md} & 受众受限的笔记（见第 \ref{sec:memory-ifc} 节）。 \\
+\code{/memory/scoped/<name>.md} & 按主题单独存放的笔记。 \\
 \code{/memory/episodes/YYYY-MM-DD.md} & 每日日志。日期必须是有效的 ISO 日期。 \\
 \bottomrule
 \end{longtable}
@@ -302,29 +302,14 @@ Agent 自己搭建的工具和流程不写入记忆，而是保存为 Group 技�
   \item 工作区 owner 可以在系统文件中修改任何日期的日志（见第 \ref{sec:system-files} 节）。
 \end{itemize}
 
-\subsection{权限与受众}\label{sec:memory-ifc}
+\subsection{权限}\label{sec:memory-permissions}
 
 \begin{itemize}
-  \item 读取（\code{memory.get}、\code{memory.search}）是读操作。每条搜索结果带有它所在文件的受众标签。
-  \item 普通写入是 Group 记忆写入：整个 Group 都可以读取。来自私聊或私有频道的信息写入普通记忆文件时，按数据策略处理（见下表）。
-  \item 写入 \code{/memory/scoped/<name>.md} 时，文件的受众是本次写入所引用的全部信息的受众之和，只有这些人可以看到。这种写入不需要人工确认。
-  \item \code{append} 保留已有内容的受众；完整 \code{write} 替换受众。
+  \item 读取（\code{memory.get}、\code{memory.search}）是读操作。
+  \item 记忆文件属于整个 Group：Router 在 Group 的每个会话中都能读取全部记忆文件，包括 \code{/memory/scoped} 下的笔记。请不要让 Router 记住只有部分成员可以看到的信息。
 \end{itemize}
 
-\textbf{数据策略（企业管理员）：} 在 Comma for Teams 管理后台打开 \textbf{数据策略}（Data policy），为每个 Agent Swarm 选择检查模式：
-
-\begin{longtable}{P{2.6cm}P{11.2cm}}
-\toprule
-模式 & 对记忆写入的影响 \\
-\midrule
-\endhead
-关闭 & 不做检查，也不记录受众标签。 \\
-审计 & 像强制模式一样判断并记录，但不拒绝任何写入。适合在启用强制前观察结果。 \\
-强制 & 拒绝把私有来源的信息写入全 Group 可读的记忆，并告诉用户原因。 \\
-\bottomrule
-\end{longtable}
-
-同一页面的 \textbf{审阅人}（Supervisors）可以向助手查询 Agent Swarm 中的所有内容，包括私有频道、私聊、已封存的会话和 Group 记忆。请把审阅人名单告知成员。
+\textbf{数据策略（企业管理员）：} 在 Comma for Teams 管理后台打开 \textbf{数据策略}（Data policy），为每个 Agent Swarm 决定谁可以让助手修改记忆：默认任何人都可以；打开限制后，只有名单中的人可以。
 
 \subsection{查看和编辑记忆：云盘 › 系统文件}\label{sec:system-files}
 
@@ -353,7 +338,6 @@ Agent 自己搭建的工具和流程不写入记忆，而是保存为 Group 技�
 \begin{itemize}
   \item 只有工作区 owner 可以打开系统文件。Comma for Teams 管理后台不提供记忆文件浏览；管理员可以在对话中让 Router 读取或修改记忆，并在 \textbf{Agents} 页面查看 Router Agent 的系统提示词。
   \item 单次读写最多 1,000,000 字节。路径最长 1,024 字节。文件列表每页最多 500 个文件。
-  \item 用户无权读取的受限笔记（\code{/memory/scoped}）不会显示。
 \end{itemize}
 
 \begin{warn}[并发编辑]
@@ -416,7 +400,6 @@ Agent 自己搭建的工具和流程不写入记忆，而是保存为 Group 技�
 \begin{itemize}
   \item 结果包含原始消息和工具结果，但不包含历史工具自身的结果。
   \item 索引可能尚未覆盖最新内容。索引未完成时，“没有命中”不能证明内容不存在。
-  \item 每条结果带有原记录的受众标签。
 \end{itemize}
 
 \subsection{Agent 检索 Group 会话}
@@ -504,7 +487,7 @@ Worker 不同：每个任务使用一个全新的 Worker Session，只能看到�
   \item \textbf{摘要链：} 压缩时，模型把较早的内容总结为一段摘要，要求保留关键事实、决定、文件路径、工具结果和继续工作所需的状态，并逐字保留所有尚未得到回答的问题。下一次压缩时，上一次的摘要和之后的新消息一起被重新总结。因此，信息可以跨任意多次压缩延续下去。
   \item \textbf{新输入不受影响：} 正在处理的这一轮和尚未处理的新消息不参与压缩，保持原样。
   \item \textbf{原文不删除：} 压缩只改变模型看到的上下文。完整的原始记录永久保存在 Session 日志中。Router 可以用 \code{history.search} 查找、用 \code{history.get} 读取压缩前的原文。
-  \item \textbf{摘要留档：} 每次压缩写下的摘要另存一份为 Session 记录（\code{compaction\_summary}），存之前把看起来像密钥、令牌的值替换为 \code{[redacted]}。下一次压缩替换上下文中的摘要后，旧摘要仍可被 \code{history.search} 作为经历找到。每一份摘要（包括仍在上下文中的那一份）都可用 \code{history.list} 列出、用 \code{history.get} 按序号读取全文。摘要记录带有它所概括内容的受众标签。
+  \item \textbf{摘要留档：} 每次压缩写下的摘要另存一份为 Session 记录（\code{compaction\_summary}），存之前把看起来像密钥、令牌的值替换为 \code{[redacted]}。下一次压缩替换上下文中的摘要后，旧摘要仍可被 \code{history.search} 作为经历找到。每一份摘要（包括仍在上下文中的那一份）都可用 \code{history.list} 列出、用 \code{history.get} 按序号读取全文。
 \end{itemize}
 
 \begin{figure}[H]
@@ -718,7 +701,7 @@ Router 上下文中的对话和摘要 & 旧 Session 的完整记录（只读） 
   \item 在 Comma 中把导出的 zip 文件发给 Router，并要求迁移。
   \item Router 用 \code{migration.import} 解压文件。凭据文件、对话记录、日志和数据库不会导入。其他文件原样保存在 \code{/imports/<platform>/<stamp>/files/}。
   \item 带日期的日志复制到 \code{/memory/episodes/}。
-  \item Router 把其余内容分别写入 \code{user}、\code{people}、\code{environments} 和 \code{agent} 记忆文件；私有内容写入 \code{/memory/scoped}。可复用的流程保存为技能。原平台的人设指令追加到 Router 的系统指令中（最多 20,000 字节）。
+  \item Router 把其余内容分别写入 \code{user}、\code{people}、\code{environments} 和 \code{agent} 记忆文件；私有对话中的内容不写入记忆。可复用的流程保存为技能。原平台的人设指令追加到 Router 的系统指令中（最多 20,000 字节）。
   \item 每个文件都必须标记为“已映射”或“已归档”。所有文件处理完成且 \code{/memory/index.md} 已更新后，Router 生成 \code{REPORT.md}。
 \end{enumerate}
 
@@ -869,8 +852,8 @@ Agent 用 \code{condensed_workspace.update} 工具更新列表。只有功能开
   \item 检查结果 10 分钟后或服务重启后失效。
 \end{itemize}
 
-\begin{warn}[信息流]
-轮次检查读取的消息不按数据策略过滤。精简工作区的写入按 Group 记忆写入处理，但开启后列表会进入 Group 中所有 Agent 的上下文。请不要在其中写入只有部分成员可以看到的信息。
+\begin{warn}[信息可见范围]
+精简工作区开启后，列表会进入 Group 中所有 Agent 的上下文。请不要在其中写入只有部分成员可以看到的信息。
 \end{warn}
 
 检查失败或预算不足时不发送提醒，写入照常进行。
@@ -1037,7 +1020,6 @@ Slack 文档（Canvas） & \code{document_text} & 去掉脚本和样式后提取
 \begin{itemize}
   \item 整次检索最多 10 秒。翻页游标 15 分钟后失效。
   \item 检索不使用个人 Slack 身份，也不逐频道调用 Slack 的权限接口。Group 中的所有 Agent 使用相同的检索范围。
-  \item 检索结果带有读取受众标签。
 \end{itemize}
 
 \subsection{数据时效与删除}
@@ -1061,14 +1043,13 @@ Slack 文档（Canvas） & \code{document_text} & 去掉脚本和样式后提取
 功能 & 谁可以看到或修改 \\
 \midrule
 \endhead
-记忆文件 & Router 可读写。工作区 owner 在系统文件中可查看和编辑。普通 Worker 不能访问。数据策略为“强制”时，私有来源的信息只能写入 \code{/memory/scoped}。 \\
+记忆文件 & Router 可读写。工作区 owner 在系统文件中可查看和编辑。普通 Worker 不能访问。 \\
 任务搜索 & 有权访问该 Group 的用户；受限会话只能搜到自己的会话。 \\
-Router 标准会话 & 所有渠道的消息进入同一个会话。消息的受众标签在压缩后仍然保留，摘要不会放宽信息的可见范围。 \\
+Router 标准会话 & 所有渠道的消息进入同一个会话。 \\
 Session 历史工具 & 只有该 Session 的 Agent。 \\
-精简工作区 & Group 中所有 Agent 都能看到。只有工作区 owner 能在 Comma 中编辑。轮次检查读取的消息不按数据策略过滤。 \\
+精简工作区 & Group 中所有 Agent 都能看到。只有工作区 owner 能在 Comma 中编辑。 \\
 Worker 记忆咨询 & Router 向同一 Group 的过去 Worker 提问。 \\
 Slack 索引 & Group 中所有 Agent 使用相同范围，包括机器人所在的私有频道和私信；每次检索重新检查连接和 Group。 \\
-审阅人 & Comma for Teams 数据策略中的审阅人可以向助手查询 Agent Swarm 中的所有内容，包括 Group 记忆。 \\
 \bottomrule
 \end{longtable}
 
@@ -1088,7 +1069,7 @@ Slack 索引 & Group 中所有 Agent 使用相同范围，包括机器人所在�
 
 \textbf{Agent 会把私聊中的信息写进全 Group 可见的记忆吗？}
 
-取决于 Agent Swarm 的数据策略。模式为“强制”时，这类写入会被拒绝，信息只能写入受众受限的 \code{/memory/scoped} 笔记。模式为“审计”时，系统只记录不拒绝；为“关闭”时不检查。企业管理员可以先用“审计”观察，再切换到“强制”。
+会。记忆文件属于整个 Group，Router 在每个会话中都能读取。请不要让 Router 记住私聊中只应由少数人知道的信息；已经记住的，可以让 Router 删除，或由工作区 owner 在 \textbf{云盘 › 系统文件} 中删除。企业管理员可以在 \textbf{数据策略} 页面限制谁可以让助手修改记忆。
 
 \textbf{作为企业管理员，我想让 Router 忘掉之前的所有对话。}
 

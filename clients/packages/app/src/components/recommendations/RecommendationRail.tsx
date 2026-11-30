@@ -8,6 +8,7 @@ import {
   useTaskSummary,
 } from "../tasks/useTaskArchive";
 import { useProductInboxGroupId } from "../../product-inbox";
+import { useWorkspaces } from "../activeWorkspace";
 import { TaskArchiveMenu } from "@comma/ui/components/task-workspace/TaskArchiveMenu";
 import type {
   RecommendationAction,
@@ -211,23 +212,34 @@ export const RecommendationRail = memo(function RecommendationRail({
   // briefing most members have lands where its placeholder was. A refresh
   // keeps the current briefing on screen; only the refresh control spins.
   const initialLoading = !envelope && !error && !isRefreshing;
+  const workspacesValue = useWorkspaces(active);
+  const workspaceReady = workspacesValue?.status === "ready";
+  const isTeamWorkspace =
+    workspacesValue?.workspaces.find((w) => w.id === workspaceId)?.kind === "team";
   useEffect(() => {
-    if (!active || !envelope) return;
+    if (!active || !envelope || !workspaceReady) return;
     if (
       (envelope.state === "error" || envelope.state === "stale") &&
       envelope.lastError === "insufficient_credits"
     ) {
       if (creditNoticeWorkspaceRef.current !== workspaceId) {
         creditNoticeWorkspaceRef.current = workspaceId;
-        showOutOfCreditsToast(locale, undefined, {
-          title: messagesRef.current.recommendations_out_of_credits_title(),
-          description: messagesRef.current.recommendations_out_of_credits_detail(),
-        });
+        showOutOfCreditsToast(
+          locale,
+          undefined,
+          isTeamWorkspace
+            ? { isTeamWorkspace: true }
+            : {
+                title: messagesRef.current.recommendations_out_of_credits_title(),
+                description:
+                  messagesRef.current.recommendations_out_of_credits_detail(),
+              }
+        );
       }
     } else {
       creditNoticeWorkspaceRef.current = null;
     }
-  }, [active, envelope, locale, workspaceId]);
+  }, [active, envelope, isTeamWorkspace, locale, workspaceId, workspaceReady]);
 
   const snapshotCards = envelope?.snapshot?.cards;
   const snapshotKey = envelope?.snapshot

@@ -314,7 +314,6 @@ defmodule BridgeForTeams.PaidSignup do
     with :ok <- managed_account(org.billing_account_id),
          seats when is_integer(seats) and seats >= 100 and seats <= 2_147_483_647 <-
            seat_count(requested_seats),
-         true <- seats >= Memberships.count_org_members(org.id),
          {:ok, plan} <- fetch_stripe_teams_plan(),
          {:ok, customer} <-
            BillingStripe.ensure_customer(%{
@@ -342,7 +341,6 @@ defmodule BridgeForTeams.PaidSignup do
         idempotency_key: "teams:renew:" <> SystemsRuntime.Proc.uuid()
       })
     else
-      false -> {:error, :teams_seats_below_members}
       {:error, _} = error -> error
       _ -> {:error, :invalid_teams_signup}
     end
@@ -1104,8 +1102,7 @@ defmodule BridgeForTeams.PaidSignup do
 
   defp renew_stripe_with_quote(org, attrs, snapshot, base_url) do
     requested_seats = if is_map(attrs), do: attrs["seats"], else: attrs
-    live_min = max(100, Memberships.count_org_members(org.id))
-    required_min = max(snapshot["stripe_min_seats"] || 100, live_min)
+    required_min = max(snapshot["stripe_min_seats"] || 100, 100)
 
     with :ok <- managed_account(org.billing_account_id),
          {:ok, seats} <- validate_stripe_seat_min(requested_seats, required_min),
@@ -1344,19 +1341,12 @@ defmodule BridgeForTeams.PaidSignup do
     end
   end
 
-  defp validate_m2square_renewal_eligibility(org, cov, seats) do
-    validate_m2square_renewal_snapshot(cov, Memberships.count_org_members(org.id), seats)
+  defp validate_m2square_renewal_eligibility(_org, cov, seats) do
+    validate_m2square_renewal_snapshot(cov, seats)
   end
 
-  defp validate_m2square_renewal_snapshot(cov, member_count, seats) do
-    min_required =
-      max(
-        30,
-        max(
-          member_count,
-          if(cov.active, do: cov.licensed_seats, else: 0)
-        )
-      )
+  defp validate_m2square_renewal_snapshot(cov, seats) do
+    min_required = max(30, if(cov.active, do: cov.licensed_seats, else: 0))
 
     cond do
       cov.has_active_stripe_subscription or (cov.active and cov.provider != "m2square") ->
@@ -1419,9 +1409,7 @@ defmodule BridgeForTeams.PaidSignup do
                 {:error, reason} -> repo.rollback(reason)
               end
 
-            member_count = Memberships.count_org_members(params.product_owner_id)
-
-            case validate_m2square_renewal_snapshot(cov, member_count, params.seats) do
+            case validate_m2square_renewal_snapshot(cov, params.seats) do
               :ok -> :ok
               {:error, reason} -> repo.rollback(reason)
             end
@@ -2478,8 +2466,7 @@ defmodule BridgeForTeams.PaidSignup do
   defp renewal_lock_conflict?(repo, locked, now) do
     case BillingCore.TeamsAccess.coverage_in_repo(repo, locked.billing_account_id, now) do
       {:ok, cov} ->
-        member_count = Memberships.count_org_members(locked.product_owner_id)
-        min_required = max(30, max(member_count, if(cov.active, do: cov.licensed_seats, else: 0)))
+        min_required = max(30, if(cov.active, do: cov.licensed_seats, else: 0))
 
         current_target_slot =
           "after:" <> (Orders.prior_paid_cycle_id(repo, locked.billing_account_id) || "none")

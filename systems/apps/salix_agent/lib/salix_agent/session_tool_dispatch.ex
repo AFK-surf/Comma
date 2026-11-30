@@ -8,22 +8,15 @@ defmodule SalixAgent.SessionToolDispatch do
   state and return their real provider result.
 
   `RecommendationPolicy` and the optional `InspectorPolicy` decide whether the
-  tool may run at all in this session. `SalixAgent.IFC.Check` then decides
-  whether the *content* this effect declares may reach the destination its
-  parameters name (`docs/verification.md` §9); it calls
-  the pure kernel once per effect and turns a refusal into a `guidance`
-  result. Both refusals are archived with the call that caused them.
+  tool may run at all in this session. A refusal is archived with the call
+  that caused it.
   """
 
-  alias SalixAgent.IFC
   alias SalixAgent.{Tools, VisibleReplyPolicy}
 
   @doc false
   def execute(calls, ctx) when is_list(calls) and is_map(ctx) do
     calls = Tools.prepare_for_dispatch(calls, ctx)
-    # Carry the whole round's label into each dependency, before it can finish
-    # asynchronously and bypass the returned-batch stamping below.
-    ctx = Map.put(ctx, :ifc_round_label, IFC.Check.round_label(calls, ctx))
     {decisions, executable} = authorize(calls, ctx)
     archive_withheld(calls, decisions, ctx)
     decisions = observe_prepared_guidance(calls, decisions, ctx)
@@ -32,22 +25,18 @@ defmodule SalixAgent.SessionToolDispatch do
     |> Tools.execute(Map.put(ctx, :calls_prepared, true))
     |> SalixAgent.TerminalReply.stamp_results(executable)
     |> merge_results(decisions)
-    |> IFC.Check.stamp_results(calls, ctx)
     |> VisibleReplyPolicy.label_results()
   end
 
   @doc false
   def execute_with_async_window(calls, ctx) when is_list(calls) and is_map(ctx) do
     calls = Tools.prepare_for_dispatch(calls, ctx)
-    # Carry the whole round's label into each dependency, before it can finish
-    # asynchronously and bypass the returned-batch stamping below.
-    ctx = Map.put(ctx, :ifc_round_label, IFC.Check.round_label(calls, ctx))
     {decisions, executable} = authorize(calls, ctx)
     archive_withheld(calls, decisions, ctx)
     decisions = observe_prepared_guidance(calls, decisions, ctx)
 
     # The model response and committed intent are complete here. Only the same
-    # calls that passed source, destination and IFC authorization may appear.
+    # calls that passed authorization may appear.
     SalixAgent.SendMessageDraftStream.publish_terminal_reply(executable, ctx)
 
     {executed, pending} =
@@ -57,7 +46,6 @@ defmodule SalixAgent.SessionToolDispatch do
       executed
       |> SalixAgent.TerminalReply.stamp_results(executable)
       |> merge_results(decisions)
-      |> IFC.Check.stamp_results(calls, ctx)
       |> VisibleReplyPolicy.label_results()
 
     {results, pending}
@@ -66,14 +54,12 @@ defmodule SalixAgent.SessionToolDispatch do
   @doc false
   def plan_async_intent(calls, ctx) do
     calls = Tools.prepare_for_dispatch(calls, ctx)
-    ctx = Map.put(ctx, :ifc_round_label, IFC.Check.round_label(calls, ctx))
     {decisions, executable} = authorize(calls, ctx)
 
     if Enum.all?(decisions, &match?({:execute, _}, &1)) do
       case Tools.planned_async_results(executable, ctx) do
         {:ok, results} ->
-          {:ok,
-           results |> IFC.Check.stamp_results(calls, ctx) |> VisibleReplyPolicy.label_results()}
+          {:ok, VisibleReplyPolicy.label_results(results)}
 
         :fallback ->
           :fallback
@@ -83,26 +69,9 @@ defmodule SalixAgent.SessionToolDispatch do
     end
   end
 
-  @doc """
-  Runs the information-flow decision for a batch once and returns the context
-  that carries it, so planning the batch and running it reuse one verdict per
-  call (`SalixAgent.IFC.Check.decide_once/2`).
-  """
-  def decide_ifc_once(calls, ctx) when is_list(calls) and is_map(ctx) do
-    calls = Tools.prepare_for_dispatch(calls, ctx)
-    ctx = Map.put(ctx, :ifc_round_label, IFC.Check.round_label(calls, ctx))
-
-    calls
-    |> policy_decisions(ctx)
-    |> IFC.Check.decide_once(ctx)
-    |> Map.delete(:ifc_round_label)
-  end
-
   defp authorize(calls, ctx) do
     decisions =
-      calls
-      |> policy_decisions(ctx)
-      |> IFC.Check.authorize(ctx)
+      policy_decisions(calls, ctx)
 
     executable =
       Enum.flat_map(decisions, fn
@@ -113,7 +82,6 @@ defmodule SalixAgent.SessionToolDispatch do
     {decisions, executable}
   end
 
-  # Every check that runs before the information-flow decision.
   defp policy_decisions(calls, ctx) do
     calls
     |> Enum.map(&execution_policy_decision(&1, ctx))
@@ -152,16 +120,6 @@ defmodule SalixAgent.SessionToolDispatch do
   end
 
   defp execution_policy_decision(call, ctx) do
-    # Off keeps its existing policy precedence. Enabled declarations are
-    # parameter errors before an effect can enter permission checks.
-    case {IFC.mode(ctx[:ifc_mode]), Tools.prepared_guidance_result(call)} do
-      {:off, _} -> valid_execution_policy_decision(call, ctx)
-      {_, {:ok, result}} -> {:blocked, result}
-      {_, :not_guidance} -> valid_execution_policy_decision(call, ctx)
-    end
-  end
-
-  defp valid_execution_policy_decision(call, ctx) do
     name = call[:name] || call["name"]
     args = call[:args] || call["args"] || %{}
 
@@ -278,7 +236,6 @@ defmodule SalixAgent.SessionToolDispatch do
 
   # Prepared guidance settles here instead of in `Tools.execute`, so it records
   # the tool observation that the executed path records for every result.
-  # Only dispatch records it: `decide_ifc_once/2` plans the same calls again.
   defp observe_prepared_guidance(calls, decisions, ctx) do
     calls
     |> Enum.zip(decisions)

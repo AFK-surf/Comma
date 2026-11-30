@@ -257,7 +257,7 @@ defmodule SalixAgent.RoundConfig do
   end
 
   # The `group.*` tools and their target list follow the Group's
-  # `search_group_ids` and its targets' names and IFC modes, which no agent
+  # `search_group_ids` and its targets' names, which no agent
   # record or catalog revision covers.
   defp group_search_fingerprint(runtime),
     do:
@@ -456,6 +456,8 @@ defmodule SalixAgent.RoundConfig do
           |> Map.put("cloud_vm_retired", group_flags.cloud_vm_retired)
           |> Map.put("sandbox_runtimes", group_flags[:sandbox_runtimes])
           |> Map.put("inspector_policy", runtime_config[:inspector_policy])
+          |> Map.put("workspace_kind", group_flags[:workspace_kind])
+          |> Map.put("org_id", group_flags[:org_id])
 
         config = %{
           platform: platform,
@@ -464,16 +466,6 @@ defmodule SalixAgent.RoundConfig do
           group_id: runtime_config[:group_id],
           condensed_workspace_enabled:
             group_flags.condensed_workspace_enabled and runtime_kind == :internal,
-          ifc_static_prompt:
-            SalixAgent.ToolPolicy.compose_session_prompt(
-              role,
-              role_prompts(role, runtime_config.prompts, group_flags),
-              agent_id,
-              runtime_kind,
-              disclosure,
-              skill_projection,
-              true
-            ),
           system_prompt:
             SalixAgent.ToolPolicy.session_prompt(
               role,
@@ -517,6 +509,7 @@ defmodule SalixAgent.RoundConfig do
       end
 
     cloud_vm_retired = SalixAgent.Sandboxes.cloud_vm_retired?(group)
+    {workspace_kind, org_id} = resolve_workspace_domain(ctx[:group_id], group)
 
     %{
       task_model_selection: SalixAgent.TaskRouting.automatic?(group["task_model_selection"]),
@@ -524,8 +517,34 @@ defmodule SalixAgent.RoundConfig do
       condensed_workspace_enabled: group["condensed_workspace_enabled"] == true,
       cloud_vm_retired: cloud_vm_retired,
       sandbox_runtimes: sandbox_runtimes(role, cloud_vm_retired, ctx[:tenant_id]),
-      router_reply_style: router_reply_style(role, group, ctx[:group_id])
+      router_reply_style: router_reply_style(role, group, ctx[:group_id]),
+      workspace_kind: workspace_kind,
+      org_id: org_id
     }
+  end
+
+  defp resolve_workspace_domain(group_id, group) do
+    workspaces_mod = :"Elixir.Comma.Workspaces"
+
+    from_comma =
+      if is_binary(group_id) and group_id != "" and Code.ensure_loaded?(workspaces_mod) and
+           function_exported?(workspaces_mod, :get_by_group, 1) do
+        try do
+          case apply(workspaces_mod, :get_by_group, [group_id]) do
+            {:ok, %{"kind" => kind} = ws} when is_binary(kind) -> {kind, ws["org_id"]}
+            _ -> nil
+          end
+        rescue
+          _ -> nil
+        catch
+          :exit, _ -> nil
+        end
+      end
+
+    case from_comma do
+      {kind, org_id} -> {kind, org_id}
+      nil -> {group["workspace_kind"], group["org_id"]}
+    end
   end
 
   # A Collaborative Task's Worker shares nothing of the host's Group: neither its
@@ -535,7 +554,9 @@ defmodule SalixAgent.RoundConfig do
       flags
       | condensed_workspace_enabled: false,
         memory_ask_worker_enabled: false,
-        router_reply_style: nil
+        router_reply_style: nil,
+        workspace_kind: nil,
+        org_id: nil
     }
 
   defp isolate_group_flags(flags, _policy), do: flags

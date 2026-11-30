@@ -177,7 +177,7 @@ function OrgPage({ route }: { route: OrgPageRoute }) {
       return (
         <OrgRoute title={messages.dataPolicy.title}>
           {(context) =>
-            adminPage(context, "information_flow", route.org, (ready) => (
+            adminPage(context, "data_policy", route.org, (ready) => (
               <DataPolicyPage org={route.org} swarms={ready.projects} />
             ))
           }
@@ -883,6 +883,11 @@ function OrgMembers({ org }: { org: string }) {
           invite: (invite) => api.inviteMember(org, invite),
           changeRole: (userId, role) => api.changeMemberRole(org, userId, role),
           remove: (userId) => api.removeMember(org, userId),
+          bindComma: (userId, commaEmail) =>
+            api.bindMemberComma(org, userId, commaEmail),
+          unbindComma: (userId) => api.unbindMemberComma(org, userId),
+          adjustCreditCap: (userId, input) =>
+            api.updateMemberCreditCap(org, userId, input),
         }}
       />
     </PageArea>

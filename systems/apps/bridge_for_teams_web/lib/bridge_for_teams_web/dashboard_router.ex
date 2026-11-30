@@ -462,24 +462,11 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
     get("/orgs/:org/data-policy/:project_id", DashboardAPIController, :data_policy)
     patch("/orgs/:org/data-policy/:project_id", DashboardAPIController, :update_data_policy)
 
-    # The fingerprint travels in the JSON body, like a clearance's tag.
-    put(
-      "/orgs/:org/data-policy/:project_id/ssh-hosts",
+    get(
+      "/orgs/:org/data-policy/:project_id/connects/:connect_id/people",
       DashboardAPIController,
-      :restrict_data_policy_ssh_host
+      :data_policy_people
     )
-
-    scope "/orgs/:org/data-policy/:project_id/connects/:connect_id" do
-      get("/people", DashboardAPIController, :data_policy_people)
-      put("/scopes/:scope_id", DashboardAPIController, :classify_data_policy_scope)
-      delete("/scopes/:scope_id", DashboardAPIController, :reset_data_policy_scope)
-      post("/clearances", DashboardAPIController, :grant_data_policy_clearance)
-      # The tag and principal travel in the JSON body: a tag such as `.` or
-      # `..` does not survive as a path segment.
-      delete("/clearances", DashboardAPIController, :withdraw_data_policy_clearance)
-
-      put("/placements/:user_id", DashboardAPIController, :place_data_policy_principal)
-    end
 
     # Feishu / Lark triage: owner/admin pages for one router Agent (`agent` param).
     scope "/orgs/:org/lark-triage" do
@@ -526,6 +513,24 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
     post("/orgs/:org/members", DashboardAPIController, :invite_member)
     patch("/orgs/:org/members/:user_id", DashboardAPIController, :update_member)
     delete("/orgs/:org/members/:user_id", DashboardAPIController, :remove_member)
+
+    put(
+      "/orgs/:org/members/:user_id/comma-binding",
+      DashboardAPIController,
+      :bind_member_comma
+    )
+
+    delete(
+      "/orgs/:org/members/:user_id/comma-binding",
+      DashboardAPIController,
+      :unbind_member_comma
+    )
+
+    patch(
+      "/orgs/:org/members/:user_id/credit-cap",
+      DashboardAPIController,
+      :update_member_credit_cap
+    )
 
     get("/orgs/:org/runners", DashboardAPIController, :runners)
     get("/orgs/:org/runners/onboarding", DashboardAPIController, :runner_onboarding)
@@ -981,7 +986,7 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
     get("/orgs/:org/meetings/past", SPAController, :index)
     get("/orgs/:org/meetings/settings", SPAController, :index)
     get("/orgs/:org/daily-brief", SPAController, :index)
-    get("/orgs/:org/information-flow", SPAController, :index)
+    get("/orgs/:org/data-policy", SPAController, :index)
     # Health replaced the Operations console; old tab bookmarks land on it.
     get("/orgs/:org/operations", SPAController, :index)
     get("/orgs/:org/operations/:tab", SPAController, :index)

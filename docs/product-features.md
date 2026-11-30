@@ -40,7 +40,6 @@ Drive's System Files show the owner the Router's `/memory`, `/imports`, `/Comma`
 Only `memory.write` paths, any episode date included, and the instructions are editable.
 Saving the instructions sets the Router's own `router_system_prompt`. Settings › General › System prompt › Custom instructions edits the same text, and Reset clears it; BFT's Router Configure form edits it for org owners only.
 Clearing them is refused while the shared `system_prompt` would take over.
-Under IFC, a scoped note shows only to its readers and keeps its label.
 
 Use native tests for browser permissions, focus, keychain, protocols, and windows.
 See [Clients](clients.md#browser-and-desktop) for native owners and page authority.

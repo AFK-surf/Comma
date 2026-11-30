@@ -22,7 +22,6 @@ defmodule SalixIM.Provider.Lark.Meetings do
 
   import SalixIM.Provider.Util, only: [str: 1, int_or: 2, maybe_put: 3]
 
-  alias SalixIM.IFC.ReadLabels
   alias SalixIM.Ports.{AgentWorkspace, LarkUserAccounts}
   alias SalixIM.Provider.DocAccess
   alias SalixIM.Provider.Lark.{API, Message, Minutes}
@@ -50,13 +49,7 @@ defmodule SalixIM.Provider.Lark.Meetings do
 
   defp do_call(_agent_id, connect, "lark.list_accounts", _params) do
     with {:ok, accounts} <- accounts(connect) do
-      result = %{"accounts" => Enum.map(accounts, &Map.put(&1, "account", account_ref(&1)))}
-
-      # Which people signed in to the Group is the Group's own setting.
-      case ReadLabels.for_group(connect) do
-        %{} = ifc -> {:ok, Map.put(result, "__ifc__", ifc)}
-        nil -> {:ok, result}
-      end
+      {:ok, %{"accounts" => Enum.map(accounts, &Map.put(&1, "account", account_ref(&1)))}}
     end
   end
 
@@ -128,7 +121,6 @@ defmodule SalixIM.Provider.Lark.Meetings do
                  "user_id_type" => "open_id"
                }) do
           meeting = data["meeting"] || %{}
-          participants = List.wrap(meeting["participants"])
 
           result =
             %{
@@ -139,15 +131,7 @@ defmodule SalixIM.Provider.Lark.Meetings do
             }
             |> put_recording(as_user, meeting_id)
 
-          {:ok,
-           labelled(
-             result,
-             connect,
-             Enum.reject(
-               [account["open_id"] | Enum.map(participants, &(&1["id"] || &1["user_id"]))],
-               &is_nil/1
-             )
-           )}
+          {:ok, result}
         end
       end)
     end
@@ -176,7 +160,7 @@ defmodule SalixIM.Provider.Lark.Meetings do
           }
 
           with {:ok, result} <- with_transcript(agent_id, as_user, note_id, type, params, result) do
-            {:ok, labelled(result, connect, [account["open_id"]])}
+            {:ok, result}
           end
         end
       end)
@@ -196,7 +180,7 @@ defmodule SalixIM.Provider.Lark.Meetings do
         with {:ok, as_user} <- as_user(agent_id, connect, account),
              {:ok, data} <-
                API.post_read(as_user, "/im/v1/message_links/query", %{"message_link_url" => url}) do
-          {:ok, message_link_result(connect, account, url, data)}
+          {:ok, message_link_result(account, url, data)}
         end
       end)
       |> case do
@@ -324,34 +308,28 @@ defmodule SalixIM.Provider.Lark.Meetings do
 
         _ ->
           {:ok,
-           labelled(
-             %{
-               key => found,
-               "has_more" => Enum.any?(results, &match?({:ok, _, _, true, _}, &1)),
-               "next_pages" =>
-                 for(
-                   {:ok, account, _items, true, token} <- results,
-                   token = blank_nil(token),
-                   do: %{"account" => account_ref(account), "page_token" => token}
-                 ),
-               "failed_accounts" =>
-                 for({:error, account, reason} <- results, do: failure(account, reason))
-             }
-             |> maybe_put("guidance", guidance)
-             |> maybe_put(
-               "more_accounts",
-               if(next_from,
-                 do: %{
-                   "accounts_from" => next_from,
-                   "guidance" =>
-                     "More signed-in accounts remain: call again with accounts_from to search as them."
-                 }
-               )
-             ),
-             connect,
-             # Labelled by the identities whose items it returns: the app's
-             # unknown audience only when the app found something.
-             for({:ok, account, [_ | _], _more?, _token} <- results, do: account["open_id"])
+           %{
+             key => found,
+             "has_more" => Enum.any?(results, &match?({:ok, _, _, true, _}, &1)),
+             "next_pages" =>
+               for(
+                 {:ok, account, _items, true, token} <- results,
+                 token = blank_nil(token),
+                 do: %{"account" => account_ref(account), "page_token" => token}
+               ),
+             "failed_accounts" =>
+               for({:error, account, reason} <- results, do: failure(account, reason))
+           }
+           |> maybe_put("guidance", guidance)
+           |> maybe_put(
+             "more_accounts",
+             if(next_from,
+               do: %{
+                 "accounts_from" => next_from,
+                 "guidance" =>
+                   "More signed-in accounts remain: call again with accounts_from to search as them."
+               }
+             )
            )}
       end
     end
@@ -477,10 +455,8 @@ defmodule SalixIM.Provider.Lark.Meetings do
   end
 
   # The copied messages as `lark.get_message` gives a message. The chat
-  # they came from is named only when Lark lets this identity see it. The
-  # result carries the label of that chat when Lark names it, else of the
-  # identity that read it.
-  defp message_link_result(connect, account, url, data) do
+  # they came from is named only when Lark lets this identity see it.
+  defp message_link_result(account, url, data) do
     messages =
       for %{} = wrapper <- List.wrap(data["messages"]),
           %{} = message <- [wrapper["message"] || wrapper],
@@ -489,20 +465,14 @@ defmodule SalixIM.Provider.Lark.Meetings do
     chat = if is_map(data["chat_info"]), do: data["chat_info"], else: %{}
     chat_id = blank_nil(chat["chat_id"])
 
-    result =
-      %{
-        "account" => account_ref(account),
-        "url" => url,
-        "messages" => messages,
-        "chat_id" => chat_id,
-        "chat" => if(chat["is_authorized"] == true, do: Map.drop(chat, ["is_authorized"]))
-      }
-      |> Map.reject(fn {_key, value} -> is_nil(value) end)
-
-    case chat_id && ReadLabels.for_scope(connect, chat_id) do
-      %{} = ifc -> Map.put(result, "__ifc__", ifc)
-      _unnamed -> labelled(result, connect, [account["open_id"]])
-    end
+    %{
+      "account" => account_ref(account),
+      "url" => url,
+      "messages" => messages,
+      "chat_id" => chat_id,
+      "chat" => if(chat["is_authorized"] == true, do: Map.drop(chat, ["is_authorized"]))
+    }
+    |> Map.reject(fn {_key, value} -> is_nil(value) end)
   end
 
   # ---------------------------------------------------------------------------
@@ -695,18 +665,6 @@ defmodule SalixIM.Provider.Lark.Meetings do
   # Read as people, the result is labelled with them. What the app itself
   # found has no audience this module can name, so it gets the fail-closed
   # label.
-  defp labelled(result, connect, open_ids) do
-    audience = fn ->
-      if nil in open_ids,
-        do: {:error, :read_as_app},
-        else: {:ok, %{"user_ids" => open_ids |> Enum.map(&str/1) |> Enum.uniq()}}
-    end
-
-    case ReadLabels.for_document(connect, audience) do
-      nil -> result
-      ifc -> Map.put(result, "__ifc__", ifc)
-    end
-  end
 
   defp blank_nil(value) do
     case str(value) do

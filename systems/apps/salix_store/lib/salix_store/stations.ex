@@ -364,21 +364,39 @@ defmodule SalixStore.Stations do
   """
   def issue_credential(tenant_id, group_id, user, device, session)
       when is_map(user) and is_map(session) do
-    with {:ok, role} <- member_role(tenant_id, group_id, user["id"]),
-         true <- valid_id?(device) || {:error, :invalid_device} do
-      Credential.issue(
-        %{
-          "sub" => user["id"],
-          "email" => user["email"],
-          "name" => user["name"] || "",
-          "ws" => workspace_id(tenant_id, group_id),
-          "role" => role,
-          "device" => device,
-          "sid" => session["id"]
-        },
-        session["expires_at"]
-      )
-    end
+    StationMembers.with_credential_lock(group_id, fn ->
+      case Repo.transaction(fn ->
+             Revocations.lock_group_lifecycle!(Repo, group_id)
+
+             with {:ok, role} <- member_role(tenant_id, group_id, user["id"]),
+                  true <- valid_id?(device) || {:error, :invalid_device} do
+               now = SystemsClock.system_time(:second)
+
+               issued_at =
+                 case Revocations.max_revoked_at(Repo, group_id, "sub", user["id"]) do
+                   max_rev when is_integer(max_rev) and now <= max_rev -> max_rev + 1
+                   _ -> now
+                 end
+
+               Credential.issue(
+                 %{
+                   "sub" => user["id"],
+                   "email" => user["email"],
+                   "name" => user["name"] || "",
+                   "ws" => workspace_id(tenant_id, group_id),
+                   "role" => role,
+                   "device" => device,
+                   "sid" => session["id"]
+                 },
+                 session["expires_at"],
+                 issued_at
+               )
+             end
+           end) do
+        {:ok, result} -> result
+        {:error, reason} -> {:error, reason}
+      end
+    end)
   end
 
   defp member_role(tenant_id, group_id, user_id) do

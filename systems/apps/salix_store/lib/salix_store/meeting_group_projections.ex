@@ -11,7 +11,7 @@ defmodule SalixStore.MeetingGroupProjections do
   Modeled in `tla/salix/MeetingGroupIndex.tla`.
   """
 
-  alias SalixStore.Repo
+  alias SalixStore.{Keys, Repo}
 
   @marker_name "meeting_group_projection_v1"
   @max_limit 50
@@ -276,6 +276,45 @@ defmodule SalixStore.MeetingGroupProjections do
   catch
     :exit, _reason -> {:error, :unavailable}
   end
+
+  @doc """
+  Count rows whose meeting state key (`SalixStore.Keys.meet_state/1`) lies
+  after the key of `after_id` and up to the key of `through_id`. `nil` leaves
+  that side open. The range follows S3 LIST key order, which differs from
+  meeting id order when one id is a prefix of another.
+  """
+  @spec count_state_key_range(String.t() | nil, String.t() | nil) ::
+          {:ok, non_neg_integer()} | {:error, :invalid | :unavailable}
+  def count_state_key_range(after_id, through_id) do
+    if valid_range_bound?(after_id) and valid_range_bound?(through_id) do
+      case Repo.query(
+             """
+             SELECT count(*) FROM meeting_group_projections
+             WHERE ($1::text IS NULL OR ($3 || meeting_id || $4) COLLATE "C" > $1::text COLLATE "C")
+               AND ($2::text IS NULL OR ($3 || meeting_id || $4) COLLATE "C" <= $2::text COLLATE "C")
+             """,
+             [state_key(after_id), state_key(through_id) | state_key_affixes()]
+           ) do
+        {:ok, %{rows: [[count]]}} -> {:ok, count}
+        {:error, _reason} -> {:error, :unavailable}
+      end
+    else
+      {:error, :invalid}
+    end
+  rescue
+    _exception -> {:error, :unavailable}
+  catch
+    :exit, _reason -> {:error, :unavailable}
+  end
+
+  defp valid_range_bound?(nil), do: true
+  defp valid_range_bound?(id) when is_binary(id), do: valid_identity?(id)
+  defp valid_range_bound?(_id), do: false
+
+  defp state_key_affixes, do: String.split(Keys.meet_state("\0"), "\0")
+
+  defp state_key(nil), do: nil
+  defp state_key(id), do: Keys.meet_state(id)
 
   defp valid_identity?(value),
     do: value != "" and String.valid?(value) and String.trim(value) != ""

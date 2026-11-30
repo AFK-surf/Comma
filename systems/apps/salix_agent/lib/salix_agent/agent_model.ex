@@ -71,12 +71,27 @@ defmodule SalixAgent.AgentModel do
     end
   end
 
-  @doc "The live LLM options of an Agent record."
+  @doc """
+  The live LLM options of an Agent record, with the record's own handover
+  defaults (`with_handover/2`).
+  """
   @spec resolve_llm(map()) :: {:ok, term()} | {:error, term()}
   def resolve_llm(rec) when is_map(rec) do
     with {:ok, choice, _source} <- choice(rec),
-         do: ModelChoice.resolve_llm(choice, rec["tenant_id"])
+         {:ok, llm} <- ModelChoice.resolve_llm(choice, rec["tenant_id"]),
+         do: {:ok, with_handover(llm, rec)}
   end
+
+  @doc """
+  LLM options with the Agent record's own handover defaults (its `"handover"`
+  map, read by `SalixAgent.Handover`). Options that are not a map, or a record
+  without such a map, stay as they are.
+  """
+  @spec with_handover(term(), map()) :: term()
+  def with_handover(llm, %{"handover" => %{} = settings}) when is_map(llm),
+    do: Map.put(llm, "handover", settings)
+
+  def with_handover(llm, _rec), do: llm
 
   @doc """
   The live LLM options of an Agent. Choice and platform model edits apply on

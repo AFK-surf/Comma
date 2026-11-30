@@ -478,7 +478,7 @@ defmodule Salix.Control.Plugins do
       "plugin_id" => "google",
       "name" => "Google Workspace",
       "description" =>
-        "Developer Preview search across Gmail, Drive, Calendar, and Chat through Google OAuth.",
+        "Gmail, Google Drive, Google Calendar and Google Chat: Developer Preview search through Google OAuth.",
       "ui" => %{"brand" => "google"},
       "default_enabled" => false,
       "setup" => %{
@@ -567,7 +567,7 @@ defmodule Salix.Control.Plugins do
       "name" => "Monoid",
       "summary" => "Run Comma Tasks on your Monoid agents",
       "description" =>
-        "Connect a Monoid workspace through one of its stations. Comma runs Tasks on that station and sees chats and usage from the whole workspace.",
+        "Monoid (still.fail) agents run Comma Tasks: connect a Monoid workspace through one of its stations. Comma runs Tasks on that station and sees chats and usage from the whole workspace.",
       "ui" => %{"brand" => "stillfail"},
       "default_enabled" => false,
       "setup" => %{
@@ -591,7 +591,7 @@ defmodule Salix.Control.Plugins do
       "name" => "Google Colab",
       "summary" => "Run GPU workloads on Google Colab",
       "description" =>
-        "Connect your Google Colab account so agents can run PyTorch, CUDA, rendering, and ML workloads on Colab GPUs.",
+        "GPU compute on Google Colab: connect your Google Colab account so agents can run PyTorch, CUDA, rendering, and ML workloads on Colab GPUs.",
       "ui" => %{
         "brand" => "google-colab",
         "category" => "Compute",

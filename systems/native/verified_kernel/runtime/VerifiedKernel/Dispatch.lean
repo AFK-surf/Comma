@@ -3,7 +3,6 @@ import VerifiedKernel.ETF
 import VerifiedKernel.Session.Kernel
 import VerifiedKernel.Schema
 import VerifiedKernel.Session.Query
-import VerifiedKernel.IFC.Dispatch
 import VerifiedKernel.AgentLoop.Dispatch
 import VerifiedKernel.Proactive.Dispatch
 import VerifiedKernel.Provider.Dispatch
@@ -35,7 +34,6 @@ def dispatch : Term → Term
     match Proactive.invoke operation payload with
     | .ok result => ok result
     | .error code => error "proactive" code
-  | .tuple [.integer 1, .atom "ifc", .integer 1, operation, payload] => ok (IFC.invoke operation payload)
   | .tuple [.integer 1, .atom "codec", .integer 1, .atom "roundtrip", payload] => ok payload
   | _ => error "wire" "unsupported_request"
 

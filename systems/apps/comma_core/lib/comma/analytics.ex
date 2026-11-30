@@ -23,8 +23,10 @@ defmodule Comma.Analytics do
   `telegram`, `initiator_kind`: `human` or `agent`).
   `comma_integration_connected` observes tracked plugin OAuth commits
   (`integration`: `plugin`) and iMessage or Telegram bindings (`integration`:
-  `imessage` or `telegram`). Other connection mechanisms are outside that
-  event's coverage.
+  `imessage` or `telegram`, with IM guest conversions setting `source`:
+  `im_guest_claim` or `im_guest_displaced`, `entry_verified`, and
+  `replaced_existing`). Other connection mechanisms are outside that event's
+  coverage.
   `comma_integration_disconnected` observes an iMessage or Telegram binding
   removal (`integration`: `imessage` or `telegram`).
   `comma_channel_message_received` observes a bound person's iMessage or
@@ -61,6 +63,7 @@ defmodule Comma.Analytics do
   @events ~w(comma_workspace_ready comma_user_message_committed comma_task_review_accepted comma_integration_connect_started comma_integration_connected comma_integration_disconnected comma_channel_message_received comma_task_created comma_task_ended comma_checkout_created comma_checkout_failed comma_checkout_completed
             comma_code_redeemed comma_store_purchase_started comma_store_purchase_completed)
   @properties ~w(workspace_id conversation_id message_id conversation_kind initiator_kind integration
+                 source entry_verified replaced_existing
                  task_kind runtime model mini_app status duration_ms model_calls input_tokens
                  cached_tokens output_tokens files_changed lines_added lines_deleted pull_request_state
                  plan_key package_code checkout_mode payment_status failure_kind redeem_kind
@@ -223,6 +226,9 @@ defmodule Comma.Analytics do
   defp valid_property?("initiator_kind", value), do: value in ~w(human agent system)
   defp valid_property?("conversation_kind", value), do: value in ~w(user_chat agent_task)
   defp valid_property?("integration", value), do: value in ~w(plugin imessage telegram)
+  defp valid_property?("source", value), do: value in ~w(im_guest_claim im_guest_displaced)
+  defp valid_property?("entry_verified", value), do: is_boolean(value)
+  defp valid_property?("replaced_existing", value), do: is_boolean(value)
   defp valid_property?("task_kind", value), do: value in ~w(coding sandbox station cloud)
   defp valid_property?("runtime", value), do: value in ~w(claude codex salix default)
   defp valid_property?("mini_app", value), do: is_boolean(value)

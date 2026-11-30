@@ -1,9 +1,8 @@
 defmodule SalixMeet.PreparationAuthority do
   @moduledoc "Organization authority for one live meeting research assignment."
 
-  # FORMAL-SPEC: VerifiedKernel.IFC.System.Gates.commandScope.
-  # Current assignment and revocation checks discharge this host obligation.
-  # Runtime tests cover cleanup after revocation; Lean does not prove this adapter.
+  # Current assignment and revocation checks decide this authority. Runtime
+  # tests cover cleanup after revocation.
 
   alias SalixIM.{Conversations, GroupDirectory}
   alias SalixMeet.{CalendarEnrollmentCache, MeetingPlan, PreparationTask}
@@ -39,7 +38,7 @@ defmodule SalixMeet.PreparationAuthority do
 
     with "agent" <- record["source_actor_type"],
          {:ok, scope} <- seal_scope(record["agent_group_id"], scope) do
-      {:ok, principal} = SalixIFC.Codec.encode_principal({:agent, scope["agent_id"]})
+      {:ok, principal} = SalixAgent.Principal.encode({:agent, scope["agent_id"]})
       {:ok, scope, principal}
     else
       _ -> :none
@@ -73,16 +72,12 @@ defmodule SalixMeet.PreparationAuthority do
            "session_id" => session_id
          },
          {:ok, plan} <- validate(hints["group_id"], scope),
-         {:ok, principal} <- SalixIFC.Codec.encode_principal({:agent, scope["agent_id"]}) do
+         {:ok, principal} <- SalixAgent.Principal.encode({:agent, scope["agent_id"]}) do
       origin = %{
         "provider" => "schedule",
         "schedule_id" => id,
         "meeting_preparation" => scope,
-        "ifc" => %{
-          "integrity" => "command",
-          "principal" => principal,
-          "label" => ["conversation|" <> plan["conversation_id"]]
-        }
+        "authority" => SalixAgent.Principal.command(principal)
       }
 
       # Generic schedule edits cannot replace the organization command.

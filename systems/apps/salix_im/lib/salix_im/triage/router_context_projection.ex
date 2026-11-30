@@ -79,17 +79,7 @@ defmodule SalixIM.Triage.RouterContextProjection do
                  "connect_id" => target["connect_id"],
                  "channel_id" => target["channel_id"],
                  "thread_ts" => target["thread_ts"],
-                 "task_conversation_id" => payload["task_conversation_id"],
-                 "ifc" =>
-                   Map.merge(
-                     SalixIM.IFC.ReadLabels.for_scope(connect, target["channel_id"]) ||
-                       %{
-                         "label" => [
-                           "scope|" <> target["connect_id"] <> "|" <> target["channel_id"]
-                         ]
-                       },
-                     %{"integrity" => "data"}
-                   )
+                 "task_conversation_id" => payload["task_conversation_id"]
                }
              }
            ) do

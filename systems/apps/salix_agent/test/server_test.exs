@@ -19,8 +19,6 @@ defmodule SalixAgent.ServerTest do
     SalixAgent.TestSupport.stop_all_agents()
     prev = SystemsRuntime.get_env(:salix_store, :s3_backend)
     prev_llm = SystemsRuntime.get_env(:salix_agent, :llm)
-    prev_summarizer = SystemsRuntime.get_env(:salix_agent, :summarizer)
-    prev_compaction_threshold = SystemsRuntime.get_env(:salix_agent, :compaction_threshold)
     prev_env_dispatch = SystemsRuntime.get_env(:salix_agent, :env_dispatch)
     prev_im_provider = SystemsRuntime.get_env(:salix_agent, :im_provider_mod)
     prev_visible_reply = SystemsRuntime.get_env(:salix_agent, :visible_reply_mod)
@@ -35,8 +33,6 @@ defmodule SalixAgent.ServerTest do
       SalixAgent.TestSupport.stop_all_agents()
       SystemsRuntime.put_env(:salix_store, :s3_backend, prev)
       put_or_delete_env(:salix_agent, :llm, prev_llm)
-      put_or_delete_env(:salix_agent, :summarizer, prev_summarizer)
-      put_or_delete_env(:salix_agent, :compaction_threshold, prev_compaction_threshold)
       put_or_delete_env(:salix_agent, :env_dispatch, prev_env_dispatch)
       put_or_delete_env(:salix_agent, :im_provider_mod, prev_im_provider)
       put_or_delete_env(:salix_agent, :visible_reply_mod, prev_visible_reply)
@@ -327,15 +323,22 @@ defmodule SalixAgent.ServerTest do
         {:round_messages, messages}
       )
 
-      {:assistant, "done",
-       [
-         %{
-           id: "capture_round_end_turn",
-           name: "end_turn",
-           args: %{"outcome" => "done"}
-         }
-       ]}
+      calls = [
+        %{
+          id: "capture_round_end_turn",
+          name: "end_turn",
+          args: %{"outcome" => "done"}
+        }
+      ]
+
+      # A test may report the prompt size of the next request.
+      case SystemsRuntime.PersistentTerm.get({__MODULE__, :usage}, nil) do
+        nil -> {:assistant, "done", calls}
+        tokens -> {:assistant, "done", calls, nil, %{"usage" => %{"input_tokens" => tokens}}}
+      end
     end
+
+    def set_usage(tokens), do: SystemsRuntime.PersistentTerm.put({__MODULE__, :usage}, tokens)
 
     @impl true
     def complete_stream(messages, tools, _on_delta), do: complete(messages, tools)
@@ -1100,17 +1103,14 @@ defmodule SalixAgent.ServerTest do
              List.last(SalixAgent.InternalSession.get(session, :messages)).id
   end
 
-  test "auto-compaction runs before starting an over-budget round", %{agent: a} do
+  test "an over-budget round hands over before it starts", %{agent: a} do
     large = String.duplicate("oversized-context ", 40)
 
     SystemsRuntime.put_env(:salix_agent, :llm, CaptureRoundLLM)
-    SystemsRuntime.put_env(:salix_agent, :compaction_threshold, 100_000)
-
-    SystemsRuntime.put_env(:salix_agent, :summarizer, fn _prev_summary, live_messages ->
-      "compacted #{length(live_messages)} messages"
-    end)
-
     CaptureRoundLLM.set_owner(SystemsRuntime.Proc.self())
+    # The first request reports more than 90% of the default 128,000 window.
+    CaptureRoundLLM.set_usage(200_000)
+    on_exit(fn -> SystemsRuntime.PersistentTerm.erase({CaptureRoundLLM, :usage}) end)
 
     _pid = start_control_agent!(a)
 
@@ -1124,7 +1124,7 @@ defmodule SalixAgent.ServerTest do
     settled_through = SalixAgent.InternalSession.last_ack_message_id(settled)
     assert settled_through > 0
 
-    SystemsRuntime.put_env(:salix_agent, :compaction_threshold, 100)
+    CaptureRoundLLM.set_usage(nil)
 
     {:ok, :created} =
       deliver(a, "u2", %{
@@ -1140,14 +1140,12 @@ defmodule SalixAgent.ServerTest do
     refute Enum.any?(contents, &String.contains?(&1, large))
     assert Enum.any?(contents, &String.contains?(&1, "fresh exact input"))
 
-    expected_summary =
-      "compacted #{length(SalixAgent.InternalSession.get(settled, :messages))} messages"
-
-    assert Enum.any?(contents, &String.contains?(&1, expected_summary))
+    assert Enum.any?(contents, &String.contains?(&1, "<context-handover"))
 
     session = read_session!(a, "ses1_0000000000000000920")
     assert SalixAgent.InternalSession.compacted_through(session) == settled_through
-    assert SalixAgent.InternalSession.get(session, :summary) =~ expected_summary
+    assert SalixAgent.InternalSession.get(session, :summary) == nil
+    assert SalixAgent.InternalSession.get(session, :handover)["reason"] == "context_limit"
   end
 
   test "tool round persists results in call order, then finalizes", %{agent: a} do

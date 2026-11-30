@@ -22,7 +22,8 @@ Host events:
   `:prepared`, or `:speculative` for an activation whose fence the host
   already started. A pending runtime failure notice turns a normal or
   prepared round into a `:guard` round.
-- `{:compact, mode, facts, continuation}`: an explicit compaction.
+- `{:compact, mode, facts, continuation}`: an explicit handover (`mode` is
+  `:handover` or `:clear`), or an automatic check (`:maybe_compact`).
 - `{:loop, machine, event}`: one loop run that ends with the host.
 - `{:model, response}`: a model call answered. `{:model_lost, facts}`: it
   ended without a response; `facts` holds the failure's `detail` and the
@@ -53,10 +54,10 @@ Effects the host answers:
   were committed or not. An error `{:unstarted, detail}` from a
   refresh, a round preparation, or a model call records a call that never
   started.
-- Compaction: `{:compaction_facts, mode}`, `:compaction_config`,
-  `{:compaction_prompt, plan}`, `{:summarize, plan, prompt}` (answered with
-  `:started`; the outcome follows as `{:done, outcome}`), and
-  `{:compacted, result, continuation}`.
+- Handover: `{:compaction_facts, mode}` (answered with the host's cache
+  facts) and `{:compacted, result, continuation}`. A handover makes no model
+  call: the kernel decides it and its events in one step, and the host commits
+  them. A handover commit that meets a newer revision is decided again on it.
 - Loop: `{:notify, kind, data}`, `{:set_timer, kind, data}`,
   `{:cancel_timer, kind}`, `{:fact, request}`, and the loop data effects
   `{:build_record, spec}`, `{:run_tools, calls, flags}`,
@@ -64,8 +65,7 @@ Effects the host answers:
   pending, results}`. The host answers these with the next loop event, built
   with the `LoopHost` queries and its own context.
 
-Effects that end the step: `:idle`, `:await` (a model call or compaction
-runs), `:reprocess` (process again later), `{:apply_recovery, recovery}` for
+Effects that end the step: `:idle`, `:await` (a model call runs), `:reprocess` (process again later), `{:apply_recovery, recovery}` for
 a recovery that does not continue, `{:loop_end, outcome}`,
 `{:fast_end, outcome}`, `{:recovery_failure, stage, reason}`,
 `{:round_failure, reason}`, and `{:activation_error, reason}`. A step that
@@ -286,17 +286,24 @@ private def afterLost (state machine : Term) : KernelM Step := do
   if transcript || arrived || (← ask state "guard_disposition_pending?").truthy then return finish (a "reprocess")
   return finish (a "idle")
 
+/-! ## Handover -/
+
+/-- One handover decision on this revision, and its commit. A handover commit
+is rebuilt: on a newer revision the decision runs again, so it never commits
+a boundary that the newer transcript moved. -/
+private def handoverStep (state machine : Term) : KernelM Step := do
+  match ← ask state "compaction_prepare" (.tuple [get machine "mode", get machine "facts"]) with
+  | .tuple [.atom "done", result, events] =>
+    if (wrap events).isEmpty then return .next machine (.tuple [a "compacted", .tuple [a "ok", result]])
+    let archive := Term.bool (result.get (b "status") == b "handed_over")
+    return emitIn (set machine [("result", result), ("rebuild", a "handover")]) "compaction_commit"
+      (.tuple [a "commit", events, list [], .map [(b "archive", archive)]])
+  | other => fail "invalid_compaction_prepare" [other]
+
 /-! ## Rebuilt commits -/
 
-private def compactionError (answer : Term) : Term :=
-  match answer with
-  | .tuple [.atom "stale_compaction_view", expected, actual] =>
-    .tuple [a "stale_compaction_view", .map [(a "expected", expected), (a "actual", actual)]]
-  | .tuple [.atom "error", reason] => reason
-  | other => other
-
 /-- The pending commit, built on this revision: the loop step again, or the
-compaction commit checked against the summarized view. -/
+handover decided again. -/
 private def rebuild (state machine : Term) : KernelM Step := do
   match get machine "rebuild" with
   | .atom "loop" =>
@@ -306,12 +313,7 @@ private def rebuild (state machine : Term) : KernelM Step := do
     match splitCommit effects with
     | some (commit, post) => return emitIn (set machine [("pending", list post)]) "loop_io" commit
     | none => return .next (set machine [("pending", list effects)]) (a "drain")
-  | .tuple [.atom "compaction_commit", plan, outcome, prompt] =>
-    match ← ask state "compaction_commit" (.tuple [plan, outcome, prompt]) with
-    | .tuple [.atom "ok", events, result, archive] =>
-      return emitIn (set machine [("result", result)]) "compaction_commit"
-        (.tuple [a "commit", events, list [], .map [(b "archive", archive)]])
-    | other => return .next machine (.tuple [a "compacted", .tuple [a "error", compactionError other]])
+  | .atom "handover" => handoverStep state machine
   | .atom "lost" =>
     let events ← lostEvents state (get machine "detail") (get (get machine "facts") "id_snapshot")
     return emitIn machine "lost_commit" (.tuple [a "commit", events, list [], .map [(b "lost", a "true")]])
@@ -361,32 +363,6 @@ private def afterOutcome (machine outcome : Term) : Step :=
 
 /-! ## Compaction -/
 
-private def commitThen (machine events result : Term) : Step :=
-  if (wrap events).isEmpty then .next machine (.tuple [a "compacted", .tuple [a "ok", result]])
-  else emitIn (set machine [("result", result)]) "compaction_commit" (plainCommit events)
-
-private def prepared (machine answer : Term) : KernelM Step := do
-  match answer with
-  | .tuple [.atom "done", result, events] => return commitThen machine events result
-  | .tuple [.atom "fail", plan, reason] =>
-    return .next machine (.tuple [a "finish", plan, .tuple [a "error", reason]])
-  | .tuple [.atom "summarize", plan] =>
-    return emitIn (set machine [("plan", plan)]) "compaction_prompt" (.tuple [a "compaction_prompt", plan])
-  | other => fail "invalid_compaction_prepare" [other]
-
-private def finishCompaction (state machine plan raw : Term) : KernelM Step := do
-  match ← ask state "compaction_outcome" (.tuple [plan, raw]) with
-  | .tuple [.atom "result", result, events] => return commitThen machine events result
-  | .tuple [.atom "commit", outcome] =>
-    let machine := set machine [("rebuild", .tuple [a "compaction_commit", plan, outcome, get machine "refreshed"])]
-    rebuild state machine
-  | other => fail "invalid_compaction_outcome" [other]
-
-private def staleView (result : Term) : Bool :=
-  match result with
-  | .tuple [.atom "error", .tuple [.atom tag, _]] => tag == "stale_compaction_view" || tag == "stale_compaction_snapshot"
-  | _ => false
-
 /-- A compaction result, after the host reported it to its continuation. -/
 private def afterCompaction (state machine : Term) : KernelM Step := do
   let cont := get machine "cont"
@@ -396,11 +372,8 @@ private def afterCompaction (state machine : Term) : KernelM Step := do
     if isOk result then return finish (a "reprocess")
     return finish (.tuple [a "recovery_failure", a "compaction", errorReason result])
   if !isOk result then
-    if staleView result then
-      return if cont == a "recover_overflow" then finish (a "reprocess")
-        else .next machine (.tuple [a "round", a "fresh"])
     return finish (.tuple [a "recovery_failure", a "compaction", errorReason result])
-  -- After an overflow, a compaction that did not make the request fit ends
+  -- After an overflow, a handover that did not make the request fit ends
   -- the request with the context-overflow failure.
   if cont == a "recover_overflow" && (← ask state "context_overflow_pending?").truthy then
     let reason := match result with
@@ -531,13 +504,8 @@ private def run (state machine instr : Term) : KernelM Step := do
     let cont := if recovery then a "recover_overflow" else a "run_round"
     let machine := set machine [("cont", cont), ("mode", a "maybe_compact"), ("recovery", Term.bool recovery)]
     return emitIn machine "compaction_facts" (.tuple [a "compaction_facts", a "maybe_compact"])
-  -- Compaction.
-  | .tuple [.atom "compaction_prepare", facts] =>
-    match ← ask state "compaction_prepare" (.tuple [get machine "mode", facts]) with
-    | .atom "needs_config" =>
-      return emitIn (set machine [("facts", facts)]) "compaction_config" (a "compaction_config")
-    | answer => prepared machine answer
-  | .tuple [.atom "finish", plan, raw] => finishCompaction state machine plan raw
+  -- Handover.
+  | .tuple [.atom "compaction_prepare", facts] => handoverStep state (set machine [("facts", facts)])
   | .tuple [.atom "compacted", result] =>
     return emitIn (set machine [("result", result)]) "compacted" (.tuple [a "compacted", result, get machine "cont"])
   | .atom "after_compaction" => afterCompaction state machine
@@ -666,24 +634,6 @@ private def resume (state machine event : Term) : KernelM Step := do
     if is "compaction_facts" then
       let facts := value.put (b "overflow_recovery") (get machine "recovery")
       return .next machine (.tuple [a "compaction_prepare", facts])
-    if is "compaction_config" then
-      let facts := get machine "facts"
-      let facts := match value with
-        | .tuple [.atom "ok", config] => facts.put (b "config") config
-        | other => facts.put (b "config_error") (errorReason other)
-      return ← prepared machine (← ask state "compaction_prepare" (.tuple [get machine "mode", facts]))
-    if is "compaction_prompt" then
-      let plan := get machine "plan"
-      match value with
-      | .tuple [.atom "ok", prompts] =>
-        let machine := set machine [("refreshed", get prompts "refreshed")]
-        return emitIn machine "summarize" (.tuple [a "summarize", plan, get prompts "prompt"])
-      | other =>
-        return .next machine (.tuple [a "finish", plan, .tuple [a "error", .tuple [a "session_config", errorReason other]]])
-    if is "summarize" then
-      if value == a "started" then return .emit (set machine [("phase", b "compaction")]) (a "await")
-      return .next machine (.tuple [a "finish", get machine "plan", value])
-    if is "compaction" then return .next machine (.tuple [a "finish", get machine "plan", value])
     if is "compaction_commit" then
       if isOk value then return .next machine (.tuple [a "compacted", .tuple [a "ok", get machine "result"]])
       return .next machine (.tuple [a "compacted", .tuple [a "error", errorReason value]])

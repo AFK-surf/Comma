@@ -2,7 +2,7 @@ defmodule SalixAgent.MemoryConsultationRuntime do
   @moduledoc false
 
   alias SalixAgent.{
-    Compaction,
+    Handover,
     InternalSession,
     InternalSessionStore,
     LLM,
@@ -24,7 +24,7 @@ defmodule SalixAgent.MemoryConsultationRuntime do
          {:ok, llm_opts} <- LlmResolver.resolve_runtime(agent_id) do
       messages =
         [%{role: "summary", content: @consultation_instruction}] ++
-          Compaction.context(session) ++ [%{role: "user", content: question}]
+          Handover.context(session) ++ [%{role: "user", content: question}]
 
       result =
         LLM.complete(messages, [], consultation_llm_opts(llm_opts, session),

@@ -104,15 +104,51 @@ defmodule Comma.Stations.Members do
 
   defp resolve_requester(_, _, _, _), do: :none
 
+  @doc """
+  Acquires the per-group transaction-scoped PostgreSQL advisory lock on
+  `Comma.Repo` that serializes station credential issuance against workspace /
+  membership suspension across `Comma.Repo` and `SalixStore.Repo`.
+
+  Lock order invariant: ALWAYS acquire this outer `Comma.Repo` lock BEFORE
+  entering `SalixStore.Repo` / `SalixStore.Stations.Revocations.lock_group_lifecycle!/2`,
+  and hold the outer `Comma.Repo` transaction until commit.
+  """
+  def lock_group_cred_lifecycle!(group_id) when is_binary(group_id) do
+    Ecto.Adapters.SQL.query!(
+      Repo,
+      "SELECT pg_advisory_xact_lock(hashtext('comma_station_cred_lifecycle'), hashtext($1))",
+      [group_id]
+    )
+
+    :ok
+  end
+
+  @impl true
+  def with_credential_lock(group_id, fun)
+      when is_binary(group_id) and is_function(fun, 0) do
+    case Repo.transaction(fn ->
+           lock_group_cred_lifecycle!(group_id)
+           fun.()
+         end) do
+      {:ok, result} -> result
+      {:error, reason} -> {:error, reason}
+    end
+  rescue
+    DBConnection.OwnershipError -> fun.()
+  end
+
   @impl true
   def role(tenant_id, group_id, user_id) do
     Repo.one(
       from(w in Workspace,
         join: m in WorkspaceMembership,
         on: m.workspace_id == w.id,
+        join: u in Comma.Accounts.User,
+        on: u.id == m.user_id,
         where:
           w.salix_tenant_id == ^tenant_id and w.salix_group_id == ^group_id and
-            w.status == "active" and m.user_id == ^user_id and m.status == "active",
+            w.status == "active" and m.user_id == ^user_id and m.status == "active" and
+            u.status == "active" and is_nil(u.deletion_scheduled_at),
         select: m.role
       )
     )

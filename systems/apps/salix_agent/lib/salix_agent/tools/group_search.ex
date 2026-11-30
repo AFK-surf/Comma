@@ -12,22 +12,16 @@ defmodule SalixAgent.Tools.GroupSearch do
   policy page) may have the agent search or read, directly or through a
   schedule or Loop they created. Every call checks that each input of the turn
   (`source_message_ids`) has a sealed origin naming it, and that every origin's
-  person (`SalixAgent.IFC.principal/1`; a schedule's or Loop's sealed creator,
-  recorded by `SalixAgent.IFC.unchecked_creator/1` when IFC is `off` or `easy`)
-  is a current supervisor. A turn with an input that has no sealed origin, with
+  person (`SalixAgent.Principal.from_origin/1`; a schedule's or Loop's sealed
+  creator) is a current supervisor. A turn with an input that has no sealed origin, with
   anyone else's message, an automation whose creator is not a supervisor, or a
   Group record that cannot be read is refused.
 
   Execution dispatches through `SalixAgent.GroupRuntime` to
-  `SalixIM.GroupConversationSearch`. Results are stamped with the caller Group's
-  own audience (`{:group, caller_group_id}`) via
-  `SalixAgent.IFC.ConnectorLabels.group_audience/2`, so content read from an
-  authorized peer Group may flow within the caller Group while remaining blocked
-  from public or external egress under IFC enforcement.
+  `SalixIM.GroupConversationSearch`.
   """
 
   alias SalixAgent.{GroupContext, GroupRuntime}
-  alias SalixAgent.IFC.ConnectorLabels
   alias SalixAgent.Tools.AsyncPolicy
 
   @auto_wait_seconds AsyncPolicy.normal_tool_auto_wait_seconds()
@@ -63,8 +57,7 @@ defmodule SalixAgent.Tools.GroupSearch do
 
   @doc """
   The target Groups `group_id` may search, as `[{group_id, name}]` in
-  `search_group_ids` order: those that still exist in the Tenant, leaving out a
-  Group with information-flow control on when the caller has it off (the same
+  `search_group_ids` order: those that still exist in the Tenant (the same
   rule as `SalixIM.GroupConversationSearch.authorized_groups/1`).
 
   `:unknown` when no `GroupContext` is wired or the caller's record cannot be
@@ -82,12 +75,10 @@ defmodule SalixAgent.Tools.GroupSearch do
       true ->
         case GroupContext.get(group, tenant) do
           {:ok, record} ->
-            caller_ifc? = ifc_enabled?(record)
-
             record
             |> search_group_ids()
             |> Enum.reject(&(&1 == group))
-            |> Enum.flat_map(&authorized_target(&1, tenant, caller_ifc?))
+            |> Enum.flat_map(&authorized_target(&1, tenant))
 
           {:error, :not_found} ->
             []
@@ -100,12 +91,10 @@ defmodule SalixAgent.Tools.GroupSearch do
 
   def authorized_targets(_tenant, _group), do: :unknown
 
-  defp authorized_target(target_id, tenant, caller_ifc?) do
+  defp authorized_target(target_id, tenant) do
     case GroupContext.get(target_id, tenant) do
       {:ok, %{} = target} ->
-        if ifc_enabled?(target) and not caller_ifc?,
-          do: [],
-          else: [{target_id, target_name(target, target_id)}]
+        [{target_id, target_name(target, target_id)}]
 
       _gone ->
         []
@@ -121,12 +110,6 @@ defmodule SalixAgent.Tools.GroupSearch do
         target_id
     end
   end
-
-  # `SalixIM.IFC.Ingress.enabled?/1`, which this app cannot call.
-  defp ifc_enabled?(%{"ifc" => %{"mode" => mode}}) when is_binary(mode),
-    do: String.trim(mode) in ["audit", "enforce", "hard", "easy"]
-
-  defp ifc_enabled?(_group), do: false
 
   @doc """
   What the `group.*` disclosure of `group_id` depends on: its authorized
@@ -184,9 +167,7 @@ defmodule SalixAgent.Tools.GroupSearch do
            [args]
          ) do
       {:ok, payload} ->
-        payload
-        |> Jason.encode!()
-        |> ConnectorLabels.group_audience(ctx)
+        Jason.encode!(payload)
 
       {:error, reason} ->
         raise format_error("group.search_conversations", reason)
@@ -207,9 +188,7 @@ defmodule SalixAgent.Tools.GroupSearch do
            [args]
          ) do
       {:ok, payload} ->
-        payload
-        |> Jason.encode!()
-        |> ConnectorLabels.group_audience(ctx)
+        Jason.encode!(payload)
 
       {:error, reason} ->
         raise format_error("group.read_conversation", reason)
@@ -238,12 +217,12 @@ defmodule SalixAgent.Tools.GroupSearch do
 
   defp supervisor_requesters?(ctx) do
     origins = origins(ctx)
-    principals = Enum.map(origins, &(&1 |> SalixAgent.IFC.principal() |> person()))
+    principals = Enum.map(origins, &(&1 |> SalixAgent.Principal.from_origin() |> person()))
 
     if covered?(ctx, origins) and Enum.all?(principals, &(&1 != nil)) do
       case GroupContext.get(ctx_string(ctx, :group_id), ctx_string(ctx, :tenant_id)) do
         {:ok, %{"ifc" => %{"supervisors" => supervisors}}} when is_list(supervisors) ->
-          Enum.all?(principals, &(SalixIFC.Codec.encode_principal!(&1) in supervisors))
+          Enum.all?(principals, &(SalixAgent.Principal.encode!(&1) in supervisors))
 
         {:ok, _group} ->
           false

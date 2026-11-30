@@ -1175,7 +1175,7 @@ defmodule CommaWeb.ProactiveMailTest do
     assert {:error, _} = CommaWeb.HomeMail.status(%{"id" => "foreign"}, %{}, f.ctx.group_id)
   end
 
-  test "mail one-shot uses fresh evidence and the shared test clock with IFC off", f do
+  test "mail one-shot uses fresh evidence and the shared test clock", f do
     decision!()
     run_at = SystemsClock.utc_now() |> DateTime.add(3600) |> DateTime.to_iso8601()
 

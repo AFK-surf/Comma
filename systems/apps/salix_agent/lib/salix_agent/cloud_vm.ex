@@ -46,6 +46,7 @@ defmodule SalixAgent.CloudVM do
   """
   def allowed?(%{"group_id" => group_id} = agent) when is_binary(group_id) do
     not Map.has_key?(agent, "archived_at") and agent["permanent_archive"] != true and
+      not team_workspace_suspended?(group_id) and
       case CasRecord.get(Keys.ctl_group(group_id)) do
         {:ok, group} ->
           not SalixAgent.Sandboxes.cloud_vm_retired?(group) and
@@ -57,6 +58,24 @@ defmodule SalixAgent.CloudVM do
   end
 
   def allowed?(_agent), do: false
+
+  defp team_workspace_suspended?(group_id) do
+    workspaces_mod = :"Elixir.Comma.Workspaces"
+
+    if Code.ensure_loaded?(workspaces_mod) and
+         function_exported?(workspaces_mod, :get_by_group, 1) do
+      case apply(workspaces_mod, :get_by_group, [group_id]) do
+        {:ok, %{"kind" => "team", "status" => status}} when status != "active" -> true
+        _ -> false
+      end
+    else
+      false
+    end
+  rescue
+    _ -> false
+  catch
+    :exit, _ -> false
+  end
 
   # Telemetry labels name the provider of the Group's Cloud VM: the one its
   # Workload record has, once the provisioning answers it.

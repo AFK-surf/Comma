@@ -7,7 +7,12 @@
 (* period: its unissued cycles never issue.                                *)
 (*                                                                         *)
 (* Runtime anchors: BillingStripe.Events, BillingCommerce.Subscriptions,    *)
-(* BillingCommerce.PaidCycles, BillingCore.Credits.                         *)
+(* BillingCommerce.PaidCycles, BillingCommerce.TeamWorkspacePool,           *)
+(* BillingCore.Credits.                                                     *)
+(* Team Workspace pool mapping: each `team_workspace_pool_allocations` row  *)
+(* is a monthly cycle/payment allocation (`planned` -> `active` when due,   *)
+(* `suspended` during open disputes, terminal `revoked` on full refund/loss)*)
+(* enforcing `IssuedOnlyWhenDue` (`issued \subseteq due`).                  *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets, TLC
 

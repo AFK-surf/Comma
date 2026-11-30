@@ -93,7 +93,6 @@ defmodule SalixAgent.InternalSession.State do
             source_session_id: nil,
             source_schedule_id: nil,
             system_prompt: nil,
-            summary_ifc_view_label: nil,
             context_provider_states: %{},
             # The provider states compacted history adopted, kept with the
             # context after the archive drops the messages that carried them.
@@ -121,7 +120,13 @@ defmodule SalixAgent.InternalSession.State do
             fork_request_id: nil,
             # The Session's own model choice (`SalixAgent.ModelChoice`); nil
             # follows the Agent's configuration.
-            model: nil
+            model: nil,
+            # The frozen preamble metadata of the current context generation
+            # (`SalixAgent.Handover`); nil before the first handover.
+            handover: nil,
+            # The Session's own cold-cache handover choice: true or false wins
+            # over the Group default; nil follows it.
+            handover_cold_cache: nil
 
   @type status :: :idle | :active
   @type activity_status :: :paused | :thinking | :execution | :messaging | :waiting | :failed

@@ -54,6 +54,7 @@ import { Profiles } from "./profile.ts";
 import { QuickChat } from "./quick-chat.ts";
 import { registerAccountDeletion } from "./account-deletion.ts";
 import { registerEmailChange } from "./email-change.ts";
+import { registerImGuest } from "./im-guest.ts";
 import { AccountSessions } from "./account-sessions.ts";
 import { Downloads } from "./downloads.ts";
 import { FileStreams } from "./file-streams.ts";
@@ -102,6 +103,7 @@ import { WebSessionLifecycle } from "./session/web-lifecycle.ts";
 import { History } from "./history.ts";
 import { TaskOrder } from "./task-order.ts";
 import { TaskRequests } from "./task-requests.ts";
+import { TeamWorkspaces } from "./team-workspaces.ts";
 import { Collaborations } from "./collaborations.ts";
 import { documentShares } from "./document-shares.ts";
 import { TaskShares } from "./task-shares.ts";
@@ -154,6 +156,7 @@ export class Core {
   readonly miniApps: MiniApps;
   readonly taskOrder: TaskOrder;
   readonly billing: Billing;
+  readonly teamWorkspaces: TeamWorkspaces;
   readonly channels: Channels;
   readonly imessage: IMessage;
   readonly line: Line;
@@ -302,7 +305,8 @@ export class Core {
     this.tasks = new Tasks(ctx, this.workspaces);
     this.taskFeed = new TaskFeed(ctx, this.workspaces, this.tasks);
     this.tasks.onFocusChanged = () => this.taskFeed.focusChanged();
-    this.tasks.onListChanged = (workspace) => this.taskFeed.changed(workspace);
+    this.tasks.onListChanged = (workspace, archived, streamed) =>
+      this.taskFeed.changed(workspace, archived, streamed);
     this.taskSummaries = new TaskSummaries(ctx);
     this.stations = new Stations(ctx);
     this.stationTasks = new StationTasks(ctx, this.workspaces, this.stations);
@@ -321,6 +325,12 @@ export class Core {
       this.workspaces,
       this.taskSummaries
     );
+    this.tasksArchive.onArchiveStaged = (group, conversation) =>
+      this.taskFeed.stageArchive(group, conversation);
+    this.tasksArchive.onArchiveSettled = (group, conversation, committed) =>
+      this.taskFeed.settleArchive(group, conversation, committed);
+    this.tasksArchive.onArchiveChanged = (group, conversation, action) =>
+      this.taskFeed.archiveChanged(group, conversation, action);
     this.quickChat = new QuickChat(ctx, this.tasks, this.workspaces);
     this.taskShares = new TaskShares(ctx, this.tasks, this.workspaces);
     documentShares(ctx);
@@ -334,7 +344,8 @@ export class Core {
     this.linear = new Linear(ctx);
     this.routerKeys = new RouterKeys(ctx, this.workspaces);
     this.taskRequests = new TaskRequests(ctx, this.workspaces);
-    this.collaborations = new Collaborations(ctx);
+    this.teamWorkspaces = new TeamWorkspaces(ctx, this.workspaces, this.taskRequests);
+    this.collaborations = new Collaborations(ctx, this.workspaces);
     this.tasks.onTaskRequestsChanged = () => this.taskRequests.changed();
     this.tailnet = new Tailnet(ctx, this.workspaces);
     this.labels = new Labels(ctx);
@@ -399,6 +410,7 @@ export class Core {
     this.profiles = new Profiles(ctx);
     this.accountSessions = new AccountSessions(ctx);
     registerAccountDeletion(ctx);
+    registerImGuest(ctx);
     registerEmailChange(ctx, () =>
       Effect.all([
         recheckSession?.() ?? Effect.void,
@@ -410,7 +422,7 @@ export class Core {
     registerSystemFiles(ctx);
     registerTaskFiles(ctx, () => this.stationConversations);
     registerCoding(ctx);
-    this.driveCatalog = new DriveCatalog(ctx);
+    this.driveCatalog = new DriveCatalog(ctx, this.workspaces);
     this.marks = new Marks(ctx);
     this.kernel.calls({
       "browser.clearStorage": {
@@ -439,7 +451,7 @@ export class Core {
     });
     this.models = new Models(ctx, this.workspaces);
     this.history = new History(ctx);
-    this.chat = new Chat(ctx);
+    this.chat = new Chat(ctx, this.workspaces);
     this.chat.hosted = this.stationConversations;
     // Each message the person sends carries this device's position while they share it.
     this.chat.clientLocation = () => this.locationSharing.current();
@@ -453,14 +465,18 @@ export class Core {
     this.taskWorkers.hosted = this.stationConversations;
     // Its files are its station's.
     this.fileStreams.hosted = this.stationConversations;
+    this.fileStreams.activeWorkspaceId = () =>
+      this.workspaces.resolve("").workspace?.id;
     this.downloads.hosted = this.stationConversations;
+    this.downloads.activeWorkspaceId = () => this.workspaces.resolve("").workspace?.id;
     this.stationTasks.onChange(() => this.taskSummaries.hostedChanged());
     this.localFiles = new LocalFiles(ctx, this.chat);
     this.recordings = new Recordings(ctx);
     registerFiles(
       ctx,
       (revision) => this.profiles.pendingAvatar(revision),
-      () => this.stationConversations
+      () => this.stationConversations,
+      () => this.workspaces.resolve("").workspace?.id
     );
     this.loopbackSignIns = new LoopbackSignIns(ctx, this.models);
     this.appUpdates = new AppUpdates(ctx);

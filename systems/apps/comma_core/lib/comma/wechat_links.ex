@@ -8,7 +8,8 @@ defmodule Comma.WeChatLinks do
   # also requires the current product binding and active owner before UI reads.
   def resolve_sender(%{"managed_by" => "comma_product"} = connect) do
     with {:ok, user} <- Comma.Accounts.get_user(connect["owner_user_id"]),
-         {:ok, workspace} <- Workspaces.authorize_group(user, %{}, connect["group_id"]),
+         {:ok, %{"kind" => "standard"} = workspace} <-
+           Workspaces.authorize_group(user, %{}, connect["group_id"]),
          {:ok, refs} <- references(workspace["id"]),
          true <-
            refs.current == connect["connect_id"] and
@@ -40,7 +41,7 @@ defmodule Comma.WeChatLinks do
         case Repo.query!("SELECT pg_try_advisory_lock(hashtextextended($1, 0))", [key]).rows do
           [[true]] ->
             try do
-              with {:ok, workspace} <- Workspaces.authorize(user, session, workspace_id),
+              with {:ok, workspace} <- Workspaces.authorize_standard(user, session, workspace_id),
                    {:ok, refs} <- references(workspace_id),
                    do: fun.(workspace, refs)
             after

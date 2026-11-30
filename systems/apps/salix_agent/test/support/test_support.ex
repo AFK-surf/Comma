@@ -274,6 +274,8 @@ defmodule SalixAgent.TestSupport do
   end
 
   def stop_all_agents do
+    await_owner_wakes()
+
     agents =
       if SystemsRuntime.Proc.whereis(SalixAgent.Registry) do
         agents =
@@ -318,17 +320,27 @@ defmodule SalixAgent.TestSupport do
   # An adoption still under way when the budget ends could load an object into
   # the next test, so the test that left it fails here instead.
   def await_adoptions(retries \\ @adoption_wait_retries) do
-    case adoptions_running() do
+    case await_until_empty(&adoptions_running/0, retries) do
+      :ok ->
+        :ok
+
+      {:remaining, agents} ->
+        raise "Loop adoptions still running after the budget for stopping agents: " <>
+                inspect(agents)
+    end
+  end
+
+  defp await_until_empty(check, retries) do
+    case check.() do
       [] ->
         :ok
 
-      agents when retries == 0 ->
-        raise "Loop adoptions still running after the budget for stopping agents: " <>
-                inspect(agents)
+      items when retries == 0 ->
+        {:remaining, items}
 
-      _agents ->
+      _items ->
         SystemsRuntime.Proc.sleep(10)
-        await_adoptions(retries - 1)
+        await_until_empty(check, retries - 1)
     end
   end
 
@@ -342,6 +354,52 @@ defmodule SalixAgent.TestSupport do
     else
       _ -> []
     end
+  end
+
+  defp await_owner_wakes(retries \\ @adoption_wait_retries) do
+    cond do
+      SystemsSim.simulated?() ->
+        :ok
+
+      SystemsClock.driven?() ->
+        unless SystemsClock.drives?(), do: SystemsClock.take_over(keep_journal: true)
+        SystemsClock.settle(until: fn -> owner_wakes_running() == [] end, within: 5_000)
+
+        case owner_wakes_running() do
+          [] ->
+            :ok
+
+          wakes ->
+            raise "Loop owner wakes still running after settling for stopping agents: " <>
+                    inspect(wakes)
+        end
+
+      true ->
+        case await_until_empty(&owner_wakes_running/0, retries) do
+          :ok ->
+            :ok
+
+          {:remaining, wakes} ->
+            raise "Loop owner wakes still running after the budget for stopping agents: " <>
+                    inspect(wakes)
+        end
+    end
+  end
+
+  defp owner_wakes_running do
+    tasks =
+      if is_pid(SystemsRuntime.Proc.whereis(SalixAgent.Loops.OwnerWakeTaskSup)),
+        do: SystemsRuntime.TaskSupervisor.children(SalixAgent.Loops.OwnerWakeTaskSup),
+        else: []
+
+    registered =
+      if is_pid(SystemsRuntime.Proc.whereis(SalixAgent.Loops.OwnerWakeRegistry)),
+        do:
+          SalixAgent.Loops.OwnerWakeRegistry
+          |> SystemsRuntime.Registry.select([{{:"$1", :"$2", :_}, [], [:"$1"]}]),
+        else: []
+
+    tasks ++ registered
   end
 
   # In a `SystemsSim` world the world runs until it is idle: the registry and
@@ -441,7 +499,7 @@ defmodule SalixAgent.TestSupport do
   defp session_in_flight?(pid) do
     state = SystemsRuntime.Server.get_state(pid)
 
-    state.pending_llm != nil or state.pending_compaction != nil or
+    state.pending_llm != nil or
       map_size(state.pending_async_tools || %{}) > 0 or
       map_size(state.pending_async_tool_commits || %{}) > 0
   catch

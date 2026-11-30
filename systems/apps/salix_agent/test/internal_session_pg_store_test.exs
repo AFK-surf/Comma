@@ -1153,7 +1153,7 @@ defmodule SalixAgent.InternalSessionPGStoreTest do
              InternalSessionStore.recent_messages(agent, "ses1_0000000000000000099", 4, &[&1])
   end
 
-  test "the newest texts from sealed segments keep their order and labels", %{agent: agent} do
+  test "the newest texts from sealed segments keep their order", %{agent: agent} do
     alias SalixStore.{ArchiveLog, S3, SealedSegments}
     alias SalixAgent.{InternalSessionStore, RouterDecision}
     SystemsRuntime.put_env(:salix_store, :s3_backend, S3.Fake)
@@ -1169,13 +1169,12 @@ defmodule SalixAgent.InternalSessionPGStoreTest do
           "role" => "user",
           "content" => "archived question",
           "source_message_id" => "source-1",
-          "trusted_origin" => %{"provider" => "internal", "ifc" => %{"label" => ["origin"]}}
+          "trusted_origin" => %{"provider" => "internal"}
         },
         %{
           "type" => "assistant",
           "message_id" => 2,
-          "content" => "archived answer",
-          "ifc" => %{"label" => ["own"]}
+          "content" => "archived answer"
         },
         %{"type" => "assistant", "message_id" => 3, "content" => "newest"}
       ])
@@ -1213,10 +1212,10 @@ defmodule SalixAgent.InternalSessionPGStoreTest do
 
     assert {:ok,
             [
-              %{"role" => "assistant", "text" => "newest", "label" => nil},
-              %{"role" => "assistant", "text" => "archived answer", "label" => ["own"]},
-              %{"role" => "user", "text" => "archived question", "label" => ["origin"]}
-            ]} = RouterDecision.recent_labelled_texts(%{"agent_id" => agent}, @session, 3)
+              %{"role" => "assistant", "text" => "newest"},
+              %{"role" => "assistant", "text" => "archived answer"},
+              %{"role" => "user", "text" => "archived question"}
+            ]} = RouterDecision.recent_messages(%{"agent_id" => agent}, @session, 3)
   end
 
   test "delivery timestamps keep their original units while resident and PG metadata use seconds",

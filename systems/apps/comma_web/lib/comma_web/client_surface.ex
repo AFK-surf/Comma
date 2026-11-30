@@ -144,6 +144,7 @@ defmodule CommaWeb.ClientSurface do
     String.starts_with?(path, "/v1/") and
       not String.starts_with?(path, "/v1/comma/admin/") and
       not CommaWeb.TaskShareEndpoints.public_path?(path) and
+      not CommaWeb.IMGuestIntegration.public_path?(path) and
       path not in @non_cookie_paths
   end
 

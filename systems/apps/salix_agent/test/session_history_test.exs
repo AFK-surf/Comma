@@ -430,6 +430,8 @@ defmodule SalixAgent.SessionHistoryTest do
       |> Enum.to_list()
 
     assert Enum.any?(pages, &(&1["results"] == [] and &1["has_more"]))
+    # No page fills its 10 results: each one the hot scan stopped says it is incomplete.
+    assert Enum.all?(pages, &(&1["complete"] == not &1["has_more"]))
 
     assert Enum.flat_map(pages, &Enum.map(&1["results"], fn hit -> hit["seq"] end)) ==
              @hits
@@ -571,6 +573,244 @@ defmodule SalixAgent.SessionHistoryTest do
     after
       :telemetry.detach(id)
     end
+  end
+
+  defp pages(tool, args) do
+    Stream.unfold(args, fn
+      nil ->
+        nil
+
+      args ->
+        page = args |> tool.() |> Jason.decode!()
+
+        next =
+          page["next_cursor"] &&
+            args |> Map.delete("before_seq") |> Map.put("cursor", page["next_cursor"])
+
+        {page, next}
+    end)
+    |> Enum.to_list()
+  end
+
+  defp seqs(pages), do: Enum.flat_map(pages, &Enum.map(&1["results"], fn hit -> hit["seq"] end))
+
+  defp with_scan_budget(ms) do
+    SystemsRuntime.put_env(:salix_agent, :session_history_scan_budget_ms, ms)
+    on_exit(fn -> SystemsRuntime.delete_env(:salix_agent, :session_history_scan_budget_ms) end)
+  end
+
+  test "records the index has not reached are listed and searched at once, labelled as indexed",
+       %{agent: agent, ctx: ctx} do
+    messages = [
+      %{id: 1, seq: 1, role: "user", content: "needle ask", ifc: %{"label" => ["public"]}},
+      %{id: 2, seq: 2, role: "assistant", content: "needle answer", ifc: %{"label" => @scope}},
+      %{id: 3, seq: 3, role: "user", content: "needle unlabelled"}
+    ]
+
+    save(%{state(agent, 3) | messages: messages})
+    assert %{indexed: 0} = Hot.state(agent, @session)
+    ifc_ctx = Map.put(ctx, :ifc, %{})
+
+    read = fn ->
+      assert {:tool_ifc, listed, [], %{"items" => listed_items}} = History.list(%{}, ifc_ctx)
+
+      assert {:tool_ifc, found, [], %{"items" => found_items}} =
+               History.search(%{"query" => "needle"}, ifc_ctx)
+
+      {Jason.decode!(listed), listed_items, Jason.decode!(found), found_items}
+    end
+
+    {listed, listed_items, found, found_items} = unindexed = read.()
+    assert Enum.map(listed["results"], & &1["seq"]) == [3, 2, 1]
+    assert Enum.map(found["results"], & &1["seq"]) == [3, 2, 1]
+    assert listed["complete"] and found["complete"] and listed["indexed_through"] == 0
+    labels = [["agent_private"], @scope, ["public"]]
+    assert Enum.map(listed_items, & &1["label"]) == labels
+    assert Enum.map(found_items, & &1["label"]) == labels
+
+    Worker.index(agent, @session)
+    assert %{indexed: 3} = Hot.state(agent, @session)
+    {listed, listed_items, found, found_items} = read.()
+    {old_listed, old_listed_items, old_found, old_found_items} = unindexed
+    assert listed["results"] == old_listed["results"]
+    assert found["results"] == old_found["results"]
+    assert {listed_items, found_items} == {old_listed_items, old_found_items}
+  end
+
+  test "pages run from the unindexed tail through the hot and cold ranges without gaps or repeats",
+       %{agent: agent, ctx: ctx} do
+    save(state(agent, 600))
+    Worker.index(agent, @session)
+    assert %{indexed: 600, cold: cold} = Hot.state(agent, @session)
+    assert cold > 0
+    assert {:ok, version} = PG.read(agent, @session)
+
+    events =
+      for id <- 601..640,
+          do: %{"type" => "assistant", "message_id" => id, "content" => "needle tail #{id}"}
+
+    assert {:ok, _} = PG.commit_revision(version, 1, events)
+    assert %{indexed: 600} = Hot.state(agent, @session)
+    assert {:ok, %{last_seq: last}} = Source.read(agent, @session)
+    assert last > 600
+    all = Enum.to_list(last..1//-1)
+
+    listed = pages(&History.list(&1, ctx), %{"limit" => 20})
+    assert seqs(listed) == all
+    assert Enum.all?(listed, & &1["complete"])
+
+    found = pages(&History.search(&1, ctx), %{"query" => "needle", "limit" => 20})
+    assert seqs(found) == all
+
+    # A tail scan out of time stops incomplete and its cursor resumes below it.
+    with_scan_budget(0)
+    sparse = pages(&History.search(&1, ctx), %{"query" => "tail 61", "limit" => 20})
+    assert Enum.any?(sparse, &(not &1["complete"] and &1["has_more"]))
+    hits = Enum.flat_map(sparse, & &1["results"])
+    assert length(hits) == 10 and length(Enum.uniq_by(hits, & &1["seq"])) == 10
+    assert Enum.all?(hits, &(&1["snippet"] =~ "needle tail 61"))
+  end
+
+  test "a search pages through the parts of a long unindexed record newest part first",
+       %{agent: agent, ctx: ctx} do
+    long = String.duplicate("needle ", 3000)
+
+    save(%{
+      state(agent, 2)
+      | messages: [
+          %{id: 1, seq: 1, role: "user", content: "needle short"},
+          %{id: 2, seq: 2, role: "tool", tool_call_id: "c1", content: long}
+        ]
+    })
+
+    parts = fn ->
+      pages(&History.search(&1, ctx), %{"query" => "needle", "limit" => 1})
+      |> Enum.flat_map(& &1["results"])
+      |> Enum.map(&{&1["seq"], &1["part"]})
+    end
+
+    assert parts.() == [{2, 2}, {2, 1}, {2, 0}, {1, 0}]
+    Worker.index(agent, @session)
+    assert %{indexed: 2} = Hot.state(agent, @session)
+    assert parts.() == [{2, 2}, {2, 1}, {2, 0}, {1, 0}]
+  end
+
+  test "before_seq lists strictly below a seq, indexed or not", %{agent: agent, ctx: ctx} do
+    save(state(agent, 30))
+
+    check = fn ->
+      first = History.list(%{"before_seq" => 11, "limit" => 5}, ctx) |> Jason.decode!()
+      assert Enum.map(first["results"], & &1["seq"]) == [10, 9, 8, 7, 6]
+
+      assert seqs(pages(&History.list(&1, ctx), %{"before_seq" => 11, "limit" => 5})) ==
+               Enum.to_list(10..1//-1)
+
+      assert seqs(pages(&History.list(&1, ctx), %{"before_seq" => 1})) == []
+
+      assert Enum.map(
+               History.list(%{"before_seq" => 99}, ctx) |> Jason.decode!() |> Map.get("results"),
+               & &1["seq"]
+             ) ==
+               Enum.to_list(30..21//-1)
+    end
+
+    check.()
+    Worker.index(agent, @session)
+    assert %{indexed: 30} = Hot.state(agent, @session)
+    check.()
+
+    cursor = (History.list(%{"limit" => 1}, ctx) |> Jason.decode!())["next_cursor"]
+
+    for args <- [
+          %{"before_seq" => 0},
+          %{"before_seq" => "5"},
+          %{"before_seq" => 5, "cursor" => cursor},
+          %{"role" => "assistant"}
+        ] do
+      assert (History.list(args, ctx) |> Jason.decode!())["reason"] == "invalid_arguments"
+    end
+  end
+
+  test "role user lists only user messages among tool traffic, archived ones included",
+       %{agent: agent, ctx: ctx} do
+    archived = [
+      %{
+        seq: 1,
+        kind: "message",
+        data: %{"id" => 1, "role" => "user", "content" => "archived ask"}
+      },
+      %{seq: 2, kind: "tool_result", data: %{"tool_name" => "env.exec", "result_json" => "out"}}
+    ]
+
+    {:ok, _} =
+      S3.put(
+        Keys.agent_internal_runtime_session_segment(agent, @session, 1),
+        SealedSegments.encode(archived)
+      )
+
+    messages =
+      for seq <- 3..62 do
+        case rem(seq, 3) do
+          0 ->
+            %{id: seq, seq: seq, role: "user", content: "decision #{seq}"}
+
+          1 ->
+            %{
+              id: seq,
+              seq: seq,
+              role: "assistant",
+              content: "running",
+              tool_calls: [
+                %{
+                  "id" => "call#{seq}",
+                  "type" => "function",
+                  "function" => %{"name" => "env.exec", "arguments" => "{}"}
+                }
+              ]
+            }
+
+          2 ->
+            %{
+              id: seq,
+              seq: seq,
+              role: "tool",
+              tool_call_id: "call#{seq - 1}",
+              content: "tool output #{seq}"
+            }
+        end
+      end
+
+    save(%{
+      state(agent, 62)
+      | messages: messages,
+        archived_through: 2,
+        segment_catalog: [SealedSegments.entry_for(archived)]
+    })
+
+    users = Enum.to_list(60..3//-3) ++ [1]
+    args = %{"role" => "user", "limit" => 5}
+    listed = pages(&History.list(&1, ctx), args)
+    assert seqs(listed) == users
+    assert Enum.all?(listed, &(length(&1["results"]) <= 5))
+    assert List.last(Enum.flat_map(listed, & &1["results"]))["preview"] == "archived ask"
+
+    # Below a seq, as after a handover.
+    assert seqs(
+             pages(&History.list(&1, ctx), %{"role" => "user", "before_seq" => 31, "limit" => 3})
+           ) ==
+             Enum.filter(users, &(&1 < 31))
+
+    # Out of time, each page still makes progress and the cursor resumes exactly.
+    with_scan_budget(0)
+    stopped = pages(&History.list(&1, ctx), %{"role" => "user", "limit" => 20})
+    assert Enum.any?(stopped, &(not &1["complete"]))
+    assert seqs(stopped) == users
+
+    # A role cursor continues only a listing of the same role.
+    cursor = hd(listed)["next_cursor"]
+
+    assert (History.list(%{"cursor" => cursor}, ctx) |> Jason.decode!())["reason"] ==
+             "invalid_cursor"
   end
 
   defmodule Elsewhere do

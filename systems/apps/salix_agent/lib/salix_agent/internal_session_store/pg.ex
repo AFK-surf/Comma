@@ -827,6 +827,56 @@ defmodule SalixAgent.InternalSessionStore.PG do
     end
   end
 
+  # Newest-first counterpart of history_page: the records in (after_seq,
+  # through], from the top down. One call reads at most 32 hot records or the
+  # one archive span that holds the top seq. Returns the top it read from.
+  def history_tail_page(agent_id, session_id, after_seq, through) do
+    snapshot =
+      history_snapshot(fn ->
+        row = history_session(agent_id, session_id)
+        ceiling = min(through, row["last_seq"])
+        archived = row["archived_through"] || 0
+
+        cond do
+          ceiling <= after_seq ->
+            {:hot, ceiling, []}
+
+          ceiling > archived ->
+            {:hot, ceiling,
+             history_rows(
+               "SELECT seq, kind, payload FROM salix_session_records WHERE agent_id = $1 AND session_id = $2 AND seq > $3 AND seq <= $4 ORDER BY seq DESC LIMIT 32",
+               [agent_id, session_id, max(after_seq, archived), ceiling]
+             )}
+
+          true ->
+            case history_rows(
+                   "SELECT * FROM salix_session_archives WHERE agent_id = $1 AND session_id = $2 AND first_seq <= $3 AND last_seq >= $3 ORDER BY first_seq DESC LIMIT 1",
+                   [agent_id, session_id, ceiling]
+                 ) do
+              [span] -> {:cold, ceiling, span}
+              [] -> HistoryRepo.rollback({:archive_incomplete, %{missing_seq: ceiling}})
+            end
+        end
+      end)
+
+    case snapshot do
+      {:ok, {:hot, ceiling, rows}} ->
+        {:ok, {ceiling, Enum.map(rows, &PGCodec.history_record/1)}}
+
+      {:ok, {:cold, ceiling, span}} ->
+        with {:ok, records} <- SalixAgent.InternalSessionArchiveReader.read_descriptors([span]) do
+          {:ok,
+           {ceiling,
+            records
+            |> Enum.filter(&(&1.seq > after_seq and &1.seq <= ceiling))
+            |> Enum.sort_by(& &1.seq, :desc)}}
+        end
+
+      error ->
+        error
+    end
+  end
+
   defp history_session(agent_id, session_id) do
     case history_rows(
            "SELECT birth_kind, deleted_at, control_payload IS NOT NULL AS materialized, last_seq, archived_through, compacted_seq FROM salix_sessions WHERE agent_id = $1 AND session_id = $2",

@@ -132,7 +132,7 @@ defmodule SalixAgent.SessionHistory.Hot do
     end
   end
 
-  defp scan_budget_ms,
+  def scan_budget_ms,
     do: SystemsRuntime.get_env(:salix_agent, :session_history_scan_budget_ms, 1_500)
 
   defp resize(size, elapsed) when elapsed < 50, do: min(size * 2, @max_window)

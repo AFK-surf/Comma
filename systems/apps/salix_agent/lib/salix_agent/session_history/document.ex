@@ -32,22 +32,37 @@ defmodule SalixAgent.SessionHistory.Document do
   def text(_), do: ""
 
   def documents(record) do
-    text(record)
-    |> String.replace(<<0>>, "�")
-    |> fold()
+    record
+    |> text()
+    |> normalize()
     |> String.codepoints()
     |> Enum.chunk_every(@chunk_size, @chunk_size - @overlap)
     |> Enum.with_index()
-    |> Enum.map(fn {points, part} ->
-      %{
-        "seq" => record.seq,
-        "part" => part,
-        "text" => Enum.join(points),
-        "kind" => record.kind,
-        "tool_name" => tool_name(record),
-        "label" => label(record)
-      }
-    end)
+    |> Enum.map(fn {points, part} -> document(record, part, Enum.join(points)) end)
+  end
+
+  @doc """
+  Part 0 of documents/1 without chunking the rest of a large record. Its text
+  folds a bounded prefix of the original text.
+  """
+  def first_document(record) do
+    case record |> text() |> String.slice(0, @chunk_size) |> normalize() do
+      "" -> []
+      text -> [document(record, 0, String.slice(text, 0, @chunk_size))]
+    end
+  end
+
+  defp normalize(text), do: text |> String.replace(<<0>>, "�") |> fold()
+
+  defp document(record, part, text) do
+    %{
+      "seq" => record.seq,
+      "part" => part,
+      "text" => text,
+      "kind" => record.kind,
+      "tool_name" => tool_name(record),
+      "label" => label(record)
+    }
   end
 
   @doc """

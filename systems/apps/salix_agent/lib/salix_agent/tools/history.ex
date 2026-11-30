@@ -22,7 +22,20 @@ defmodule SalixAgent.Tools.History do
     "type" => "object",
     "additionalProperties" => false,
     "properties" => %{
-      "cursor" => %{"type" => "string", "description" => "Continuation from history.list."},
+      "cursor" => %{
+        "type" => "string",
+        "description" => "Continuation from history.list with the same role. Not with before_seq."
+      },
+      "before_seq" => %{
+        "type" => "integer",
+        "minimum" => 1,
+        "description" => "List only records with seq strictly less than this. Not with cursor."
+      },
+      "role" => %{
+        "type" => "string",
+        "enum" => ["user"],
+        "description" => "List only messages with this role, for example to reread user requests."
+      },
       "limit" => %{"type" => "integer", "minimum" => 1, "maximum" => 20}
     },
     "required" => []
@@ -44,10 +57,10 @@ defmodule SalixAgent.Tools.History do
   def entries do
     [
       {"history.search",
-       "Search original messages and tool results in this Session, including content removed from model context by compaction.\n\nNo cross-Session search. A hit contains every space-separated term as a normalized substring, in any order. Search for one or two distinctive words (a name, a path, a tool), not a sentence. Inspect complete and indexed_through: no matches in an incomplete index does not establish absence. Use history.get on a hit to read its original text.\n\nResults hold original records only. The first page may also list up to 3 episodes: summaries written at earlier compactions that a later compaction replaced in context, ranked by how many terms they contain. An episode states what was done or decided; history.get on its seq reads the whole summary.",
+       "Search original messages and tool results in this Session, including content removed from model context by compaction.\n\nNo cross-Session search. A hit contains every space-separated term as a normalized substring, in any order. Search for one or two distinctive words (a name, a path, a tool), not a sentence. Inspect complete: no matches in an incomplete answer does not establish absence; continue with next_cursor. Use history.get on a hit to read its original text.\n\nResults hold original records only. The first page may also list up to 3 episodes: summaries written at earlier compactions that a later compaction replaced in context, ranked by how many terms they contain. An episode states what was done or decided; history.get on its seq reads the whole summary.",
        @search, &__MODULE__.search/2, @normal, [safety: "read", runtimes: [:internal]]},
       {"history.list",
-       "List brief original-history records in this Session, newest first. One entry per record, with seq, type, tool name and a short preview. Inspect complete for index coverage. Use history.get for details.",
+       "List brief original-history records in this Session, newest first. One entry per record, with seq, type, tool name and a short preview. before_seq starts the listing below a seq; role \"user\" lists only user messages. Inspect complete: false means the listing stopped early, continue with next_cursor. Use history.get for details.",
        @list, &__MODULE__.list/2, @normal, [safety: "read", runtimes: [:internal]]},
       {"history.get",
        "Read a bounded page of an original record in this Session by its history.search seq. Includes pre-compaction text. Use next_offset for the rest.",
@@ -72,13 +85,20 @@ defmodule SalixAgent.Tools.History do
   end
 
   def list(args, ctx) do
-    if Map.keys(args) -- ~w(cursor limit) == [],
-      do: lookup(args, ctx, nil, nil),
-      else: failure(:invalid_arguments, ctx)
+    before = args["before_seq"]
+
+    if Map.keys(args) -- ~w(cursor limit before_seq role) == [] and args["role"] in [nil, "user"] and
+         (is_nil(before) or (is_integer(before) and before >= 1)) and
+         (is_nil(before) or is_nil(args["cursor"])),
+       do: lookup(args, ctx, args["role"] && ["role", args["role"]], args["role"] && :role),
+       else: failure(:invalid_arguments, ctx)
   end
 
-  # The cursor carries the query text; the indexes match its terms.
-  defp lookup(args, ctx, query, terms) do
+  # The cursor carries the query text (or the listed role); the indexes match
+  # its terms. Records above the index position are read from the source, so a
+  # lagging index never hides the newest records. A role listing reads only the
+  # source: the index does not hold roles.
+  defp lookup(args, ctx, key, terms) do
     Worker.hint(ctx.agent_id, ctx.session_id)
 
     protect(ctx, fn ->
@@ -86,41 +106,43 @@ defmodule SalixAgent.Tools.History do
            true <- (is_integer(limit) and limit in 1..20) || {:error, :invalid_arguments},
            {:ok, state} <- Source.read(ctx.agent_id, ctx.session_id),
            {:ok, {ceiling, before_seq, before_part}} <-
-             cursor(args["cursor"], query, state.last_seq),
-           {:ok, {position, hot, resume}} <-
-             Hot.snapshot(
+             cursor(args["cursor"], key, state.last_seq, args["before_seq"]),
+           position <- Hot.state(ctx.agent_id, ctx.session_id),
+           floor <- if(terms == :role, do: 0, else: min(position.indexed, ceiling)),
+           {:ok, tail, cut} <-
+             Source.scan(
                ctx.agent_id,
-               ctx.session_id,
-               terms,
-               ceiling,
-               before_seq,
-               before_part,
-               limit + 1
-             )
-             |> stage(:hot_index_unavailable),
-           {:ok, cold} <-
-             cold(
-               ctx,
-               terms,
-               cold_ceiling(ceiling, position, resume),
-               before_seq,
-               before_part,
-               limit + 1
-             )
-             |> stage(:cold_index_unavailable) do
-        rows = Enum.sort_by(hot ++ cold, &{&1["seq"], &1["part"]}, :desc)
+               state,
+               {floor, ceiling},
+               {before_seq, before_part},
+               &select(&1, terms),
+               limit + 1,
+               SystemsClock.monotonic_time(:millisecond) + Hot.scan_budget_ms()
+             ),
+           {:ok, {position, indexed, resume}} <-
+             indexed(ctx, terms, position, floor, {before_seq, before_part}, limit, tail, cut) do
+        rows = tail ++ indexed
         page = Enum.take(rows, limit)
-        # A search that stopped inside the hot range continues there, not below the last hit.
-        next = if length(rows) > limit, do: List.last(page), else: resume_row(resume)
+        full = length(rows) > limit
+        # A scan that stopped early continues there, not below the last hit.
+        next =
+          cond do
+            full -> List.last(page)
+            cut -> resume_row(cut)
+            true -> resume_row(resume)
+          end
+
+        terms = if terms == :role, do: nil, else: terms
 
         response = %{
           "results" => Enum.map(page, &hit(&1, terms)),
           "scope" => "current_session",
           "source_through" => ceiling,
           "indexed_through" => position.indexed,
-          "complete" => position.indexed >= ceiling,
+          # A page that is neither full nor scanned to the end stopped on its budget.
+          "complete" => full or (is_nil(cut) and is_nil(resume)),
           "has_more" => next != nil,
-          "next_cursor" => if(next, do: encode_cursor(query, ceiling, next))
+          "next_cursor" => if(next, do: encode_cursor(key, ceiling, next))
         }
 
         # Episodes are summaries a later compaction replaced: the summary still
@@ -134,6 +156,63 @@ defmodule SalixAgent.Tools.History do
         error -> failure(error, ctx)
       end
     end)
+  end
+
+  # The source documents of one record that match, as the indexes hold them,
+  # in index order: newest part first.
+  defp select(record, :role) do
+    if record.kind == "message" and record.data["role"] == "user",
+      do: Document.first_document(record),
+      else: []
+  end
+
+  defp select(record, nil), do: Document.first_document(record)
+
+  defp select(%{kind: "fact"}, _terms), do: []
+
+  defp select(record, terms) do
+    record
+    |> Document.documents()
+    |> Enum.filter(fn doc -> Enum.all?(terms, &String.contains?(doc["text"], &1)) end)
+    |> Enum.reverse()
+  end
+
+  # The indexes hold the records at or below floor. They are read only when
+  # the source scan finished without filling the page, for the rows it lacks.
+  defp indexed(_ctx, :role, position, _floor, _before, _limit, _tail, _cut),
+    do: {:ok, {position, [], nil}}
+
+  defp indexed(_ctx, _terms, position, floor, _before, limit, tail, cut)
+       when floor <= 0 or length(tail) > limit or not is_nil(cut),
+       do: {:ok, {position, [], nil}}
+
+  defp indexed(ctx, terms, _position, floor, before, limit, tail, _cut) do
+    {before_seq, before_part} = min(before, {floor + 1, 0})
+    need = limit + 1 - length(tail)
+
+    with {:ok, {position, hot, resume}} <-
+           Hot.snapshot(
+             ctx.agent_id,
+             ctx.session_id,
+             terms,
+             floor,
+             before_seq,
+             before_part,
+             need
+           )
+           |> stage(:hot_index_unavailable),
+         {:ok, cold} <-
+           cold(
+             ctx,
+             terms,
+             cold_ceiling(floor, position, resume),
+             before_seq,
+             before_part,
+             need
+           )
+           |> stage(:cold_index_unavailable) do
+      {:ok, {position, Enum.sort_by(hot ++ cold, &{&1["seq"], &1["part"]}, :desc), resume}}
+    end
   end
 
   # The first page of a search also lists the best matching compaction
@@ -231,9 +310,10 @@ defmodule SalixAgent.Tools.History do
     |> Map.put("snippet", String.slice(row["text"], max(0, prefix - 80), 400))
   end
 
-  defp cursor(nil, _q, last), do: {:ok, {last, last + 1, 0}}
+  defp cursor(nil, _q, last, nil), do: {:ok, {last, last + 1, 0}}
+  defp cursor(nil, _q, last, before), do: {:ok, {last, min(before, last + 1), 0}}
 
-  defp cursor(raw, q, last) when is_binary(raw) and byte_size(raw) <= 1024 do
+  defp cursor(raw, q, last, nil) when is_binary(raw) and byte_size(raw) <= 1024 do
     with {:ok, json} <- Base.url_decode64(raw, padding: false),
          {:ok, [^q, ceiling, seq, part]} <- Jason.decode(json),
          true <-
@@ -246,7 +326,7 @@ defmodule SalixAgent.Tools.History do
     end
   end
 
-  defp cursor(_, _, _), do: {:error, :invalid_cursor}
+  defp cursor(_, _, _, _), do: {:error, :invalid_cursor}
 
   defp encode_cursor(q, c, last),
     do: Jason.encode!([q, c, last["seq"], last["part"]]) |> Base.url_encode64(padding: false)

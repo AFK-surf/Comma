@@ -210,4 +210,77 @@ defmodule CommaWeb.ProactiveOutlookMailSourceTest do
                "me@example.com"
              )
   end
+
+  test "truncates oversized Outlook bodies and single-page threads while failing closed on paginated threads" do
+    # 1. Single Outlook message > 8 KB UTF-8 truncates cleanly instead of failing.
+    long_body = "Contract summary: " <> String.duplicate("中文条款详情", 600)
+    assert byte_size(long_body) > 8_000
+
+    long_msg =
+      message("AAMk-long", "")
+      |> Map.put("body", %{"contentType" => "text", "content" => long_body})
+
+    assert {:ok, long_res} =
+             ProactiveOutlookMailSource.normalize(
+               long_msg,
+               %{"value" => [long_msg]},
+               "me@example.com"
+             )
+
+    assert long_res["thread_complete"] == false
+    assert [kept] = long_res["messages"]
+    assert kept["truncated"] == true
+    assert String.valid?(kept["body"])
+    assert byte_size(kept["body"]) <= 8_000
+    assert String.starts_with?(kept["body"], "Contract summary: ")
+
+    # 2. Single-page Outlook thread > 12 KB fits within 12 KB keeping target and newest reply.
+    older =
+      message("AAMk-old", "")
+      |> Map.put("body", %{"contentType" => "text", "content" => String.duplicate("A", 5_000)})
+      |> Map.put("sentDateTime", "2026-10-02T10:00:00Z")
+
+    target =
+      message("AAMk-target", "")
+      |> Map.put(
+        "body",
+        %{"contentType" => "text", "content" => "Need sign-off: " <> String.duplicate("B", 5_800)}
+      )
+      |> Map.put("sentDateTime", "2026-10-02T11:00:00Z")
+
+    newest =
+      message("AAMk-new", "")
+      |> Map.put(
+        "body",
+        %{
+          "contentType" => "text",
+          "content" => "Approved and signed.\n" <> String.duplicate("C", 6_200)
+        }
+      )
+      |> Map.put("sentDateTime", "2026-10-02T12:00:00Z")
+
+    assert {:ok, thread_res} =
+             ProactiveOutlookMailSource.normalize(
+               target,
+               %{"value" => [older, target, newest]},
+               "me@example.com"
+             )
+
+    assert thread_res["thread_complete"] == false
+    assert byte_size(Jason.encode!(thread_res["messages"])) <= 12_000
+    ids = Enum.map(thread_res["messages"], & &1["message_id"])
+    assert "AAMk-target" in ids
+    assert "AAMk-new" in ids
+    newest_kept = Enum.find(thread_res["messages"], &(&1["message_id"] == "AAMk-new"))
+    assert newest_kept["body"] =~ "Approved and signed."
+    assert newest_kept["truncated"] == true
+
+    # 3. Paginated Outlook thread (@odata.nextLink) still fails closed.
+    assert {:error, :mail_thread_incomplete_or_too_large} =
+             ProactiveOutlookMailSource.normalize(
+               target,
+               %{"value" => [target], "@odata.nextLink" => "https://graph.microsoft.com/next"},
+               "me@example.com"
+             )
+  end
 end

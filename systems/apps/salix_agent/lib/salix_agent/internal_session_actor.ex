@@ -31,6 +31,7 @@ defmodule SalixAgent.InternalSessionActor do
     InternalAgentRuntime,
     InternalSession,
     InternalSessionStore,
+    PromptCacheKeepalive,
     Repair,
     Round,
     SessionActivity,
@@ -60,6 +61,7 @@ defmodule SalixAgent.InternalSessionActor do
     pending_async_tool_commits: %{},
     session_checkpoint: nil,
     round_config_cache: %SalixAgent.RoundConfigCache{},
+    prompt_cache_keepalive: %SalixAgent.PromptCacheKeepalive{},
     # Start the round configuration build as soon as the actor is bound
     # (an actor born for a delivery), so it overlaps the delivery commit.
     prewarm_on_bind: false,
@@ -513,7 +515,7 @@ defmodule SalixAgent.InternalSessionActor do
   end
 
   def handle_cast(:wake, data) do
-    noreply(request_process(data))
+    noreply(data |> cancel_prompt_cache_keepalive() |> request_process())
   end
 
   @impl true
@@ -807,6 +809,8 @@ defmodule SalixAgent.InternalSessionActor do
         data
       )
       when is_map(source) do
+    data = cancel_prompt_cache_keepalive(data)
+
     {result, data} =
       SalixStore.ReadScope.run(fn ->
         prefetch_round_refresh(data)
@@ -817,7 +821,7 @@ defmodule SalixAgent.InternalSessionActor do
   end
 
   def handle_call({:stage_delivery, entry}, _from, data) do
-    data = start_control_prefetch(data)
+    data = data |> cancel_prompt_cache_keepalive() |> start_control_prefetch()
     {result, data} = SalixStore.ReadScope.run(fn -> commit_inbound_delivery(data, entry) end)
     reply(result, prewarm_round_config(result, data))
   end
@@ -825,10 +829,12 @@ defmodule SalixAgent.InternalSessionActor do
   # The paths below write through the plain store API; the next processing
   # entry reads what they left behind.
   def handle_call({:stage_wait_timeout, entry}, _from, data) do
+    data = cancel_prompt_cache_keepalive(data)
     reply(commit_inbound_wait_timeout(data.agent_id, data.session_id, entry), forget(data))
   end
 
   def handle_call({:stage_control, entry}, _from, data) do
+    data = cancel_prompt_cache_keepalive(data)
     result = commit_control_delivery(data.agent_id, data.session_id, entry)
     result = notify_control_result(result, data.agent_id, data.session_id)
 
@@ -865,7 +871,7 @@ defmodule SalixAgent.InternalSessionActor do
 
     result = notify_session_result(result, data.agent_id, data.session_id)
 
-    reply(result, forget(data))
+    reply(result, data |> cancel_prompt_cache_keepalive() |> forget())
   end
 
   @impl true
@@ -926,7 +932,8 @@ defmodule SalixAgent.InternalSessionActor do
 
   # Another local process wrote this session through the store; the resident
   # revision is behind it, so the next processing entry reads.
-  def handle_info({:session_written_elsewhere, _session_id}, data), do: noreply(forget(data))
+  def handle_info({:session_written_elsewhere, _session_id}, data),
+    do: noreply(data |> cancel_prompt_cache_keepalive() |> forget())
 
   def handle_info({:retry_async_tool_commit, ref, pending, result, attempts}, data) do
     retained = Map.get(data.pending_async_tool_commits, ref)
@@ -1011,6 +1018,29 @@ defmodule SalixAgent.InternalSessionActor do
 
   def handle_info({:llm_retry, _stale_token}, data), do: noreply(data)
 
+  def handle_info({:prompt_cache_keepalive_ping, token}, data) do
+    keepalive =
+      PromptCacheKeepalive.handle_tick(
+        data.prompt_cache_keepalive,
+        token,
+        keepalive_eligible?(data)
+      )
+
+    noreply(%{data | prompt_cache_keepalive: keepalive})
+  end
+
+  def handle_info({:prompt_cache_keepalive_result, token, outcome}, data) do
+    keepalive =
+      PromptCacheKeepalive.handle_result(
+        data.prompt_cache_keepalive,
+        token,
+        outcome,
+        keepalive_eligible?(data)
+      )
+
+    noreply(%{data | prompt_cache_keepalive: keepalive})
+  end
+
   def handle_info({:dependency_job_result, token, result}, data) do
     handle_dependency_event(data, token, :result, result)
   end
@@ -1055,6 +1085,7 @@ defmodule SalixAgent.InternalSessionActor do
   def terminate(_reason, data) do
     SalixAgent.SessionResidency.unregister(SystemsRuntime.Proc.self())
     SalixAgent.RoundConfigCache.stop(data.round_config_cache)
+    _ = PromptCacheKeepalive.cancel(data.prompt_cache_keepalive)
     if is_map(data.pending_compaction), do: SessionActivity.notify(data.agent_id, data.session_id)
     :ok
   end
@@ -1850,7 +1881,8 @@ defmodule SalixAgent.InternalSessionActor do
   end
 
   defp call_model(ctx, driver, request, facts) do
-    data = ctx.data
+    data = cancel_prompt_cache_keepalive(ctx.data)
+    ctx = %{ctx | data: data}
 
     case Round.start(ctx.prep, request, facts) do
       # The speculative call waits for its activation's fence.
@@ -1907,12 +1939,17 @@ defmodule SalixAgent.InternalSessionActor do
 
     case result do
       {:ok, context, outcome} ->
-        data = ctx.data |> retain(context) |> reset_session_retry()
+        data =
+          ctx.data
+          |> retain(context)
+          |> reset_session_retry()
+          |> settle_round(context, outcome, round_llm_opts)
+          |> maybe_arm_prompt_cache_keepalive(ctx.llm, outcome)
 
         answer(
           %{
             ctx
-            | data: settle_round(data, context, outcome, round_llm_opts),
+            | data: data,
               rev: context.revision
           },
           driver,
@@ -1920,7 +1957,7 @@ defmodule SalixAgent.InternalSessionActor do
         )
 
       {:error, _reason} ->
-        answer(ctx, driver, :ok)
+        answer(%{ctx | data: cancel_prompt_cache_keepalive(ctx.data)}, driver, :ok)
     end
   end
 
@@ -2131,6 +2168,7 @@ defmodule SalixAgent.InternalSessionActor do
   # ---- compaction ----
 
   defp start_compaction(data, mode, context, opts, continuation) do
+    data = cancel_prompt_cache_keepalive(data)
     event = Compaction.event(mode, opts, elem(continuation, 0))
 
     data
@@ -2704,6 +2742,64 @@ defmodule SalixAgent.InternalSessionActor do
        do: not SalixAgent.SSH.Sessions.live?(ssh_sessions)
 
   defp idle?(_data), do: false
+
+  defp keepalive_idle?(%{
+         wake_pending: false,
+         process_scheduled: false,
+         pending_llm: nil,
+         pending_compaction: nil,
+         llm_retry_timer: nil,
+         session_retry_timer: nil,
+         admission_retry_timer: nil
+       }),
+       do: true
+
+  defp keepalive_idle?(_data), do: false
+
+  defp keepalive_eligible?(data) do
+    keepalive_idle?(data) and
+      case data.prompt_cache_keepalive.scope do
+        :idle ->
+          true
+
+        :async_wait ->
+          map_size(data.pending_async_tools) > 0 or
+            map_size(data.pending_async_tool_commits) > 0
+
+        _ ->
+          false
+      end
+  end
+
+  defp cancel_prompt_cache_keepalive(data) do
+    %{data | prompt_cache_keepalive: PromptCacheKeepalive.cancel(data.prompt_cache_keepalive)}
+  end
+
+  defp maybe_arm_prompt_cache_keepalive(data, %{pending: pending, response: response}, outcome) do
+    case keepalive_scope(pending[:role], outcome) do
+      :none ->
+        cancel_prompt_cache_keepalive(data)
+
+      scope ->
+        keepalive =
+          PromptCacheKeepalive.arm(
+            data.prompt_cache_keepalive,
+            pending,
+            response,
+            %{agent_id: data.agent_id, session_id: data.session_id, scope: scope}
+          )
+
+        %{data | prompt_cache_keepalive: keepalive}
+    end
+  end
+
+  defp maybe_arm_prompt_cache_keepalive(data, _llm, _outcome),
+    do: cancel_prompt_cache_keepalive(data)
+
+  defp keepalive_scope("router", :final), do: :idle
+  defp keepalive_scope("router", {:async_tools_started, _}), do: :idle
+  defp keepalive_scope(_role, {:async_tools_started, _}), do: :async_wait
+  defp keepalive_scope(_role, _outcome), do: :none
 
   defp apply_session_recovery(data, reconciliation) do
     data

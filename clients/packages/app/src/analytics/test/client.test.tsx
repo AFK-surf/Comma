@@ -8,6 +8,7 @@ import type { CoreClient } from "@comma/core-client";
 import { createCoreSessionHostController } from "../../session/core-session-host-controller";
 import {
   beginCommaMessageSend,
+  captureCommaChannelsOpened,
   captureCommaPageView,
   captureCommaWidgetFailure,
   commaAnalyticsRoute,
@@ -643,5 +644,23 @@ describe("Comma client analytics", () => {
     );
     expect(details.at(-1)).toBeUndefined();
     expect(sdk.captureException).toHaveBeenCalledTimes(21);
+  });
+
+  it("captures comma_channels_opened after session resolution and allows it through sanitization", () => {
+    start("user-a");
+    captureCommaChannelsOpened();
+
+    expect(sdk.capture).toHaveBeenCalledWith("comma_channels_opened", {});
+    expect(
+      sanitizeCommaAnalyticsEvent({
+        uuid: "channels-1",
+        event: "comma_channels_opened",
+        properties: { secret: "drop" },
+      })
+    ).toEqual({
+      uuid: "channels-1",
+      event: "comma_channels_opened",
+      properties: {},
+    });
   });
 });

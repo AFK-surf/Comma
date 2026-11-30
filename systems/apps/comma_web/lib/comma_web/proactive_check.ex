@@ -1476,7 +1476,7 @@ defmodule CommaWeb.ProactiveCheck do
   @doc false
   def merge_full_mail(%{"messageId" => id, "context" => context} = item, %{} = mail)
       when is_binary(id) and is_map(context) do
-    with %{"body" => body} when is_binary(body) <-
+    with %{"body" => body} = message when is_binary(body) <-
            Enum.find(mail["messages"] || [], &(&1["message_id"] == id)),
          parts =
            [String.trim(body) | attachment_texts(mail["attachments"])]
@@ -1487,7 +1487,11 @@ defmodule CommaWeb.ProactiveCheck do
         |> Enum.join("\n")
         |> String.replace(~r/\s+/u, " ")
 
-      read = %{"scope" => "full_message", "text" => text, "truncated" => false}
+      truncated? =
+        message["truncated"] == true or
+          Enum.any?(List.wrap(mail["attachments"]), &(&1["truncated"] == true))
+
+      read = %{"scope" => "full_message", "text" => text, "truncated" => truncated?}
 
       # An attachment list that could not be read stays unread for the judgment.
       read =

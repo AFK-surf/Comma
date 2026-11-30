@@ -16,6 +16,7 @@ defmodule SalixAgent.Application do
     # Ownership-cell table, same pattern: owned by the application master so
     # a crash of the cell GenServer never forgets a recorded fence.
     _ = SalixAgent.OwnershipCell.create_table()
+    _ = SalixAgent.PromptCacheKeepalive.create_table()
     _ = SalixAgent.SessionResidency.create_table()
     _ = SalixAgent.DeliveryTelemetry.create_table()
     # Skill projections must outlive the tasks that build round configurations.

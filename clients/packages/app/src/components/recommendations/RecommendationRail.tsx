@@ -13,7 +13,6 @@ import type {
   RecommendationAction,
   RecommendationCard,
   RecommendationDocumentPart,
-  RecommendationEnvelope,
   RecommendationGeneratedCard,
   RecommendationQuoteLine,
   RecommendationSource,
@@ -200,32 +199,9 @@ export const RecommendationRail = memo(function RecommendationRail({
     isEnabled: true,
     preserveTextSelection: true,
   });
-  // The generation last read for this workspace. A later read with another
-  // generation is a new briefing, and the member hears about it once.
-  const seenGenerationRef = useRef<{ generation: number | null; workspaceId: string }>(
-    undefined
-  );
-  // Read at announce time, so a language change does not re-create `load`.
+  // Read at notice time, so a language change does not re-trigger the credit toast.
   const messagesRef = useRef(messages);
   messagesRef.current = messages;
-  const noteGeneration = useCallback(
-    (next: RecommendationEnvelope) => {
-      const generation = next.snapshot?.generation ?? null;
-      const seen = seenGenerationRef.current;
-      seenGenerationRef.current = { generation, workspaceId };
-      if (
-        seen?.workspaceId === workspaceId &&
-        generation !== null &&
-        generation !== seen.generation
-      ) {
-        toast.success(messagesRef.current.recommendations_updated(), {
-          id: `routine-updated:${workspaceId}`,
-          testId: "routine-updated-toast",
-        });
-      }
-    },
-    [workspaceId]
-  );
   const canRefresh =
     envelope?.settings.sources.some((source) => source.enabled) === true;
   // A server-owned run stays "generating" only while its projection can still
@@ -318,12 +294,6 @@ export const RecommendationRail = memo(function RecommendationRail({
     // coming back to the cleared one does not throw the confetti again.
     else if (seen?.snapshotKey !== snapshotKey) setCelebratedKey(undefined);
   }, [shownRows, snapshotKey]);
-
-  // Each new briefing (another generation) is announced once.
-  const shownGeneration = envelope?.snapshot?.generation ?? null;
-  useEffect(() => {
-    if (envelope) noteGeneration(envelope);
-  }, [envelope, noteGeneration, shownGeneration]);
 
   // Coming back to the window reads the briefing again when it is a minute old.
   useEffect(() => {

@@ -850,7 +850,9 @@ defmodule SalixAgent.Round do
             visible_reply_guard: visible_reply_guard,
             visible_reply_scope: visible_reply_scope,
             phase_activation_key: activation_key,
-            stream_progress: stream_progress
+            stream_progress: stream_progress,
+            request_input: request_input,
+            specs: specs
           }
 
           observability_context = SystemsObservability.Context.capture()

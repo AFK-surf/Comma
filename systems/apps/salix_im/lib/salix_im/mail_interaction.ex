@@ -17,9 +17,7 @@ defmodule SalixIM.MailInteraction do
   # reserve, and only after the ordinary pool is closed; it also skips the
   # notification spacing. Eligibility is checked again at each spend from the
   # stored assessment, never taken from the caller's `pool` alone, and an
-  # urgency label never grants it. The scheduled Routine briefing (`"pool" =>
-  # "scheduled"`, only on its own key) spends its own small cap instead of a
-  # handoff.
+  # urgency label never grants it.
   #
   # A login or verification code (`"pool" => "code"`, with `code` true in the
   # stored assessment) spends its own cap instead of the ordinary pools and
@@ -43,7 +41,6 @@ defmodule SalixIM.MailInteraction do
   @budgets %{
     "sent_at" => %{spacing_ms: 0, limit: 20},
     "reserve_sent_at" => %{spacing_ms: 0, limit: 6},
-    "scheduled_sent_at" => %{spacing_ms: 0, limit: 2},
     "code_sent_at" => %{spacing_ms: 0, limit: 6},
     "signal_sent_at" => %{spacing_ms: 0, limit: 4},
     "agent_sent_at" => %{spacing_ms: 0, limit: 120},
@@ -63,7 +60,6 @@ defmodule SalixIM.MailInteraction do
   @stillfail_notification_levels ~w(off action_needed issues all)
   @default_stillfail_notification_level "action_needed"
   @reserve %{"sent_at" => "reserve_sent_at", "notified_at" => "reserve_notified_at"}
-  @briefing_key Jason.encode!(["routine", "briefing"])
   # The action window of the reserve: a cost due from a day ago to a day
   # ahead, or three days ahead when it cannot be undone. A cost that cannot be
   # undone and names no time cannot be shown to wait.
@@ -358,9 +354,6 @@ defmodule SalixIM.MailInteraction do
             next == current ->
               updated
 
-            automatic_present?(command) and command["pool"] == "scheduled" ->
-              record_spend(updated, owner, "scheduled_sent_at", now)
-
             automatic_present?(command) and agent_code?(command, current) ->
               record_spend(updated, owner, @agent_code["sent_at"], now)
 
@@ -482,14 +475,6 @@ defmodule SalixIM.MailInteraction do
       automatic_present?(command) and not enabled?(conversation, owner) ->
         {:error, :proactive_disabled}
 
-      automatic_present?(command) and command["pool"] == "scheduled" and
-          command["key"] != @briefing_key ->
-        {:error, :invalid_mail_source}
-
-      automatic_present?(command) and command["pool"] == "scheduled" and
-          match?({:closed, _}, budget(conversation, owner, "scheduled_sent_at", now, false)) ->
-        {:error, :proactive_budget_exhausted}
-
       automatic_present?(command) and agent_code?(command, current) and
           match?({:closed, _}, agent_code_budget(conversation, owner, :handoff, now)) ->
         {:error, :proactive_budget_exhausted}
@@ -506,7 +491,7 @@ defmodule SalixIM.MailInteraction do
           match?({:closed, _}, signal_budget(conversation, owner, :handoff, now)) ->
         {:error, :proactive_budget_exhausted}
 
-      automatic_present?(command) and command["pool"] != "scheduled" and
+      automatic_present?(command) and
         not agent_code?(command, current) and not agent?(command, current) and
         not code?(command) and not signal?(command) and
           match?(
@@ -857,7 +842,7 @@ defmodule SalixIM.MailInteraction do
   defp tier2_evictable?(key, value, now, protected_keys) when is_map(value) and is_integer(now) do
     changed_at = value["changed_at"]
 
-    key != @briefing_key and is_nil(value["pending"]) and is_nil(value["schedule_id"]) and
+    is_nil(value["pending"]) and is_nil(value["schedule_id"]) and
       not watched_entry?(key, value, protected_keys) and
       not pending_task_leave?(value) and
       is_integer(changed_at) and now - changed_at >= @stale_evict_ms and

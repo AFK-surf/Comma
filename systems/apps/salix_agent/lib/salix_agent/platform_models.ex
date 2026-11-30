@@ -21,8 +21,8 @@ defmodule SalixAgent.PlatformModels do
   (`SalixIM.TaskModelSelection`). The table has the shape of a Group route
   table (`mode: routes`). Each entry names a catalog model id as
   `%{"kind" => "platform", "tier" => "worker", "model" => id}`; the first
-  enabled platform API key that serves it runs it
-  (`SalixAgent.AccountPool.platform_key/1`). Its learning evidence is the
+  enabled platform API key in serving order (higher `priority` first, then
+  by id) that serves it runs it (`SalixAgent.AccountPool.platform_key/1`). Its learning evidence is the
   platform's own (`Salix.TaskRoutingLearning`) and compares models by their
   catalog price. A routed choice can include a supported `reasoning_effort`.
   An omitted effort uses the provider default, not the fixed tier's effort.
@@ -251,7 +251,8 @@ defmodule SalixAgent.PlatformModels do
   @doc """
   The model record of a model the platform route table returned for the
   `worker` tier: the catalog model (or a platform Custom endpoint's) at the
-  first enabled platform API key that serves it, with that key. Like
+  first enabled platform API key in serving order that serves it, with that
+  key. Like
   `record/1`, it has no `tenant_id`, so its calls are platform-funded and
   members see only the platform model's name.
   """

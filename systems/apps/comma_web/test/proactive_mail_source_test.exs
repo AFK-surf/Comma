@@ -1,5 +1,5 @@
 defmodule CommaWeb.ProactiveMailSourceTest do
-  use SystemsClock.Case, async: true
+  use SystemsClock.Case, async: false
   alias CommaWeb.ProactiveMailSource, as: Source
 
   defp message(id, body, labels \\ ~w(INBOX UNREAD)) do
@@ -145,5 +145,187 @@ defmodule CommaWeb.ProactiveMailSourceTest do
              )
 
     assert [%{"body" => "Receipt total: $99"}] = html_normalized["messages"]
+  end
+
+  test "truncates oversized UTF-8 Gmail bodies and threads instead of failing closed, preserving attachments" do
+    # 1. Single message > 8 KB with multi-byte UTF-8 characters truncates safely and sets truncated flags.
+    long_body = "Invoice summary: " <> String.duplicate("中文协议条款", 600)
+    assert byte_size(long_body) > 8_000
+    long_msg = message("m-long", long_body)
+
+    assert {:ok, long_res} =
+             Source.normalize(
+               long_msg,
+               %{"id" => "t1", "messages" => [long_msg]},
+               "owner@example.test"
+             )
+
+    assert long_res["thread_complete"] == false
+    assert [normalized_long] = long_res["messages"]
+    assert normalized_long["truncated"] == true
+    assert String.valid?(normalized_long["body"])
+    assert byte_size(normalized_long["body"]) <= 8_000
+    assert String.starts_with?(normalized_long["body"], "Invoice summary: ")
+    assert byte_size(Jason.encode!(long_res["messages"])) <= 12_000
+
+    # Feed truncated message + attachment through ProactiveCheck.merge_full_mail/2.
+    item = %{
+      "toolkit" => "gmail",
+      "messageId" => "m-long",
+      "context" => %{"scope" => "snippet", "text" => "Invoice", "attachments" => "unread"}
+    }
+
+    mail_with_att =
+      Map.merge(long_res, %{
+        "attachments_read" => true,
+        "attachments" => [%{"name" => "terms.txt", "text" => "Signed addendum"}]
+      })
+
+    assert {:ok, merged} = CommaWeb.ProactiveCheck.merge_full_mail(item, mail_with_att)
+    assert merged["context"]["truncated"] == true
+    assert merged["context"]["attachments"] == "read"
+    assert merged["context"]["text"] =~ "Invoice summary:"
+    assert merged["context"]["text"] =~ "Signed addendum"
+
+    # 2. Multi-message thread > 12 KB keeps target and trimmed newest resolving reply chronologically.
+    older = message("m-old", String.duplicate("A", 5_000)) |> Map.put("internalDate", "1000")
+
+    target =
+      message("m-target", "Target request: " <> String.duplicate("B", 5_800))
+      |> Map.put("internalDate", "2000")
+
+    newest =
+      message(
+        "m-new",
+        "Resolved. The signature is complete.\n" <> String.duplicate("C", 6_200),
+        ["SENT"]
+      )
+      |> Map.put("internalDate", "3000")
+
+    assert {:ok, thread_res} =
+             Source.normalize(
+               target,
+               %{"id" => "t1", "messages" => [newest, older, target]},
+               "owner@example.test"
+             )
+
+    assert thread_res["thread_complete"] == false
+    assert byte_size(Jason.encode!(thread_res["messages"])) <= 12_000
+    ids = Enum.map(thread_res["messages"], & &1["message_id"])
+    assert "m-target" in ids
+    assert "m-new" in ids
+    assert Enum.sort_by(thread_res["messages"], & &1["sent_at_ms"]) == thread_res["messages"]
+    new_kept = Enum.find(thread_res["messages"], &(&1["message_id"] == "m-new"))
+    assert new_kept["body"] =~ "Resolved. The signature is complete."
+    assert new_kept["truncated"] == true
+
+    # 3. Gmail thread > 20 messages keeps target + newest 19 and sets thread_complete false.
+    many =
+      for i <- 1..25 do
+        message("m-#{i}", "Message #{i}") |> Map.put("internalDate", Integer.to_string(i * 1000))
+      end
+
+    target_early = Enum.at(many, 2)
+
+    assert {:ok, many_res} =
+             Source.normalize(
+               target_early,
+               %{"id" => "t1", "messages" => many},
+               "owner@example.test"
+             )
+
+    assert many_res["thread_complete"] == false
+    assert length(many_res["messages"]) == 20
+    many_ids = Enum.map(many_res["messages"], & &1["message_id"])
+    assert "m-3" in many_ids
+    assert "m-25" in many_ids
+    refute "m-1" in many_ids
+
+    # 4. JSON-escaped quotes inflating encoded size past 12 KB still fit within 12 KB JSON.
+    quoted_msg = message("m-quotes", String.duplicate(~s("), 7_500))
+
+    assert {:ok, quoted_res} =
+             Source.normalize(
+               quoted_msg,
+               %{"id" => "t1", "messages" => [quoted_msg]},
+               "owner@example.test"
+             )
+
+    assert quoted_res["thread_complete"] == false
+    assert byte_size(Jason.encode!(quoted_res["messages"])) <= 12_000
+    assert [%{"truncated" => true, "body" => body}] = quoted_res["messages"]
+    assert body != ""
+  end
+
+  defmodule LongAttachmentProxy do
+    def create_proxy_session(_settings, _group, _account, "gmail", _opts), do: {:ok, "s-long"}
+    def delete_proxy_session(_settings, "s-long"), do: :ok
+
+    def proxy_execute(_settings, "s-long", %{"endpoint" => endpoint}, _opts) do
+      long_text = "Long incident report: " <> String.duplicate("详情内容", 1_000)
+
+      msg = %{
+        "id" => "m-long-att",
+        "threadId" => "t-long-att",
+        "internalDate" => "1000",
+        "labelIds" => ~w(INBOX UNREAD),
+        "payload" => %{
+          "mimeType" => "multipart/mixed",
+          "headers" => [
+            %{"name" => "Subject", "value" => "Crash Dump"},
+            %{"name" => "From", "value" => "user@example.test"}
+          ],
+          "parts" => [
+            %{
+              "mimeType" => "text/plain",
+              "body" => %{"data" => Base.url_encode64(long_text, padding: false)}
+            },
+            %{
+              "mimeType" => "text/plain",
+              "filename" => "crash.log",
+              "body" => %{"attachmentId" => "att-long-1", "size" => 24}
+            }
+          ]
+        }
+      }
+
+      data =
+        cond do
+          String.ends_with?(endpoint, "/profile") ->
+            %{"emailAddress" => "owner@example.test"}
+
+          String.contains?(endpoint, "/attachments/att-long-1") ->
+            %{"data" => Base.url_encode64("panic: nil pointer deref", padding: false)}
+
+          String.contains?(endpoint, "/messages/m-long-att") ->
+            msg
+
+          String.contains?(endpoint, "/threads/t-long-att") ->
+            %{"id" => "t-long-att", "messages" => [msg]}
+        end
+
+      {:ok, %{"status" => 200, "data" => data}}
+    end
+  end
+
+  test "read/4 still reads attachments when Gmail message body exceeds 8 KB" do
+    previous = SystemsRuntime.get_env(:salix_web, :composio_client_mod)
+    SystemsRuntime.put_env(:salix_web, :composio_client_mod, LongAttachmentProxy)
+
+    on_exit(fn ->
+      if previous,
+        do: SystemsRuntime.put_env(:salix_web, :composio_client_mod, previous),
+        else: SystemsRuntime.delete_env(:salix_web, :composio_client_mod)
+    end)
+
+    assert {:ok, mail} = Source.read(%{}, "owner-group", "gmail-acc", "m-long-att")
+    assert mail["thread_complete"] == false
+    assert mail["attachments_read"] == true
+    assert [%{"truncated" => true, "body" => body}] = mail["messages"]
+    assert byte_size(body) <= 8_000
+    assert String.valid?(body)
+
+    assert [%{"name" => "crash.log", "text" => "panic: nil pointer deref", "truncated" => false}] =
+             mail["attachments"]
   end
 end

@@ -541,6 +541,9 @@ config :salix_agent,
   trajectory_eval_tenant_mod: nil
 
 config :salix_agent, session_history_enabled: false
+
+# Prompt-cache keepalive (`SalixAgent.PromptCacheKeepalive`) would arm timers beside unrelated tests.
+config :salix_agent, prompt_cache_keepalive: false
 config :salix_agent, dependency_tenant_limit_refresh_ms: nil
 
 config :salix_agent, :subscription_storage_key, String.duplicate("s", 32)

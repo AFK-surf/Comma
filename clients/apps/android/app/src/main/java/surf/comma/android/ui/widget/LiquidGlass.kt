@@ -6,6 +6,7 @@ import android.graphics.Color
 import android.graphics.ColorFilter
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
+import android.graphics.Paint
 import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.graphics.RectF
@@ -151,10 +152,9 @@ internal object GlassOptics {
 }
 
 /**
- * What a glass node shows its shader: the page under the glass, and in rows under that picture blurred copies of
- * it, kept small. Each copy is a node of its own with its blur, so only that small picture is blurred. The page is
- * drawn once, at half its size, and both the picture and the copies are made from that: the system's glass shows
- * the page at half its size too, so a hairline under it is as soft as under the system's.
+ * What a glass node shows its shader: the page at half its size, and beside/under it blurred copies of it, kept
+ * small so every cell packs inside the source rectangle itself with no extra height or 2× upscale blit. Each copy
+ * is a node of its own with its blur, so only that small picture is blurred.
  */
 internal class GlassLayers(private val density: Float) {
     /** The page at half its size, drawn once into a layer. */
@@ -164,12 +164,26 @@ internal class GlassLayers(private val density: Float) {
     private val high = RenderNode("glass-high")
     private val glow = RenderNode("glass-glow")
     private val edge = RenderNode("glass-edge")
+    /** Last blur radius applied to each copy node, so morph frames skip recreating unchanged RenderEffects. */
+    private val blurRadii = FloatArray(5) { Float.NaN }
+    /** Last recorded dimensions of each copy node, so unchanged copies skip beginRecording/endRecording. */
+    private val copyRecordedW = IntArray(5)
+    private val copyRecordedH = IntArray(5)
     /** Where each copy lies in the node, in px: left, top, width, height. A width of 0 is no copy. */
+    val halfCell = FloatArray(4)
     val fillCell = FloatArray(4)
     val lowCell = FloatArray(4)
     val highCell = FloatArray(4)
     val glowCell = FloatArray(4)
     val edgeCell = FloatArray(4)
+    /** Required node bounds to contain both the output picture and every active copy cell. */
+    var nodeWidth = 0
+        private set
+    var nodeHeight = 0
+        private set
+    /** Unused bottom-right pixel coordinate for the 1×1 HWUI damage-propagation anchor. */
+    private var anchorX = 0
+    private var anchorY = 0
     /** The widths of the two kept blurs in dp, 0 while there are none. */
     var lowSigma = 0f
         private set
@@ -177,78 +191,142 @@ internal class GlassLayers(private val density: Float) {
         private set
 
     /**
-     * Lays the copies out under a picture [width] by [height] px, for a glass [panel] far a panel whose smaller side
-     * is [sideDp]. Returns how high the node is with them.
+     * Packs the half-size source and its blurred copies inside [width] by [height] px (falling back to a slightly
+     * larger node only for tiny synthetic shapes), for a glass [panel] far a panel whose smaller side is [sideDp].
+     * Returns [nodeHeight].
      */
     fun layout(width: Int, height: Int, panel: Float, sideDp: Float): Int {
         // Align the half-size source to the coarsest blur cell (8 px) so every reduced copy is covered to its last
         // pixel and never blurs a transparent edge back into the bottom or right of a morphing panel.
         val alignedWidth = ((width + GlassOptics.GLOW_CELL - 1) / GlassOptics.GLOW_CELL) * GlassOptics.GLOW_CELL
         val alignedHeight = ((height + GlassOptics.GLOW_CELL - 1) / GlassOptics.GLOW_CELL) * GlassOptics.GLOW_CELL
+        val halfWidth = alignedWidth / 2
+        val halfHeight = alignedHeight / 2
         val cellWidth = alignedWidth / GlassOptics.CELL
         val cellHeight = alignedHeight / GlassOptics.CELL
-        val top = height + GAP
-        half.setPosition(0, 0, alignedWidth / 2, alignedHeight / 2)
-        place(fill, fillCell, 0, top, cellWidth, cellHeight, GlassOptics.FILL_SIGMA_DP, GlassOptics.CELL)
+        half.setPosition(0, 0, halfWidth, halfHeight)
+        halfCell[0] = 0f
+        halfCell[1] = 0f
+        halfCell[2] = halfWidth.toFloat()
+        halfCell[3] = halfHeight.toFloat()
+
+        // Pack fill and edge beside half (top-right quadrant), and panel-only blurs (low, high, glow) below.
+        // Because half is W/2 x H/2 and each blur cell is W/4 x H/4 (glow W/8 x H/8), all 6 fit within W x H.
+        val rightCol = halfWidth + GAP
+        place(fill, 0, fillCell, rightCol, 0, cellWidth, cellHeight, GlassOptics.FILL_SIGMA_DP, GlassOptics.CELL)
+        val edgeTop = cellHeight + GAP
+        place(edge, 4, edgeCell, rightCol, edgeTop, cellWidth, cellHeight, GlassOptics.EDGE_SIGMA_DP, GlassOptics.CELL)
+
+        var cellsMaxRight = rightCol + cellWidth
+        var cellsMaxBottom = max(halfHeight, edgeTop + cellHeight)
+
         val blurs = GlassOptics.blurs(panel, density)
         lowSigma = blurs?.first ?: 0f
         highSigma = blurs?.second ?: 0f
-        if (blurs == null) lowCell.fill(0f) else place(low, lowCell, cellWidth + GAP, top, cellWidth, cellHeight, blurs.first, GlassOptics.CELL)
-        if (highSigma <= 0f) highCell.fill(0f) else place(high, highCell, (cellWidth + GAP) * 2, top, cellWidth, cellHeight, highSigma, GlassOptics.CELL)
+        val row1Top = max(halfHeight, edgeTop + cellHeight) + GAP
+        if (blurs == null) {
+            lowCell.fill(0f)
+        } else {
+            place(low, 1, lowCell, 0, row1Top, cellWidth, cellHeight, blurs.first, GlassOptics.CELL)
+            cellsMaxRight = max(cellsMaxRight, cellWidth)
+            cellsMaxBottom = max(cellsMaxBottom, row1Top + cellHeight)
+        }
+        if (highSigma <= 0f) {
+            highCell.fill(0f)
+        } else {
+            val highLeft = cellWidth + GAP
+            place(high, 2, highCell, highLeft, row1Top, cellWidth, cellHeight, highSigma, GlassOptics.CELL)
+            cellsMaxRight = max(cellsMaxRight, highLeft + cellWidth)
+            cellsMaxBottom = max(cellsMaxBottom, row1Top + cellHeight)
+        }
         if (panel < GlassOptics.GLOW_FROM) {
             glowCell.fill(0f)
         } else {
-            // Smaller still: it holds no detail, and the row stays within the picture's width.
-            place(glow, glowCell, (cellWidth + GAP) * 3, top, alignedWidth / GlassOptics.GLOW_CELL,
-                alignedHeight / GlassOptics.GLOW_CELL, GlassOptics.GLOW_SIDE_SHARE * sideDp, GlassOptics.GLOW_CELL)
+            val glowLeft = (cellWidth + GAP) * 2
+            val glowWidth = alignedWidth / GlassOptics.GLOW_CELL
+            val glowHeight = alignedHeight / GlassOptics.GLOW_CELL
+            place(glow, 3, glowCell, glowLeft, row1Top, glowWidth, glowHeight, GlassOptics.GLOW_SIDE_SHARE * sideDp, GlassOptics.GLOW_CELL)
+            cellsMaxRight = max(cellsMaxRight, glowLeft + glowWidth)
+            cellsMaxBottom = max(cellsMaxBottom, row1Top + glowHeight)
         }
-        // In a row of its own: the first is as wide as the picture.
-        val second = top + cellHeight + GAP
-        place(edge, edgeCell, 0, second, cellWidth, cellHeight, GlassOptics.EDGE_SIGMA_DP, GlassOptics.CELL)
-        return second + cellHeight + GAP
+        // Keep the 1×1 damage-propagation anchor at (width - 1, height - 1) strictly clear of every sampled cell.
+        anchorX = max(width - 1, cellsMaxRight + 1)
+        anchorY = max(height - 1, cellsMaxBottom + 1)
+        nodeWidth = max(max(width, cellsMaxRight), anchorX + 1)
+        nodeHeight = max(max(height, cellsMaxBottom), anchorY + 1)
+        return nodeHeight
     }
 
-    private fun place(node: RenderNode, cell: FloatArray, left: Int, top: Int, width: Int, height: Int, sigmaDp: Float, scale: Int) {
+    private fun place(node: RenderNode, slot: Int, cell: FloatArray, left: Int, top: Int, width: Int, height: Int, sigmaDp: Float, scale: Int) {
         node.setPosition(left, top, left + width, top + height)
         cell[0] = left.toFloat()
         cell[1] = top.toFloat()
         cell[2] = width.toFloat()
         cell[3] = height.toFloat()
         val radius = GlassOptics.blurRadius(GlassOptics.cellSigma(sigmaDp * density, scale))
-        // Clamp, not decal: the copy's edge must not blur into transparency.
-        node.setRenderEffect(if (radius > 0.05f) RenderEffect.createBlurEffect(radius, radius, Shader.TileMode.CLAMP) else null)
+        val effective = if (radius > 0.05f) radius else 0f
+        if (blurRadii[slot] != effective) {
+            blurRadii[slot] = effective
+            // Clamp, not decal: the copy's edge must not blur into transparency.
+            node.setRenderEffect(if (effective > 0f) RenderEffect.createBlurEffect(effective, effective, Shader.TileMode.CLAMP) else null)
+        }
     }
 
     /**
-     * Records the picture, [width] by [height] px, and its copies into [recording], the node's own. [draw] draws
-     * the page from the node's origin. Each copy halves the half-size page again: a px of a copy is then the mean
-     * of the px it stands for, where one reading at a quarter of the size would skip three in four of them.
+     * Records the half-size page and its blurred copies into [recording], the node's own. [draw] draws the page
+     * from the node's origin. When [reRecordHalf] is false and [half] already has a display list, reuses [half]
+     * directly (e.g. while a morph only updates panel blur sigmas over an unchanged source rectangle).
      */
-    fun record(recording: Canvas, width: Int, height: Int, draw: (Canvas) -> Unit) {
-        val canvas = half.beginRecording()
-        try {
-            canvas.scale(0.5f, 0.5f)
-            draw(canvas)
-        } finally { half.endRecording() }
-        recording.save()
-        recording.clipRect(0, 0, width, height)
-        recording.scale(2f, 2f)
+    fun record(recording: Canvas, width: Int, height: Int, reRecordHalf: Boolean = true, draw: (Canvas) -> Unit) {
+        val halfUpdated = reRecordHalf || !half.hasDisplayList()
+        if (halfUpdated) {
+            val canvas = half.beginRecording()
+            try {
+                canvas.scale(0.5f, 0.5f)
+                draw(canvas)
+            } finally { half.endRecording() }
+        }
+        val halfW = halfCell[2]
+        val halfH = halfCell[3]
+        if (halfW > 0f && halfH > 0f) {
+            // Android HWUI promotes every RenderNode with a RenderEffect (such as GlassSelection) to a persistent
+            // RenderLayer and updates it only inside the damage rect propagated from child RenderNodes, without
+            // expanding for RuntimeShader sampling. Scaling half into 1×1 at (0, 0) (overwritten immediately by
+            // half) and at the unused corner (anchorX, anchorY) ensures any change anywhere in half propagates
+            // full [0..width, 0..height] damage to parent RenderLayers and partial-update window passes.
+            recording.save()
+            recording.scale(1f / halfW, 1f / halfH)
+            recording.drawRenderNode(half)
+            recording.restore()
+        }
         recording.drawRenderNode(half)
-        recording.restore()
-        copy(fill, fillCell, GlassOptics.CELL, recording)
-        copy(low, lowCell, GlassOptics.CELL, recording)
-        copy(high, highCell, GlassOptics.CELL, recording)
-        copy(glow, glowCell, GlassOptics.GLOW_CELL, recording)
-        copy(edge, edgeCell, GlassOptics.CELL, recording)
+        copy(fill, 0, fillCell, GlassOptics.CELL, halfUpdated, recording)
+        copy(low, 1, lowCell, GlassOptics.CELL, halfUpdated, recording)
+        copy(high, 2, highCell, GlassOptics.CELL, halfUpdated, recording)
+        copy(glow, 3, glowCell, GlassOptics.GLOW_CELL, halfUpdated, recording)
+        copy(edge, 4, edgeCell, GlassOptics.CELL, halfUpdated, recording)
+        if (halfW > 0f && halfH > 0f) {
+            recording.save()
+            recording.translate(anchorX.toFloat(), anchorY.toFloat())
+            recording.scale(1f / halfW, 1f / halfH)
+            recording.drawRenderNode(half)
+            recording.restore()
+        }
     }
 
-    private fun copy(node: RenderNode, cell: FloatArray, scale: Int, recording: Canvas) {
-        if (cell[2] <= 0f) return
-        val canvas = node.beginRecording()
-        try {
-            canvas.scale(2f / scale, 2f / scale)
-            canvas.drawRenderNode(half)
-        } finally { node.endRecording() }
+    private fun copy(node: RenderNode, slot: Int, cell: FloatArray, scale: Int, force: Boolean, recording: Canvas) {
+        val w = cell[2].toInt()
+        val h = cell[3].toInt()
+        if (w <= 0 || h <= 0) return
+        if (force || !node.hasDisplayList() || copyRecordedW[slot] != w || copyRecordedH[slot] != h) {
+            val canvas = node.beginRecording()
+            try {
+                canvas.scale(2f / scale, 2f / scale)
+                canvas.drawRenderNode(half)
+            } finally { node.endRecording() }
+            copyRecordedW[slot] = w
+            copyRecordedH[slot] = h
+        }
         recording.drawRenderNode(node)
     }
 
@@ -259,39 +337,16 @@ internal class GlassLayers(private val density: Float) {
 }
 
 /**
- * The outline of a glass shape for a shader: a rounded rectangle's distance, and what the system's corners add to
- * it. Theirs leave the straight side 0.43 of a radius before a circle would and join the circle 0.63 of a radius in,
- * at most 0.017 of a radius inside it: measured on the system's shapes of five radii. A circle and the ends of a
- * capsule, which have no straight side to leave, stay round.
+ * Partition plan for rendering a large blurred panel: the smooth outer shadow and blurred panel interior run at
+ * 0.5x resolution (1/4 shader pixels), while the narrow crisp rim strips and any secondary shape run at 1:1.
  */
-private const val GLASS_SHAPES = """
-    float rounded(float2 p, float4 box, float radius) {
-        float2 center = (box.xy + box.zw) * 0.5;
-        float2 half_size = (box.zw - box.xy) * 0.5;
-        float2 q = abs(p - center) - half_size + radius;
-        return length(max(q, float2(0.0))) + min(max(q.x, q.y), 0.0) - radius;
-    }
-
-    // How far inside its circle the system's corner runs, as a share of the radius, `along` radii from where
-    // the circle would leave the straight side: it leaves the side early and joins the circle late.
-    float ease(float along) {
-        float turn = cos(clamp((along - 0.1) / 1.06, -0.5, 0.5) * 3.14159265);
-        return 0.017 * turn * turn;
-    }
-
-    // What the system's corners add to a circular corner's distance: nothing on a circle or a capsule's ends,
-    // where a side has no straight run to leave.
-    float eased(float2 p, float4 box, float radius) {
-        float2 center = (box.xy + box.zw) * 0.5;
-        float2 half_size = (box.zw - box.xy) * 0.5;
-        float r = max(radius, 0.001);
-        float2 q = abs(p - center) - half_size + radius;
-        float2 room = clamp((half_size - radius) / (0.45 * r), float2(0.0), float2(1.0));
-        float alongX = q.y > 0.0 ? (q.x > 0.0 ? atan(q.x / q.y) : q.x / r) : 1.6;
-        float alongY = q.x > 0.0 ? (q.y > 0.0 ? atan(q.y / q.x) : q.y / r) : 1.6;
-        return r * (room.x * ease(alongX) + room.y * ease(alongY));
-    }
-"""
+internal class GlassPanelSplit {
+    var active = false
+    val fullClip = Rect()
+    val halfClip = Rect()
+    val strips = Array(5) { Rect() }
+    var stripCount = 0
+}
 
 /**
  * The system's regular glass for one node, as a shader with its look. Every change to it takes a new [effect]: a
@@ -300,24 +355,44 @@ private const val GLASS_SHAPES = """
  * The node holds what lies under the glass, sharp, and under that [GlassLayers]' blurred copies. With no copies the
  * glass lies on a plain surface and tones that.
  */
-internal class GlassSheet(context: Context, shadow: Boolean = true) {
-    private val shader = RuntimeShader(SHADER)
+internal class GlassSheet(context: Context, private val shadow: Boolean = true) {
     private val density = context.resources.displayMetrics.density
+    private val night = context.resources.configuration.isNightModeActive
+    /** Specialized RuntimeShader cache keyed by (dualMode[0..2] * 8 + panel*4 + hasLayers*2 + pressed). */
+    private val shaders = arrayOfNulls<RuntimeShader>(24)
+    /** Solid-backdrop direct shaders (pressed=false, pressed=true) for GlassSurface: zero texture fetches. */
+    private val solidShaders = arrayOfNulls<RuntimeShader>(2)
+    private val faceScratch = FloatArray(3)
 
-    init {
-        shader.setFloatUniform("density", density)
-        shader.setFloatUniform("night", if (context.resources.configuration.isNightModeActive) 1f else 0f)
-        shader.setFloatUniform("shadow", if (shadow) 1f else 0f)
-        shader.setFloatUniform("lineWidth", LINE_WIDTH_DP * density)
-        shader.setFloatUniform("glow", GLOW_RADIUS_DP * density)
-        shader.setFloatUniform("glowAmount", GLOW_AMOUNT)
-        shader.setFloatUniform("pressDim", 0f)
-        shader.setFloatUniform("arcAmount", 0f)
-        setTint(Color.TRANSPARENT)
-        setPressVeil(0f)
-        setPress(0f, 0f, 0f)
-        setLayers(0, 0, null)
-    }
+    // Current shape & material state, pushed cleanly whenever the active specialized shader runs.
+    private var hasB = false
+    private var blendPx = 0f
+    private var aL = 0f; private var aT = 0f; private var aR = 0f; private var aB = 0f; private var aRad = 0f; private var aSide = 0f
+    private var bL = 0f; private var bT = 0f; private var bR = 0f; private var bB = 0f; private var bRad = 0f; private var bSide = 0f
+    private var srcW = 0; private var srcH = 0
+    private var hasLayers = false
+    private var hasPanel = false
+    private var hasHigh = false
+    private var hasGlow = false
+    private var hasEdge = false
+    private val halfCell = FloatArray(4)
+    private val fillCell = FloatArray(4)
+    private val lowCell = FloatArray(4)
+    private val highCell = FloatArray(4)
+    private val glowCell = FloatArray(4)
+    private val edgeCell = FloatArray(4)
+    private var lowSigma = 0f
+    private var highSigma = 0f
+    @ColorInt private var tintColor = Color.TRANSPARENT
+    private var pressVeil = 0f
+    private var pressAmount = 0f
+    private var touchX = 0f
+    private var touchY = 0f
+    private var glowRadius = GLOW_RADIUS_DP * density
+    private var glowAmount = GLOW_AMOUNT
+    private var pressDim = 0f
+    private var arcAmount = 0f
+    private val lineWidth = LINE_WIDTH_DP * density
 
     /**
      * Makes a press a light that follows the finger. The surface whitens, as on iOS. Page white is as bright as the glass
@@ -325,56 +400,387 @@ internal class GlassSheet(context: Context, shadow: Boolean = true) {
      * false only the glass near the finger answers, for a group where the finger is on one member.
      */
     fun followFinger(context: Context, whole: Boolean = true) {
-        val night = context.resources.configuration.isNightModeActive
-        shader.setFloatUniform("glow", FINGER_GLOW_DP * density)
-        shader.setFloatUniform("glowAmount", if (night) FINGER_LIGHT_NIGHT else 1f)
-        shader.setFloatUniform("pressDim", if (night || !whole) 0f else FINGER_DIM)
-        if (!night && whole) setPressVeil(FINGER_VEIL)
-        shader.setFloatUniform("arcAmount", if (night) FINGER_ARC_NIGHT else 1f)
+        val isNight = context.resources.configuration.isNightModeActive
+        glowRadius = FINGER_GLOW_DP * density
+        glowAmount = if (isNight) FINGER_LIGHT_NIGHT else 1f
+        pressDim = if (isNight || !whole) 0f else FINGER_DIM
+        if (!isNight && whole) pressVeil = FINGER_VEIL
+        arcAmount = if (isNight) FINGER_ARC_NIGHT else 1f
     }
 
     /** Colours the glass: a solid colour for a tinted control, clear for plain glass. */
-    fun setTint(@ColorInt color: Int) = shader.setColorUniform("tint", color)
+    fun setTint(@ColorInt color: Int) {
+        tintColor = color
+    }
 
     /** How much whiter the whole glass goes under a press, as the iOS tab bar does while its indicator is lifted. */
-    fun setPressVeil(amount: Float) = shader.setFloatUniform("pressVeil", amount)
+    fun setPressVeil(amount: Float) {
+        pressVeil = amount
+    }
 
     /** At most two shapes: a pair the shader melts together across [blendPx]. Each is toned by its own size. */
     fun setShapes(first: GlassShape, second: GlassShape?, originX: Int, originY: Int, blendPx: Float) {
-        fun box(shape: GlassShape) = shape.bounds.run {
-            floatArrayOf((left - originX).toFloat(), (top - originY).toFloat(), (right - originX).toFloat(), (bottom - originY).toFloat())
-        }
-        fun side(shape: GlassShape) = min(shape.bounds.width(), shape.bounds.height()) / density
-        shader.setFloatUniform("shapeA", box(first))
-        shader.setFloatUniform("radiusA", first.radius)
-        shader.setFloatUniform("shapeB", box(second ?: first))
-        shader.setFloatUniform("radiusB", (second ?: first).radius)
-        shader.setFloatUniform("hasB", if (second == null) 0f else 1f)
-        shader.setFloatUniform("blend", if (second == null) 0f else blendPx)
-        shader.setFloatUniform("side", side(first), side(second ?: first))
+        aL = (first.bounds.left - originX).toFloat()
+        aT = (first.bounds.top - originY).toFloat()
+        aR = (first.bounds.right - originX).toFloat()
+        aB = (first.bounds.bottom - originY).toFloat()
+        aRad = first.radius
+        aSide = min(first.bounds.width(), first.bounds.height()) / density
+        hasB = second != null
+        this.blendPx = if (second == null) 0f else blendPx
+        val b = second ?: first
+        bL = (b.bounds.left - originX).toFloat()
+        bT = (b.bounds.top - originY).toFloat()
+        bR = (b.bounds.right - originX).toFloat()
+        bB = (b.bounds.bottom - originY).toFloat()
+        bRad = b.radius
+        bSide = min(b.bounds.width(), b.bounds.height()) / density
     }
 
-    /** The node's picture is [width] by [height] px, with [layers]' copies under it, or none on a plain surface. */
+    /** The node's picture is [width] by [height] px, with [layers]' packed half-size and blur copies, or none on a plain surface. */
     fun setLayers(width: Int, height: Int, layers: GlassLayers?) {
-        shader.setFloatUniform("source", width.toFloat(), height.toFloat())
-        shader.setFloatUniform("fillCell", layers?.fillCell ?: NONE)
-        shader.setFloatUniform("lowCell", layers?.lowCell ?: NONE)
-        shader.setFloatUniform("highCell", layers?.highCell ?: NONE)
-        shader.setFloatUniform("glowCell", layers?.glowCell ?: NONE)
-        shader.setFloatUniform("edgeCell", layers?.edgeCell ?: NONE)
-        shader.setFloatUniform("sigmas", layers?.lowSigma ?: 0f, layers?.highSigma ?: 0f)
+        srcW = width
+        srcH = height
+        hasLayers = layers != null
+        if (layers != null) {
+            layers.halfCell.copyInto(halfCell)
+            layers.fillCell.copyInto(fillCell)
+            layers.lowCell.copyInto(lowCell)
+            layers.highCell.copyInto(highCell)
+            layers.glowCell.copyInto(glowCell)
+            layers.edgeCell.copyInto(edgeCell)
+            lowSigma = layers.lowSigma
+            highSigma = layers.highSigma
+            hasPanel = lowCell[2] > 0f || glowCell[2] > 0f
+            hasHigh = highCell[2] > 0f
+            hasGlow = glowCell[2] > 0f
+            hasEdge = edgeCell[2] > 0f
+        } else {
+            halfCell.fill(0f)
+            fillCell.fill(0f)
+            lowCell.fill(0f)
+            highCell.fill(0f)
+            glowCell.fill(0f)
+            edgeCell.fill(0f)
+            lowSigma = 0f
+            highSigma = 0f
+            hasPanel = false
+            hasHigh = false
+            hasGlow = false
+            hasEdge = false
+        }
     }
 
     /** [amount] from 0 to 1 of a press at ([x], [y]). */
     fun setPress(amount: Float, x: Float, y: Float) {
-        shader.setFloatUniform("press", amount)
-        shader.setFloatUniform("touch", x, y)
+        pressAmount = amount
+        touchX = x
+        touchY = y
     }
 
-    fun effect(): RenderEffect = RenderEffect.createRuntimeShaderEffect(shader, "content")
+    /** Shadow cutoff distance in dp beyond which shadow alpha is strictly < 0.12/255 levels. */
+    private fun shadowReachDp(panelT: Float): Float {
+        if (!shadow) return 0f
+        val sig = 4f + 20f * panelT
+        return (1.9f + 0.9f * panelT) * sig
+    }
+
+    /**
+     * Tight output clip inside [0..srcW, 0..srcH] containing every visible glass, rim-line and shadow pixel
+     * (beyond this rect the shader output is strictly < 0.12/255 alpha). Clipping the canvas to this rect lets
+     * Skia skip shading empty padding while preserving the full RenderNode input for blurs and refraction.
+     */
+    fun outputClip(out: Rect) {
+        fun addShape(l: Float, t: Float, r: Float, b: Float, sideDp: Float, first: Boolean) {
+            val panelT = ((sideDp - 64f) / 96f).coerceIn(0f, 1f)
+            val reach = shadowReachDp(panelT)
+            val leftPad = max(2f, reach) * density
+            val rightPad = max(2f, reach) * density
+            val topPad = max(2f, reach - 8f) * density
+            val bottomPad = max(2f, reach + 8f) * density
+            val rl = floor(l - leftPad).toInt()
+            val rt = floor(t - topPad).toInt()
+            val rr = ceil(r + rightPad).toInt()
+            val rb = ceil(b + bottomPad).toInt()
+            if (first) out.set(rl, rt, rr, rb) else out.union(rl, rt, rr, rb)
+        }
+        addShape(aL, aT, aR, aB, aSide, first = true)
+        if (hasB) addShape(bL, bT, bR, bB, bSide, first = false)
+        if (srcW > 0 && srcH > 0) {
+            if (!out.intersect(0, 0, srcW, srcH)) out.set(0, 0, srcW, srcH)
+        }
+    }
+
+    /**
+     * Computes a 0.5x-interior/shadow + 1:1-rim partition for large unpressed panels where the entire interior
+     * uses 1/4-res blurred cells (zero sharp() contribution) and the exterior is a smooth Gaussian shadow.
+     */
+    fun computePanelSplit(out: GlassPanelSplit) {
+        out.active = false
+        out.stripCount = 0
+        if (!hasLayers || pressAmount > 0f || blendPx > 0f || aSide < 120f || srcW <= 0 || srcH <= 0) return
+        val outerRim = evenCeil(3f * density)
+        val innerRim = evenCeil(0.30f * aRad + 10f * density)
+        val inL = evenCeil(aL + innerRim)
+        val inT = evenCeil(aT + innerRim)
+        val inR = evenFloor(aR - innerRim)
+        val inB = evenFloor(aB - innerRim)
+        if (inR - inL < 96 || inB - inT < 96) return
+
+        val aoL = evenFloor(aL - outerRim).coerceIn(0, srcW)
+        val aoT = evenFloor(aT - outerRim).coerceIn(0, srcH)
+        val aoR = evenCeil(aR + outerRim).coerceIn(0, srcW)
+        val aoB = evenCeil(aB + outerRim).coerceIn(0, srcH)
+
+        var boL = 0; var boT = 0; var boR = 0; var boB = 0
+        if (hasB) {
+            boL = evenFloor(bL - outerRim).coerceIn(0, srcW)
+            boT = evenFloor(bT - outerRim).coerceIn(0, srcH)
+            boR = evenCeil(bR + outerRim).coerceIn(0, srcW)
+            boB = evenCeil(bB + outerRim).coerceIn(0, srcH)
+            if (boL < inR && boR > inL && boT < inB && boB > inT) return
+        }
+
+        outputClip(out.fullClip)
+        val fullArea = out.fullClip.width().toLong() * out.fullClip.height().toLong()
+        if (fullArea <= 0L) return
+
+        val halfW = (srcW + 1) / 2
+        val halfH = (srcH + 1) / 2
+        // Expand halfClip by 1 half-res texel so bilinear upscaling at fullClip boundaries never reads transparent edge.
+        out.halfClip.set(
+            (out.fullClip.left / 2 - 1).coerceAtLeast(0),
+            (out.fullClip.top / 2 - 1).coerceAtLeast(0),
+            ((out.fullClip.right + 1) / 2 + 1).coerceAtMost(halfW),
+            ((out.fullClip.bottom + 1) / 2 + 1).coerceAtMost(halfH),
+        )
+
+        var n = 0
+        fun addStrip(l: Int, t: Int, r: Int, b: Int) {
+            if (r > l && b > t) {
+                val rect = out.strips[n++]
+                rect.set(l, t, r, b)
+                if (!rect.intersect(out.fullClip)) n--
+            }
+        }
+        addStrip(aoL, aoT, aoR, inT)
+        addStrip(aoL, inB, aoR, aoB)
+        addStrip(aoL, inT, inL, inB)
+        addStrip(inR, inT, aoR, inB)
+        if (hasB) addStrip(boL, boT, boR, boB)
+
+        var stripArea = 0L
+        for (i in 0 until n) {
+            val s = out.strips[i]
+            stripArea += s.width().toLong() * s.height().toLong()
+        }
+        val halfArea = out.halfClip.width().toLong() * out.halfClip.height().toLong()
+        if (halfArea + stripArea >= fullArea * 3 / 4) return
+
+        out.stripCount = n
+        out.active = true
+    }
+
+    private fun evenCeil(v: Float): Int = ((ceil(v).toInt() + 1) and -2)
+    private fun evenFloor(v: Float): Int = (floor(v).toInt() and -2)
+
+    fun effect(): RenderEffect = buildEffect(coordScale = 1f)
+
+    /** Half-resolution pass for [GlassPanelSplit]: evaluates fragCoord * 2.0 against the full 1:1 atlas. */
+    fun halfEffect(): RenderEffect = buildEffect(coordScale = 2f)
+
+    private fun buildEffect(coordScale: Float): RenderEffect {
+        val pressed = pressAmount > 0f
+        val panelVariant = hasPanel || aSide > 64f || (hasB && bSide > 64f)
+        val dualMode = if (!hasB) 0 else if (blendPx > 0f) 2 else 1
+        val key = dualMode * 8 + (if (panelVariant) 4 else 0) + (if (hasLayers) 2 else 0) + (if (pressed) 1 else 0)
+        val shader = shaders[key] ?: RuntimeShader(shaderSource(night, dualMode, panelVariant, hasLayers, pressed)).also {
+            shaders[key] = it
+        }
+        pushUniforms(shader, dualMode, panelVariant, hasLayers, pressed, coordScale)
+        return RenderEffect.createRuntimeShaderEffect(shader, "content")
+    }
+
+    /**
+     * Direct Paint shader for a single shape over a solid [backdropColor] ([GlassSurface]): precomputes the toned
+     * face + tint + press veil on CPU and draws straight to the Canvas with zero texture fetches or RenderEffect.
+     */
+    fun solidShader(@ColorInt backdropColor: Int): RuntimeShader {
+        val pressed = pressAmount > 0f
+        val key = if (pressed) 1 else 0
+        val shader = solidShaders[key] ?: RuntimeShader(solidShaderSource(night, pressed)).also {
+            solidShaders[key] = it
+        }
+        val invD = 1f / density
+        shader.setFloatUniform("invDensity", invD)
+        shader.setFloatUniform("outsideLimit", max(1f, 0.85f * density))
+        shader.setFloatUniform("dropShift", 8f * density)
+        shader.setFloatUniform("source", srcW.toFloat(), srcH.toFloat())
+
+        val aCx = (aL + aR) * 0.5f
+        val aCy = (aT + aB) * 0.5f
+        val aHx = (aR - aL) * 0.5f
+        val aHy = (aB - aT) * 0.5f
+        val aRClamped = max(aRad, 0.001f)
+        shader.setFloatUniform("centerA", aCx, aCy)
+        shader.setFloatUniform("innerA", aHx - aRad, aHy - aRad)
+        shader.setFloatUniform("radA", aRad, 1f / aRClamped, -0.43f * aRClamped)
+        shader.setFloatUniform("roomA", ((aHx - aRad) / (0.45f * aRClamped)).coerceIn(0f, 1f),
+            ((aHy - aRad) / (0.45f * aRClamped)).coerceIn(0f, 1f))
+        val tA = ((aSide - 64f) / 96f).coerceIn(0f, 1f)
+        val t2A = ((aSide - 64f) / 40f).coerceIn(0f, 1f)
+        val sigA = 4f + 20f * tA
+        val shScaleA = if (shadow) 0.3f * (0.04f + (if (night) 0.56f else 0.36f) * tA) else 0f
+        shader.setFloatUniform("shadowA", shScaleA, 1f / sigA, shadowReachDp(tA))
+
+        val pr = Color.red(backdropColor) / 255f
+        val pg = Color.green(backdropColor) / 255f
+        val pb = Color.blue(backdropColor) / 255f
+        computeFace(pr, pg, pb, tA, t2A, faceScratch)
+        val tintA = Color.alpha(tintColor) / 255f
+        if (tintA > 0f) {
+            val tr = Color.red(tintColor) / 255f
+            val tg = Color.green(tintColor) / 255f
+            val tb = Color.blue(tintColor) / 255f
+            faceScratch[0] += (tr - faceScratch[0]) * tintA
+            faceScratch[1] += (tg - faceScratch[1]) * tintA
+            faceScratch[2] += (tb - faceScratch[2]) * tintA
+        }
+        if (pressed && pressVeil > 0f) {
+            val pv = pressVeil * pressAmount
+            faceScratch[0] += (1f - faceScratch[0]) * pv
+            faceScratch[1] += (1f - faceScratch[1]) * pv
+            faceScratch[2] += (1f - faceScratch[2]) * pv
+        }
+        shader.setFloatUniform("solidBase", faceScratch[0], faceScratch[1], faceScratch[2])
+        shader.setFloatUniform("solidPage", pr, pg, pb)
+        val pageLuma = pr * 0.2126f + pg * 0.7152f + pb * 0.0722f
+        val ringScale = if (night) 0.65f * (1f - 1.15f * (pageLuma - 0.55f)).coerceIn(0f, 1f) else 0.65f
+        shader.setFloatUniform("solidRing", pr * ringScale, pg * ringScale, pb * ringScale)
+
+        if (pressed) {
+            shader.setFloatUniform("press", pressAmount)
+            shader.setFloatUniform("touch", touchX, touchY)
+            shader.setFloatUniform("invGlow", 1f / max(glowRadius, 0.001f))
+            shader.setFloatUniform("glowAmount", glowAmount)
+            shader.setFloatUniform("pressDim", pressDim)
+            shader.setFloatUniform("arcAmount", arcAmount)
+            shader.setFloatUniform("lineWidth", lineWidth)
+        }
+        return shader
+    }
+
+    private fun computeFace(r: Float, g: Float, b: Float, t: Float, t2: Float, out: FloatArray) {
+        val luma = r * 0.2126f + g * 0.7152f + b * 0.0722f
+        val cr = r - luma
+        val cg = g - luma
+        val cb = b - luma
+        val grey: Float
+        val gain: Float
+        if (!night) {
+            grey = 0.5205f + 0.0134f * t + luma * (0.5014f + 0.0352f * t + luma * (-0.0278f + 0.0555f * t - (0.0014f + 0.0994f * t) * luma))
+            gain = 0.9595f + 0.0148f * t + luma * (-0.0448f + 0.0059f * t + (0.0030f + 0.1151f * t) * luma)
+        } else {
+            val ease = 0.4f + 0.25f * t2
+            val sink = (1f - luma * 1.4492754f).coerceIn(0f, 1f)
+            grey = 0.1247f + luma * (1f - ease * luma - 0.16f * t * sink * sink)
+            gain = (1.2942f - 0.086f * t) * (1f + luma * (-0.279f - 0.2f * t2 + 0.22f * t - (0.047f + 0.06f * t2 + 0.18f * t) * luma))
+        }
+        out[0] = (grey + cr * gain).coerceIn(0f, 1f)
+        out[1] = (grey + cg * gain).coerceIn(0f, 1f)
+        out[2] = (grey + cb * gain).coerceIn(0f, 1f)
+    }
+
+    private fun pushUniforms(shader: RuntimeShader, dualMode: Int, panel: Boolean, layered: Boolean, pressed: Boolean, coordScale: Float) {
+        val invD = 1f / density
+        val maxSrcX = max(0.5f, srcW - 0.5f)
+        val maxSrcY = max(0.5f, srcH - 0.5f)
+        shader.setFloatUniform("coordScale", coordScale)
+        shader.setFloatUniform("density", density)
+        shader.setFloatUniform("invDensity", invD)
+        shader.setFloatUniform("outsideLimit", max(1f, 0.85f * density))
+        shader.setFloatUniform("dropShift", 8f * density)
+        shader.setFloatUniform("sourceLimit", srcW.toFloat() + coordScale - 1f, srcH.toFloat() + coordScale - 1f)
+        shader.setFloatUniform("maxSource", maxSrcX, maxSrcY)
+        shader.setColorUniform("tint", tintColor)
+
+        // Precomputed shape A geometry & shadow constants
+        val aCx = (aL + aR) * 0.5f
+        val aCy = (aT + aB) * 0.5f
+        val aHx = (aR - aL) * 0.5f
+        val aHy = (aB - aT) * 0.5f
+        val aRClamped = max(aRad, 0.001f)
+        shader.setFloatUniform("centerA", aCx, aCy)
+        shader.setFloatUniform("innerA", aHx - aRad, aHy - aRad)
+        shader.setFloatUniform("radA", aRad, 1f / aRClamped, -0.43f * aRClamped)
+        shader.setFloatUniform("roomA", ((aHx - aRad) / (0.45f * aRClamped)).coerceIn(0f, 1f),
+            ((aHy - aRad) / (0.45f * aRClamped)).coerceIn(0f, 1f))
+        shader.setFloatUniform("sideA", aSide)
+        val tA = ((aSide - 64f) / 96f).coerceIn(0f, 1f)
+        val sigA = 4f + 20f * tA
+        val shScaleA = if (shadow) 0.3f * (0.04f + (if (night) 0.56f else 0.36f) * tA) else 0f
+        shader.setFloatUniform("shadowA", shScaleA, 1f / sigA, shadowReachDp(tA))
+
+        if (dualMode > 0) {
+            val bCx = (bL + bR) * 0.5f
+            val bCy = (bT + bB) * 0.5f
+            val bHx = (bR - bL) * 0.5f
+            val bHy = (bB - bT) * 0.5f
+            val bRClamped = max(bRad, 0.001f)
+            shader.setFloatUniform("centerB", bCx, bCy)
+            shader.setFloatUniform("innerB", bHx - bRad, bHy - bRad)
+            shader.setFloatUniform("radB", bRad, 1f / bRClamped, -0.43f * bRClamped)
+            shader.setFloatUniform("roomB", ((bHx - bRad) / (0.45f * bRClamped)).coerceIn(0f, 1f),
+                ((bHy - bRad) / (0.45f * bRClamped)).coerceIn(0f, 1f))
+            shader.setFloatUniform("sideB", bSide)
+            if (dualMode == 2) {
+                shader.setFloatUniform("blend", blendPx)
+                shader.setFloatUniform("invBlend", 1f / blendPx)
+            }
+            val tB = ((bSide - 64f) / 96f).coerceIn(0f, 1f)
+            val sigB = 4f + 20f * tB
+            val shScaleB = if (shadow) 0.3f * (0.04f + (if (night) 0.56f else 0.36f) * tB) else 0f
+            shader.setFloatUniform("shadowB", shScaleB, 1f / sigB, shadowReachDp(tB))
+        }
+
+        if (layered) {
+            val halfMaxX = max(0.5f, halfCell[2] - 0.5f)
+            val halfMaxY = max(0.5f, halfCell[3] - 0.5f)
+            shader.setFloatUniform("halfClamp", min(maxSrcX * 0.5f, halfMaxX), min(maxSrcY * 0.5f, halfMaxY))
+            shader.setFloatUniform("fillOrigin", fillCell[0], fillCell[1])
+            shader.setFloatUniform("fillMax", max(0.5f, fillCell[2] - 0.5f), max(0.5f, fillCell[3] - 0.5f))
+            shader.setFloatUniform("hasEdge", if (hasEdge) 1f else 0f)
+            shader.setFloatUniform("edgeOrigin", edgeCell[0], edgeCell[1])
+            shader.setFloatUniform("edgeMax", max(0.5f, edgeCell[2] - 0.5f), max(0.5f, edgeCell[3] - 0.5f))
+            if (panel) {
+                shader.setFloatUniform("hasLow", if (lowCell[2] > 0f) 1f else 0f)
+                shader.setFloatUniform("lowOrigin", lowCell[0], lowCell[1])
+                shader.setFloatUniform("lowMax", max(0.5f, lowCell[2] - 0.5f), max(0.5f, lowCell[3] - 0.5f))
+                shader.setFloatUniform("hasHigh", if (hasHigh) 1f else 0f)
+                shader.setFloatUniform("highOrigin", highCell[0], highCell[1])
+                shader.setFloatUniform("highMax", max(0.5f, highCell[2] - 0.5f), max(0.5f, highCell[3] - 0.5f))
+                shader.setFloatUniform("hasGlow", if (hasGlow) 1f else 0f)
+                shader.setFloatUniform("glowOrigin", glowCell[0], glowCell[1])
+                shader.setFloatUniform("glowMax", max(0.5f, glowCell[2] - 0.5f), max(0.5f, glowCell[3] - 0.5f))
+                val v1 = lowSigma * lowSigma
+                val v2 = highSigma * highSigma
+                shader.setFloatUniform("panelV", v1, 1f / max(v1, 0.0001f), 1f / max(v2 - v1, 0.0001f))
+            }
+        }
+
+        if (pressed) {
+            shader.setFloatUniform("press", pressAmount)
+            shader.setFloatUniform("pressVeil", pressVeil)
+            shader.setFloatUniform("touch", touchX, touchY)
+            shader.setFloatUniform("invGlow", 1f / max(glowRadius, 0.001f))
+            shader.setFloatUniform("glowAmount", glowAmount)
+            shader.setFloatUniform("pressDim", pressDim)
+            shader.setFloatUniform("arcAmount", arcAmount)
+            shader.setFloatUniform("lineWidth", lineWidth)
+        }
+    }
 
     private companion object {
-        val NONE = FloatArray(4)
         const val LINE_WIDTH_DP = 0.7f
         const val GLOW_RADIUS_DP = 56f
         const val GLOW_AMOUNT = 0.22f
@@ -384,238 +790,612 @@ internal class GlassSheet(context: Context, shadow: Boolean = true) {
         const val FINGER_LIGHT_NIGHT = 0.16f
         const val FINGER_ARC_NIGHT = 0.6f
 
-        /**
-         * The system's regular glass, measured against it shape by shape over uniform colours and patterns, light and
-         * dark. What shows through a point is what lies under it: sharp for a control, blurred by more towards the
-         * middle for a panel; laid half over a wide blur of itself and then lightened by that blur (darkened, at
-         * night), so fine detail fades and colour stays; then toned by the glass's own curve, which lifts black and
-         * holds white (at night it lifts black a little and sinks white). In a band along the outline each point
-         * shows what lies further in along the normal, by a quarter circle's bevel, and the outermost dp of it
-         * shows instead what lies outside the glass. The edge is lit from above and below through the system's own
-         * colour matrix, a shadow of the outline lies inside along the top, a dark line runs round the sides just
-         * outside, and a soft shadow falls below. The corners are the system's, which leave their straight sides
-         * before a circle would.
-         */
-        val SHADER = """
-            uniform shader content;
-            uniform float4 shapeA;
-            uniform float4 shapeB;
-            uniform float radiusA;
-            uniform float radiusB;
-            uniform float hasB;
-            uniform float blend;
-            uniform float2 side;
-            uniform float density;
-            uniform float night;
-            uniform float2 source;
-            uniform float4 fillCell;
-            uniform float4 lowCell;
-            uniform float4 highCell;
-            uniform float4 glowCell;
-            uniform float4 edgeCell;
-            uniform float2 sigmas;
-            uniform float shadow;
-            layout(color) uniform half4 tint;
-            uniform float pressVeil;
-            uniform float press;
-            uniform float2 touch;
-            uniform float glow;
-            uniform float glowAmount;
-            uniform float pressDim;
-            uniform float arcAmount;
-            uniform float lineWidth;
+        private val cachedSources = java.util.concurrent.ConcurrentHashMap<Int, String>()
+        private val cachedSolidSources = java.util.concurrent.ConcurrentHashMap<Int, String>()
 
-            const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
-            const float CELL = 4.0;
-            const float GLOW_CELL = 8.0;
-            const float ARC_REACH = 1.9;
-            const float RIM_SHADE = 10.0;
-            const float EDGE_SHARE = 0.6;
-            const float EDGE_DEPTH = 1.0;
-            const float EDGE_REACH = 0.875;
+        private fun shaderSource(night: Boolean, dualMode: Int, panel: Boolean, layered: Boolean, pressed: Boolean): String {
+            val key = dualMode * 16 + (if (night) 8 else 0) + (if (panel) 4 else 0) + (if (layered) 2 else 0) + (if (pressed) 1 else 0)
+            return cachedSources.computeIfAbsent(key) { buildShader(night, dualMode, panel, layered, pressed) }
+        }
 
-            $GLASS_SHAPES
-            // The shapes with circular corners: for the slope, which the corners' easing barely turns, and the shadows.
-            float field(float2 p) {
-                float a = rounded(p, shapeA, radiusA);
-                if (hasB < 0.5) return a;
-                float b = rounded(p, shapeB, radiusB);
-                if (blend <= 0.0) return min(a, b);
-                float h = max(blend - abs(a - b), 0.0) / blend;
-                return min(a, b) - h * h * blend * 0.25;
+        private fun solidShaderSource(night: Boolean, pressed: Boolean): String {
+            val key = (if (night) 2 else 0) + (if (pressed) 1 else 0)
+            return cachedSolidSources.computeIfAbsent(key) { buildSolidShader(night, pressed) }
+        }
+
+        private const val SHARED_MATH = """
+            float roundedFast(float2 p, float2 center, float2 inner, float radius) {
+                float2 q = abs(p - center) - inner;
+                return length(max(q, float2(0.0))) + min(max(q.x, q.y), 0.0) - radius;
             }
 
-            // The normal distribution's share below x.
-            float below(float x) {
-                float z = abs(x) * 0.70710678;
-                float k = 1.0 / (1.0 + 0.47047 * z);
-                float tail = k * (0.3480242 + k * (-0.0958798 + k * 0.7478556)) * exp(-z * z);
-                return x < 0.0 ? 0.5 * tail : 1.0 - 0.5 * tail;
-            }
-
-            // How much of a light reaches an edge that faces it by the cosine `facing`, for a light `width` degrees wide.
-            float lit(float facing, float width) {
-                float off = acos(clamp(facing, 0.0, 1.0)) * 57.29578;
-                return pow(clamp(1.0 - off / width, 0.0, 1.0), 1.3333);
-            }
-
-            float3 sharp(float2 q) {
-                return content.eval(clamp(q, float2(0.5), source - 0.5)).rgb;
-            }
-
-            // A blurred copy, kept at one part in `scale`, at the place q of the picture: read between its four
-            // nearest points, whatever the sampling the platform gives.
-            float3 reduced(float2 q, float4 box, float scale) {
-                float2 at = clamp(q / scale - 0.5, float2(0.0), box.zw - 1.001);
-                float2 base = floor(at);
-                float2 f = at - base;
-                float2 o = box.xy + base + 0.5;
-                float3 upper = mix(content.eval(o).rgb, content.eval(o + float2(1.0, 0.0)).rgb, f.x);
-                float3 lower = mix(content.eval(o + float2(0.0, 1.0)).rgb, content.eval(o + float2(1.0, 1.0)).rgb, f.x);
-                return mix(upper, lower, f.y);
-            }
-
-            float3 cell(float2 q, float4 box) {
-                return reduced(q, box, CELL);
-            }
-
-            // The glass's own tone, fitted on 140 colours a shape: t and t2 are how far the shape is a panel.
-            float3 face(float3 c, float t, float t2) {
-                float luma = dot(c, LUMA);
-                float3 chroma = c - luma;
-                if (night > 0.5) {
-                    float ease = 0.4 + 0.25 * t2;
-                    float sink = clamp(1.0 - luma / 0.69, 0.0, 1.0);
-                    float grey = 0.1247 + luma * (1.0 - ease * luma - 0.16 * t * sink * sink);
-                    float gain = (1.2942 - 0.086 * t) * (1.0 + luma * (-0.279 - 0.2 * t2 + 0.22 * t - (0.047 + 0.06 * t2 + 0.18 * t) * luma));
-                    return clamp(grey + chroma * gain, 0.0, 1.0);
+            float2 roundedGradQ(float2 rel, float2 q) {
+                float2 s = float2(rel.x < 0.0 ? -1.0 : 1.0, rel.y < 0.0 ? -1.0 : 1.0);
+                if (q.x > 0.0 && q.y > 0.0) {
+                    float len = length(q);
+                    return len > 0.0001 ? s * (q / len) : float2(0.0, -1.0);
                 }
-                float grey = 0.5205 + 0.0134 * t + luma * (0.5014 + 0.0352 * t + luma * (-0.0278 + 0.0555 * t - (0.0014 + 0.0994 * t) * luma));
-                float gain = 0.9595 + 0.0148 * t + luma * (-0.0448 + 0.0059 * t + (0.0030 + 0.1151 * t) * luma);
-                return clamp(grey + chroma * gain, 0.0, 1.0);
+                float diff = q.x - q.y;
+                if (abs(diff) < 1.0) {
+                    float w = clamp(0.5 + 0.5 * diff, 0.0, 1.0);
+                    float2 g = float2(s.x * w, s.y * (1.0 - w));
+                    float gl = length(g);
+                    return gl > 0.0001 ? g / gl : float2(0.0, -1.0);
+                }
+                return diff > 0.0 ? float2(s.x, 0.0) : float2(0.0, s.y);
             }
 
-            // The colour the lit edge turns the glass towards.
+            float ease(float along) {
+                float turn = cos(clamp((along - 0.1) * 0.94339623, -0.5, 0.5) * 3.14159265);
+                return 0.017 * turn * turn;
+            }
+
+            float easedQ(float2 q, float3 rad, float2 room) {
+                if (room.x <= 0.0 && room.y <= 0.0) return 0.0;
+                if (q.x <= rad.z && q.y <= rad.z) return 0.0;
+                float ex = 0.0;
+                if (room.x > 0.0 && q.y > 0.0 && q.x > rad.z) {
+                    float alongX = q.x > 0.0 ? atan(q.x, q.y) : q.x * rad.y;
+                    if (alongX < 0.63) ex = room.x * ease(alongX);
+                }
+                float ey = 0.0;
+                if (room.y > 0.0 && q.x > 0.0 && q.y > rad.z) {
+                    float alongY = q.y > 0.0 ? atan(q.y, q.x) : q.y * rad.y;
+                    if (alongY < 0.63) ey = room.y * ease(alongY);
+                }
+                return rad.x * (ex + ey);
+            }
+
+            // A&S 7.1.27 erfc approximation for 1 - Phi(x): max error 2.3e-4 (< 0.01/255 levels), zero exp().
+            float tailPos(float z) {
+                float az = z * 0.70710678;
+                float d = 1.0 + az * (0.278393 + az * (0.230389 + az * (0.000972 + az * 0.078108)));
+                float d2 = d * d;
+                return 0.5 / (d2 * d2);
+            }
+
+            float oneMinusBelow(float x) {
+                return x >= 0.0 ? tailPos(x) : 1.0 - tailPos(-x);
+            }
+
+            // Minimax rational fit of 0.06 * (Phi((x+2)/5) - Phi((x-2)/5)): max error 0.04/255 levels, zero exp().
+            float innerShadowAmt(float x) {
+                float u = x * x * 0.01;
+                return 0.01865 / (1.0 + u * (1.787441 + u * (2.266635 + u * (1.059242 + u * 0.660798))));
+            }
+
+            // Fast u^1.3333 for u in [0, 1]: max weighted error 0.10/255 levels, zero pow().
+            float pow43(float u) {
+                float s = sqrt(u);
+                return u * (0.122202 + s * (1.220128 + s * (-0.478813 + s * 0.136637)));
+            }
+
             float3 vibrant(float3 c) {
                 return float3(dot(c, float3(1.1202, -0.1894, -0.0190)), dot(c, float3(-0.0563, 0.9871, -0.0191)),
                     dot(c, float3(-0.0563, -0.1893, 1.1574))) + 0.1471;
             }
+        """
 
-            half4 main(float2 p) {
-                // Under the picture lie only the copies.
-                if (p.y >= source.y) return half4(0.0);
-                float a = rounded(p, shapeA, radiusA) + eased(p, shapeA, radiusA);
-                float d = a;
-                float mine = 1.0;
-                if (hasB > 0.5) {
-                    float b = rounded(p, shapeB, radiusB) + eased(p, shapeB, radiusB);
-                    if (blend > 0.0) {
-                        float h = max(blend - abs(a - b), 0.0) / blend;
-                        d = min(a, b) - h * h * blend * 0.25;
-                        mine = clamp(0.5 + 0.5 * (b - a) / blend, 0.0, 1.0);
-                    } else {
-                        d = min(a, b);
-                        mine = a <= b ? 1.0 : 0.0;
-                    }
+        private fun buildSolidShader(night: Boolean, pressed: Boolean): String {
+            val pressUniforms = if (pressed) """
+                uniform float press;
+                uniform float2 touch;
+                uniform float invGlow;
+                uniform float glowAmount;
+                uniform float pressDim;
+                uniform float arcAmount;
+                uniform float lineWidth;
+            """ else ""
+            val aroundLine = if (night) {
+                "float line = clamp((75.0 - turn) * 0.01818182, 0.0, 1.0) * clamp(1.12 + 1.344 * min(deep, 0.0), 0.0, 1.0);"
+            } else {
+                "float line = (0.35 + 0.65 * clamp((75.0 - turn) * 0.01818182, 0.0, 1.0)) * clamp(1.12 + 1.344 * min(deep, 0.0), 0.0, 1.0);"
+            }
+            val pressBlock = if (pressed) """
+                float inside = -d;
+                float away = length(p - touch) * invGlow;
+                float light = exp(-away * away);
+                color *= 1.0 - pressDim * press * (1.0 - light) * (1.0 - smoothstep(0.0, lineWidth * 10.0, inside));
+                color = mix(color, float3(1.0), glowAmount * press * light);
+                float arc = away * 0.52631579;
+                color = mix(color, float3(1.0), arcAmount * press * exp(-arc * arc)
+                    * (1.0 - smoothstep(lineWidth * 1.5, lineWidth * 5.0, inside)));
+            """ else ""
+            return """
+                uniform float2 centerA;
+                uniform float2 innerA;
+                uniform float3 radA;
+                uniform float2 roomA;
+                uniform float3 shadowA;
+                uniform float invDensity;
+                uniform float outsideLimit;
+                uniform float dropShift;
+                uniform float2 source;
+                uniform float3 solidBase;
+                uniform float3 solidPage;
+                uniform float3 solidRing;
+                $pressUniforms
+
+                $SHARED_MATH
+
+                float outerShadow(float2 p) {
+                    if (shadowA.x <= 0.0) return 0.0;
+                    float dropA = roundedFast(p - float2(0.0, dropShift), centerA, innerA, radA.x) * invDensity;
+                    return dropA < shadowA.z ? shadowA.x * oneMinusBelow(dropA * shadowA.y) : 0.0;
                 }
-                float m = mix(side.y, side.x, mine);
-                float t = clamp((m - 64.0) / 96.0, 0.0, 1.0);
-                float t2 = clamp((m - 64.0) / 40.0, 0.0, 1.0);
-                float2 slope = float2(field(p + float2(1.0, 0.0)) - field(p - float2(1.0, 0.0)),
-                                      field(p + float2(0.0, 1.0)) - field(p - float2(0.0, 1.0)));
-                float steep = length(slope);
-                float2 n = steep > 0.0001 ? slope / steep : float2(0.0, -1.0);
-                float deep = -d / density;
-                // An edge along the pixels is crisp; one across them is as wide as a pixel is across it.
-                float cover = clamp(0.5 - d / (abs(n.x) + abs(n.y)), 0.0, 1.0);
-                // The outline moved 8 down: the shadow it casts on the page, and inside on the glass.
-                float dropped = field(p - float2(0.0, 8.0 * density)) / density;
 
-                half4 around = half4(0.0);
-                if (cover < 1.0) {
-                    // Each shape casts its own soft shadow by its own size so a panel's wide shadow flows naturally
-                    // round a smaller neighbour instead of cutting off along their midline.
-                    float tA = clamp((side.x - 64.0) / 96.0, 0.0, 1.0);
-                    float dropA = rounded(p - float2(0.0, 8.0 * density), shapeA, radiusA) / density;
-                    float shade = shadow * 0.3 * (0.04 + (night > 0.5 ? 0.56 : 0.36) * tA) * (1.0 - below(dropA / (4.0 + 20.0 * tA)));
-                    if (hasB > 0.5) {
-                        float tB = clamp((side.y - 64.0) / 96.0, 0.0, 1.0);
-                        float dropB = rounded(p - float2(0.0, 8.0 * density), shapeB, radiusB) / density;
-                        float shadeB = shadow * 0.3 * (0.04 + (night > 0.5 ? 0.56 : 0.36) * tB) * (1.0 - below(dropB / (4.0 + 20.0 * tB)));
+                half4 main(float2 p) {
+                    if (p.x >= source.x || p.y >= source.y) return half4(0.0);
+                    float2 relA = p - centerA;
+                    float2 qA = abs(relA) - innerA;
+                    float dRaw = length(max(qA, float2(0.0))) + min(max(qA.x, qA.y), 0.0) - radA.x;
+                    if (dRaw > outsideLimit) {
+                        return half4(0.0, 0.0, 0.0, half(outerShadow(p)));
+                    }
+
+                    float d = dRaw + easedQ(qA, radA, roomA);
+                    float deep = -d * invDensity;
+                    float2 n = float2(0.0, -1.0);
+                    float cover = 1.0;
+                    if (deep < 8.7 || d > -1.5) {
+                        n = roundedGradQ(relA, qA);
+                        if (d > -1.5) cover = clamp(0.5 - d / (abs(n.x) + abs(n.y)), 0.0, 1.0);
+                    }
+
+                    half4 around = half4(0.0);
+                    if (cover < 1.0) {
+                        float shade = outerShadow(p);
+                        float3 keep = float3(1.0 - shade);
+                        if (deep > -0.85) {
+                            float ny = abs(n.y);
+                            float turn = 90.0 - sqrt(max(1.0 - ny, 0.0)) * (89.99613 + ny * (-12.15326 + ny * (4.25484 - ny * 1.07311)));
+                            $aroundLine
+                            keep *= 1.0 - line * (1.0 - solidRing);
+                        }
+                        float alpha = 1.0 - min(keep.r, min(keep.g, keep.b));
+                        around = half4(half3(solidPage * (keep - 1.0 + alpha)), half(alpha));
+                    }
+                    if (cover <= 0.0) return around;
+
+                    float3 color = solidBase;
+                    if (deep < 21.0) {
+                        float dropped = roundedFast(p - float2(0.0, dropShift), centerA, innerA, radA.x) * invDensity;
+                        if (abs(dropped) < 13.0) color *= 1.0 - innerShadowAmt(dropped);
+                    }
+                    if (deep < 8.7) {
+                        float facing = abs(n.y);
+                        if (facing > 0.1736) {
+                            float off = sqrt(max(1.0 - facing, 0.0)) * (89.99613 + facing * (-12.15326 + facing * (4.25484 - facing * 1.07311)));
+                            float edge = 0.0;
+                            if (off < 58.0) {
+                                float far = 1.0 - deep * 0.11494253;
+                                edge = 0.374 * pow43(1.0 - off * 0.01724138) * far * far;
+                            }
+                            if (deep < 1.24 && off < 80.0) {
+                                edge += 1.45 * pow43(1.0 - off * 0.0125) * clamp(1.0 - deep * 0.8064516, 0.0, 1.0);
+                            }
+                            if (edge > 0.0) color = clamp(color + edge * (vibrant(color) - color), 0.0, 1.0);
+                        }
+                    }
+                    $pressBlock
+                    return around * half(1.0 - cover) + half4(half3(color * cover), half(cover));
+                }
+            """.trimIndent()
+        }
+
+        /**
+         * Builds a specialized AGSL shader with compile-time constants for [night], [dualMode] (0=single,
+         * 1=dual unblended, 2=dual blended), [panel], [layered] and [pressed], eliminating dead branches,
+         * reusing SDF intermediates, and replacing expensive transcendentals with approximations <= 0.1/255 levels.
+         */
+        private fun buildShader(night: Boolean, dualMode: Int, panel: Boolean, layered: Boolean, pressed: Boolean): String {
+            val dual = dualMode > 0
+            val blended = dualMode == 2
+            val dualUniforms = if (dual) """
+                uniform float2 centerB;
+                uniform float2 innerB;
+                uniform float3 radB;
+                uniform float2 roomB;
+                uniform float sideB;
+                ${if (blended) "uniform float blend;\nuniform float invBlend;" else ""}
+                uniform float3 shadowB;
+            """ else ""
+            val layerUniforms = if (layered) """
+                uniform float2 halfClamp;
+                uniform float2 fillOrigin;
+                uniform float2 fillMax;
+                uniform float hasEdge;
+                uniform float2 edgeOrigin;
+                uniform float2 edgeMax;
+            """ else ""
+            val panelUniforms = if (layered && panel) """
+                uniform float hasLow;
+                uniform float2 lowOrigin;
+                uniform float2 lowMax;
+                uniform float hasHigh;
+                uniform float2 highOrigin;
+                uniform float2 highMax;
+                uniform float hasGlow;
+                uniform float2 glowOrigin;
+                uniform float2 glowMax;
+                uniform float3 panelV;
+            """ else ""
+            val pressUniforms = if (pressed) """
+                uniform float press;
+                uniform float pressVeil;
+                uniform float2 touch;
+                uniform float invGlow;
+                uniform float glowAmount;
+                uniform float pressDim;
+                uniform float arcAmount;
+                uniform float lineWidth;
+            """ else ""
+
+            val sharpFn = if (layered) """
+                float3 sharp(float2 q) {
+                    return content.eval(clamp(q * 0.5, float2(0.5), halfClamp)).rgb;
+                }
+                float3 sampleCell(float2 q, float2 origin, float2 cellMax, float invScale) {
+                    return content.eval(origin + clamp(q * invScale, float2(0.5), cellMax)).rgb;
+                }
+            """ else """
+                float3 sharp(float2 q) {
+                    return content.eval(clamp(q, float2(0.5), maxSource)).rgb;
+                }
+            """
+
+            val faceFn = when {
+                !panel && !night -> """
+                    float3 face(float3 c) {
+                        float luma = dot(c, LUMA);
+                        float3 chroma = c - luma;
+                        float grey = 0.5205 + luma * (0.5014 + luma * (-0.0278 - 0.0014 * luma));
+                        float gain = 0.9595 + luma * (-0.0448 + 0.0030 * luma);
+                        return clamp(grey + chroma * gain, 0.0, 1.0);
+                    }
+                """
+                !panel && night -> """
+                    float3 face(float3 c) {
+                        float luma = dot(c, LUMA);
+                        float3 chroma = c - luma;
+                        float grey = 0.1247 + luma * (1.0 - 0.4 * luma);
+                        float gain = 1.2942 * (1.0 + luma * (-0.279 - 0.047 * luma));
+                        return clamp(grey + chroma * gain, 0.0, 1.0);
+                    }
+                """
+                panel && !night -> """
+                    float3 face(float3 c, float t, float t2) {
+                        float luma = dot(c, LUMA);
+                        float3 chroma = c - luma;
+                        float grey = 0.5205 + 0.0134 * t + luma * (0.5014 + 0.0352 * t + luma * (-0.0278 + 0.0555 * t - (0.0014 + 0.0994 * t) * luma));
+                        float gain = 0.9595 + 0.0148 * t + luma * (-0.0448 + 0.0059 * t + (0.0030 + 0.1151 * t) * luma);
+                        return clamp(grey + chroma * gain, 0.0, 1.0);
+                    }
+                """
+                else -> """
+                    float3 face(float3 c, float t, float t2) {
+                        float luma = dot(c, LUMA);
+                        float3 chroma = c - luma;
+                        float ease = 0.4 + 0.25 * t2;
+                        float sink = clamp(1.0 - luma * 1.4492754, 0.0, 1.0);
+                        float grey = 0.1247 + luma * (1.0 - ease * luma - 0.16 * t * sink * sink);
+                        float gain = (1.2942 - 0.086 * t) * (1.0 + luma * (-0.279 - 0.2 * t2 + 0.22 * t - (0.047 + 0.06 * t2 + 0.18 * t) * luma));
+                        return clamp(grey + chroma * gain, 0.0, 1.0);
+                    }
+                """
+            }
+
+            val outerShadowBody = if (dual) """
+                float shade = 0.0;
+                if (shadowA.x > 0.0) {
+                    float dropA = roundedFast(p - float2(0.0, dropShift), centerA, innerA, radA.x) * invDensity;
+                    if (dropA < shadowA.z) shade = shadowA.x * oneMinusBelow(dropA * shadowA.y);
+                }
+                if (shadowB.x > 0.0) {
+                    float dropB = roundedFast(p - float2(0.0, dropShift), centerB, innerB, radB.x) * invDensity;
+                    if (dropB < shadowB.z) {
+                        float shadeB = shadowB.x * oneMinusBelow(dropB * shadowB.y);
                         shade = 1.0 - (1.0 - shade) * (1.0 - shadeB);
                     }
-                    float3 keep = float3(1.0 - shade);
-                    float3 page = float3(0.0);
-                    if (deep > -0.85) {
-                        page = sharp(p);
-                        float3 wide = fillCell.z > 0.0 ? cell(p, fillCell) : page;
-                        float turn = asin(clamp(abs(n.y), 0.0, 1.0)) * 57.29578;
-                        float least = night > 0.5 ? 0.0 : 0.35;
-                        float line = (least + (1.0 - least) * clamp((75.0 - turn) / 55.0, 0.0, 1.0)) * clamp(1.12 + 1.344 * min(deep, 0.0), 0.0, 1.0);
-                        // The line is the page times its own blur: next to nothing on a dark page, a grey thread on a light one.
-                        float3 ring = 0.65 * wide;
-                        if (night > 0.5) ring *= clamp(1.0 - 1.15 * (dot(wide, LUMA) - 0.55), 0.0, 1.0);
-                        keep *= 1.0 - line * (1.0 - ring);
-                    }
-                    float alpha = 1.0 - min(keep.r, min(keep.g, keep.b));
-                    around = half4(half3(page * (keep - 1.0 + alpha)), half(alpha));
                 }
-                if (cover <= 0.0) return around;
+                return shade;
+            """ else """
+                if (shadowA.x <= 0.0) return 0.0;
+                float dropA = roundedFast(p - float2(0.0, dropShift), centerA, innerA, radA.x) * invDensity;
+                return dropA < shadowA.z ? shadowA.x * oneMinusBelow(dropA * shadowA.y) : 0.0;
+            """
 
-                // In the rim, look inward along the normal by a quarter circle's bevel.
-                float amount = min(m * 0.5, 60.0) * density;
-                float height = min(m * 0.25, 20.0) * density;
-                float u = 1.0 - clamp(-d / height, 0.0, 1.0);
-                float2 q = p - n * (amount * (1.0 - sqrt(max(1.0 - u * u, 0.0))));
-                float3 c = sharp(q);
-                if (lowCell.z > 0.0) {
-                    // A panel's blur: widest at the middle and less by the edge.
+            val rawSdfBlock = when (dualMode) {
+                0 -> """
+                    float2 relA = p - centerA;
+                    float2 qA = abs(relA) - innerA;
+                    float aRaw = length(max(qA, float2(0.0))) + min(max(qA.x, qA.y), 0.0) - radA.x;
+                    float dRaw = aRaw;
+                """
+                1 -> """
+                    float2 relA = p - centerA;
+                    float2 qA = abs(relA) - innerA;
+                    float aRaw = length(max(qA, float2(0.0))) + min(max(qA.x, qA.y), 0.0) - radA.x;
+                    float2 relB = p - centerB;
+                    float2 qB = abs(relB) - innerB;
+                    float bRaw = length(max(qB, float2(0.0))) + min(max(qB.x, qB.y), 0.0) - radB.x;
+                    float dRaw = min(aRaw, bRaw);
+                """
+                else -> """
+                    float2 relA = p - centerA;
+                    float2 qA = abs(relA) - innerA;
+                    float aRaw = length(max(qA, float2(0.0))) + min(max(qA.x, qA.y), 0.0) - radA.x;
+                    float2 relB = p - centerB;
+                    float2 qB = abs(relB) - innerB;
+                    float bRaw = length(max(qB, float2(0.0))) + min(max(qB.x, qB.y), 0.0) - radB.x;
+                    float hRaw = max(blend - abs(aRaw - bRaw), 0.0) * invBlend;
+                    float dRaw = min(aRaw, bRaw) - hRaw * hRaw * blend * 0.25;
+                """
+            }
+
+            val exactSdfBlock = when (dualMode) {
+                0 -> """
+                    float d = aRaw + easedQ(qA, radA, roomA);
+                    float m = sideA;
+                """
+                1 -> """
+                    float d;
+                    float m;
+                    if (aRaw + 0.02 * radA.x < bRaw) {
+                        d = aRaw + easedQ(qA, radA, roomA);
+                        m = sideA;
+                    } else if (bRaw + 0.02 * radB.x < aRaw) {
+                        d = bRaw + easedQ(qB, radB, roomB);
+                        m = sideB;
+                    } else {
+                        float a = aRaw + easedQ(qA, radA, roomA);
+                        float b = bRaw + easedQ(qB, radB, roomB);
+                        d = min(a, b);
+                        m = a <= b ? sideA : sideB;
+                    }
+                """
+                else -> """
+                    float a = aRaw + easedQ(qA, radA, roomA);
+                    float b = bRaw + easedQ(qB, radB, roomB);
+                    float h = max(blend - abs(a - b), 0.0) * invBlend;
+                    float d = min(a, b) - h * h * blend * 0.25;
+                    float mine = clamp(0.5 + 0.5 * (b - a) * invBlend, 0.0, 1.0);
+                    float m = mix(sideB, sideA, mine);
+                """
+            }
+
+            val normalCall = when (dualMode) {
+                0 -> "n = roundedGradQ(relA, qA);"
+                1 -> "n = aRaw <= bRaw ? roundedGradQ(relA, qA) : roundedGradQ(relB, qB);"
+                else -> """
+                    float diff = aRaw - bRaw;
+                    if (abs(diff) >= blend) {
+                        n = aRaw <= bRaw ? roundedGradQ(relA, qA) : roundedGradQ(relB, qB);
+                    } else {
+                        float w = 0.5 + 0.5 * diff * invBlend;
+                        float2 g = mix(roundedGradQ(relA, qA), roundedGradQ(relB, qB), w);
+                        float gl = length(g);
+                        n = gl > 0.0001 ? g / gl : float2(0.0, -1.0);
+                    }
+                """
+            }
+
+            val droppedExpr = when (dualMode) {
+                0 -> "float dropped = roundedFast(p - float2(0.0, dropShift), centerA, innerA, radA.x) * invDensity;"
+                1 -> """
+                    float2 pd = p - float2(0.0, dropShift);
+                    float droppedPx;
+                    if (aRaw + 2.0 * dropShift < bRaw) {
+                        droppedPx = roundedFast(pd, centerA, innerA, radA.x);
+                    } else if (bRaw + 2.0 * dropShift < aRaw) {
+                        droppedPx = roundedFast(pd, centerB, innerB, radB.x);
+                    } else {
+                        droppedPx = min(roundedFast(pd, centerA, innerA, radA.x), roundedFast(pd, centerB, innerB, radB.x));
+                    }
+                    float dropped = droppedPx * invDensity;
+                """
+                else -> """
+                    float2 pd = p - float2(0.0, dropShift);
+                    float droppedPx;
+                    if (aRaw + 2.0 * dropShift + blend < bRaw) {
+                        droppedPx = roundedFast(pd, centerA, innerA, radA.x);
+                    } else if (bRaw + 2.0 * dropShift + blend < aRaw) {
+                        droppedPx = roundedFast(pd, centerB, innerB, radB.x);
+                    } else {
+                        float da = roundedFast(pd, centerA, innerA, radA.x);
+                        float db = roundedFast(pd, centerB, innerB, radB.x);
+                        float hd = max(blend - abs(da - db), 0.0) * invBlend;
+                        droppedPx = min(da, db) - hd * hd * blend * 0.25;
+                    }
+                    float dropped = droppedPx * invDensity;
+                """
+            }
+
+            val aroundWideExpr = if (layered) "sampleCell(p, fillOrigin, fillMax, 0.25)" else "page"
+            val aroundNightLine = if (night) """
+                float line = clamp((75.0 - turn) * 0.01818182, 0.0, 1.0) * clamp(1.12 + 1.344 * min(deep, 0.0), 0.0, 1.0);
+                float3 ring = 0.65 * wide * clamp(1.0 - 1.15 * (dot(wide, LUMA) - 0.55), 0.0, 1.0);
+            """ else """
+                float line = (0.35 + 0.65 * clamp((75.0 - turn) * 0.01818182, 0.0, 1.0)) * clamp(1.12 + 1.344 * min(deep, 0.0), 0.0, 1.0);
+                float3 ring = 0.65 * wide;
+            """
+
+            val sampleBaseBlock = if (layered && panel) """
+                float t = clamp((m - 64.0) * 0.01041667, 0.0, 1.0);
+                float t2 = clamp((m - 64.0) * 0.025, 0.0, 1.0);
+                float3 c;
+                if (hasLow > 0.5 && t > 0.0) {
                     float o0 = 0.68 * t;
                     float o1 = 0.48 * t;
                     float mid = m * 0.5;
                     float opacity = o0 + (o1 - o0) * clamp((mid - deep) / max(mid - 1.0, 0.001), 0.0, 1.0);
                     float v = 100.0 * opacity * opacity;
-                    float v1 = sigmas.x * sigmas.x;
-                    c = mix(c, cell(q, lowCell), clamp(v / max(v1, 0.0001), 0.0, 1.0));
-                    if (highCell.z > 0.0) c = mix(c, cell(q, highCell), clamp((v - v1) / max(sigmas.y * sigmas.y - v1, 0.0001), 0.0, 1.0));
+                    float wLow = clamp(v * panelV.y, 0.0, 1.0);
+                    float wHigh = hasHigh > 0.5 ? clamp((v - panelV.x) * panelV.z, 0.0, 1.0) : 0.0;
+                    if (wHigh >= 1.0) {
+                        c = sampleCell(q, highOrigin, highMax, 0.25);
+                    } else {
+                        if (wLow >= 1.0) {
+                            c = sampleCell(q, lowOrigin, lowMax, 0.25);
+                        } else if (wLow <= 0.0) {
+                            c = sharp(q);
+                        } else {
+                            c = mix(sharp(q), sampleCell(q, lowOrigin, lowMax, 0.25), wLow);
+                        }
+                        if (wHigh > 0.0) c = mix(c, sampleCell(q, highOrigin, highMax, 0.25), wHigh);
+                    }
+                } else {
+                    c = sharp(q);
                 }
-                // The wide blur lies flat under what the rim bends: it is read where the point is, not where it looks.
-                float3 wide = fillCell.z > 0.0 ? cell(p, fillCell) : c;
+                float3 wide = sampleCell(p, fillOrigin, fillMax, 0.25);
                 c = mix(c, wide, 0.5);
-                c = mix(c, night > 0.5 ? min(c, wide) : max(c, wide), 0.9);
-                // The outermost dp looks outward, by the system's own amount for the shape's size: it shows the page
-                // from outside the glass, a little blurred, at the share the system gives its refraction.
-                float line = EDGE_SHARE * clamp(1.0 - deep / EDGE_DEPTH, 0.0, 1.0);
-                if (edgeCell.z > 0.0 && line > 0.0) c = mix(c, cell(p + n * (max(16.0, 0.25 * m) * EDGE_REACH * density), edgeCell), line);
-                float3 color = face(c, t, t2);
-                // A panel takes in a little of the glow of its surroundings: the glass over a very wide blur of them.
-                if (glowCell.z > 0.0) color = mix(color, face(reduced(p, glowCell, GLOW_CELL), t, t2), 0.1 * t * t);
-                color = mix(color, float3(tint.rgb), float(tint.a));
-                // A press lifts the glass towards the light.
-                color = mix(color, float3(1.0), pressVeil * press);
-                // The outline's shadow on the glass: its stroke 4 wide, blurred by 5.
-                color *= 1.0 - 0.06 * (below((dropped + 2.0) / 5.0) - below((dropped - 2.0) / 5.0));
-                // The lit edge: a thin core and a wider glow, from a light above and one below.
-                float facing = abs(n.y);
-                float far = clamp(1.0 - deep / 8.7, 0.0, 1.0);
-                float edge = 1.45 * lit(facing, 80.0) * clamp(1.0 - deep / 1.24, 0.0, 1.0) + 0.374 * lit(facing, 58.0) * far * far;
-                color = clamp(color + edge * (vibrant(color) - color), 0.0, 1.0);
-
-                if (press > 0.0) {
-                    float inside = -d;
-                    float away = length(p - touch) / glow;
-                    float light = exp(-away * away);
-                    // The surface only ever brightens. The far rim sinks a little instead, so the near rim reads as lit.
-                    color *= 1.0 - pressDim * press * (1.0 - light) * (1.0 - smoothstep(0.0, lineWidth * RIM_SHADE, inside));
-                    color = mix(color, float3(1.0), glowAmount * press * light);
-                    // A fingertip hides the light under it, so the outline carries it out past the finger.
-                    float arc = away / ARC_REACH;
-                    color = mix(color, float3(1.0), arcAmount * press * exp(-arc * arc)
-                        * (1.0 - smoothstep(lineWidth * 1.5, lineWidth * 5.0, inside)));
+                c = mix(c, ${if (night) "min(c, wide)" else "max(c, wide)"}, 0.9);
+                if (hasEdge > 0.5 && deep < EDGE_DEPTH) {
+                    float line = EDGE_SHARE * clamp(1.0 - deep, 0.0, 1.0);
+                    if (line > 0.0) c = mix(c, sampleCell(p + n * (max(16.0, 0.25 * m) * EDGE_REACH * density), edgeOrigin, edgeMax, 0.25), line);
                 }
-                return around * half(1.0 - cover) + half4(half3(color * cover), half(cover));
-            }
-        """.trimIndent()
+                float3 color = face(c, t, t2);
+                if (hasGlow > 0.5 && t > 0.0) {
+                    color = mix(color, face(sampleCell(p, glowOrigin, glowMax, 0.125), t, t2), 0.1 * t * t);
+                }
+            """ else if (layered) """
+                float3 c = sharp(q);
+                float3 wide = sampleCell(p, fillOrigin, fillMax, 0.25);
+                c = mix(c, wide, 0.5);
+                c = mix(c, ${if (night) "min(c, wide)" else "max(c, wide)"}, 0.9);
+                if (hasEdge > 0.5 && deep < EDGE_DEPTH) {
+                    float line = EDGE_SHARE * clamp(1.0 - deep, 0.0, 1.0);
+                    if (line > 0.0) c = mix(c, sampleCell(p + n * (max(16.0, 0.25 * m) * EDGE_REACH * density), edgeOrigin, edgeMax, 0.25), line);
+                }
+                float3 color = face(c);
+            """ else """
+                float3 c = sharp(q);
+                float3 color = ${if (panel) "face(c, clamp((m - 64.0) * 0.01041667, 0.0, 1.0), clamp((m - 64.0) * 0.025, 0.0, 1.0))" else "face(c)"};
+            """
+
+            val pressVeilLine = if (pressed) "color = mix(color, float3(1.0), pressVeil * press);" else ""
+            val pressBlock = if (pressed) """
+                float inside = -d;
+                float away = length(p - touch) * invGlow;
+                float light = exp(-away * away);
+                color *= 1.0 - pressDim * press * (1.0 - light) * (1.0 - smoothstep(0.0, lineWidth * RIM_SHADE, inside));
+                color = mix(color, float3(1.0), glowAmount * press * light);
+                float arc = away * 0.52631579;
+                color = mix(color, float3(1.0), arcAmount * press * exp(-arc * arc)
+                    * (1.0 - smoothstep(lineWidth * 1.5, lineWidth * 5.0, inside)));
+            """ else ""
+
+            return """
+                uniform shader content;
+                uniform float coordScale;
+                uniform float2 centerA;
+                uniform float2 innerA;
+                uniform float3 radA;
+                uniform float2 roomA;
+                uniform float sideA;
+                uniform float3 shadowA;
+                uniform float density;
+                uniform float invDensity;
+                uniform float outsideLimit;
+                uniform float dropShift;
+                uniform float2 sourceLimit;
+                uniform float2 maxSource;
+                layout(color) uniform half4 tint;
+                $dualUniforms
+                $layerUniforms
+                $panelUniforms
+                $pressUniforms
+
+                const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
+                const float RIM_SHADE = 10.0;
+                const float EDGE_SHARE = 0.6;
+                const float EDGE_DEPTH = 1.0;
+                const float EDGE_REACH = 0.875;
+
+                $SHARED_MATH
+
+                float outerShadow(float2 p) {
+                    $outerShadowBody
+                }
+
+                $sharpFn
+                $faceFn
+
+                half4 main(float2 fragCoord) {
+                    float2 p = fragCoord * coordScale;
+                    if (p.x >= sourceLimit.x || p.y >= sourceLimit.y) return half4(0.0);
+                    p = min(p, maxSource);
+                    $rawSdfBlock
+                    if (dRaw > outsideLimit) {
+                        return half4(0.0, 0.0, 0.0, half(outerShadow(p)));
+                    }
+
+                    $exactSdfBlock
+                    float deep = -d * invDensity;
+                    float height = min(m * 0.25, 20.0) * density;
+                    float2 n = float2(0.0, -1.0);
+                    float cover = 1.0;
+                    if (-d < height || deep < 8.7 || d > -1.5) {
+                        $normalCall
+                        if (d > -1.5) {
+                            cover = clamp(0.5 - d / (abs(n.x) + abs(n.y)), 0.0, 1.0);
+                        }
+                    }
+
+                    half4 around = half4(0.0);
+                    if (cover < 1.0) {
+                        float shade = outerShadow(p);
+                        float3 keep = float3(1.0 - shade);
+                        float3 page = float3(0.0);
+                        if (deep > -0.85) {
+                            page = sharp(p);
+                            float3 wide = $aroundWideExpr;
+                            float ny = abs(n.y);
+                            float turn = 90.0 - sqrt(max(1.0 - ny, 0.0)) * (89.99613 + ny * (-12.15326 + ny * (4.25484 - ny * 1.07311)));
+                            $aroundNightLine
+                            keep *= 1.0 - line * (1.0 - ring);
+                        }
+                        float alpha = 1.0 - min(keep.r, min(keep.g, keep.b));
+                        around = half4(half3(page * (keep - 1.0 + alpha)), half(alpha));
+                    }
+                    if (cover <= 0.0) return around;
+
+                    float2 q = p;
+                    if (-d < height) {
+                        float amount = min(m * 0.5, 60.0) * density;
+                        float u = 1.0 - clamp(-d / height, 0.0, 1.0);
+                        q = p - n * (amount * (1.0 - sqrt(max(1.0 - u * u, 0.0))));
+                    }
+
+                    $sampleBaseBlock
+                    color = mix(color, float3(tint.rgb), float(tint.a));
+                    $pressVeilLine
+                    if (deep < 21.0) {
+                        $droppedExpr
+                        if (abs(dropped) < 13.0) {
+                            color *= 1.0 - innerShadowAmt(dropped);
+                        }
+                    }
+                    if (deep < 8.7) {
+                        float facing = abs(n.y);
+                        if (facing > 0.1736) {
+                            float off = sqrt(max(1.0 - facing, 0.0)) * (89.99613 + facing * (-12.15326 + facing * (4.25484 - facing * 1.07311)));
+                            float edge = 0.0;
+                            if (off < 58.0) {
+                                float far = 1.0 - deep * 0.11494253;
+                                edge = 0.374 * pow43(1.0 - off * 0.01724138) * far * far;
+                            }
+                            if (deep < 1.24 && off < 80.0) {
+                                edge += 1.45 * pow43(1.0 - off * 0.0125) * clamp(1.0 - deep * 0.8064516, 0.0, 1.0);
+                            }
+                            if (edge > 0.0) color = clamp(color + edge * (vibrant(color) - color), 0.0, 1.0);
+                        }
+                    }
+                    $pressBlock
+                    return around * half(1.0 - cover) + half4(half3(color * cover), half(cover));
+                }
+            """.trimIndent()
+        }
     }
 }
 
@@ -626,12 +1406,14 @@ internal class GlassSheet(context: Context, shadow: Boolean = true) {
  */
 internal class GlassSelection(context: Context) {
     private val density = context.resources.displayMetrics.density
-    private val node = RenderNode("glass-selection")
+    private var node = RenderNode("glass-selection")
     private val mask = RuntimeShader(MASK)
     private val toned: RenderEffect
-    private var placed: GlassMark? = null
+    private var placedBounds = RectF()
+    private var placedRadius = Float.NaN
     private var placedLeft = 0
     private var placedTop = 0
+    private var placedGlass: RenderNode? = null
 
     init {
         val night = context.resources.configuration.isNightModeActive
@@ -646,20 +1428,37 @@ internal class GlassSelection(context: Context) {
         if (mark.alpha <= 0f || mark.bounds.isEmpty) return
         val x = floor(mark.bounds.left).toInt()
         val y = floor(mark.bounds.top).toInt()
-        if (mark != placed || left != placedLeft || top != placedTop || !node.hasDisplayList()) {
+        val glassSwapped = placedGlass != null && glass !== placedGlass
+        if (glassSwapped) node = RenderNode("glass-selection")
+        node.alpha = mark.alpha.coerceIn(0f, 1f)
+        val geometryChanged = glassSwapped || mark.bounds != placedBounds || mark.radius != placedRadius ||
+            left != placedLeft || top != placedTop || glass !== placedGlass || !node.hasDisplayList()
+        if (geometryChanged) {
+            val l = mark.bounds.left - x
+            val t = mark.bounds.top - y
+            val r = mark.bounds.right - x
+            val b = mark.bounds.bottom - y
+            val hx = (r - l) * 0.5f
+            val hy = (b - t) * 0.5f
+            val rad = mark.radius
+            val rClamped = max(rad, 0.001f)
             node.setPosition(0, 0, ceil(mark.bounds.right).toInt() - x, ceil(mark.bounds.bottom).toInt() - y)
-            node.alpha = mark.alpha.coerceIn(0f, 1f)
-            mask.setFloatUniform("box", mark.bounds.left - x, mark.bounds.top - y, mark.bounds.right - x, mark.bounds.bottom - y)
-            mask.setFloatUniform("radius", mark.radius)
+            mask.setFloatUniform("center", (l + r) * 0.5f, (t + b) * 0.5f)
+            mask.setFloatUniform("inner", hx - rad, hy - rad)
+            mask.setFloatUniform("rad", rad, 1f / rClamped, -0.43f * rClamped)
+            mask.setFloatUniform("room", ((hx - rad) / (0.45f * rClamped)).coerceIn(0f, 1f),
+                ((hy - rad) / (0.45f * rClamped)).coerceIn(0f, 1f))
             node.setRenderEffect(RenderEffect.createChainEffect(RenderEffect.createRuntimeShaderEffect(mask, "content"), toned))
             val recording = node.beginRecording()
             try {
                 recording.translate((left - x).toFloat(), (top - y).toFloat())
                 recording.drawRenderNode(glass)
             } finally { node.endRecording() }
-            placed = mark
+            placedBounds.set(mark.bounds)
+            placedRadius = mark.radius
             placedLeft = left
             placedTop = top
+            placedGlass = glass
         }
         canvas.withTranslation(x.toFloat(), y.toFloat()) { drawRenderNode(node) }
     }
@@ -677,14 +1476,39 @@ internal class GlassSelection(context: Context) {
             -0.0702f, -0.2360f, 1.1762f, 0f, -0.07f * 255f,
             0f, 0f, 0f, 1f, 0f))
 
-        /** Keeps what lies inside the selection's shape. */
+        /** Keeps what lies inside the selection's shape; skips corner easing for >98% of interior/exterior pixels. */
         val MASK = """
             uniform shader content;
-            uniform float4 box;
-            uniform float radius;
-            $GLASS_SHAPES
+            uniform float2 center;
+            uniform float2 inner;
+            uniform float3 rad;
+            uniform float2 room;
+
+            float ease(float along) {
+                float turn = cos(clamp((along - 0.1) * 0.94339623, -0.5, 0.5) * 3.14159265);
+                return 0.017 * turn * turn;
+            }
+
             half4 main(float2 p) {
-                return content.eval(p) * half(clamp(0.5 - rounded(p, box, radius) - eased(p, box, radius), 0.0, 1.0));
+                float2 q = abs(p - center) - inner;
+                float d = length(max(q, float2(0.0))) + min(max(q.x, q.y), 0.0) - rad.x;
+                if (d >= 0.5) return half4(0.0);
+                if (d <= -0.5 - 0.02 * rad.x) return content.eval(p);
+                float e = 0.0;
+                if ((room.x > 0.0 || room.y > 0.0) && (q.x > rad.z || q.y > rad.z)) {
+                    float ex = 0.0;
+                    if (room.x > 0.0 && q.y > 0.0 && q.x > rad.z) {
+                        float alongX = q.x > 0.0 ? atan(q.x, q.y) : q.x * rad.y;
+                        if (alongX < 0.63) ex = room.x * ease(alongX);
+                    }
+                    float ey = 0.0;
+                    if (room.y > 0.0 && q.x > 0.0 && q.y > rad.z) {
+                        float alongY = q.y > 0.0 ? atan(q.y, q.x) : q.y * rad.y;
+                        if (alongY < 0.63) ey = room.y * ease(alongY);
+                    }
+                    e = rad.x * (ex + ey);
+                }
+                return content.eval(p) * half(clamp(0.5 - d - e, 0.0, 1.0));
             }
         """.trimIndent()
     }
@@ -705,15 +1529,15 @@ internal class GlassLens(
     context: Context,
     @ColorRes tint: Int,
     private val shadow: Float = SHADOW_ALPHA,
-    dispersion: Float = DISPERSION,
+    private val dispersion: Float = DISPERSION,
     private val highlightDp: Float = HIGHLIGHT_DP,
     /** A band with a solid part, for a large clear shape: a soft tail would haze what it magnifies. */
-    clearEdge: Boolean = false,
+    private val clearEdge: Boolean = false,
     private val depthShare: Float = 1f,
     private val sideShare: Float = 0f,
     private val ringShare: Float = 0f,
     private val bandShare: Float = 1f,
-    flare: Float = 0f,
+    private val flare: Float = 0f,
     private val paleFringe: Float = 0f,
     lineShare: Float = 1f,
     rimShare: Float = 1f,
@@ -723,37 +1547,50 @@ internal class GlassLens(
     shadowReachDp: Float = SHADOW_REACH_DP,
     shadowDropDp: Float = SHADOW_DROP_DP,
 ) {
-    private val shader = RuntimeShader(SHADER)
     private val density = context.resources.displayMetrics.density
+    private val lineWidth = LINE_WIDTH_DP * density
+    private val shadowReach = shadowReachDp * density
+    private val shadowDrop = shadowDropDp * density
+    private val hasInset = inset > 0f
+    private val hasFlare = flare != 0f
+    private val hasRing = ringShare != 0f
+    private val hasDispersion = dispersion != 0f
+    private val hasIridescence = iridescence > 0f
+    private val hasPaleFringe = paleFringe != 0f
+    private val hasInnerShadow = innerShadow != 0f
+    private val shaders = arrayOfNulls<RuntimeShader>(2)
+
     @ColorInt private val tint = context.getColor(tint)
     private val rim = channels(context.getColor(R.color.token_glass_rim)).also { it[3] *= rimShare }
     private val line = channels(context.getColor(R.color.token_glass_line)).also { it[3] *= lineShare }
     /** How much of a glass it is; see [setStrength]. */
     private var strength = 1f
     private var depth = 0f
-
-    init {
-        shader.setFloatUniform("lineWidth", LINE_WIDTH_DP * density)
-        shader.setFloatUniform("clearEdge", if (clearEdge) 1f else 0f)
-        shader.setFloatUniform("dispersion", dispersion)
-        shader.setFloatUniform("flare", flare)
-        shader.setFloatUniform("shadowReach", shadowReachDp * density)
-        shader.setFloatUniform("shadowDrop", shadowDropDp * density)
-        setStrength(1f)
-        setZoom(1f, 0f, 0f)
-        setEnds(0f, 0f)
-    }
+    private var endLeft = 0f
+    private var endRight = 0f
+    private var zoom = 1f
+    private var zoomX = 0f
+    private var zoomY = 0f
+    private var dual = false
+    private var aL = 0f; private var aT = 0f; private var aR = 0f; private var aB = 0f; private var aRad = 0f
+    private var bL = 0f; private var bT = 0f; private var bR = 0f; private var bB = 0f; private var bRad = 0f
+    private var blendPx = 0f
+    private var highlight = 0f
+    private var insetReach = 0f
+    private var insetDrop = 0f
+    private var band = 1f
 
     /** How far, from 0 to 1, the lens's left and right ends hang past the ends of what it lies on. */
     fun setEnds(left: Float, right: Float) {
-        shader.setFloatUniform("endLeft", left)
-        shader.setFloatUniform("endRight", right)
+        endLeft = left
+        endRight = right
     }
 
     /** Shows what lies under the glass [zoom] times larger, about ([x], [y]). */
     fun setZoom(zoom: Float, x: Float, y: Float) {
-        shader.setFloatUniform("zoom", zoom)
-        shader.setFloatUniform("zoomCenter", x, y)
+        this.zoom = zoom
+        zoomX = x
+        zoomY = y
     }
 
     /**
@@ -763,48 +1600,99 @@ internal class GlassLens(
      */
     fun setStrength(share: Float) {
         strength = share.coerceIn(0f, 1f)
-        shader.setColorUniform("tint", faded(tint))
-        shader.setFloatUniform("rim", rim[0], rim[1], rim[2], rim[3] * strength)
-        shader.setFloatUniform("line", line[0], line[1], line[2], line[3] * strength)
-        shader.setFloatUniform("shadow", shadow * strength)
-        shader.setFloatUniform("innerShadow", innerShadow * strength)
-        shader.setFloatUniform("inset", inset * strength)
-        shader.setFloatUniform("iridescence", iridescence * strength)
-        shader.setFloatUniform("paleFringe", paleFringe * strength)
-        shader.setFloatUniform("cyan", CLEAR_CYAN * strength)
-        bend()
     }
 
     private fun faded(@ColorInt color: Int): Int =
         if (strength >= 1f) color else (color and 0x00FFFFFF) or ((Color.alpha(color) * strength).roundToInt() shl 24)
 
-    private fun bend() {
-        shader.setFloatUniform("depth", depth * depthShare * strength)
-        shader.setFloatUniform("sideDepth", depth * sideShare * strength)
-        shader.setFloatUniform("ring", depth * ringShare * strength)
-    }
-
     /** At most two shapes: a pair the shader melts together across [blendPx]. */
     fun setShapes(first: GlassShape, second: GlassShape?, originX: Int, originY: Int, blendPx: Float) {
-        fun box(shape: GlassShape) = shape.bounds.run {
-            floatArrayOf((left - originX).toFloat(), (top - originY).toFloat(), (right - originX).toFloat(), (bottom - originY).toFloat())
-        }
-        shader.setFloatUniform("shapeA", box(first))
-        shader.setFloatUniform("radiusA", first.radius)
-        shader.setFloatUniform("shapeB", box(second ?: first))
-        shader.setFloatUniform("radiusB", (second ?: first).radius)
-        shader.setFloatUniform("blend", if (second == null) 0f else blendPx)
-        val thickness = min(first.bounds.height(), second?.bounds?.height() ?: first.bounds.height()).toFloat()
-        shader.setFloatUniform("highlight", min(thickness * HIGHLIGHT_SHARE, highlightDp * density))
-        val insetReach = min(thickness * INSET_SHARE, INSET_REACH_DP * density)
-        shader.setFloatUniform("insetReach", insetReach)
-        shader.setFloatUniform("insetDrop", insetReach * INSET_DROP)
-        shader.setFloatUniform("band", glassBand(thickness, MAX_BAND_DP * density) * bandShare)
+        aL = (first.bounds.left - originX).toFloat()
+        aT = (first.bounds.top - originY).toFloat()
+        aR = (first.bounds.right - originX).toFloat()
+        aB = (first.bounds.bottom - originY).toFloat()
+        aRad = first.radius
+        val b = second ?: first
+        bL = (b.bounds.left - originX).toFloat()
+        bT = (b.bounds.top - originY).toFloat()
+        bR = (b.bounds.right - originX).toFloat()
+        bB = (b.bounds.bottom - originY).toFloat()
+        bRad = b.radius
+        dual = second != null && blendPx > 0f
+        this.blendPx = if (dual) blendPx else 0f
+        val thickness = min(first.bounds.height(), b.bounds.height()).toFloat()
+        highlight = min(thickness * HIGHLIGHT_SHARE, highlightDp * density)
+        insetReach = min(thickness * INSET_SHARE, INSET_REACH_DP * density)
+        insetDrop = insetReach * INSET_DROP
+        band = max(glassBand(thickness, MAX_BAND_DP * density) * bandShare, 0.0001f)
         depth = glassDepth(thickness, MAX_DEPTH_DP * density)
-        bend()
     }
 
-    fun effect(): RenderEffect = RenderEffect.createRuntimeShaderEffect(shader, "content")
+    fun effect(): RenderEffect {
+        val slot = if (dual) 1 else 0
+        val shader = shaders[slot] ?: RuntimeShader(
+            lensShaderSource(dual, clearEdge, hasInset, hasFlare, hasRing, hasDispersion, hasIridescence, hasPaleFringe, hasInnerShadow)
+        ).also { shaders[slot] = it }
+        pushUniforms(shader)
+        return RenderEffect.createRuntimeShaderEffect(shader, "content")
+    }
+
+    private fun pushUniforms(shader: RuntimeShader) {
+        val aHx = (aR - aL) * 0.5f
+        val aHy = (aB - aT) * 0.5f
+        shader.setFloatUniform("centerA", (aL + aR) * 0.5f, (aT + aB) * 0.5f)
+        shader.setFloatUniform("innerA", aHx - aRad, aHy - aRad)
+        shader.setFloatUniform("radiusA", aRad)
+        if (dual) {
+            val bHx = (bR - bL) * 0.5f
+            val bHy = (bB - bT) * 0.5f
+            shader.setFloatUniform("centerB", (bL + bR) * 0.5f, (bT + bB) * 0.5f)
+            shader.setFloatUniform("innerB", bHx - bRad, bHy - bRad)
+            shader.setFloatUniform("radiusB", bRad)
+            shader.setFloatUniform("blend", blendPx)
+            shader.setFloatUniform("invBlend", 1f / blendPx)
+        }
+        shader.setFloatUniform("invBand", 1f / band)
+        shader.setFloatUniform("depth", depth * depthShare * strength)
+        shader.setFloatUniform("sideDepth", depth * sideShare * strength)
+        if (hasRing) {
+            shader.setFloatUniform("ring", depth * ringShare * strength)
+            shader.setFloatUniform("endLeft", endLeft)
+            shader.setFloatUniform("endRight", endRight)
+        }
+        if (hasDispersion) shader.setFloatUniform("dispersion", dispersion)
+        if (hasFlare) shader.setFloatUniform("flare", flare)
+        if (hasPaleFringe) shader.setFloatUniform("paleFringe", paleFringe * strength)
+        if (hasIridescence) shader.setFloatUniform("iridescence", iridescence * strength)
+        if (hasInnerShadow) shader.setFloatUniform("innerShadow", innerShadow * strength)
+        if (hasInset) {
+            shader.setFloatUniform("inset", inset * strength)
+            shader.setFloatUniform("insetReach", insetReach)
+            shader.setFloatUniform("insetDrop", insetDrop)
+            val minY = if (dual) min(aT, bT) else aT
+            val maxY = if (dual) max(aB, bB) else aB
+            shader.setFloatUniform("insetY", minY, 1f / max(maxY - minY, 0.0001f))
+        }
+        shader.setFloatUniform("invZoom", 1f / max(zoom, 0.0001f))
+        shader.setFloatUniform("zoomCenter", zoomX, zoomY)
+        shader.setFloatUniform("cyan", CLEAR_CYAN * strength)
+        shader.setColorUniform("tint", faded(tint))
+        shader.setFloatUniform("rim", rim[0], rim[1], rim[2], rim[3] * strength)
+        shader.setFloatUniform("line", line[0], line[1], line[2], line[3] * strength)
+        shader.setFloatUniform("lineWidth", lineWidth)
+        shader.setFloatUniform("highlightLimit", lineWidth * 2f + highlight * 7.5f)
+        if (clearEdge) {
+            shader.setFloatUniform("invDecayPos", 1f / max(highlight * 0.26f, 0.35f * lineWidth))
+            shader.setFloatUniform("invDecayNeg", 1f / max(highlight * 0.32f, 0.35f * lineWidth))
+            shader.setFloatUniform("invGlowDecay", 1f / max(highlight * 0.85f, 1f))
+        } else {
+            shader.setFloatUniform("invHighlightPos", 1f / max(highlight * 0.75f, 0.0001f))
+            shader.setFloatUniform("invHighlightNeg", 1f / max(highlight, 0.0001f))
+        }
+        shader.setFloatUniform("shadow", shadow * strength)
+        shader.setFloatUniform("shadowReach", shadowReach)
+        shader.setFloatUniform("shadowDrop", shadowDrop)
+    }
 
     private fun channels(color: Int) = floatArrayOf(Color.red(color) / 255f, Color.green(color) / 255f, Color.blue(color) / 255f, Color.alpha(color) / 255f)
 
@@ -836,171 +1724,290 @@ internal class GlassLens(
         /** How far clear glass turns blue towards cyan, as the system's does. */
         const val CLEAR_CYAN = 0.12f
 
+        private val cachedLensSources = java.util.concurrent.ConcurrentHashMap<Int, String>()
+
+        private fun lensShaderSource(
+            dual: Boolean,
+            clearEdge: Boolean,
+            hasInset: Boolean,
+            hasFlare: Boolean,
+            hasRing: Boolean,
+            hasDispersion: Boolean,
+            hasIridescence: Boolean,
+            hasPaleFringe: Boolean,
+            hasInnerShadow: Boolean,
+        ): String {
+            val key = (if (dual) 1 else 0) or (if (clearEdge) 2 else 0) or (if (hasInset) 4 else 0) or
+                (if (hasFlare) 8 else 0) or (if (hasRing) 16 else 0) or (if (hasDispersion) 32 else 0) or
+                (if (hasIridescence) 64 else 0) or (if (hasPaleFringe) 128 else 0) or (if (hasInnerShadow) 256 else 0)
+            return cachedLensSources.computeIfAbsent(key) {
+                buildLensShader(dual, clearEdge, hasInset, hasFlare, hasRing, hasDispersion, hasIridescence, hasPaleFringe, hasInnerShadow)
+            }
+        }
+
         /**
-         * Measured against the iOS system glass on the same content. In a band along the outline each point shows
-         * what lies further in along the outline's normal, reaching furthest at the outline, so what lies under the
-         * rim stretches and folds; past the band the glass is flat. Red reaches a little further than green and blue
-         * a little less. The veil is a plain mix that leaves greys grey and turns blue a little towards cyan, as the
-         * system's does. The outline is lit along its top and bottom and shaded along its sides. Outside the shapes
-         * only the shadow is drawn.
+         * Specialized clear-lens AGSL shader: precomputes shape centers/inner half-sizes and reciprocals on CPU,
+         * reuses SDF intermediates for analytical normals, and omits unused feature branches (dual, inset, flare).
          */
-        val SHADER = """
-            uniform shader content;
-            uniform float4 shapeA;
-            uniform float4 shapeB;
-            uniform float radiusA;
-            uniform float radiusB;
-            uniform float blend;
-            uniform float band;
-            uniform float depth;
-            uniform float sideDepth;
-            uniform float ring;
-            uniform float endLeft;
-            uniform float endRight;
-            uniform float dispersion;
-            uniform float iridescence;
-            uniform float paleFringe;
-            const float FLARE_SPLIT = 0.1;
-            uniform float flare;
-            uniform float innerShadow;
-            uniform float inset;
-            uniform float insetReach;
-            uniform float insetDrop;
-            uniform float zoom;
-            uniform float2 zoomCenter;
-            uniform float cyan;
-            layout(color) uniform half4 tint;
-            uniform float4 rim;
-            uniform float4 line;
-            uniform float lineWidth;
-            uniform float clearEdge;
-            const float HIGHLIGHT_TAIL = 0.8;
-            uniform float highlight;
-            uniform float shadow;
-            uniform float shadowReach;
-            uniform float shadowDrop;
+        private fun buildLensShader(
+            dual: Boolean,
+            clearEdge: Boolean,
+            hasInset: Boolean,
+            hasFlare: Boolean,
+            hasRing: Boolean,
+            hasDispersion: Boolean,
+            hasIridescence: Boolean,
+            hasPaleFringe: Boolean,
+            hasInnerShadow: Boolean,
+        ): String {
+            val dualUniforms = if (dual) """
+                uniform float2 centerB;
+                uniform float2 innerB;
+                uniform float radiusB;
+                uniform float blend;
+                uniform float invBlend;
+            """ else ""
+            val ringUniforms = if (hasRing) """
+                uniform float ring;
+                uniform float endLeft;
+                uniform float endRight;
+            """ else ""
+            val insetUniforms = if (hasInset) """
+                uniform float inset;
+                uniform float insetReach;
+                uniform float insetDrop;
+                uniform float2 insetY;
+            """ else ""
+            val edgeUniforms = if (clearEdge) """
+                uniform float invDecayPos;
+                uniform float invDecayNeg;
+                uniform float invGlowDecay;
+            """ else """
+                uniform float invHighlightPos;
+                uniform float invHighlightNeg;
+            """
 
-            float rounded(float2 p, float4 box, float radius) {
-                float2 center = (box.xy + box.zw) * 0.5;
-                float2 half_size = (box.zw - box.xy) * 0.5;
-                float2 q = abs(p - center) - half_size + radius;
-                return length(max(q, float2(0.0))) + min(max(q.x, q.y), 0.0) - radius;
-            }
-
-            float field(float2 p) {
-                float a = rounded(p, shapeA, radiusA);
-                if (blend <= 0.0) return a;
-                float b = rounded(p, shapeB, radiusB);
-                float h = max(blend - abs(a - b), 0.0) / blend;
+            val fieldBody = if (dual) """
+                float a = roundedFast(p, centerA, innerA, radiusA);
+                float b = roundedFast(p, centerB, innerB, radiusB);
+                float h = max(blend - abs(a - b), 0.0) * invBlend;
                 return min(a, b) - h * h * blend * 0.25;
-            }
+            """ else """
+                return roundedFast(p, centerA, innerA, radiusA);
+            """
 
-            half4 main(float2 p) {
-                float d = field(p);
-                float cover = clamp(0.5 - d, 0.0, 1.0);
-                if (cover <= 0.0) {
-                    float fall = 1.0 - smoothstep(0.0, shadowReach, field(p - float2(0.0, shadowDrop)));
-                    return half4(0.0, 0.0, 0.0, half(shadow * fall * fall));
-                }
+            val mainSdf = if (dual) """
+                float2 relA = p - centerA;
+                float2 qA = abs(relA) - innerA;
+                float aRaw = length(max(qA, float2(0.0))) + min(max(qA.x, qA.y), 0.0) - radiusA;
+                float2 relB = p - centerB;
+                float2 qB = abs(relB) - innerB;
+                float bRaw = length(max(qB, float2(0.0))) + min(max(qB.x, qB.y), 0.0) - radiusB;
+                float hRaw = max(blend - abs(aRaw - bRaw), 0.0) * invBlend;
+                float d = min(aRaw, bRaw) - hRaw * hRaw * blend * 0.25;
+            """ else """
+                float2 relA = p - centerA;
+                float2 qA = abs(relA) - innerA;
+                float d = length(max(qA, float2(0.0))) + min(max(qA.x, qA.y), 0.0) - radiusA;
+            """
 
-                float reach = depth;
-                float t = clamp(1.0 + d / band, 0.0, 1.0);
-                float2 zoomed = zoomCenter + (p - zoomCenter) / zoom;
-                float3 color;
-                float2 outward = float2(0.0, -1.0);
-                float over = 0.0;
-                if (t <= 0.0) {
-                    color = content.eval(zoomed).rgb;
+            val normalCall = if (dual) """
+                float diff = aRaw - bRaw;
+                if (abs(diff) >= blend) {
+                    outward = aRaw <= bRaw ? roundedGradQ(relA, qA) : roundedGradQ(relB, qB);
                 } else {
-                    float2 gradient = float2(field(p + float2(1.0, 0.0)) - field(p - float2(1.0, 0.0)),
-                                             field(p + float2(0.0, 1.0)) - field(p - float2(0.0, 1.0)));
-                    float size = length(gradient);
-                    if (size > 0.0001) outward = gradient / size;
-                    // A rim that looks outward does so along the top and bottom only, over the shape's straight run. Its
-                    // round ends look inward, so what passes under them stretches and splits as it reaches the outline.
-                    float top = smoothstep(0.5, 0.99, outward.y * outward.y);
-                    float shift = (reach < 0.0 ? mix(sideDepth, reach, top) : reach) * t * t;
-                    // One lens, read off the iOS bar. Its middle magnifies. Where its outline lies over the bar's edge, or runs along
-                    // it, it looks outward, so the bar's own outline comes in as one unbroken ring with the page and the bar's
-                    // shadow outside it. Elsewhere its round ends look further in along the normal, so what passes under them
-                    // is stretched and fans out along the outline. Nothing in it ever shrinks.
-                    float2 q = ring > 0.0 ? zoomed : mix(zoomed, p, t);
-                    if (ring > 0.0) {
-                        over = max(top, outward.x < 0.0 ? endLeft : endRight);
-                        shift = mix(sideDepth * t * t * (2.0 - t), -ring * t * t, over);
-                        q = mix(q, p, over * smoothstep(0.0, 0.5, t));
-                    }
-                    // Lines running into a round end flare apart towards the outline, each colour by its own measure.
-                    float squeeze = flare * t * t * (1.0 - top);
-                    float2 middle = float2(0.0, zoomCenter.y);
+                    float w = 0.5 + 0.5 * diff * invBlend;
+                    float2 g = mix(roundedGradQ(relA, qA), roundedGradQ(relB, qB), w);
+                    float gl = length(g);
+                    outward = gl > 0.0001 ? g / gl : float2(0.0, -1.0);
+                }
+            """ else """
+                outward = roundedGradQ(relA, qA);
+            """
+
+            val ringBlock = if (hasRing) """
+                float2 q = ring > 0.0 ? zoomed : mix(zoomed, p, t);
+                if (ring > 0.0) {
+                    over = max(top, outward.x < 0.0 ? endLeft : endRight);
+                    shift = mix(sideDepth * t2 * (2.0 - t), -ring * t2, over);
+                    q = mix(q, p, over * smoothstep(0.0, 0.5, t));
+                }
+            """ else """
+                float2 q = mix(zoomed, p, t);
+            """
+
+            val sampleBlock = when {
+                !hasDispersion && !hasFlare -> """
+                    color = content.eval(q - outward * shift).rgb;
+                """
+                hasDispersion && !hasFlare -> """
                     float2 way = outward * shift;
                     color = float3(
-                        content.eval(q - (q - middle) * float2(0.0, squeeze * (1.0 + FLARE_SPLIT)) - way * (1.0 + dispersion)).r,
-                        content.eval(q - (q - middle) * float2(0.0, squeeze) - way).g,
-                        content.eval(q - (q - middle) * float2(0.0, squeeze * (1.0 - FLARE_SPLIT)) - way * (1.0 - dispersion)).b);
-                    color = mix(color, float3((color.r + color.g + color.b) / 3.0), paleFringe * t);
+                        content.eval(q - way * (1.0 + dispersion)).r,
+                        content.eval(q - way).g,
+                        content.eval(q - way * (1.0 - dispersion)).b);
+                """
+                else -> """
+                    float squeeze = ${if (hasFlare) "flare * t2 * (1.0 - top)" else "0.0"};
+                    float2 middle = float2(0.0, zoomCenter.y);
+                    float2 way = outward * shift;
+                    if (${if (hasDispersion) "false" else "squeeze == 0.0"}) {
+                        color = content.eval(q - way).rgb;
+                    } else {
+                        float disp = ${if (hasDispersion) "dispersion" else "0.0"};
+                        color = float3(
+                            content.eval(q - (q - middle) * float2(0.0, squeeze * 1.1) - way * (1.0 + disp)).r,
+                            content.eval(q - (q - middle) * float2(0.0, squeeze) - way).g,
+                            content.eval(q - (q - middle) * float2(0.0, squeeze * 0.9) - way * (1.0 - disp)).b);
+                    }
+                """
+            }
+
+            val paleLine = if (hasPaleFringe) "color = mix(color, float3((color.r + color.g + color.b) * 0.33333334), paleFringe * t);" else ""
+            val iridescenceBlock = if (hasIridescence) """
+                if (iridescence > 0.0 && t > 0.35) {
+                    float ax = abs(outward.x);
+                    float ringZone = over * smoothstep(0.35, 0.55, t) * smoothstep(0.15, 0.5, ax);
+                    float edgeZone = smoothstep(0.82, 0.95, t) * ax;
+                    float weight = max(ringZone, edgeZone);
+                    if (weight > 0.0) {
+                        float bands = t * 22.0 + atan(outward.y, outward.x) * 1.5;
+                        float3 film = cos(bands + float3(0.0, 2.1, 4.2));
+                        color = clamp(color + film * iridescence * weight, 0.0, 1.0);
+                    }
                 }
-
-                color = mix(color, float3(tint.rgb), float(tint.a));
-                // Clear glass only: on a solid tint this would shift the colour it was asked for.
-                if (tint.a < 1.0) color.g = clamp(color.g + cyan * max(color.b - color.r, 0.0), 0.0, 1.0);
-
-                if (iridescence > 0.0 && t > 0.0) {
-                    // Thin lines of colour that run along the ring, the way a soap film bands. They add to the colour under
-                    // them rather than replace it, and stay off the straight top and bottom runs.
-                    float bands = t * 22.0 + atan(outward.y, outward.x) * 1.5;
-                    float3 film = cos(bands + float3(0.0, 2.1, 4.2));
-                    float ringZone = over * smoothstep(0.35, 0.55, t) * smoothstep(0.15, 0.5, abs(outward.x));
-                    color = clamp(color + film * iridescence * max(ringZone, smoothstep(0.82, 0.95, t) * abs(outward.x)), 0.0, 1.0);
-                }
-
-                color *= 1.0 - innerShadow * t * t;
+            """ else ""
+            val innerShadowLine = if (hasInnerShadow) "color *= 1.0 - innerShadow * t * t;" else ""
+            val insetBlock = if (hasInset) """
                 if (inset > 0.0) {
-                    // The glass's body: a shadow cast in from above, which runs down the sides and is gone by the bottom edge.
-                    // It is what the lit edge stands against, so the edge reads brighter than the glass and the glass reads thick.
                     float below = -field(p - float2(0.0, insetDrop));
-                    float high = (p.y - min(shapeA.y, shapeB.y)) / (max(shapeA.w, shapeB.w) - min(shapeA.y, shapeB.y));
+                    float high = (p.y - insetY.x) * insetY.y;
                     color *= 1.0 - inset * (1.0 - smoothstep(0.0, insetReach, below)) * (1.0 - smoothstep(0.55, 1.0, high));
                 }
-                
-                float inner = -d;
-                // Measured normal by normal against the iOS 27 glass. A thin crescent of light hugs the dark line, widest on the
-                // edges that face up or down and running out before the edge turns sideways; a soft glow falls away
-                // under it on the straight runs, shorter along the bottom. The line stays light until past the diagonal and
-                // then darkens quickly.
-                float side = abs(outward.x);
-                float up = abs(outward.y);
-                if (clearEdge > 0.0) {
-                    // Measured on the iOS 27 tab bar's lifted lens: a crisp ~0.65 dp dark contour hugs the outer edge,
-                    // with a razor-thin (~0.8 dp FWHM) specular peak right inside it along top/bottom that decays
-                    // exponentially without a flat shelf and fades cleanly to zero along the vertical sides.
-                    float edgeIn = lineWidth * 0.9;
-                    float past = inner - edgeIn;
-                    float ridge = 0.25 * lineWidth;
-                    float decay = max(highlight * (outward.y > 0.0 ? 0.26 : 0.32), 0.35 * lineWidth);
-                    float angular = smoothstep(0.25, 0.92, up);
-                    float peak = smoothstep(-ridge, ridge, past) * exp(-max(past - ridge, 0.0) / decay);
-                    float glow = 0.14 * exp(-max(past, 0.0) / max(highlight * 0.85, 1.0)) * smoothstep(0.65, 0.96, up);
-                    float lit = max(peak, glow) * angular;
-                    color = mix(color, rim.rgb, clamp(rim.a * lit, 0.0, 1.0));
-                    color = mix(color, line.rgb, line.a * (0.55 + 0.45 * smoothstep(0.35, 0.9, side))
-                        * (1.0 - smoothstep(lineWidth * 0.45, lineWidth * 0.95, inner)));
-                } else {
-                    float lineEnd = lineWidth * 1.4;
-                    float crescent = lineWidth * (0.4 + 0.5 * up * up);
-                    // The light falls off as a curve with no knee: a thin peak, then a faint tail that runs on into the glass. A band
-                    // with a solid part and an end reads as a hard edge however narrow it is.
-                    float past = max(inner - lineEnd, 0.0);
-                    float thin = (1.0 - smoothstep(0.0, crescent, past)) * smoothstep(0.05, 0.4, up);
-                    float tail = HIGHLIGHT_TAIL * exp(-past / (outward.y > 0.0 ? highlight * 0.75 : highlight)) * smoothstep(0.45, 0.95, up);
-                    float lit = max(thin, tail);
-                    color = mix(color, rim.rgb, rim.a * lit);
-                    color = mix(color, line.rgb, line.a * (0.33 + 0.67 * smoothstep(0.5, 0.95, side))
-                        * (1.0 - smoothstep(lineWidth * 0.7, lineEnd, inner)));
+            """ else ""
+
+            val edgeBlock = if (clearEdge) """
+                float edgeIn = lineWidth * 0.9;
+                float past = inner - edgeIn;
+                float ridge = 0.25 * lineWidth;
+                float invDecay = outward.y > 0.0 ? invDecayPos : invDecayNeg;
+                float angular = smoothstep(0.25, 0.92, up);
+                float peak = smoothstep(-ridge, ridge, past) * exp(-max(past - ridge, 0.0) * invDecay);
+                float glow = 0.14 * exp(-max(past, 0.0) * invGlowDecay) * smoothstep(0.65, 0.96, up);
+                float lit = max(peak, glow) * angular;
+                color = mix(color, rim.rgb, clamp(rim.a * lit, 0.0, 1.0));
+                color = mix(color, line.rgb, line.a * (0.55 + 0.45 * smoothstep(0.35, 0.9, side))
+                    * (1.0 - smoothstep(lineWidth * 0.45, lineWidth * 0.95, inner)));
+            """ else """
+                float lineEnd = lineWidth * 1.4;
+                float crescent = lineWidth * (0.4 + 0.5 * up * up);
+                float past = max(inner - lineEnd, 0.0);
+                float thin = (1.0 - smoothstep(0.0, crescent, past)) * smoothstep(0.05, 0.4, up);
+                float tail = 0.8 * exp(-past * (outward.y > 0.0 ? invHighlightPos : invHighlightNeg)) * smoothstep(0.45, 0.95, up);
+                float lit = max(thin, tail);
+                color = mix(color, rim.rgb, rim.a * lit);
+                color = mix(color, line.rgb, line.a * (0.33 + 0.67 * smoothstep(0.5, 0.95, side))
+                    * (1.0 - smoothstep(lineWidth * 0.7, lineEnd, inner)));
+            """
+
+            return """
+                uniform shader content;
+                uniform float2 centerA;
+                uniform float2 innerA;
+                uniform float radiusA;
+                $dualUniforms
+                uniform float invBand;
+                uniform float depth;
+                uniform float sideDepth;
+                $ringUniforms
+                ${if (hasDispersion) "uniform float dispersion;" else ""}
+                ${if (hasFlare) "uniform float flare;" else ""}
+                ${if (hasPaleFringe) "uniform float paleFringe;" else ""}
+                ${if (hasIridescence) "uniform float iridescence;" else ""}
+                ${if (hasInnerShadow) "uniform float innerShadow;" else ""}
+                $insetUniforms
+                uniform float invZoom;
+                uniform float2 zoomCenter;
+                uniform float cyan;
+                layout(color) uniform half4 tint;
+                uniform float4 rim;
+                uniform float4 line;
+                uniform float lineWidth;
+                uniform float highlightLimit;
+                $edgeUniforms
+                uniform float shadow;
+                uniform float shadowReach;
+                uniform float shadowDrop;
+
+                float roundedFast(float2 p, float2 center, float2 inner, float radius) {
+                    float2 q = abs(p - center) - inner;
+                    return length(max(q, float2(0.0))) + min(max(q.x, q.y), 0.0) - radius;
                 }
-                return half4(half3(color * cover), half(cover));
-            }
-        """.trimIndent()
+
+                float2 roundedGradQ(float2 rel, float2 q) {
+                    float2 s = float2(rel.x < 0.0 ? -1.0 : 1.0, rel.y < 0.0 ? -1.0 : 1.0);
+                    if (q.x > 0.0 && q.y > 0.0) {
+                        float len = length(q);
+                        return len > 0.0001 ? s * (q / len) : float2(0.0, -1.0);
+                    }
+                    float diff = q.x - q.y;
+                    if (abs(diff) < 1.0) {
+                        float w = clamp(0.5 + 0.5 * diff, 0.0, 1.0);
+                        float2 g = float2(s.x * w, s.y * (1.0 - w));
+                        float gl = length(g);
+                        return gl > 0.0001 ? g / gl : float2(0.0, -1.0);
+                    }
+                    return diff > 0.0 ? float2(s.x, 0.0) : float2(0.0, s.y);
+                }
+
+                float field(float2 p) {
+                    $fieldBody
+                }
+
+                half4 main(float2 p) {
+                    $mainSdf
+                    float cover = clamp(0.5 - d, 0.0, 1.0);
+                    if (cover <= 0.0) {
+                        if (shadow <= 0.0) return half4(0.0);
+                        float sd = field(p - float2(0.0, shadowDrop));
+                        if (sd >= shadowReach) return half4(0.0);
+                        float fall = 1.0 - smoothstep(0.0, shadowReach, sd);
+                        return half4(0.0, 0.0, 0.0, half(shadow * fall * fall));
+                    }
+
+                    float t = clamp(1.0 + d * invBand, 0.0, 1.0);
+                    float2 zoomed = zoomCenter + (p - zoomCenter) * invZoom;
+                    float3 color;
+                    float2 outward = float2(0.0, -1.0);
+                    float over = 0.0;
+                    if (t <= 0.0) {
+                        color = content.eval(zoomed).rgb;
+                    } else {
+                        $normalCall
+                        float t2 = t * t;
+                        float top = smoothstep(0.5, 0.99, outward.y * outward.y);
+                        float shift = (depth < 0.0 ? mix(sideDepth, depth, top) : depth) * t2;
+                        $ringBlock
+                        $sampleBlock
+                        $paleLine
+                    }
+
+                    color = mix(color, float3(tint.rgb), float(tint.a));
+                    if (tint.a < 1.0) color.g = clamp(color.g + cyan * max(color.b - color.r, 0.0), 0.0, 1.0);
+                    $iridescenceBlock
+                    $innerShadowLine
+                    $insetBlock
+
+                    float inner = -d;
+                    if (inner < highlightLimit) {
+                        float side = abs(outward.x);
+                        float up = abs(outward.y);
+                        $edgeBlock
+                    }
+                    return half4(half3(color * cover), half(cover));
+                }
+            """.trimIndent()
+        }
     }
 }
 
@@ -1024,10 +2031,18 @@ internal class GlassBackdrop(
     private val page = context.getColor(R.color.token_bg_primary)
     private val content = RenderNode("glass-menu-content")
     private val node = RenderNode("glass-menu")
+    private var layersNode: RenderNode? = null
+    private var splitNode: RenderNode? = null
+    private var halfNode: RenderNode? = null
+    private var halfOut: RenderNode? = null
     private val layers = GlassLayers(density)
     /** What the node holds, in [root]'s coordinates: the card and a margin round it, no further than the window. */
     private val source = Rect()
+    private val outputClip = Rect()
+    private val panelSplit = GlassPanelSplit()
     private var recorded = false
+    private var halfRecorded = false
+    private var splitDirty = true
     private val sheet = GlassSheet(context, shadow)
 
     init {
@@ -1049,12 +2064,33 @@ internal class GlassBackdrop(
         val placed = Rect(shape.left.roundToInt() + dx, shape.top.roundToInt() + dy, shape.right.roundToInt() + dx, shape.bottom.roundToInt() + dy)
         val also = other?.let { GlassShape(Rect(it.bounds).apply { offset(dx, dy) }, it.radius) }
         // The copies follow the shape as it grows from a control into the card: a control needs none.
-        val before = Triple(layers.lowSigma, layers.highSigma, layers.glowCell[2])
-        node.setPosition(0, 0, source.width(), layers.layout(source.width(), source.height(), GlassOptics.panel(side), side))
-        if (moved || before != Triple(layers.lowSigma, layers.highSigma, layers.glowCell[2])) recorded = false
+        val beforeLow = layers.lowSigma
+        val beforeHigh = layers.highSigma
+        val beforeGlow = layers.glowCell[2]
+        val wasSplit = panelSplit.active
+        layers.layout(source.width(), source.height(), GlassOptics.panel(side), side)
         sheet.setShapes(GlassShape(placed, radius), also, 0, 0, blendPx)
         sheet.setLayers(source.width(), source.height(), layers)
-        node.setRenderEffect(sheet.effect())
+        sheet.outputClip(outputClip)
+        sheet.computePanelSplit(panelSplit)
+        if (panelSplit.active) {
+            val sn = splitNode ?: RenderNode("glass-menu-split").also { splitNode = it }
+            sn.setPosition(0, 0, layers.nodeWidth, layers.nodeHeight)
+            sn.setRenderEffect(sheet.effect())
+            val hn = halfNode ?: RenderNode("glass-menu-half").also { halfNode = it }
+            hn.setPosition(0, 0, layers.nodeWidth, layers.nodeHeight)
+            hn.setRenderEffect(sheet.halfEffect())
+        } else {
+            node.setPosition(0, 0, layers.nodeWidth, layers.nodeHeight)
+            node.setRenderEffect(sheet.effect())
+        }
+        if (moved) {
+            halfRecorded = false
+            recorded = false
+        } else if (wasSplit != panelSplit.active || beforeLow != layers.lowSigma || beforeHigh != layers.highSigma || beforeGlow != layers.glowCell[2]) {
+            recorded = false
+        }
+        splitDirty = true
         invalidateSelf()
     }
 
@@ -1070,13 +2106,74 @@ internal class GlassBackdrop(
                     recording.withTranslation(child.x, child.y) { child.draw(this) }
                 }
             } finally { content.endRecording() }
+            halfRecorded = false
+            recorded = false
+            splitDirty = true
         }
-        if (!recorded) {
+        if (panelSplit.active) {
+            // Plain RenderNode (no nested compositing layer around GlassLayers.half, which would add 1-frame lag).
+            val atlas = layersNode ?: RenderNode("glass-menu-layers").also { layersNode = it }
+            val sn = splitNode ?: RenderNode("glass-menu-split").also { splitNode = it }
+            val hn = halfNode ?: RenderNode("glass-menu-half").also { halfNode = it }
+            if (!recorded || !atlas.hasDisplayList() || !sn.hasDisplayList() || !hn.hasDisplayList()) {
+                atlas.setPosition(0, 0, layers.nodeWidth, layers.nodeHeight)
+                val atlasRec = atlas.beginRecording()
+                try {
+                    layers.record(atlasRec, source.width(), source.height(), reRecordHalf = !halfRecorded, draw = ::under)
+                } finally { atlas.endRecording() }
+                sn.setPosition(0, 0, layers.nodeWidth, layers.nodeHeight)
+                val sRec = sn.beginRecording()
+                try { sRec.drawRenderNode(atlas) } finally { sn.endRecording() }
+                hn.setPosition(0, 0, layers.nodeWidth, layers.nodeHeight)
+                val hRec = hn.beginRecording()
+                try { hRec.drawRenderNode(atlas) } finally { hn.endRecording() }
+                halfRecorded = true
+                recorded = true
+                splitDirty = true
+            }
+            val ho = halfOut ?: RenderNode("glass-menu-half-out").apply {
+                setUseCompositingLayer(true, null)
+            }.also { halfOut = it }
+            if (splitDirty || !ho.hasDisplayList()) {
+                val halfW = (source.width() + 1) / 2
+                val halfH = (source.height() + 1) / 2
+                ho.setPosition(0, 0, halfW, halfH)
+                val hoRec = ho.beginRecording()
+                try {
+                    hoRec.clipRect(panelSplit.halfClip)
+                    hoRec.drawRenderNode(hn)
+                } finally { ho.endRecording() }
+                splitDirty = false
+            }
+            canvas.withTranslation(source.left - bounds.left, source.top - bounds.top) {
+                save()
+                clipRect(panelSplit.fullClip)
+                for (i in 0 until panelSplit.stripCount) clipOutRect(panelSplit.strips[i])
+                scale(2f, 2f)
+                drawRenderNode(ho)
+                restore()
+                for (i in 0 until panelSplit.stripCount) {
+                    val strip = panelSplit.strips[i]
+                    save()
+                    clipRect(strip)
+                    drawRenderNode(sn)
+                    restore()
+                }
+            }
+            return
+        }
+        if (!recorded || !node.hasDisplayList()) {
             val recording = node.beginRecording()
-            try { layers.record(recording, source.width(), source.height(), ::under) } finally { node.endRecording() }
+            try {
+                layers.record(recording, source.width(), source.height(), reRecordHalf = !halfRecorded, draw = ::under)
+            } finally { node.endRecording() }
+            halfRecorded = true
             recorded = true
         }
-        canvas.withTranslation(source.left - bounds.left, source.top - bounds.top) { drawRenderNode(node) }
+        canvas.withTranslation(source.left - bounds.left, source.top - bounds.top) {
+            if (!outputClip.isEmpty) clipRect(outputClip)
+            drawRenderNode(node)
+        }
     }
 
     /** What lies under the card and round it, from the node's origin. */
@@ -1270,8 +2367,12 @@ internal class GlassSurface(
 ) : Drawable() {
     private val density = context.resources.displayMetrics.density
     private val color = context.getColor(backdrop)
-    private val node = RenderNode("glass-surface")
+    private val paint = Paint()
+    private val outputClip = Rect()
     private var pad = 0
+    private var lastPressAmount = 0f
+    private var lastPressX = 0f
+    private var lastPressY = 0f
     private val sheet = GlassSheet(context).apply {
         if (tint == null) {
             followFinger(context)
@@ -1284,14 +2385,20 @@ internal class GlassSurface(
     /** Colours this glass, as for a control that turns off and on. */
     fun setGlassTint(@ColorInt color: Int) {
         sheet.setTint(color)
-        node.setRenderEffect(sheet.effect())
+        if (!bounds.isEmpty) paint.shader = sheet.solidShader(this.color)
         invalidateSelf()
     }
 
     fun setPress(amount: Float, x: Float, y: Float) {
         // A finger that has left the glass leaves its light at the nearest edge.
-        sheet.setPress(amount, x.coerceIn(0f, bounds.width().toFloat()) + pad, y.coerceIn(0f, bounds.height().toFloat()) + pad)
-        node.setRenderEffect(sheet.effect())
+        val cx = x.coerceIn(0f, bounds.width().toFloat()) + pad
+        val cy = y.coerceIn(0f, bounds.height().toFloat()) + pad
+        if (amount == lastPressAmount && (amount <= 0f || (cx == lastPressX && cy == lastPressY))) return
+        lastPressAmount = amount
+        lastPressX = cx
+        lastPressY = cy
+        sheet.setPress(amount, cx, cy)
+        if (!bounds.isEmpty) paint.shader = sheet.solidShader(color)
         invalidateSelf()
     }
 
@@ -1300,17 +2407,17 @@ internal class GlassSurface(
         val width = bounds.width()
         val height = bounds.height()
         pad = (GlassOptics.pad(min(width, height) / density) * density).toInt()
-        node.setPosition(0, 0, width + pad * 2, height + pad * 2)
-        val recording = node.beginRecording()
-        try { recording.drawColor(color) } finally { node.endRecording() }
         sheet.setShapes(GlassShape(Rect(pad, pad, pad + width, pad + height), if (radius < 0f) min(width, height) / 2f else radius), null, 0, 0, 0f)
         sheet.setLayers(width + pad * 2, height + pad * 2, null)
-        node.setRenderEffect(sheet.effect())
+        sheet.outputClip(outputClip)
+        paint.shader = sheet.solidShader(color)
     }
 
     override fun draw(canvas: Canvas) {
-        if (!canvas.isHardwareAccelerated || bounds.isEmpty) return
-        canvas.withTranslation(bounds.left - pad.toFloat(), bounds.top - pad.toFloat()) { drawRenderNode(node) }
+        if (!canvas.isHardwareAccelerated || bounds.isEmpty || paint.shader == null) return
+        canvas.withTranslation(bounds.left - pad.toFloat(), bounds.top - pad.toFloat()) {
+            drawRect(outputClip, paint)
+        }
     }
 
     override fun setAlpha(alpha: Int) = Unit

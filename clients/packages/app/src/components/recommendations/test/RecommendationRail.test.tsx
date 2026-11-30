@@ -798,11 +798,7 @@ describe("RecommendationRail", () => {
         .getByRole("button", { name: "Refresh" })
         .querySelector("[class*=animate-spin]")
     ).toBeNull();
-    expect(toastSuccess).toHaveBeenCalledTimes(1);
-    expect(toastSuccess).toHaveBeenCalledWith(
-      "Briefing updated",
-      expect.objectContaining({ testId: "routine-updated-toast" })
-    );
+    expect(toastSuccess).not.toHaveBeenCalled();
   });
 
   it("previews an inline link on hover with its source, label and destination", async () => {

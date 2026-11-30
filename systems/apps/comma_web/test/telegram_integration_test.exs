@@ -631,6 +631,8 @@ defmodule CommaWeb.TelegramIntegrationTest do
 
   test "the owner connects Telegram from the chat: the login link goes to the user and the callback ends the waiting call",
        c do
+    %{analytics_worker: analytics} = Comma.AnalyticsTestSupport.setup_collector()
+
     ctx = %{
       agent_id: c.workspace["router_agent_id"],
       session_id: SalixStore.Ids.new_session_id(),
@@ -685,12 +687,32 @@ defmodule CommaWeb.TelegramIntegrationTest do
              |> Jason.decode!()
 
     assert {:ok, []} = SalixAgent.CapabilityRequests.list_group(group, tenant, status: "pending")
+
+    events = Comma.AnalyticsTestSupport.collect(analytics)
+
+    assert [started] =
+             Enum.filter(events, &(&1["event"] == "comma_integration_connect_started"))
+
+    assert started["distinct_id"] == c.user["id"]
+    assert started["properties"]["integration"] == "telegram"
+    assert started["properties"]["workspace_id"] == c.workspace["id"]
+    assert started["properties"]["initiator_kind"] == "agent"
+
+    assert [connected] = Enum.filter(events, &(&1["event"] == "comma_integration_connected"))
+    assert connected["distinct_id"] == c.user["id"]
+    assert connected["properties"]["integration"] == "telegram"
+    assert connected["properties"]["workspace_id"] == c.workspace["id"]
+    refute Jason.encode!(events) =~ "alice"
+    refute Jason.encode!(events) =~ state
   end
 
   test "OIDC binds one private Telegram identity and disconnect retires it", %{
+    user: user,
     session: session,
     workspace: workspace
   } do
+    %{analytics_worker: analytics} = Comma.AnalyticsTestSupport.setup_collector()
+
     state =
       api_request(session, :get, telegram_path(workspace))
       |> expect_json(200)
@@ -723,9 +745,16 @@ defmodule CommaWeb.TelegramIntegrationTest do
 
     connect_id = tool_connect["connect_id"]
 
+    webhook_request(private_update(880_001, "hello from telegram"), @webhook_secret)
+    |> expect_json(200)
+
     api_request(session, :delete, telegram_path(workspace), %{})
     |> expect_json(200)
     |> then(&assert &1["disconnected"])
+
+    api_request(session, :delete, telegram_path(workspace), %{})
+    |> expect_json(200)
+    |> then(&refute &1["disconnected"])
 
     assert {:error, :not_found} =
              SalixIM.ProviderConnects.get_active_connect_by_id(
@@ -733,6 +762,33 @@ defmodule CommaWeb.TelegramIntegrationTest do
                connect_id,
                "telegram"
              )
+
+    events = Comma.AnalyticsTestSupport.collect(analytics)
+
+    assert [started] =
+             Enum.filter(events, &(&1["event"] == "comma_integration_connect_started"))
+
+    assert started["distinct_id"] == user["id"]
+    assert started["properties"]["integration"] == "telegram"
+    assert started["properties"]["initiator_kind"] == "human"
+
+    assert [connected] = Enum.filter(events, &(&1["event"] == "comma_integration_connected"))
+    assert connected["distinct_id"] == user["id"]
+    assert connected["properties"]["integration"] == "telegram"
+
+    assert [received] = Enum.filter(events, &(&1["event"] == "comma_channel_message_received"))
+    assert received["distinct_id"] == user["id"]
+    assert received["properties"]["integration"] == "telegram"
+    assert received["properties"]["workspace_id"] == workspace["id"]
+
+    assert [disconnected] =
+             Enum.filter(events, &(&1["event"] == "comma_integration_disconnected"))
+
+    assert disconnected["distinct_id"] == user["id"]
+    assert disconnected["properties"]["integration"] == "telegram"
+    assert disconnected["properties"]["workspace_id"] == workspace["id"]
+    refute Jason.encode!(events) =~ "hello from telegram"
+    refute Jason.encode!(events) =~ "alice"
   end
 
   test "product callback webhook resumes the bound request once and rejects another sender", c do

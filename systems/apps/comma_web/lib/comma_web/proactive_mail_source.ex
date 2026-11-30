@@ -1,6 +1,8 @@
 defmodule CommaWeb.ProactiveMailSource do
   @moduledoc "Bounded Gmail reads through the existing account-pinned Composio proxy."
 
+  alias CommaWeb.ProactiveMailBounds
+
   @max_messages 20
   @max_text_bytes 8_000
   @max_thread_bytes 12_000
@@ -88,11 +90,13 @@ defmodule CommaWeb.ProactiveMailSource do
     messages = thread["messages"]
 
     with true <- thread["id"] == message["threadId"],
-         true <- is_list(messages) and length(messages) in 1..@max_messages,
+         true <- is_list(messages) and messages != [],
          true <- Enum.all?(messages, &(is_map(&1) and &1["threadId"] == thread["id"])),
          true <- Enum.any?(messages, &(&1["id"] == message["id"])),
-         {:ok, normalized} <- normalize_messages(messages),
-         true <- byte_size(Jason.encode!(normalized)) <= @max_thread_bytes do
+         {selected, omitted?} = select_messages(messages, message["id"]),
+         {:ok, normalized} <- normalize_messages(selected),
+         {:ok, kept, thread_complete} <-
+           ProactiveMailBounds.fit_thread(normalized, message["id"], @max_thread_bytes, omitted?) do
       {:ok,
        %{
          "message_id" => message["id"],
@@ -101,13 +105,39 @@ defmodule CommaWeb.ProactiveMailSource do
          "url" =>
            "https://mail.google.com/mail/?authuser=" <>
              URI.encode_www_form(email) <> "#inbox/" <> message["id"],
-         "messages" => normalized,
-         "thread_complete" => true,
+         "messages" => kept,
+         "thread_complete" => thread_complete,
          "attachments_read" => false
        }}
     else
       {:error, _} = error -> error
       _ -> {:error, :mail_thread_incomplete_or_too_large}
+    end
+  end
+
+  defp select_messages(messages, _target_id) when length(messages) <= @max_messages,
+    do: {messages, false}
+
+  defp select_messages(messages, target_id) do
+    {targets, others} = Enum.split_with(messages, &(&1["id"] == target_id))
+    kept_targets = Enum.take(targets, @max_messages)
+    remaining = max(@max_messages - length(kept_targets), 0)
+
+    newest_others =
+      others
+      |> Enum.with_index()
+      |> Enum.sort_by(fn {msg, idx} -> {internal_date_ms(msg), idx} end, :desc)
+      |> Enum.take(remaining)
+      |> Enum.map(&elem(&1, 0))
+
+    selected = kept_targets ++ newest_others
+    {selected, length(selected) < length(messages)}
+  end
+
+  defp internal_date_ms(message) do
+    case Integer.parse(to_string(message["internalDate"] || "")) do
+      {ms, ""} -> ms
+      _ -> 0
     end
   end
 
@@ -166,21 +196,24 @@ defmodule CommaWeb.ProactiveMailSource do
     with {:ok, parts} <- parts(payload, 0),
          {:ok, text} <- body_text(parts),
          attachments = parts |> Enum.map(& &1["filename"]) |> Enum.reject(&(&1 in [nil, ""])),
-         true <- (text != "" or attachments != []) and byte_size(text) <= @max_text_bytes,
+         true <- text != "" or attachments != [],
+         {kept_text, truncated?} = ProactiveMailBounds.truncate_body(text, @max_text_bytes),
+         true <- kept_text != "" or attachments != [],
          true <- valid_id?(message["id"]) and is_list(message["labelIds"]),
          {at, ""} <- Integer.parse(to_string(message["internalDate"] || "")) do
-      {:ok,
-       %{
-         "message_id" => message["id"],
-         "subject" => headers["subject"] || "",
-         "from" => headers["from"] || "",
-         "to" => headers["to"] || "",
-         "cc" => headers["cc"] || "",
-         "body" => text,
-         "labels" => message["labelIds"],
-         "sent_at_ms" => at,
-         "attachments" => attachments
-       }}
+      normalized = %{
+        "message_id" => message["id"],
+        "subject" => headers["subject"] || "",
+        "from" => headers["from"] || "",
+        "to" => headers["to"] || "",
+        "cc" => headers["cc"] || "",
+        "body" => kept_text,
+        "labels" => message["labelIds"],
+        "sent_at_ms" => at,
+        "attachments" => attachments
+      }
+
+      {:ok, if(truncated?, do: Map.put(normalized, "truncated", true), else: normalized)}
     else
       {:error, _} = error -> error
       _ -> {:error, :mail_body_unavailable_or_too_large}

@@ -5,7 +5,7 @@
     "station": "node:24.22.1-bookworm-slim@sha256:1681862882da07ee5476fee047bcf34138833f1df42633bb25bcb0f438d5bf3d",
     "codingSandbox": "node:24.22.1-trixie-slim@sha256:43b9ba1142b8dcf33fa8f922ca1be85714adc444e0586c7cf7726daaeabc1bea"
   },
-  "packageSnapshot": "20261128T114339Z",
+  "packageSnapshot": "20261129T210320Z",
   "npm": {
     "package": "npm",
     "version": "11.19.0",

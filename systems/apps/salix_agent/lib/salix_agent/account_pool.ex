@@ -358,6 +358,11 @@ defmodule SalixAgent.AccountPool do
 
   def create(_, _), do: {:error, :invalid_input}
 
+  # What an API key's edit may change together: its name, its serving
+  # `priority` and its key. One write applies them all or none; a new key
+  # needs the Profile unbound, as replacing it alone does.
+  @key_edits ~w(name priority api_key)
+
   def update(tenant, id, attrs) do
     Log.context([tenant_id: tenant, account_id: id], fn ->
       Log.span("account_update", [], fn ->
@@ -435,14 +440,11 @@ defmodule SalixAgent.AccountPool do
 
   defp update_record(tenant, %{"credential" => "api_key"} = record, attrs) do
     expected = attrs["version"]
+    edited = Map.keys(attrs) -- ["version"]
 
     cond do
-      Map.keys(attrs) |> Enum.sort() == ["name", "version"] ->
-        with {:ok, name} <- provider_name(attrs["name"]) do
-          Store.update_edition(tenant, record["id"], expected, fn current ->
-            Store.update(tenant, Map.put(current, "name", name), current["version"])
-          end)
-        end
+      Map.has_key?(attrs, "version") and edited != [] and edited -- @key_edits == [] ->
+        edit_key(tenant, record, attrs)
 
       Map.keys(attrs) |> Enum.sort() == ["disabled", "version"] and is_boolean(attrs["disabled"]) ->
         Store.update_edition(tenant, record["id"], expected, fn current ->
@@ -452,27 +454,6 @@ defmodule SalixAgent.AccountPool do
             current["version"]
           )
         end)
-
-      Map.keys(attrs) |> Enum.sort() == ["api_key", "version"] and is_binary(record["source"]) ->
-        with {:ok, key} <- source_key(record["source"], attrs["api_key"]) do
-          Store.update_edition(
-            tenant,
-            record["id"],
-            expected,
-            fn current ->
-              with {:ok, ciphertext} <- Store.seal(tenant, record["id"], key_credentials(key)) do
-                Store.update(
-                  tenant,
-                  current
-                  |> Map.put("credentials", ciphertext)
-                  |> put_key_hint(key),
-                  current["version"]
-                )
-              end
-            end,
-            true
-          )
-        end
 
       Map.keys(attrs) |> Enum.sort() == ["connection", "credentials", "version"] ->
         with {:ok, value} <-
@@ -506,6 +487,57 @@ defmodule SalixAgent.AccountPool do
   end
 
   defp update_record(_, _, _), do: {:error, :invalid_input}
+
+  defp edit_key(tenant, record, attrs) do
+    with {:ok, name} <- optional_edit(attrs, "name", &provider_name/1),
+         {:ok, priority} <- optional_edit(attrs, "priority", &priority/1),
+         {:ok, key} <-
+           optional_edit(attrs, "api_key", fn key ->
+             if is_binary(record["source"]),
+               do: source_key(record["source"], key),
+               else: {:error, :invalid_input}
+           end) do
+      new_key? = Map.has_key?(attrs, "api_key")
+
+      Store.update_edition(
+        tenant,
+        record["id"],
+        attrs["version"],
+        fn current ->
+          with {:ok, next} <- put_new_key(tenant, current, new_key?, key) do
+            next =
+              next
+              |> put_edit("name", name)
+              |> put_edit("priority", priority)
+
+            Store.update(tenant, next, current["version"])
+          end
+        end,
+        new_key?
+      )
+    end
+  end
+
+  defp optional_edit(attrs, field, validate) do
+    if Map.has_key?(attrs, field), do: validate.(attrs[field]), else: {:ok, :keep}
+  end
+
+  defp put_edit(record, _field, :keep), do: record
+  defp put_edit(record, field, value), do: Map.put(record, field, value)
+
+  defp put_new_key(_tenant, current, false, _key), do: {:ok, current}
+
+  defp put_new_key(tenant, current, true, key) do
+    with {:ok, ciphertext} <- Store.seal(tenant, current["id"], key_credentials(key)) do
+      {:ok, current |> Map.put("credentials", ciphertext) |> put_key_hint(key)}
+    end
+  end
+
+  @priority_range -1000..1000
+
+  # An API key's place in the serving order: higher serves first.
+  defp priority(value) when is_integer(value) and value in @priority_range, do: {:ok, value}
+  defp priority(_), do: {:error, :invalid_input}
 
   # The change replacing credentials makes to an account, applied to the
   # account as it is when the write takes its lock.
@@ -552,7 +584,7 @@ defmodule SalixAgent.AccountPool do
          do: Store.list_bindings(tenant, account_id, after_id)
   end
 
-  @source_fields ~w(credential_kind source name api_key base_url protocol models model_info)
+  @source_fields ~w(credential_kind source name api_key base_url protocol models model_info priority)
   @wire %{
     "anthropic" => "anthropic_messages",
     "chat_completions" => "openai_completions",
@@ -566,6 +598,7 @@ defmodule SalixAgent.AccountPool do
          true <- source["platform_only"] != true or tenant == platform_tenant(),
          {:ok, key} <- source_key(attrs["source"], attrs["api_key"]),
          {:ok, name} <- provider_name(attrs["name"] || source["name"] <> " API Key"),
+         {:ok, priority} <- optional_edit(attrs, "priority", &priority/1),
          {:ok, endpoints} <- source_endpoints(source, attrs) do
       protocol = Enum.find(source["protocols"], &Map.has_key?(endpoints, &1))
       # Anthropic and an Anthropic-native Custom endpoint take `x-api-key`.
@@ -597,6 +630,7 @@ defmodule SalixAgent.AccountPool do
          }
          |> Map.merge(stored_connection(connection))
          |> put_key_hint(key)
+         |> put_edit("priority", priority)
          |> Map.merge(custom_models(attrs)), key_credentials(key)}
       end
     else
@@ -1450,10 +1484,11 @@ defmodule SalixAgent.AccountPool do
   def platform_tenant, do: @platform
 
   @doc """
-  The first enabled platform API key, by id, that serves a model: the Profile
-  record, the model id it is asked for and the protocol. The platform route
-  table's models run on it (`SalixAgent.PlatformModels.routed_record/1`).
-  Reads at most the bounded page of usable keys.
+  The first enabled platform API key in serving order (higher `priority`
+  first, then by id) that serves a model: the Profile record, the model id it
+  is asked for and the protocol. The platform route table's models run on it
+  (`SalixAgent.PlatformModels.routed_record/1`). Reads at most the bounded
+  page of usable keys.
   """
   def platform_key(model) do
     with {:ok, keys} <- Store.usable_api_keys(@platform) do
@@ -1466,7 +1501,9 @@ defmodule SalixAgent.AccountPool do
     end
   end
 
-  # Every enabled platform key that serves the model, by id. In `deduct`
+  # Every enabled platform key that serves the model, in serving order
+  # (higher `priority` first, then by id), so a failure before output moves
+  # to the next. In `deduct`
   # billing a gate asks the caller's fee check (`platform_admit`) first; a
   # refusal skips them all. The member sees only `"source" => "platform"`,
   # never a platform Profile.
@@ -1652,18 +1689,7 @@ defmodule SalixAgent.AccountPool do
   """
   @spec profile_models(map()) :: [String.t()]
   def profile_models(record) when is_map(record) do
-    # A key stored before endpoints by protocol names its one endpoint.
-    record =
-      case record do
-        %{"endpoints" => %{}} ->
-          record
-
-        %{"protocol" => p, "endpoint" => e} when is_binary(p) ->
-          Map.put(record, "endpoints", %{p => e})
-
-        _ ->
-          record
-      end
+    record = with_endpoints(record)
 
     {plans, keys} =
       if record["credential"] == "subscription",
@@ -1679,6 +1705,223 @@ defmodule SalixAgent.AccountPool do
       for id <- List.wrap(record["models"]), is_binary(id), not excluded?(record, id), do: id
 
     Enum.uniq(catalog ++ custom)
+  end
+
+  # A key stored before endpoints by protocol names its one endpoint.
+  defp with_endpoints(%{"endpoints" => %{}} = record), do: record
+
+  defp with_endpoints(%{"protocol" => p, "endpoint" => e} = record) when is_binary(p),
+    do: Map.put(record, "endpoints", %{p => e})
+
+  defp with_endpoints(record), do: record
+
+  @doc """
+  The platform's API-key Profiles as they serve, for the operator page.
+
+  Up to 50 Profiles, enabled or not, in serving order
+  (`SubscriptionStore.api_keys_in_order/1`: the order `platform_key/1` and a
+  platform Router's attempts read), with `"truncated"` true when more exist.
+  Each Profile carries only public fields (never its key or sealed
+  credentials), the tiers of the platform model settings that pin it, every
+  model its source and protocols offer (`"disabled"` for one it turned off),
+  and the models it serves (`profile_models/1`). `"models"` is the serving
+  order per model (`serving_order/2`), with the models the platform route
+  table names. `settings` are `SalixAgent.PlatformModels.get/0`'s; nothing
+  else is read, so the cost is one bounded query.
+  """
+  @spec platform_snapshot(map()) :: {:ok, map()} | {:error, term()}
+  def platform_snapshot(settings) when is_map(settings) do
+    with :ok <- connection(@platform),
+         {:ok, %{records: records, truncated: truncated}} <- Store.api_keys_in_order(@platform) do
+      routing = settings["routing"]
+      route_models = route_table_models(routing)
+      profiles = Enum.map(records, &snapshot_profile(&1, settings["tiers"] || %{}))
+
+      {:ok,
+       %{
+         "profiles" => profiles,
+         "models" => serving_order(profiles, route_models),
+         "route_table" => %{
+           "configured" => is_map(routing),
+           "enabled" => is_map(routing) and routing["enabled"] != false,
+           "models" => route_models
+         },
+         "truncated" => truncated
+       }}
+    end
+  end
+
+  defp route_table_models(%{"entries" => entries}) when is_list(entries) do
+    for %{"model" => %{"model" => model}} <- entries, is_binary(model), uniq: true, do: model
+  end
+
+  defp route_table_models(_routing), do: []
+
+  defp snapshot_profile(record, tiers) do
+    record = with_endpoints(record)
+    id = record["id"]
+
+    %{
+      "id" => id,
+      "version" => record["version"],
+      "name" => record["name"],
+      "source" => record["source"] || "custom",
+      "source_name" => key_source(record["source"] || "custom")["name"],
+      "key_hint" => record["key_hint"],
+      "disabled" => record["disabled"] == true,
+      "priority" => Store.priority(record),
+      "disabled_models" => List.wrap(record["disabled_models"]),
+      "connection" => Store.connection(record),
+      "protocols" => key_protocols(record),
+      "tier_pins" => tier_pins(tiers, id),
+      "offered_models" => offered_models(record),
+      "served_models" => profile_models(record)
+    }
+  end
+
+  # The Platform model tiers that name this Profile.
+  defp tier_pins(tiers, id) do
+    for tier <- SalixAgent.PlatformModels.tiers(),
+        %{"profile_id" => ^id} = entry <- [tiers[tier]],
+        do: %{"tier" => tier, "model" => entry["model"]}
+  end
+
+  # The protocols a key's endpoints speak, in its source's order.
+  defp key_protocols(%{"endpoints" => endpoints} = record) when is_map(endpoints) do
+    order =
+      case SalixAgent.Models.source(record["source"] || "custom") do
+        {:ok, %{"protocols" => protocols}} -> protocols
+        _ -> []
+      end
+
+    Enum.sort_by(Map.keys(endpoints), &(Enum.find_index(order, fn p -> p == &1 end) || 99))
+  end
+
+  defp key_protocols(_record), do: []
+
+  # Every model a key's source and protocols route, its own turned-off ones
+  # included (`"disabled"`), so an operator can turn one back on: the catalog
+  # models in catalog order, then a Custom endpoint's own ids.
+  defp offered_models(record) do
+    off = MapSet.new(List.wrap(record["disabled_models"]))
+
+    catalog =
+      for model <- SalixAgent.Models.list(),
+          {:ok, request, protocol} <- [source_route(record, model["id"])] do
+        model
+        |> Map.take(~w(id name family vendor))
+        |> Map.merge(%{
+          "request_model" => request,
+          "protocol" => protocol,
+          "catalog" => true,
+          "disabled" => MapSet.member?(off, model["id"])
+        })
+      end
+
+    listed = MapSet.new(catalog, & &1["id"])
+
+    protocol =
+      case record["endpoints"] do
+        %{} = endpoints when map_size(endpoints) == 1 -> hd(Map.keys(endpoints))
+        _ -> nil
+      end
+
+    custom =
+      for id <- Enum.uniq(List.wrap(record["models"])),
+          is_binary(id),
+          not MapSet.member?(listed, id) do
+        %{
+          "id" => id,
+          "name" => id,
+          "family" => nil,
+          "vendor" => nil,
+          "request_model" => id,
+          "protocol" => protocol,
+          "catalog" => false,
+          "disabled" => MapSet.member?(off, id)
+        }
+      end
+
+    catalog ++ custom
+  end
+
+  @doc """
+  Per model, the platform Profiles in the order they serve it: `"serving"`
+  (enabled Profiles that did not turn the model off, the first being
+  `"primary"`, the rest `"fallbacks"`) and `"off"` (Profiles that offer it but
+  are disabled, `"profile_disabled"`, or turned it off, `"model_disabled"`).
+  `profiles` are `platform_snapshot/1`'s, in serving order. The rows cover
+  every model a Profile offers and every model of `route_models`, which a row
+  marks `"in_route_table"`; a model nothing serves is `"unserved"`. Rows go
+  in catalog order, then the other models as first named.
+  """
+  @spec serving_order([map()], [String.t()]) :: [map()]
+  def serving_order(profiles, route_models \\ []) do
+    offers = for profile <- profiles, model <- profile["offered_models"], do: {profile, model}
+    by_model = Enum.group_by(offers, fn {_profile, model} -> model["id"] end)
+    routed = MapSet.new(route_models)
+
+    catalog =
+      for model <- SalixAgent.Models.list(),
+          Map.has_key?(by_model, model["id"]) or MapSet.member?(routed, model["id"]),
+          do: model["id"]
+
+    known = MapSet.new(catalog)
+
+    others =
+      (Enum.map(offers, fn {_profile, model} -> model["id"] end) ++ route_models)
+      |> Enum.uniq()
+      |> Enum.reject(&MapSet.member?(known, &1))
+
+    for id <- catalog ++ others do
+      entries = Map.get(by_model, id, [])
+
+      {serving, off} =
+        entries
+        |> Enum.map(fn {profile, model} -> serving_entry(profile, model) end)
+        |> Enum.split_with(&(&1["state"] == "serving"))
+
+      catalog_model = SalixAgent.Models.get(id)
+
+      info =
+        case {catalog_model, entries} do
+          {{:ok, model}, _} -> model
+          {:error, [{_profile, model} | _]} -> model
+          {:error, []} -> %{}
+        end
+
+      %{
+        "id" => id,
+        "name" => info["name"] || id,
+        "family" => info["family"],
+        "vendor" => info["vendor"],
+        "catalog" => match?({:ok, _}, catalog_model),
+        "serving" => serving,
+        "primary" => List.first(serving),
+        "fallbacks" => Enum.drop(serving, 1),
+        "off" => off,
+        "in_route_table" => MapSet.member?(routed, id),
+        "unserved" => serving == []
+      }
+    end
+  end
+
+  defp serving_entry(profile, model) do
+    %{
+      "profile_id" => profile["id"],
+      "profile_name" => profile["name"],
+      "source" => profile["source"],
+      "source_name" => profile["source_name"],
+      "priority" => profile["priority"],
+      "request_model" => model["request_model"],
+      "protocol" => model["protocol"],
+      "state" =>
+        cond do
+          profile["disabled"] -> "profile_disabled"
+          model["disabled"] -> "model_disabled"
+          true -> "serving"
+        end
+    }
   end
 
   # A plan serves the model when one of its signed-in accounts still offers it.
@@ -2175,27 +2418,37 @@ defmodule SalixAgent.AccountPool do
         run_attempts(rest, calls, started?, identity, last)
 
       opts ->
-        result =
-          case kind do
-            {:subscription, model} ->
-              dispatch_pool(opts, call, started?, identity, on_received, model)
+        if excluded_protocol?(opts) do
+          run_attempts(rest, calls, started?, identity, last)
+        else
+          result =
+            case kind do
+              {:subscription, model} ->
+                dispatch_pool(opts, call, started?, identity, on_received, model)
 
-            kind when kind in [:api_key, :platform_key] ->
-              call.(opts)
+              kind when kind in [:api_key, :platform_key] ->
+                call.(opts)
+            end
+
+          case tag_funding(result, funding) do
+            {:error, meta} = error ->
+              # Keep the first answer that another Profile could not change.
+              if not started?.() and fail_over?(meta),
+                do: run_attempts(rest, calls, started?, identity, first_error(last, error)),
+                else: error
+
+            ok ->
+              tag_served(ok, served)
           end
-
-        case tag_funding(result, funding) do
-          {:error, meta} = error ->
-            # Keep the first answer that another Profile could not change.
-            if not started?.() and fail_over?(meta),
-              do: run_attempts(rest, calls, started?, identity, first_error(last, error)),
-              else: error
-
-          ok ->
-            tag_served(ok, served)
         end
     end
   end
+
+  defp excluded_protocol?(%{"exclude_protocols" => excluded, "protocol" => protocol})
+       when is_list(excluded) and is_binary(protocol),
+       do: protocol in excluded
+
+  defp excluded_protocol?(_opts), do: false
 
   # On a platform Router's route, the response meta names what served it:
   # `%{"scope" => "platform" | "tenant", "billing" => ...}`. Metering reads it.

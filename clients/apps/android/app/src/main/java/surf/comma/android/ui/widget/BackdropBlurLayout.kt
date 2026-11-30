@@ -23,6 +23,8 @@ import androidx.dynamicanimation.animation.FloatPropertyCompat
 import surf.comma.android.R
 import surf.comma.android.ui.theme.DesignMotion
 import surf.comma.android.ui.theme.DesignSpring
+import kotlin.math.ceil
+import kotlin.math.floor
 import kotlin.math.roundToInt
 
 /**
@@ -89,10 +91,28 @@ class BackdropBlurLayout @JvmOverloads constructor(
     private val floating = LinkedHashMap<String, Patch>()
     private var drawsPatches = false
     private var drawsFloating = false
+    private var hasSplitPanel = false
     private val screenOrigin = IntArray(2)
 
     init {
         setWillNotDraw(false)
+    }
+
+    override fun onDescendantInvalidated(child: android.view.View, target: android.view.View) {
+        super.onDescendantInvalidated(child, target)
+        // A split panel renders its 0.5x interior/shadow pass through a compositing layer (halfOut) so Skia runs the
+        // shader at half resolution. Re-recording halfOut whenever a descendant changes ensures HWUI repaints the full
+        // blurred FBO instead of clipping partial layer damage to unblurred child bounds.
+        if (mode == Mode.GLASS && hasSplitPanel) {
+            patches.values.forEach { it.markSplitDirty() }
+            floating.values.forEach { it.markSplitDirty() }
+            invalidate()
+        }
+    }
+
+    private fun refreshSplitFlag() {
+        hasSplitPanel = mode == Mode.GLASS &&
+            (patches.values.any { it.isSplitActive } || floating.values.any { it.isSplitActive })
     }
 
     /**
@@ -110,7 +130,10 @@ class BackdropBlurLayout @JvmOverloads constructor(
      */
     fun setTopPatch(key: String, bounds: Rect?, radiusPx: Float) {
         if (bounds == null || bounds.isEmpty) {
-            if (patches.remove(key) != null) invalidate()
+            if (patches.remove(key) != null) {
+                refreshSplitFlag()
+                invalidate()
+            }
             return
         }
         place(patches.getOrPut(key) { Patch(key) }, listOf(GlassShape(Rect(bounds), radiusPx)), 0f)
@@ -122,7 +145,10 @@ class BackdropBlurLayout @JvmOverloads constructor(
      */
     fun setFloatingPatch(key: String, bounds: Rect?, radiusPx: Float) {
         if (bounds == null || bounds.isEmpty) {
-            if (floating.remove(key) != null) invalidate()
+            if (floating.remove(key) != null) {
+                refreshSplitFlag()
+                invalidate()
+            }
             return
         }
         place(floating.getOrPut(key) { Patch("floating-$key") }, listOf(GlassShape(Rect(bounds), radiusPx)), 0f)
@@ -130,8 +156,7 @@ class BackdropBlurLayout @JvmOverloads constructor(
 
     /** Fades the floating patch [key], for chrome that fades in and out. */
     fun setFloatingAlpha(key: String, alpha: Float) {
-        floating[key]?.setAlpha(alpha)
-        invalidate()
+        if (floating[key]?.setAlpha(alpha) == true) invalidate()
     }
 
     /**
@@ -142,7 +167,10 @@ class BackdropBlurLayout @JvmOverloads constructor(
     fun setFloatingGroup(key: String, shapes: List<GlassShape>, blendPx: Float) {
         val glass = mode == Mode.GLASS && shapes.isNotEmpty()
         if (glass) place(floating.getOrPut(key) { Patch("floating-$key") }, shapes, blendPx)
-        else if (floating.remove(key) != null) invalidate()
+        else if (floating.remove(key) != null) {
+            refreshSplitFlag()
+            invalidate()
+        }
         repeat(GROUP_SIZE) { index ->
             val shape = shapes.getOrNull(index).takeUnless { glass }
             setFloatingPatch("$key-$index", shape?.bounds, shape?.radius ?: 0f)
@@ -248,6 +276,10 @@ class BackdropBlurLayout @JvmOverloads constructor(
                 super.dispatchDraw(recording)
                 drawOverlay(recording)
             } finally { content.endRecording() }
+            if (glass && hasSplitPanel) {
+                patches.values.forEach { it.markSplitDirty() }
+                floating.values.forEach { it.markSplitDirty() }
+            }
             canvas.drawRenderNode(content)
             top.drawBlur(canvas)
             bottom.drawBlur(canvas)
@@ -273,18 +305,21 @@ class BackdropBlurLayout @JvmOverloads constructor(
         bottom.rebuild()
         patches.values.forEach { it.rebuild() }
         floating.values.forEach { it.rebuild() }
+        refreshSplitFlag()
         invalidate()
     }
 
     /**
-     * Records [content] into [node], shifted so ([left], [top]) lands at the node's origin. The node only refers to
-     * [content], which is re-recorded in place, so it needs this again only when its geometry changes.
+     * Records [content] into [node], shifted so ([left], [top]) lands at the node's origin, optionally downsampled by
+     * [scale]. The node only refers to [content], which is re-recorded in place, so it needs this again only when its
+     * geometry changes.
      */
-    private fun recordShifted(node: RenderNode, left: Int, top: Int, width: Int, height: Int) {
+    private fun recordShifted(node: RenderNode, left: Int, top: Int, width: Int, height: Int, scale: Int = 1) {
         val recording = node.beginRecording(width, height)
         try {
             // The page colour first, so the blurred copy is opaque and fully hides what is under it.
             recording.drawColor(pageColor)
+            if (scale > 1) recording.scale(1f / scale, 1f / scale)
             recording.translate(-left.toFloat(), -top.toFloat())
             recording.drawRenderNode(content)
         } finally { node.endRecording() }
@@ -299,9 +334,18 @@ class BackdropBlurLayout @JvmOverloads constructor(
             RenderEffect.createColorFilterEffect(desaturate, blurred)
         } else null
 
-    private inner class Patch(key: String) {
+    private inner class Patch(private val key: String) {
         private val node = RenderNode("backdrop-patch-$key")
-        /** As glass: the blurred copies under the node's picture, and the selections that lie in it. */
+        /** Lazily created only for large panels ([panelSplit.active]) so controls pay zero extra RenderNodes. */
+        private var layersNode: RenderNode? = null
+        private var splitNode: RenderNode? = null
+        private var halfNode: RenderNode? = null
+        private var halfOut: RenderNode? = null
+        private var splitWrapper: RenderNode? = null
+        private val panelSplit = GlassPanelSplit()
+        private var splitDirty = true
+        private var patchAlpha = 1f
+        /** As glass: the blurred copies packed inside the node, and the selections that lie in it. */
         private val layers = GlassLayers(resources.displayMetrics.density)
         private var marks: List<GlassMark> = emptyList()
         private val selections = ArrayList<GlassSelection>()
@@ -311,17 +355,27 @@ class BackdropBlurLayout @JvmOverloads constructor(
             private set
         /** What the node shows, in this layout's coordinates. */
         private val source = Rect()
+        private val nextSource = Rect()
+        /** Tight non-zero output clip in node coordinates (skips shading transparent padding). */
+        private val outputClip = Rect()
         private var recorded = false
         private var sheet: GlassSheet? = null
         private var pressed = 0f
         private var pressX = 0f
         private var pressY = 0f
+        private var pressVeil = Float.NaN
         private var control: GlassPress? = null
         private var controlView: android.view.View? = null
         private var pressGrowX = 0
         private var pressGrowY = 0
         private var pressBlendPx = 0f
         private val press by lazy { DesignSpring(this, PRESS, DesignMotion.springScale, 0.001f) }
+
+        val isSplitActive: Boolean get() = panelSplit.active
+
+        fun markSplitDirty() {
+            if (panelSplit.active) splitDirty = true
+        }
 
         fun place(next: List<GlassShape>, blend: Float) {
             shapes = next
@@ -330,23 +384,43 @@ class BackdropBlurLayout @JvmOverloads constructor(
         }
 
         fun rebuild() {
-            recorded = false
-            if (shapes.isEmpty()) return
+            splitDirty = true
+            if (shapes.isEmpty()) {
+                recorded = false
+                panelSplit.active = false
+                refreshSplitFlag()
+                return
+            }
             if (mode == Mode.GLASS) {
                 // A shape that has grown into a panel holds more of the page round it, and keeps blurred copies a control
                 // has no use for. What it holds stops at this layout's edge: past it the blurs repeat that edge.
                 val density = resources.displayMetrics.density
                 val side = shapes.maxOf { minOf(it.bounds.width(), it.bounds.height()) / density }
                 val panel = GlassOptics.panel(side)
-                source.set(glassSource(shapes, (GlassOptics.pad(side) * density).toInt()))
-                if (width > 0 && height > 0 && !source.intersect(0, 0, width, height)) source.set(glassSource(shapes, 0))
-                node.setPosition(0, 0, source.width(), layers.layout(source.width(), source.height(), panel, side))
+                nextSource.set(glassSource(shapes, (GlassOptics.pad(side) * density).toInt()))
+                if (width > 0 && height > 0 && !nextSource.intersect(0, 0, width, height)) nextSource.set(glassSource(shapes, 0))
+                val sourceMoved = nextSource != source
+                source.set(nextSource)
+                val beforeLow = layers.lowSigma
+                val beforeHigh = layers.highSigma
+                val beforeGlow = layers.glowCell[2]
+                val wasSplit = panelSplit.active
+                layers.layout(source.width(), source.height(), panel, side)
+                node.setPosition(0, 0, layers.nodeWidth, layers.nodeHeight)
                 node.clipToOutline = false
                 val glass = sheet ?: GlassSheet(context).also { sheet = it }
                 glass.setShapes(shapes[0], shapes.getOrNull(1), source.left, source.top, blendPx)
                 glass.setLayers(source.width(), source.height(), layers)
+                if (!pressVeil.isNaN()) glass.setPressVeil(pressVeil)
                 applyPress(glass)
+                if (sourceMoved || wasSplit != panelSplit.active ||
+                    beforeLow != layers.lowSigma || beforeHigh != layers.highSigma || beforeGlow != layers.glowCell[2]) {
+                    recorded = false
+                }
             } else {
+                recorded = false
+                panelSplit.active = false
+                refreshSplitFlag()
                 val shape = shapes.first()
                 source.set(shape.bounds)
                 node.setPosition(0, 0, source.width(), source.height())
@@ -354,6 +428,25 @@ class BackdropBlurLayout @JvmOverloads constructor(
                 node.clipToOutline = true
                 node.setRenderEffect(blur(blurRadiusPx))
             }
+        }
+
+        private fun updateEffects(glass: GlassSheet) {
+            val wasSplit = panelSplit.active
+            glass.outputClip(outputClip)
+            glass.computePanelSplit(panelSplit)
+            if (panelSplit.active) {
+                val sn = splitNode ?: RenderNode("backdrop-patch-split-$key").also { splitNode = it }
+                sn.setPosition(0, 0, layers.nodeWidth, layers.nodeHeight)
+                sn.setRenderEffect(glass.effect())
+                val hn = halfNode ?: RenderNode("backdrop-patch-half-$key").also { halfNode = it }
+                hn.setPosition(0, 0, layers.nodeWidth, layers.nodeHeight)
+                hn.setRenderEffect(glass.halfEffect())
+            } else {
+                node.setRenderEffect(glass.effect())
+            }
+            if (wasSplit != panelSplit.active) recorded = false
+            splitDirty = true
+            refreshSplitFlag()
         }
 
         fun setMarks(next: List<GlassMark>) {
@@ -366,25 +459,107 @@ class BackdropBlurLayout @JvmOverloads constructor(
             pressGrowX = growX
             pressGrowY = growY
             pressBlendPx = blend
-            sheet?.setPressVeil(veil)
+            if (pressVeil != veil) {
+                pressVeil = veil
+                sheet?.setPressVeil(veil)
+            }
         }
 
         fun draw(canvas: Canvas) {
+            val split = mode == Mode.GLASS && panelSplit.active
+            if (split) {
+                // Keep atlas and splitWrapper as plain RenderNodes (no nested compositing layers around
+                // GlassLayers.half or halfOut, which would introduce 1-frame pipeline lag on animations/resizes).
+                val atlas = layersNode ?: RenderNode("backdrop-patch-layers-$key").also { layersNode = it }
+                val sn = splitNode ?: RenderNode("backdrop-patch-split-$key").also { splitNode = it }
+                val hn = halfNode ?: RenderNode("backdrop-patch-half-$key").also { halfNode = it }
+                if (!recorded || !atlas.hasDisplayList() || !sn.hasDisplayList() || !hn.hasDisplayList()) {
+                    atlas.setPosition(0, 0, layers.nodeWidth, layers.nodeHeight)
+                    val atlasRec = atlas.beginRecording()
+                    try { layers.record(atlasRec, source.width(), source.height(), draw = ::under) } finally { atlas.endRecording() }
+                    sn.setPosition(0, 0, layers.nodeWidth, layers.nodeHeight)
+                    val sRec = sn.beginRecording()
+                    try { sRec.drawRenderNode(atlas) } finally { sn.endRecording() }
+                    hn.setPosition(0, 0, layers.nodeWidth, layers.nodeHeight)
+                    val hRec = hn.beginRecording()
+                    try { hRec.drawRenderNode(atlas) } finally { hn.endRecording() }
+                    recorded = true
+                    splitDirty = true
+                }
+                val ho = halfOut ?: RenderNode("backdrop-patch-half-out-$key").apply {
+                    setUseCompositingLayer(true, null)
+                }.also { halfOut = it }
+                if (splitDirty || !ho.hasDisplayList()) {
+                    val halfW = (source.width() + 1) / 2
+                    val halfH = (source.height() + 1) / 2
+                    ho.setPosition(0, 0, halfW, halfH)
+                    val hoRec = ho.beginRecording()
+                    try {
+                        hoRec.clipRect(panelSplit.halfClip)
+                        hoRec.drawRenderNode(hn)
+                    } finally { ho.endRecording() }
+                }
+                if (marks.isNotEmpty() || patchAlpha < 1f) {
+                    val wrap = splitWrapper ?: RenderNode("backdrop-patch-split-wrap-$key").also { splitWrapper = it }
+                    if (wrap.alpha != patchAlpha) wrap.alpha = patchAlpha
+                    if (splitDirty || !wrap.hasDisplayList()) {
+                        wrap.setPosition(0, 0, source.width(), source.height())
+                        val rec = wrap.beginRecording()
+                        try { drawSplitInto(rec, ho, sn) } finally { wrap.endRecording() }
+                        splitDirty = false
+                    }
+                    canvas.withTranslation(source.left.toFloat(), source.top.toFloat()) { drawRenderNode(wrap) }
+                    marks.forEachIndexed { index, mark ->
+                        while (selections.size <= index) selections += GlassSelection(context)
+                        selections[index].draw(canvas, mark, wrap, source.left, source.top)
+                    }
+                } else {
+                    splitDirty = false
+                    canvas.withTranslation(source.left.toFloat(), source.top.toFloat()) {
+                        drawSplitInto(this, ho, sn)
+                    }
+                }
+                return
+            }
+
             if (!recorded || !node.hasDisplayList()) {
                 if (mode == Mode.GLASS) recordGlass() else recordShifted(node, source.left, source.top, source.width(), source.height())
                 recorded = true
             }
-            canvas.withTranslation(source.left.toFloat(), source.top.toFloat()) { drawRenderNode(node) }
+            if (node.alpha != patchAlpha) node.alpha = patchAlpha
+            canvas.withTranslation(source.left.toFloat(), source.top.toFloat()) {
+                if (mode == Mode.GLASS && !outputClip.isEmpty) {
+                    clipRect(outputClip)
+                }
+                drawRenderNode(node)
+            }
             if (mode == Mode.GLASS) marks.forEachIndexed { index, mark ->
                 while (selections.size <= index) selections += GlassSelection(context)
                 selections[index].draw(canvas, mark, node, source.left, source.top)
             }
         }
 
-        /** The page under the glass, and under that picture its blurred copies. */
+        /** Draws the disjoint 0.5x interior/shadow ([ho]) and 1:1 crisp rim strips ([sn]) without CLEAR or overlap. */
+        private fun drawSplitInto(canvas: Canvas, ho: RenderNode, sn: RenderNode) {
+            canvas.save()
+            canvas.clipRect(panelSplit.fullClip)
+            for (i in 0 until panelSplit.stripCount) canvas.clipOutRect(panelSplit.strips[i])
+            canvas.scale(2f, 2f)
+            canvas.drawRenderNode(ho)
+            canvas.restore()
+            for (i in 0 until panelSplit.stripCount) {
+                val strip = panelSplit.strips[i]
+                canvas.save()
+                canvas.clipRect(strip)
+                canvas.drawRenderNode(sn)
+                canvas.restore()
+            }
+        }
+
+        /** The page under the glass, and its packed blurred copies. */
         private fun recordGlass() {
             val recording = node.beginRecording()
-            try { layers.record(recording, source.width(), source.height(), ::under) } finally { node.endRecording() }
+            try { layers.record(recording, source.width(), source.height(), draw = ::under) } finally { node.endRecording() }
         }
 
         private fun under(canvas: Canvas) {
@@ -398,16 +573,27 @@ class BackdropBlurLayout @JvmOverloads constructor(
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> {
                     getLocationOnScreen(screenOrigin)
-                    pressX = event.rawX - screenOrigin[0] - source.left
-                    pressY = event.rawY - screenOrigin[1] - source.top
-                    if (event.actionMasked == MotionEvent.ACTION_DOWN) press.animateTo(1f) else setPressed(pressed)
+                    val nextX = event.rawX - screenOrigin[0] - source.left
+                    val nextY = event.rawY - screenOrigin[1] - source.top
+                    val moved = nextX != pressX || nextY != pressY
+                    pressX = nextX
+                    pressY = nextY
+                    if (event.actionMasked == MotionEvent.ACTION_DOWN) press.animateTo(1f)
+                    else if (moved && pressed > 0f) setPressed(pressed)
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> press.animateTo(0f)
             }
         }
 
-        fun setAlpha(alpha: Float) {
-            node.alpha = alpha
+        fun setAlpha(alpha: Float): Boolean {
+            if (patchAlpha == alpha) return false
+            patchAlpha = alpha
+            if (mode == Mode.GLASS && panelSplit.active) {
+                splitWrapper?.alpha = alpha
+            } else {
+                node.alpha = alpha
+            }
+            return true
         }
 
         fun lightNearFinger() {
@@ -442,13 +628,14 @@ class BackdropBlurLayout @JvmOverloads constructor(
             getLocationOnScreen(screenOrigin)
             glass.setPress(amount, (rawX - screenOrigin[0]).coerceIn(moved.left.toFloat(), moved.right.toFloat()) - source.left,
                 (rawY - screenOrigin[1]).coerceIn(moved.top.toFloat(), moved.bottom.toFloat()) - source.top)
-            node.setRenderEffect(glass.effect())
+            updateEffects(glass)
             this@BackdropBlurLayout.invalidate()
         }
 
         fun setPressed(value: Float) {
             pressed = value
             sheet?.let(::applyPress)
+            splitDirty = true
             this@BackdropBlurLayout.invalidate()
         }
 
@@ -466,13 +653,14 @@ class BackdropBlurLayout @JvmOverloads constructor(
                     blendPx + (pressBlendPx - blendPx) * amount)
             }
             glass.setPress(amount, pressX, pressY)
-            node.setRenderEffect(glass.effect())
+            updateEffects(glass)
         }
     }
 
     private inner class Band(private val fromTop: Boolean) {
         private val side = if (fromTop) "top" else "bottom"
         private val layers = List(BAND_LAYERS) { RenderNode("backdrop-$side-$it") }
+        private val layerScales = IntArray(BAND_LAYERS) { 1 }
         private val tint = Paint()
         var heightPx = 0
             private set
@@ -533,12 +721,25 @@ class BackdropBlurLayout @JvmOverloads constructor(
             }
             val solid = solidPx.toFloat() / heightPx
             // The fallback has no blur to hide text, so its ramp is close to the page colour.
-            tint.shader = ramp(pageColor, if (mode == Mode.FADE) FADE_ALPHA else TINT_ALPHA, solid, 1f)
+            tint.shader = ramp(pageColor, if (mode == Mode.FADE) FADE_ALPHA else TINT_ALPHA, solid, 1f, heightPx.toFloat())
             layers.forEachIndexed { index, node ->
-                node.setPosition(0, 0, width, heightPx)
-                val blurred = blur(blurRadiusPx * bandLayerRadius(index))
+                val rawRadius = blurRadiusPx * bandLayerRadius(index)
+                // Wide Gaussian blurs (radius >= 8 px) are mathematically indistinguishable at 0.5x resolution when
+                // compensated for downsampling variance, cutting blur work ~8x.
+                val scale = if (rawRadius >= 8f && width >= 4 && heightPx >= 4) 2 else 1
+                layerScales[index] = scale
+                val sw = (width + scale - 1) / scale
+                val sh = (heightPx + scale - 1) / scale
+                node.setPosition(0, 0, sw, sh)
+                val effectiveRadius = if (scale > 1) {
+                    val sigmaPx = rawRadius * 0.57735f + 0.5f
+                    GlassOptics.blurRadius(GlassOptics.cellSigma(sigmaPx, scale))
+                } else {
+                    rawRadius
+                }
+                val blurred = blur(effectiveRadius)
                 node.setRenderEffect(blurred?.let {
-                    val mask = RenderEffect.createShaderEffect(ramp(Color.BLACK, 1f, solid, bandLayerReach(index)))
+                    val mask = RenderEffect.createShaderEffect(ramp(Color.BLACK, 1f, solid, bandLayerReach(index), heightPx.toFloat() / scale))
                     RenderEffect.createBlendModeEffect(it, mask, BlendMode.DST_IN)
                 })
             }
@@ -548,7 +749,7 @@ class BackdropBlurLayout @JvmOverloads constructor(
          * A smoothstep ramp in the band's own coordinates: [peak] alpha of [base] from the screen
          * edge through the solid part, down to clear at [reach] of the rest of the band.
          */
-        private fun ramp(base: Int, peak: Float, solid: Float, reach: Float): Shader {
+        private fun ramp(base: Int, peak: Float, solid: Float, reach: Float, heightF: Float): Shader {
             val end = solid + (1f - solid) * reach
             val stops = FloatArray(RAMP_STOPS + 2)
             val colors = IntArray(RAMP_STOPS + 2)
@@ -559,17 +760,35 @@ class BackdropBlurLayout @JvmOverloads constructor(
                 stops[index + 1] = solid + (end - solid) * fraction
                 colors[index + 1] = ColorUtils.setAlphaComponent(base, (peak * backdropAlphaAt(fraction) * 255f).roundToInt())
             }
-            val (y0, y1) = if (fromTop) 0f to heightPx.toFloat() else heightPx.toFloat() to 0f
+            val (y0, y1) = if (fromTop) 0f to heightF else heightF to 0f
             return LinearGradient(0f, y0, 0f, y1, colors, stops, Shader.TileMode.CLAMP)
         }
 
         fun drawBlur(canvas: Canvas) {
             if (!drawsBlur) return
             // Faintest first: each stronger layer stops sooner, so strength builds towards the edge.
+            // Clip each stronger layer to its non-zero ramp reach so the heaviest blur skips the transparent tail.
             val record = !recorded || layers.any { !it.hasDisplayList() }
-            layers.forEach { node ->
-                if (record) recordShifted(node, 0, bandTop, width, heightPx)
-                canvas.withTranslation(0f, bandTop.toFloat()) { drawRenderNode(node) }
+            val solid = solidPx.toFloat() / heightPx
+            layers.forEachIndexed { index, node ->
+                val scale = layerScales[index]
+                if (record) {
+                    val sw = (width + scale - 1) / scale
+                    val sh = (heightPx + scale - 1) / scale
+                    recordShifted(node, 0, bandTop, sw, sh, scale)
+                }
+                val reach = bandLayerReach(index)
+                canvas.withTranslation(0f, bandTop.toFloat()) {
+                    if (reach < 1f) {
+                        val end = solid + (1f - solid) * reach
+                        if (fromTop) clipRect(0, 0, width, ceil(end * heightPx).toInt().coerceAtMost(heightPx))
+                        else clipRect(0, floor((1f - end) * heightPx).toInt().coerceAtLeast(0), width, heightPx)
+                    } else if (scale > 1) {
+                        clipRect(0, 0, width, heightPx)
+                    }
+                    if (scale > 1) scale(scale.toFloat(), scale.toFloat())
+                    drawRenderNode(node)
+                }
             }
             recorded = true
         }

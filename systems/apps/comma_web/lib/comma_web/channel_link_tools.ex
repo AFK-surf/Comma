@@ -183,7 +183,13 @@ defmodule CommaWeb.ChannelLinkTools do
         connected("telegram", %{"telegram_username" => state["link"]["telegram_username"]})
       else
         with {:ok, attempt} <-
-               TelegramIntegration.start_connect(user, %{}, workspace["id"], nil) do
+               TelegramIntegration.start_connect(
+                 user,
+                 %{},
+                 workspace["id"],
+                 nil,
+                 initiator_kind: "agent"
+               ) do
           pending(
             "telegram",
             attempt["attempt_id"],
@@ -215,7 +221,14 @@ defmodule CommaWeb.ChannelLinkTools do
             true -> %{"transport" => "photon"}
           end
 
-        with {:ok, claim} <- IMessageIntegration.start_connect(user, %{}, workspace["id"], attrs) do
+        with {:ok, claim} <-
+               IMessageIntegration.start_connect(
+                 user,
+                 %{},
+                 workspace["id"],
+                 attrs,
+                 initiator_kind: "agent"
+               ) do
           command = "bridgebot connect " <> claim["code"]
 
           send_to =

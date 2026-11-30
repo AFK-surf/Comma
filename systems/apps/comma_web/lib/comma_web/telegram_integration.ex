@@ -49,14 +49,29 @@ defmodule CommaWeb.TelegramIntegration do
     end
   end
 
-  def start_connect(user, session, workspace_id, environment \\ nil),
-    do: TelegramOIDC.start(user, session, workspace_id, environment)
+  def start_connect(user, session, workspace_id, environment \\ nil, opts \\ []) do
+    with {:ok, attempt} <- TelegramOIDC.start(user, session, workspace_id, environment) do
+      Comma.Analytics.capture(
+        user["id"],
+        "comma_integration_connect_started",
+        "#{attempt["workspace_id"]}:telegram:#{attempt["attempt_id"]}",
+        %{
+          "workspace_id" => attempt["workspace_id"],
+          "integration" => "telegram",
+          "initiator_kind" => Keyword.get(opts, :initiator_kind, "human")
+        }
+      )
+
+      {:ok, attempt}
+    end
+  end
 
   def disconnect(user, session, workspace_id) do
     TelegramLinks.with_lifecycle_lock(fn ->
       with {:ok, workspace, link} <- TelegramLinks.get(user, session, workspace_id),
            :ok <- retire_link(link, workspace),
            {:ok, _workspace, removed?} <- TelegramLinks.delete(user, session, workspace_id) do
+        capture_disconnected(user["id"], workspace["id"], link, removed?)
         {:ok, %{"disconnected" => removed?}}
       end
     end)
@@ -93,6 +108,17 @@ defmodule CommaWeb.TelegramIntegration do
       CommaWeb.ChannelLinkTools.linked(result.workspace, "telegram", %{
         "telegram_username" => result.identity["username"]
       })
+
+      Comma.Analytics.capture(
+        result.user["id"],
+        "comma_integration_connected",
+        "#{result.workspace["id"]}:telegram:#{link.connect_id}",
+        %{
+          "workspace_id" => result.workspace["id"],
+          "integration" => "telegram",
+          "initiator_kind" => "human"
+        }
+      )
 
       {:ok, Map.put(TelegramLinks.public_link(link), "workspace_id", result.workspace["id"])}
     else
@@ -386,7 +412,8 @@ defmodule CommaWeb.TelegramIntegration do
       case TelegramLinks.resolve_sender(identity["id"]) do
         {:ok, %{link: link, user: user, workspace: workspace}} ->
           with :ok <- retire_link(link, workspace),
-               {:ok, _workspace, _removed?} <- TelegramLinks.delete(user, %{}, workspace["id"]) do
+               {:ok, _workspace, removed?} <- TelegramLinks.delete(user, %{}, workspace["id"]) do
+            capture_disconnected(user["id"], workspace["id"], link, removed?)
             reply(identity, :disconnected)
           end
 
@@ -395,6 +422,21 @@ defmodule CommaWeb.TelegramIntegration do
       end
     end)
   end
+
+  defp capture_disconnected(user_id, workspace_id, %{connect_id: connect_id}, true) do
+    Comma.Analytics.capture(
+      user_id,
+      "comma_integration_disconnected",
+      "#{workspace_id}:telegram:#{connect_id}",
+      %{
+        "workspace_id" => workspace_id,
+        "integration" => "telegram",
+        "initiator_kind" => "human"
+      }
+    )
+  end
+
+  defp capture_disconnected(_user_id, _workspace_id, _link, _removed?), do: :ok
 
   defp deliver_or_onboard(update, identity) do
     case TelegramLinks.resolve_sender(identity["id"]) do
@@ -407,6 +449,20 @@ defmodule CommaWeb.TelegramIntegration do
                ),
              true <- managed_connect_matches?(connect, workspace, identity),
              {:ok, _status} <- ProviderHTTP.handle_telegram_update(connect, update) do
+          source_id =
+            "telegram:#{workspace["id"]}:#{update["update_id"] || get_in(update, ["message", "message_id"])}"
+
+          Comma.Analytics.capture(
+            link.owner_user_id,
+            "comma_channel_message_received",
+            source_id,
+            %{
+              "workspace_id" => workspace["id"],
+              "integration" => "telegram",
+              "initiator_kind" => "human"
+            }
+          )
+
           :ok
         else
           false -> {:error, :telegram_link_inconsistent}

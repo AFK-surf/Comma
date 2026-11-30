@@ -164,11 +164,6 @@ defmodule CommaWeb.RecommendationRuntime do
                snapshot,
                generation_metrics(run, collection, context, metadata)
              ) do
-        # A scheduled briefing becomes a Router handoff; the Router decides
-        # whether the owner hears about it, also in their personal chats.
-        if outcome == :published,
-          do: CommaWeb.ProactiveBriefing.handoff(workspace, profile, run, snapshot)
-
         # The owner's proactive notebook shows the latest briefing.
         CommaWeb.ProactiveNotebook.enqueue(workspace["default_group_id"], profile.user_id)
 

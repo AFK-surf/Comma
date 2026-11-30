@@ -129,15 +129,28 @@ class ShellTabBar(context: Context) : ViewGroup(context) {
     }
     /** The clear glass the selection lifts into under a finger; only with the experimental glass, as it compiles a shader. */
     private val lens = if (liquid) TabBarLens(context, ::recordUnderLens) else null
-    /** The selection and the menu's indicator as the glass last drew them. */
-    private var marks: List<GlassMark> = emptyList()
+    /** The selection and the menu's indicator as the glass last drew them, checked without allocating on steady frames. */
+    private val lastPillBox = RectF()
+    private var lastPillAlpha = 0f
+    private val lastIndicatorBox = RectF()
+    private var lastIndicatorAlpha = 0f
+    private val scratchMarkBox = RectF()
     /** Before each frame is drawn: the glass draws the selections, and takes them where they are now. */
     private val syncMarks = ViewTreeObserver.OnPreDrawListener {
-        val next = glassMarks()
-        if (next != marks) {
-            marks = next
-            onGlassChanged?.invoke()
+        var changed = false
+        val pillAlphaNow = resolveMark(pill, scratchMarkBox)
+        if (pillAlphaNow != lastPillAlpha || (pillAlphaNow > 0f && scratchMarkBox != lastPillBox)) {
+            lastPillAlpha = pillAlphaNow
+            if (pillAlphaNow > 0f) lastPillBox.set(scratchMarkBox) else lastPillBox.setEmpty()
+            changed = true
         }
+        val indAlphaNow = resolveMark(indicator, scratchMarkBox)
+        if (indAlphaNow != lastIndicatorAlpha || (indAlphaNow > 0f && scratchMarkBox != lastIndicatorBox)) {
+            lastIndicatorAlpha = indAlphaNow
+            if (indAlphaNow > 0f) lastIndicatorBox.set(scratchMarkBox) else lastIndicatorBox.setEmpty()
+            changed = true
+        }
+        if (changed) onGlassChanged?.invoke()
         true
     }
     private var breathing: ObjectAnimator? = null
@@ -544,19 +557,26 @@ class ShellTabBar(context: Context) : ViewGroup(context) {
      */
     fun glassMarks(): List<GlassMark> = if (liquid) listOfNotNull(markOf(pill), markOf(indicator)) else emptyList()
 
-    private fun markOf(view: View): GlassMark? {
-        if (view.width == 0 || view.height == 0) return null
-        val box = RectF(0f, 0f, view.width.toFloat(), view.height.toFloat())
+    /** Computes [view]'s visible box in this view's coordinates into [out], returning its effective alpha (or 0 if hidden). */
+    private fun resolveMark(view: View, out: RectF): Float {
+        if (view.width == 0 || view.height == 0) return 0f
+        out.set(0f, 0f, view.width.toFloat(), view.height.toFloat())
         var alpha = 1f
         var at = view
         while (at !== this) {
-            if (at.visibility != VISIBLE) return null
+            if (at.visibility != VISIBLE) return 0f
             alpha *= at.alpha
-            at.matrix.mapRect(box)
-            box.offset(at.left.toFloat(), at.top.toFloat())
-            at = at.parent as? View ?: return null
+            at.matrix.mapRect(out)
+            out.offset(at.left.toFloat(), at.top.toFloat())
+            at = at.parent as? View ?: return 0f
         }
-        if (alpha <= 0.004f) return null
+        return if (alpha <= 0.004f) 0f else alpha
+    }
+
+    private fun markOf(view: View): GlassMark? {
+        val box = RectF()
+        val alpha = resolveMark(view, box)
+        if (alpha <= 0f) return null
         return GlassMark(box, min(box.width(), box.height()) / 2f, alpha)
     }
 
@@ -1215,8 +1235,13 @@ class ShellTabBar(context: Context) : ViewGroup(context) {
         }
     }
 
+    private val viewBlurRadii = java.util.IdentityHashMap<View, Float>(8)
+
     private fun blur(view: View, radius: Float) {
-        view.setRenderEffect(if (radius >= 1f) RenderEffect.createBlurEffect(radius, radius, Shader.TileMode.DECAL) else null)
+        val effective = if (radius >= 1f) radius else 0f
+        if (viewBlurRadii[view] == effective) return
+        viewBlurRadii[view] = effective
+        view.setRenderEffect(if (effective >= 1f) RenderEffect.createBlurEffect(effective, effective, Shader.TileMode.DECAL) else null)
     }
 
     /** Drops every row a little and lets each spring back up in turn, from the row nearest the bar to the top. */

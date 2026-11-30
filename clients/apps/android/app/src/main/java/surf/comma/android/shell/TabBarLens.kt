@@ -318,6 +318,7 @@ internal class TabBarLens(context: Context, private val record: (Canvas) -> Unit
     private fun formed(lift: Float): Float = (lift / FORMED_BY).coerceIn(0f, 1f)
 
     private val drawn = RectF()
+    private val localRect = Rect()
 
     override fun onDraw(canvas: Canvas) {
         if (!canvas.isHardwareAccelerated || width == 0) return
@@ -341,17 +342,30 @@ internal class TabBarLens(context: Context, private val record: (Canvas) -> Unit
             recording.translate(-left.toFloat(), -top.toFloat())
             record(recording)
         } finally { node.endRecording() }
-        val local = Rect((drawn.left - left).roundToInt(), (drawn.top - top).roundToInt(),
+        localRect.set((drawn.left - left).roundToInt(), (drawn.top - top).roundToInt(),
             (drawn.right - left).roundToInt(), (drawn.bottom - top).roundToInt())
-        lens.setShapes(GlassShape(local, local.height() / 2f), null, 0, 0, 0f)
+        lens.setShapes(GlassShape(localRect, localRect.height() / 2f), null, 0, 0, 0f)
         val clear = END_CLEAR_DP * density
         val grown = 1f + growth * lift.coerceIn(0f, 1f)
         val barLeft = bar.centerX() - bar.width() / 2f * grown
         val barRight = bar.centerX() + bar.width() / 2f * grown
         lens.setEnds(lensEndShare(drawn.left - barLeft, clear), lensEndShare(barRight - drawn.right, clear))
-        lens.setZoom(1f + (OPTICAL_ZOOM - 1f) * strength, local.exactCenterX(), local.exactCenterY())
+        lens.setZoom(1f + (OPTICAL_ZOOM - 1f) * strength, localRect.exactCenterX(), localRect.exactCenterY())
         node.setRenderEffect(lens.effect())
-        canvas.withTranslation(left.toFloat(), top.toFloat()) { drawRenderNode(node) }
+        // Clip output to shadow reach (20 dp sides, 13 dp top, 27 dp bottom + 1 dp AA margin) while keeping the full
+        // 32 dp pad input intact for outward rim refraction.
+        val sideClip = ceil(21f * density).toInt()
+        val topClip = ceil(14f * density).toInt()
+        val bottomClip = ceil(28f * density).toInt()
+        canvas.withTranslation(left.toFloat(), top.toFloat()) {
+            clipRect(
+                (localRect.left - sideClip).coerceAtLeast(0),
+                (localRect.top - topClip).coerceAtLeast(0),
+                (localRect.right + sideClip).coerceAtMost(right - left),
+                (localRect.bottom + bottomClip).coerceAtMost(bottom - top),
+            )
+            drawRenderNode(node)
+        }
     }
 
     companion object {

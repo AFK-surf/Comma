@@ -48,13 +48,22 @@ defmodule CommaWeb.MemberGlossary do
     unique: [
       period: 172_800,
       fields: [:worker, :args],
-      states: [:available, :scheduled, :executing, :retryable, :suspended, :completed, :cancelled]
+      states: [
+        :available,
+        :scheduled,
+        :executing,
+        :retryable,
+        :suspended,
+        :completed,
+        :cancelled,
+        :discarded
+      ]
     ]
 
   require Logger
-  alias CommaWeb.{HomeMail, RecommendationRenderer, RecommendationRuntime}
+  alias CommaWeb.{HomeMail, ProactivePeriodicRetry, RecommendationRenderer, RecommendationRuntime}
   alias Salix.Bindings.MeetingGlossary
-  alias SalixAgent.{AgentActor, AgentWorkspace, BillingAvailability, StorageAuthorization}
+  alias SalixAgent.{AgentActor, AgentWorkspace, StorageAuthorization}
   alias SalixIM.Conversations
 
   @people_path "/memory/semantic/people.md"
@@ -88,7 +97,10 @@ defmodule CommaWeb.MemberGlossary do
   def timeout(_job), do: 120_000
 
   @impl Oban.Worker
-  def perform(%Oban.Job{args: %{"workspace_id" => workspace_id}}) do
+  def backoff(job), do: ProactivePeriodicRetry.backoff(job)
+
+  @impl Oban.Worker
+  def perform(%Oban.Job{args: %{"workspace_id" => workspace_id}} = job) do
     with {:ok, stored} <- Comma.Workspaces.get(workspace_id),
          owner when is_binary(owner) <- stored["owner_user_id"],
          {:ok, %{"status" => "active"} = user} <- Comma.Accounts.get_user(owner),
@@ -101,27 +113,14 @@ defmodule CommaWeb.MemberGlossary do
           Logger.info("member_glossary #{result}")
           :ok
 
-        {:error, reason} = error ->
+        {:error, reason} ->
           Logger.warning("member_glossary failed reason=#{inspect(reason, limit: 3)}")
-
-          # Explicit billing denials fail the same way on retry; the next day tries again.
-          # Billing infrastructure errors retain Oban recovery.
-          if billing_denied?(reason), do: {:cancel, reason}, else: error
+          ProactivePeriodicRetry.disposition(reason, job)
       end
     else
       _ -> :ok
     end
   end
-
-  defp billing_denied?(:insufficient_credits), do: true
-
-  defp billing_denied?({:billing_unavailable, decision}) when is_map(decision),
-    do: BillingAvailability.denied?({:billing_unavailable, decision})
-
-  defp billing_denied?({:billing_unavailable, code}) when is_binary(code),
-    do: BillingAvailability.denied?({:billing_unavailable, %{reason: code}})
-
-  defp billing_denied?(_reason), do: false
 
   defp personal?(workspace, owner),
     do: Enum.map(workspace["members"] || [], & &1["user_id"]) in [[], [owner]]

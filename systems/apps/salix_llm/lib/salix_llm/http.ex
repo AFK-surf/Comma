@@ -143,7 +143,7 @@ defmodule SalixLlm.Http do
       case post(cfg, url,
              body: body,
              headers: headers,
-             receive_timeout: receive_timeout(),
+             receive_timeout: receive_timeout(opts),
              retry: retry,
              redirect: redirect
            ) do
@@ -339,9 +339,15 @@ defmodule SalixLlm.Http do
   defp pad(n), do: String.pad_leading(Integer.to_string(n), 2, "0")
 
   def receive_timeout(opts \\ []) do
-    case Keyword.get(opts, :receive_timeout) do
-      timeout when is_integer(timeout) and timeout > 0 -> timeout
-      _ -> SalixAgent.LLM.request_timeout_ms()
-    end
+    timeout =
+      cond do
+        is_map(opts) -> Map.get(opts, :receive_timeout) || Map.get(opts, "receive_timeout")
+        is_list(opts) -> Keyword.get(opts, :receive_timeout)
+        true -> nil
+      end
+
+    if is_integer(timeout) and timeout > 0,
+      do: timeout,
+      else: SalixAgent.LLM.request_timeout_ms()
   end
 end

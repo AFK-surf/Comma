@@ -28,6 +28,7 @@ import {
 } from "@comma/ui/components/settings-shortcut";
 import { toast } from "@comma/ui/components/toast";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as analyticsClient from "../analytics/client";
 import type { CommaApiSessionTransport } from "../session/controller";
 import { AppSettingsRoute } from "../components/AppSettingsRoute";
 import {
@@ -2714,5 +2715,23 @@ describe("AppSettingsRoute", () => {
     expect(
       screen.queryByText("This shortcut is already used by another command.")
     ).not.toBeInTheDocument();
+  });
+
+  it("reports comma_channels_opened once per Channels category entry", async () => {
+    const spy = vi.spyOn(analyticsClient, "captureCommaChannelsOpened");
+    try {
+      renderSettings();
+      await user.click(screen.getByRole("button", { name: "Channels" }));
+      await flush();
+      expect(spy).toHaveBeenCalledTimes(1);
+
+      await user.click(screen.getByRole("button", { name: "Keyboard shortcuts" }));
+      await flush();
+      await user.click(screen.getByRole("button", { name: "Channels" }));
+      await flush();
+      expect(spy).toHaveBeenCalledTimes(2);
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

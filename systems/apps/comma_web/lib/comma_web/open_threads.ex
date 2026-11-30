@@ -35,15 +35,30 @@ defmodule CommaWeb.OpenThreads do
     unique: [
       period: 86_400,
       fields: [:worker, :args],
-      states: [:available, :scheduled, :executing, :retryable, :suspended, :completed, :cancelled]
+      states: [
+        :available,
+        :scheduled,
+        :executing,
+        :retryable,
+        :suspended,
+        :completed,
+        :cancelled,
+        :discarded
+      ]
     ]
 
   require Logger
   alias Comma.Data.{OpenThread, RecommendationProfile}
   alias Comma.Repo
-  alias CommaWeb.{Proactive, RecommendationOAuthSource, RecommendationRenderer}
+
+  alias CommaWeb.{
+    Proactive,
+    ProactivePeriodicRetry,
+    RecommendationOAuthSource,
+    RecommendationRenderer
+  }
+
   alias CommaWeb.{RecommendationMemberIdentity, RecommendationMemberRead, RecommendationRuntime}
-  alias SalixAgent.BillingAvailability
 
   @own_limit 60
   @own_bytes 24_000
@@ -60,13 +75,16 @@ defmodule CommaWeb.OpenThreads do
   def timeout(_job), do: 120_000
 
   @impl Oban.Worker
-  def perform(%Oban.Job{args: %{"profile_id" => profile_id}}) do
+  def backoff(job), do: ProactivePeriodicRetry.backoff(job)
+
+  @impl Oban.Worker
+  def perform(%Oban.Job{args: %{"profile_id" => profile_id}} = job) do
     Logger.metadata(profile_id: profile_id)
 
     with %RecommendationProfile{} = profile <- Repo.get(RecommendationProfile, profile_id),
          {:ok, workspace} <- owned(profile) do
       if eligible?(workspace, profile),
-        do: run(workspace, profile),
+        do: run(workspace, profile, job),
         else: Comma.OpenThreads.purge(profile.id)
     else
       _ -> :ok
@@ -86,34 +104,17 @@ defmodule CommaWeb.OpenThreads do
       personal?(workspace, profile.user_id) and
         Proactive.automatic?(workspace["default_group_id"], profile.user_id) == {:ok, true}
 
-  defp run(workspace, profile) do
+  defp run(workspace, profile, job) do
     case refresh(workspace, profile) do
       {:ok, counts} ->
         Logger.info("open_threads refreshed open=#{counts.open}")
         CommaWeb.ProactiveNotebook.enqueue(workspace["default_group_id"], profile.user_id)
 
-      {:error, reason} = error ->
+      {:error, reason} ->
         Logger.warning("open_threads failed reason=#{inspect(reason, limit: 3)}")
-
-        # Explicit billing denials fail the same way on retry; the next window tries again.
-        # Billing infrastructure errors retain Oban recovery.
-        cond do
-          billing_denied?(reason) -> {:cancel, reason}
-          reason == :member_source_changed -> :ok
-          true -> error
-        end
+        ProactivePeriodicRetry.disposition(reason, job, cancel_source_errors: true)
     end
   end
-
-  defp billing_denied?(:insufficient_credits), do: true
-
-  defp billing_denied?({:billing_unavailable, decision}) when is_map(decision),
-    do: BillingAvailability.denied?({:billing_unavailable, decision})
-
-  defp billing_denied?({:billing_unavailable, code}) when is_binary(code),
-    do: BillingAvailability.denied?({:billing_unavailable, %{reason: code}})
-
-  defp billing_denied?(_reason), do: false
 
   defp personal?(workspace, owner),
     do: Enum.map(workspace["members"] || [], & &1["user_id"]) in [[], [owner]]

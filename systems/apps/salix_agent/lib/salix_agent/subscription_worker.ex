@@ -153,7 +153,16 @@ defmodule SalixAgent.SubscriptionWorker do
       end
     end
 
-    case request(path, body, credential, consume: consume, acc: {response, false}) do
+    req_opts =
+      case opts[:receive_timeout] do
+        ms when is_integer(ms) and ms > 0 ->
+          [consume: consume, acc: {response, false}, timeout: ms]
+
+        _ ->
+          [consume: consume, acc: {response, false}]
+      end
+
+    case request(path, body, credential, req_opts) do
       {:ok, {resp, _}} ->
         {:ok, resp}
 

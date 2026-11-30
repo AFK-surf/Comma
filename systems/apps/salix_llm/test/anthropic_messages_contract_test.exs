@@ -481,6 +481,25 @@ defmodule SalixLlm.AnthropicMessagesContractTest do
       assert streamed.body["stream"] == true
     end
 
+    test "a Claude request drops temperature and top_p, which Claude models reject",
+         %{base: base} do
+      # The daily brief sends temperature 0; Claude Sonnet 5.5 on Vertex AI
+      # answered it with a 400 "`temperature` is deprecated for this model".
+      req = %{messages: [%{"role" => "user", "content" => "hi"}], temperature: 0, top_p: 0.9}
+
+      for model <- ["claude-sonnet-5-5", "anthropic/claude-sonnet-5.5"] do
+        MockServer.set(text_response("site"))
+        assert {:ok, _resp} = SiteProxy.complete(llm(base, %{"model" => model}), req)
+        body = MockServer.last().body
+        refute Map.has_key?(body, "temperature")
+        refute Map.has_key?(body, "top_p")
+      end
+
+      MockServer.set(text_response("site"))
+      assert {:ok, _resp} = SiteProxy.complete(llm(base, %{"model" => "MiniMax-M2"}), req)
+      assert %{"temperature" => 0, "top_p" => 0.9} = MockServer.last().body
+    end
+
     test "an error event on an open stream ends the stream as a failure", %{base: base} do
       body = """
       data: {"type":"message_start","message":{"id":"msg_1"}}

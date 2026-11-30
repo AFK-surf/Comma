@@ -1,5 +1,6 @@
 package surf.comma.android.ui.widget
 
+import android.animation.ValueAnimator
 import android.graphics.Outline
 import android.graphics.Rect
 import android.graphics.RectF
@@ -7,6 +8,7 @@ import android.graphics.RenderEffect
 import android.graphics.Shader
 import android.view.View
 import android.view.ViewOutlineProvider
+import android.view.ViewTreeObserver
 import androidx.dynamicanimation.animation.FloatPropertyCompat
 import surf.comma.android.ui.theme.DesignMotion
 import surf.comma.android.ui.theme.DesignSpring
@@ -47,6 +49,9 @@ internal class GlassMenuMorph(
     private var wide = 0f
     private var tall = 0f
     private var corner = 0f
+    private var lastRowsBlur = 0f
+    private var dirty = false
+    private var listening = false
     private var closed: (() -> Unit)? = null
     private val openWide = DesignSpring(this, WIDE, OPEN_WIDE, THRESHOLD)
     private val openTall = DesignSpring(this, TALL, OPEN_TALL, THRESHOLD)
@@ -54,6 +59,18 @@ internal class GlassMenuMorph(
     private val closeTall = DesignSpring(this, TALL, CLOSE_TALL, THRESHOLD)
     private val spread = Runnable { openWide.animateTo(1f) }
     private val draw = Runnable { closeTall.animateTo(0f) }
+    /** Coalesces WIDE and TALL spring ticks that land in the same frame into a single update(). */
+    private val flush = ViewTreeObserver.OnPreDrawListener {
+        if (dirty) {
+            dirty = false
+            update()
+        }
+        true
+    }
+    private val detach = object : View.OnAttachStateChangeListener {
+        override fun onViewAttachedToWindow(v: View) = Unit
+        override fun onViewDetachedFromWindow(v: View) = detachFlush()
+    }
 
     init {
         start.roundOut(capsule.bounds)
@@ -62,12 +79,40 @@ internal class GlassMenuMorph(
     /** Waits out the frame that first draws the glass, the slowest of all: a spring runs on the clock, and would jump it. */
     fun open() {
         anchor.alpha = 0f
+        attachFlush()
         update()
         list.viewTreeObserver.registerFrameCommitCallback {
             if (closed == null) {
                 openTall.animateTo(1f)
                 list.postDelayed(spread, SPREAD_DELAY_MS)
             }
+        }
+    }
+
+    private fun attachFlush() {
+        if (listening) return
+        listening = true
+        list.viewTreeObserver.addOnPreDrawListener(flush)
+        list.addOnAttachStateChangeListener(detach)
+    }
+
+    private fun detachFlush() {
+        if (!listening) return
+        listening = false
+        dirty = false
+        list.viewTreeObserver.removeOnPreDrawListener(flush)
+        list.removeOnAttachStateChangeListener(detach)
+    }
+
+    private fun scheduleUpdate() {
+        if (!listening || !ValueAnimator.areAnimatorsEnabled() || !list.isAttachedToWindow) {
+            dirty = false
+            update()
+            return
+        }
+        if (!dirty) {
+            dirty = true
+            list.invalidate()
         }
     }
 
@@ -109,7 +154,11 @@ internal class GlassMenuMorph(
         rows.scaleY = rows.scaleX
         rows.invalidateOutline()
         val left = BLUR_DP * density * (1f - away)
-        rows.setRenderEffect(if (left >= 1f) RenderEffect.createBlurEffect(left, left, Shader.TileMode.DECAL) else null)
+        val effectiveBlur = if (left >= 1f) left else 0f
+        if (effectiveBlur != lastRowsBlur) {
+            lastRowsBlur = effectiveBlur
+            rows.setRenderEffect(if (effectiveBlur >= 1f) RenderEffect.createBlurEffect(effectiveBlur, effectiveBlur, Shader.TileMode.DECAL) else null)
+        }
         if (closing) {
             val back = (1f - tall / HANDOVER).coerceIn(0f, 1f)
             list.alpha = 1f - back
@@ -121,6 +170,7 @@ internal class GlassMenuMorph(
     private fun finish() {
         val done = closed ?: return
         closed = NOTHING
+        detachFlush()
         anchor.alpha = shown
         done()
     }
@@ -149,14 +199,14 @@ internal class GlassMenuMorph(
             override fun getValue(morph: GlassMenuMorph) = morph.wide
             override fun setValue(morph: GlassMenuMorph, value: Float) {
                 morph.wide = value
-                morph.update()
+                morph.scheduleUpdate()
             }
         }
         val TALL = object : FloatPropertyCompat<GlassMenuMorph>("glassMenuTall") {
             override fun getValue(morph: GlassMenuMorph) = morph.tall
             override fun setValue(morph: GlassMenuMorph, value: Float) {
                 morph.tall = value
-                morph.update()
+                morph.scheduleUpdate()
             }
         }
     }

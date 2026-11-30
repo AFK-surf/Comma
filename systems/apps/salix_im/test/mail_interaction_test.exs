@@ -8,7 +8,7 @@ defmodule SalixIM.MailInteractionTest do
 
   # A reserve request carries an assessment that earns it: the owner must
   # act on a cost due within the hour.
-  defp present(conversation, thread, urgency, now, pool \\ nil, key \\ nil) do
+  defp present(conversation, thread, urgency, now, pool \\ nil) do
     run(conversation, now, %{
       "action" => "present",
       "automatic" => true,
@@ -20,7 +20,7 @@ defmodule SalixIM.MailInteractionTest do
           "code" -> Map.put(due_in(now, 10 * @minute), "code", true)
           _ -> nil
         end,
-      "key" => key || MailInteraction.key("internal", thread),
+      "key" => MailInteraction.key("internal", thread),
       "request_id" => "check:" <> thread,
       "account_id" => "internal",
       "thread_id" => thread,
@@ -180,7 +180,7 @@ defmodule SalixIM.MailInteractionTest do
     refute eligible?.(%{due_in(now, 0) | "role" => "waiting"})
   end
 
-  test "spent ordinary handoffs leave the reserve to eligible matters, and a scheduled briefing spends none" do
+  test "spent ordinary handoffs leave the reserve to eligible matters" do
     now = 1_000_000_000
 
     conversation =
@@ -211,15 +211,6 @@ defmodule SalixIM.MailInteractionTest do
                "message_id" => "m1",
                "text" => "Meeting next week"
              })
-
-    # The scheduled briefing does not compete for handoffs. It has its own key
-    # and a small cap of its own.
-    briefing = MailInteraction.key("routine", "briefing")
-
-    assert {:error, :invalid_mail_source} =
-             present(conversation, "not-briefing", "normal", now + 31, "scheduled")
-
-    conversation = present(conversation, "briefing", "normal", now + 31, "scheduled", briefing)
 
     conversation =
       Enum.reduce(1..6, conversation, fn i, acc ->

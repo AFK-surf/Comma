@@ -763,6 +763,87 @@ defmodule SalixAgent.CatalogDispatchTest do
       assert error["reason"] == "model_unavailable"
     end
 
+    test "priority, then id, orders the platform keys; a failure falls over to the next",
+         %{tenant: tenant, platform_key: openrouter} do
+      platform = AccountPool.platform_tenant()
+      {:ok, openai} = key(platform, "openai", "sk-proj-platform-direct-0000")
+      {:ok, _} = PlatformRouter.put(tenant, %{"model" => "gpt-5.5", "billing" => "record"})
+      route = marked_route(tenant, "gpt-5.5")
+
+      first = fn ->
+        {:ok, record, _request, _protocol} = AccountPool.platform_key("gpt-5.5")
+        record["id"]
+      end
+
+      tried = fn ->
+        Process.delete(:tried)
+
+        AccountPool.dispatch(route, fn opts ->
+          Process.put(:tried, Process.get(:tried, []) ++ [opts["api_key"]])
+          {:error, %{"status" => 429}}
+        end)
+
+        Process.get(:tried)
+      end
+
+      # At equal priority the keys go by id, as the Profile list does.
+      {:ok, %{"accounts" => by_id}} = AccountPool.list(platform)
+      ids = for %{"credential_kind" => "provider_api_key"} = p <- by_id, do: p["id"]
+      assert first.() == hd(ids)
+
+      # Whichever priority is higher serves first, the route table's model
+      # and the platform Router alike; the other follows.
+      {:ok, openai} = set(openai, %{"priority" => 10})
+      assert first.() == openai["id"]
+      assert tried.() == ["sk-proj-platform-direct-0000", "sk-or-v1-platform-router-0000"]
+
+      {:ok, openrouter} = set(openrouter, %{"priority" => 20})
+      assert openrouter["priority"] == 20
+      assert first.() == openrouter["id"]
+      assert tried.() == ["sk-or-v1-platform-router-0000", "sk-proj-platform-direct-0000"]
+
+      # The first turns the model off: the next serves it, and only it.
+      {:ok, openrouter} = set(openrouter, %{"disabled_models" => ["gpt-5.5"]})
+      assert first.() == openai["id"]
+      assert tried.() == ["sk-proj-platform-direct-0000"]
+
+      # A priority is a whole number from -1000 to 1000; nothing else is stored.
+      for bad <- [1001, -1001, "5", 1.5, nil] do
+        assert {:error, :invalid_input} = set(openrouter, %{"priority" => bad})
+      end
+
+      assert {:error, :invalid_input} =
+               key(platform, "openai", "sk-proj-platform-direct-1111", %{"priority" => 2000})
+
+      assert {:ok, %{"priority" => -5}} =
+               key(platform, "openai", "sk-proj-platform-direct-2222", %{"priority" => -5})
+    end
+
+    test "one edit renames, reprioritizes and rekeys a key together, or changes nothing",
+         %{platform_key: profile} do
+      assert {:ok, edited} =
+               set(profile, %{
+                 "name" => "Primary OpenRouter",
+                 "priority" => 7,
+                 "api_key" => "sk-or-v1-platform-rotated-4321"
+               })
+
+      assert {edited["name"], edited["priority"], edited["key_hint"]} ==
+               {"Primary OpenRouter", 7, "…4321"}
+
+      refute inspect(edited) =~ "rotated"
+
+      # A stale version, or one bad field, changes none of them.
+      assert {:error, :conflict} = set(profile, %{"name" => "Stale", "priority" => 1})
+      assert {:error, :invalid_input} = set(edited, %{"name" => "Bad", "priority" => 5000})
+      assert {:ok, %{"name" => "Primary OpenRouter", "priority" => 7}} = stored(edited)
+
+      {:ok, record, _, _} = AccountPool.platform_key("gpt-5.5")
+
+      assert {:ok, %{"api_key" => "sk-or-v1-platform-rotated-4321"}} =
+               Store.open(AccountPool.platform_tenant(), record["id"], record["credentials"])
+    end
+
     test "in deduct billing a fee refusal skips the platform keys", %{tenant: tenant} do
       assert {:ok, _} =
                PlatformRouter.put(tenant, %{"model" => "gpt-5.5", "billing" => "deduct"})
@@ -814,6 +895,16 @@ defmodule SalixAgent.CatalogDispatchTest do
         extra
       )
     )
+  end
+
+  defp set(profile, attrs) do
+    tenant = AccountPool.platform_tenant()
+    AccountPool.update(tenant, profile["id"], Map.put(attrs, "version", profile["version"]))
+  end
+
+  defp stored(profile) do
+    {:ok, record} = Store.get(AccountPool.platform_tenant(), profile["id"])
+    {:ok, Store.public(record)}
   end
 
   defp route(tenant, model, allow_paid) do

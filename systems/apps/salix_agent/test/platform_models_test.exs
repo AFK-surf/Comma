@@ -258,4 +258,156 @@ defmodule SalixAgent.PlatformModelsTest do
     {:ok, _} = PlatformModels.put(%{"name" => "Comma", "tiers" => %{"worker" => worker}})
     assert PlatformModels.routing() == saved
   end
+
+  test "the serving snapshot shows what each platform key serves and in which order, as dispatch does",
+       c do
+    platform = AccountPool.platform_tenant()
+
+    create = fn attrs ->
+      {:ok, profile} =
+        AccountPool.create(platform, Map.put(attrs, "credential_kind", "provider_api_key"))
+
+      profile
+    end
+
+    openrouter =
+      create.(%{"source" => "openrouter", "api_key" => "sk-or-v1-snapshot-secret-0000"})
+
+    cloudflare =
+      create.(%{
+        "source" => "cloudflare-ai-gateway",
+        "api_key" => "cf-snapshot-secret-0000000000",
+        "base_url" => "https://gateway.ai.cloudflare.com/v1/acct/gw/compat",
+        "protocol" => "chat_completions",
+        "priority" => 5
+      })
+
+    lmhub =
+      create.(%{
+        "source" => "lmhub",
+        "api_key" => "sk-lmhub-snapshot-secret-0000",
+        "base_url" => "http://lmhub.lmhub.svc.cluster.local/v1",
+        "protocol" => "anthropic"
+      })
+
+    {:ok, cloudflare} =
+      AccountPool.update(platform, cloudflare["id"], %{
+        "disabled_models" => ["gemini-2.5-pro", "retired-model"],
+        "version" => cloudflare["version"]
+      })
+
+    {:ok, _} =
+      PlatformModels.put(%{
+        "tiers" => %{"router" => %{"profile_id" => lmhub["id"], "model" => "claude-opus-4.6"}}
+      })
+
+    routed = fn model -> %{"kind" => "platform", "tier" => "worker", "model" => model} end
+
+    {:ok, _} =
+      PlatformModels.put_routing(nil, %{
+        "mode" => "routes",
+        "schema_version" => 2,
+        "revision" => "r1",
+        "entries" => [
+          %{"key" => "code", "description" => "Code", "model" => routed.("gemini-2.5-pro")},
+          %{"key" => "x", "description" => "Gone", "model" => routed.("no-key-serves-this")}
+        ]
+      })
+
+    {:ok, settings} = PlatformModels.get()
+    assert {:ok, snapshot} = AccountPool.platform_snapshot(settings)
+    refute snapshot["truncated"]
+
+    # Serving order: priority first (Cloudflare 5), then by id at equal priority.
+    profiles = Map.new(snapshot["profiles"], &{&1["id"], &1})
+    assert hd(snapshot["profiles"])["id"] == cloudflare["id"]
+    {:ok, keys} = Store.usable_api_keys(platform)
+    assert Enum.map(snapshot["profiles"], & &1["id"]) == Enum.map(keys, & &1["id"])
+
+    # Each Profile serves what `profile_models/1` says of its stored record, and
+    # offers its turned-off models too, so they can come back on.
+    for {id, profile} <- profiles do
+      {:ok, record} = Store.get(platform, id)
+      assert profile["served_models"] == AccountPool.profile_models(record)
+
+      assert profile["served_models"] ==
+               for(m <- profile["offered_models"], not m["disabled"], do: m["id"])
+    end
+
+    # OpenRouter speaks two protocols; the Cloudflare key only the one its
+    # endpoint speaks; LMHub no catalog model; the Custom endpoint its own ids.
+    catalog = SalixAgent.Models.list()
+
+    routes = fn source ->
+      for m <- catalog, r = m["routes"][source], r != nil, do: {m["id"], r}
+    end
+
+    assert length(profiles[openrouter["id"]]["offered_models"]) == length(routes.("openrouter"))
+    assert profiles[openrouter["id"]]["protocols"] == ["anthropic", "chat_completions"]
+
+    cf_offered = profiles[cloudflare["id"]]["offered_models"]
+
+    assert Enum.map(cf_offered, & &1["id"]) ==
+             for(
+               {id, %{"protocol" => "chat_completions"}} <- routes.("cloudflare-ai-gateway"),
+               do: id
+             )
+
+    assert Enum.find(cf_offered, &(&1["id"] == "gemini-2.5-pro"))["disabled"]
+    assert profiles[cloudflare["id"]]["disabled_models"] == ["gemini-2.5-pro", "retired-model"]
+    assert profiles[lmhub["id"]]["offered_models"] == []
+
+    assert profiles[lmhub["id"]]["tier_pins"] == [
+             %{"tier" => "router", "model" => "claude-opus-4.6"}
+           ]
+
+    assert profiles[c.profile["id"]]["served_models"] == ["gpt-6-sol"]
+
+    # Per model, the first serving Profile is the one the route table runs it
+    # on, and the rest follow in serving order.
+    rows = Map.new(snapshot["models"], &{&1["id"], &1})
+
+    for {id, row} <- rows, row["primary"] do
+      assert {:ok, record, request, protocol} = AccountPool.platform_key(id)
+
+      assert {row["primary"]["profile_id"], row["primary"]["request_model"]} ==
+               {record["id"], request}
+
+      assert row["primary"]["protocol"] == protocol
+    end
+
+    # Cloudflare (priority 5) turned the routed model off: OpenRouter serves it.
+    pro = rows["gemini-2.5-pro"]
+    assert pro["in_route_table"]
+    assert pro["primary"]["profile_id"] == openrouter["id"]
+    assert pro["fallbacks"] == []
+    assert [%{"profile_id" => cf_id, "state" => "model_disabled"}] = pro["off"]
+    assert cf_id == cloudflare["id"]
+
+    flash = rows["gemini-2.5-flash"]
+    assert Enum.map(flash["serving"], & &1["profile_id"]) == [cloudflare["id"], openrouter["id"]]
+
+    # A route table model no key serves still shows, as unserved.
+    assert %{"unserved" => true, "in_route_table" => true, "primary" => nil} =
+             rows["no-key-serves-this"]
+
+    # A disabled Profile is off for every model it offers.
+    {:ok, _} =
+      AccountPool.update(platform, openrouter["id"], %{
+        "disabled" => true,
+        "version" => openrouter["version"]
+      })
+
+    {:ok, snapshot} = AccountPool.platform_snapshot(settings)
+    pro = Enum.find(snapshot["models"], &(&1["id"] == "gemini-2.5-pro"))
+    assert pro["unserved"]
+    assert Enum.map(pro["off"], & &1["state"]) == ["model_disabled", "profile_disabled"]
+    assert {:error, :platform_model_unavailable} = AccountPool.platform_key("gemini-2.5-pro")
+
+    # No key or sealed credential leaves.
+    text = inspect(snapshot)
+    refute text =~ "secret"
+    refute text =~ "sk-platform-0123456789"
+    refute text =~ "credentials"
+  end
 end

@@ -12,7 +12,7 @@ defmodule CommaWeb.ProactiveOutlookMailSource do
   the list could not be read.
   """
 
-  alias CommaWeb.ProactiveMailAttachments
+  alias CommaWeb.{ProactiveMailAttachments, ProactiveMailBounds}
 
   @graph "https://graph.microsoft.com/v1.0/me"
   @fields "id,conversationId,subject,from,toRecipients,ccRecipients,body,uniqueBody,receivedDateTime,sentDateTime,webLink,hasAttachments"
@@ -121,7 +121,8 @@ defmodule CommaWeb.ProactiveOutlookMailSource do
          true <- Enum.all?(rows, &(is_map(&1) and &1["conversationId"] == id)),
          true <- Enum.any?(rows, &(&1["id"] == message["id"])),
          {:ok, normalized} <- normalize_messages(rows),
-         true <- byte_size(Jason.encode!(normalized)) <= @max_thread_bytes,
+         {:ok, kept, thread_complete} <-
+           ProactiveMailBounds.fit_thread(normalized, message["id"], @max_thread_bytes, false),
          url when is_binary(url) <- message["webLink"],
          true <- outlook_url?(url) do
       {:ok,
@@ -130,8 +131,8 @@ defmodule CommaWeb.ProactiveOutlookMailSource do
          "thread_id" => id,
          "mailbox" => mailbox,
          "url" => url,
-         "messages" => Enum.sort_by(normalized, & &1["sent_at_ms"]),
-         "thread_complete" => true,
+         "messages" => kept,
+         "thread_complete" => thread_complete,
          "attachments_read" => false
        }}
     else
@@ -158,21 +159,24 @@ defmodule CommaWeb.ProactiveOutlookMailSource do
 
     with true <- valid_id?(row["id"]),
          {:ok, text} <- body_text(body["content"], body["contentType"]),
-         true <- (text != "" or attachments != []) and byte_size(text) <= @max_text_bytes,
+         true <- text != "" or attachments != [],
+         {kept_text, truncated?} = ProactiveMailBounds.truncate_body(text, @max_text_bytes),
+         true <- kept_text != "" or attachments != [],
          {:ok, at, _} <-
            DateTime.from_iso8601(row["sentDateTime"] || row["receivedDateTime"] || "") do
-      {:ok,
-       %{
-         "message_id" => row["id"],
-         "subject" => row["subject"] || "",
-         "from" => get_in(row, ["from", "emailAddress", "address"]) || "",
-         "to" => recipients(row["toRecipients"]),
-         "cc" => recipients(row["ccRecipients"]),
-         "body" => text,
-         "labels" => [],
-         "sent_at_ms" => DateTime.to_unix(at, :millisecond),
-         "attachments" => attachments
-       }}
+      normalized = %{
+        "message_id" => row["id"],
+        "subject" => row["subject"] || "",
+        "from" => get_in(row, ["from", "emailAddress", "address"]) || "",
+        "to" => recipients(row["toRecipients"]),
+        "cc" => recipients(row["ccRecipients"]),
+        "body" => kept_text,
+        "labels" => [],
+        "sent_at_ms" => DateTime.to_unix(at, :millisecond),
+        "attachments" => attachments
+      }
+
+      {:ok, if(truncated?, do: Map.put(normalized, "truncated", true), else: normalized)}
     else
       {:error, _} = error -> error
       _ -> {:error, :mail_body_unavailable_or_too_large}

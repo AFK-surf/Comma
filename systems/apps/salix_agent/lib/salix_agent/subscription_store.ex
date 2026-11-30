@@ -74,6 +74,7 @@ defmodule SalixAgent.SubscriptionStore do
       "models" => record["models"],
       "model_info" => record["model_info"] || %{},
       "disabled_models" => record["disabled_models"] || [],
+      "priority" => priority(record),
       "connection" => connection,
       "compatible_runtimes" => compatible_runtimes(connection["protocol"]),
       "disabled" => record["disabled"] == true,
@@ -500,6 +501,30 @@ defmodule SalixAgent.SubscriptionStore do
 
   def custom_model_info(_, _), do: :error
 
+  # The order API keys serve in: higher `priority` first (an integer from
+  # -1000 to 1000, absent or malformed counting as 0), then by id. Every
+  # reader of the serving order uses it, so the dispatch, the platform route
+  # table and the operator's view agree.
+  @key_order """
+  CASE WHEN (value->>'priority') ~ '^-?[0-9]{1,4}$'
+    THEN (value->>'priority')::integer ELSE 0 END DESC, id ASC
+  """
+
+  @usable_key_limit 50
+
+  @doc "The serving order's `priority` of an API-key record, as `@key_order` reads it."
+  def priority(%{"priority" => priority}) when is_integer(priority) and priority in -9999..9999,
+    do: priority
+
+  def priority(%{"priority" => priority}) when is_binary(priority) do
+    if String.match?(priority, ~r/\A-?[0-9]{1,4}\z/),
+      do: String.to_integer(priority),
+      else: 0
+  end
+
+  def priority(_record), do: 0
+
+  @doc "Up to 50 enabled API keys in serving order (`@key_order`)."
   def usable_api_keys(tenant) do
     with {:ok, %{rows: rows}} <-
            query(
@@ -507,11 +532,37 @@ defmodule SalixAgent.SubscriptionStore do
              SELECT value,version FROM subscription_accounts
              WHERE tenant_id=$1 AND value->>'credential'='api_key'
                AND value->>'disabled'='false'
-             ORDER BY id LIMIT 50
+             ORDER BY #{@key_order} LIMIT #{@usable_key_limit}
              """,
              [tenant]
            ) do
       {:ok, Enum.map(rows, fn [value, version] -> Map.put(value, "version", version) end)}
+    end
+  end
+
+  @doc """
+  Up to 50 API keys, enabled or not, in serving order (`@key_order`), with
+  their sealed credentials; `truncated` is true when more exist. When it is
+  false, the enabled ones are exactly what `usable_api_keys/1` reads.
+  """
+  def api_keys_in_order(tenant) do
+    with {:ok, %{rows: rows}} <-
+           query(
+             """
+             SELECT value,version FROM subscription_accounts
+             WHERE tenant_id=$1 AND value->>'credential'='api_key'
+             ORDER BY #{@key_order} LIMIT #{@usable_key_limit + 1}
+             """,
+             [tenant]
+           ) do
+      {:ok,
+       %{
+         records:
+           rows
+           |> Enum.take(@usable_key_limit)
+           |> Enum.map(fn [value, version] -> Map.put(value, "version", version) end),
+         truncated: length(rows) > @usable_key_limit
+       }}
     end
   end
 

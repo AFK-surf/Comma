@@ -6,7 +6,8 @@ defmodule SalixLlm.SiteProxy do
 
   Unlike the agent-round clients (which speak Salix conversation shapes),
   this takes the site client's OpenAI-style request (`messages`,
-  `max_tokens`, `temperature`, `top_p`) verbatim, dispatches by the
+  `max_tokens`, `temperature`, `top_p`) verbatim (a Claude request drops
+  `temperature` and `top_p`), dispatches by the
   template-resolved protocol exactly like willow's `marshalRequest`, and
   normalizes every provider's response to willow's `ChatResponse` /
   `StreamChunk` JSON shapes:
@@ -220,13 +221,37 @@ defmodule SalixLlm.SiteProxy do
         {"messages", Enum.map(turns, &anthropic_message/1)}
       ])
       |> put_present("system", system)
-      |> put_present("temperature", req[:temperature])
-      |> put_present("top_p", req[:top_p])
+      |> put_sampling(cfg.model, req)
 
     body = if stream?, do: Map.put(body, "stream", true), else: body
 
     {url, body, Enum.uniq(headers ++ [{"accept-encoding", "identity"}])}
   end
+
+  # Current Claude models reject `temperature` and `top_p` with a 400
+  # ("`temperature` is deprecated for this model"), and API version 2026-10-21
+  # rejects them on every Claude model. A Claude request drops them; another
+  # model on this protocol (MiniMax, Kimi) keeps them.
+  defp put_sampling(body, model, req) do
+    if claude?(model),
+      do: body,
+      else:
+        body
+        |> put_present("temperature", req[:temperature])
+        |> put_present("top_p", req[:top_p])
+  end
+
+  # The last path segment names the model: `claude-sonnet-5-5`,
+  # `anthropic/claude-sonnet-5.5`.
+  defp claude?(model) when is_binary(model),
+    do:
+      model
+      |> String.downcase()
+      |> String.split("/")
+      |> List.last()
+      |> String.starts_with?("claude-")
+
+  defp claude?(_model), do: false
 
   defp marshal_responses(cfg, req, stream?) do
     url = String.trim_trailing(cfg.base_url, "/") <> "/responses"

@@ -47,6 +47,7 @@ const eventNames = new Set([
   "comma_checkout_requested",
   "comma_checkout_open_failed",
   "comma_billing_returned",
+  "comma_channels_opened",
 ]);
 
 // PostHog enriches even manually captured events. Keep that enrichment bounded:
@@ -650,6 +651,11 @@ export function captureCommaBilling(
   } = {}
 ) {
   if (active?.sessionResolved) safely(() => active?.client.capture(event, properties));
+}
+
+export function captureCommaChannelsOpened() {
+  if (active?.sessionResolved)
+    safely(() => active?.client.capture("comma_channels_opened", {}));
 }
 
 export function markCommaClientReady() {

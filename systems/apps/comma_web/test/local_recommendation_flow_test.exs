@@ -116,6 +116,9 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
         :failed_judgment ->
           {:error, %{"category" => "permanent_provider_error", "retryable" => false}}
 
+        {:error_meta, meta} ->
+          {:error, meta}
+
         :unrelated ->
           input = Jason.decode!(List.last(messages).content)
           candidate = hd(input["candidates"])
@@ -841,11 +844,6 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
   end
 
   # Collection tests observe the durable handoff, not a second LLM turn.
-  defmodule UnavailableSchedules do
-    def create(_id, _params), do: {:error, :unavailable}
-    def delete(_id), do: :ok
-  end
-
   defmodule RouterDelivery do
     def notify_conversation(agent, source),
       do: SalixIM.TestSupport.ConversationDelivery.notify(__MODULE__, agent, source)
@@ -2438,7 +2436,8 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
 
     restore_env(:salix_agent, :storage_authorization_mod, prev_storage_mod)
 
-    # Cancelled periodic jobs deduplicate within their unique window; discarded daily jobs do not.
+    # Cancelled and discarded periodic jobs both deduplicate within their unique window
+    # so 15-minute MemberSourceIngest ticks cannot re-enqueue a broken account 96x/day.
     prev_wr_enabled = SystemsRuntime.get_env(:comma_web, :proactive_web_radar_enabled)
     prev_exa_key = SystemsRuntime.get_env(:salix_agent, :exa_api_key)
 
@@ -2467,17 +2466,120 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
 
       assert {:ok, %Oban.Job{id: ^job_id, conflict?: true}} = enqueue_fn.()
 
-      if worker != CommaWeb.ProactiveWebRadar do
-        {1, nil} =
-          Comma.Repo.update_all(
-            from(j in Oban.Job, where: j.id == ^job_id),
-            set: [state: "discarded", discarded_at: now]
-          )
+      {1, nil} =
+        Comma.Repo.update_all(
+          from(j in Oban.Job, where: j.id == ^job_id),
+          set: [state: "discarded", discarded_at: now]
+        )
 
-        assert {:ok, %Oban.Job{id: new_id, conflict?: false}} = enqueue_fn.()
-        assert new_id != job_id
-      end
+      assert {:ok, %Oban.Job{id: ^job_id, conflict?: true}} = enqueue_fn.()
+      assert worker.backoff(%Oban.Job{attempt: 1}) == 15 * 60
+      assert worker.backoff(%Oban.Job{attempt: 2}) == 2 * 60 * 60
     end
+  end
+
+  test "periodic workers cancel permanent provider or Slack identity errors and bound snoozes" do
+    {user, workspace, profile, _token} = generation_fixture!()
+    agent = workspace["router_agent_id"]
+
+    {:ok, _grant} =
+      BillingCore.Credits.issue_grant(%{
+        repo: BillingCore.Repo,
+        billing_account_id: workspace["billing_account_id"],
+        credits: 100,
+        valid_from: ~U[2026-06-17 00:00:00Z],
+        expires_at: DateTime.add(SystemsClock.utc_now(), 30, :day),
+        source_type: "manual_contract",
+        source_id: "periodic-retry-test:#{workspace["id"]}",
+        source_event_id: "periodic-retry-test:#{workspace["id"]}",
+        idempotency_key: "periodic-retry-test:#{workspace["id"]}"
+      })
+
+    {:ok, people_event} =
+      SalixAgent.AgentWorkspace.prepare_write(
+        agent,
+        "/memory/semantic/people.md",
+        "- Heyang Zhou: colleague\n"
+      )
+
+    {:ok, _} =
+      SalixAgent.AgentActor.commit_workspace_operation(
+        agent,
+        "seed:people:retry",
+        %{},
+        [
+          people_event
+        ],
+        storage_authorized: true
+      )
+
+    # Temporary rate-limit snoozes within cap, then cancels once snoozes are exhausted.
+    DraftLLM.mode({:error_meta, %{"status" => 429, "retry_after_ms" => 1_800_000}})
+
+    assert {:snooze, 1_800} =
+             perform_job(CommaWeb.MemberPortrait, %{"profile_id" => profile.id}, attempt: 1)
+
+    assert {:cancel, {:provider_unavailable, "rate_limited", 1_800_000}} =
+             perform_job(CommaWeb.MemberPortrait, %{"profile_id" => profile.id}, attempt: 4)
+
+    assert {:snooze, 1_800} =
+             perform_job(
+               CommaWeb.MemberGlossary,
+               %{"workspace_id" => workspace["id"], "date" => "2026-11-10"},
+               attempt: 1
+             )
+
+    # Permanent 401 and permanent_provider_error cancel immediately without burning retries.
+    DraftLLM.mode({:error_meta, %{"status" => 401}})
+
+    assert {:cancel, {:provider_unavailable, "http_401", nil}} =
+             perform_job(CommaWeb.MemberPortrait, %{"profile_id" => profile.id}, attempt: 1)
+
+    DraftLLM.mode(:failed_judgment)
+
+    assert {:cancel, {:model_error, "permanent_provider_error"}} =
+             perform_job(
+               CommaWeb.MemberGlossary,
+               %{"workspace_id" => workspace["id"], "date" => "2026-11-10"},
+               attempt: 1
+             )
+
+    # OpenThreads cancels permanent Slack identity/unsupported errors instead of retrying/discarding 96x/day.
+    {:ok, _} = Recommendations.set_relevance_mode(user, %{}, workspace["id"], "member")
+
+    {:ok, _} =
+      profile
+      |> Ecto.Changeset.change(
+        sources: [
+          %{
+            "kind" => "managed_oauth",
+            "appId" => "slack",
+            "connectionId" => "missing-slack-connection",
+            "enabled" => true
+          }
+        ]
+      )
+      |> Comma.Repo.update()
+
+    assert {:cancel, :member_identity_unavailable} =
+             perform_job(CommaWeb.OpenThreads, %{"profile_id" => profile.id}, attempt: 1)
+
+    {:ok, _} =
+      profile
+      |> Ecto.Changeset.change(
+        sources: [
+          %{
+            "kind" => "composio",
+            "appId" => "slack",
+            "connectionId" => "legacy-slack-connection",
+            "enabled" => true
+          }
+        ]
+      )
+      |> Comma.Repo.update()
+
+    assert {:cancel, :member_source_unsupported} =
+             perform_job(CommaWeb.OpenThreads, %{"profile_id" => profile.id}, attempt: 1)
   end
 
   test "the daily glossary keeps the correction the owner made in a meeting Task" do
@@ -2989,63 +3091,15 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
     assert {:ok, %{run: %{status: "published"}}} = Recommendations.run_context(run["id"])
     {messages, [], %{"entrypoint" => "comma_recommendation"}} = List.last(DraftLLM.requests())
 
-    # The scheduled briefing reaches the Router once, as evidence it decides on.
+    # Publishing a scheduled briefing updates the Routine projection silently:
+    # it does not hand over to the Router or create a Home briefing matter.
+    briefing_key = SalixIM.MailInteraction.key("routine", "briefing")
 
-    briefing_inputs = fn ->
-      Enum.filter(
-        router_inputs.(),
-        &(&1["metadata"]["mail_source"] == CommaWeb.ProactiveBriefing.key())
-      )
-    end
+    assert Enum.filter(router_inputs.(), &(&1["metadata"]["mail_source"] == briefing_key)) == []
 
-    assert [%{"agent_input" => %{content: briefing}}] = briefing_inputs.()
-    assert briefing =~ "scheduled Routine briefing was published"
-
-    assert :ok = RecommendationGenerate.perform(%Oban.Job{args: %{"run_id" => run["id"]}})
-    assert length(briefing_inputs.()) == 1
-
-    # A Router action on the briefing interrupted after its reservation (here
-    # its reminder schedule is unavailable) leaves that command pending. The
-    # next day's briefing finishes it and still reaches the Router.
-    {:ok, _, home_ctx, home} = CommaWeb.HomeMail.context(user, %{}, group)
+    {:ok, _, _home_ctx, home} = CommaWeb.HomeMail.context(user, %{}, group)
     {:ok, conversation} = SalixIM.Conversations.get_group_conversation_record(group, home)
-
-    briefing_value =
-      SalixIM.MailInteraction.entries(conversation)[CommaWeb.ProactiveBriefing.key()]
-
-    previous_schedules = SystemsRuntime.get_env(:salix_agent, :schedules_mod)
-    SystemsRuntime.put_env(:salix_agent, :schedules_mod, UnavailableSchedules)
-
-    assert {:error, :unavailable} =
-             SalixIM.ConversationServer.mail_interaction(
-               group,
-               home,
-               user["id"],
-               home_ctx.agent_id,
-               %{
-                 "action" => "snooze",
-                 "key" => CommaWeb.ProactiveBriefing.key(),
-                 "generation" => briefing_value["generation"],
-                 "request_id" => "remind-briefing",
-                 "run_at" => SystemsClock.system_time(:millisecond) + 3_600_000
-               }
-             )
-
-    restore_env(:salix_agent, :schedules_mod, previous_schedules)
-
-    {:ok, %{run: next_run}} =
-      Recommendations.begin_schedule_occurrence(profile.id, profile.schedule_id, 1_789_824_400)
-
-    assert :ok = RecommendationGenerate.perform(%Oban.Job{args: %{"run_id" => next_run["id"]}})
-    assert length(briefing_inputs.()) == 2
-
-    {:ok, conversation} = SalixIM.Conversations.get_group_conversation_record(group, home)
-
-    briefing_value =
-      SalixIM.MailInteraction.entries(conversation)[CommaWeb.ProactiveBriefing.key()]
-
-    assert briefing_value["state"] == "active"
-    refute Map.has_key?(briefing_value, "pending")
+    refute Map.has_key?(SalixIM.MailInteraction.entries(conversation), briefing_key)
 
     assert Jason.decode!(List.last(messages).content)["candidates"]
            |> Enum.map(& &1["url"])

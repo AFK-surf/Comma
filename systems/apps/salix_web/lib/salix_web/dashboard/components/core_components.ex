@@ -367,10 +367,11 @@ defmodule SalixWeb.Dashboard.CoreComponents do
 
   # ============================ Modal ============================
 
-  @doc "A centered modal with backdrop blur."
+  @doc "A centered modal with backdrop blur. `size` `wide` fits a table."
   attr(:id, :string, required: true)
   attr(:show, :boolean, default: false)
   attr(:scrollable, :boolean, default: false)
+  attr(:size, :string, default: "md", values: ~w(md wide))
   attr(:on_cancel, JS, default: %JS{})
   slot(:title)
   slot(:inner_block, required: true)
@@ -397,7 +398,8 @@ defmodule SalixWeb.Dashboard.CoreComponents do
           phx-key="escape"
           phx-click-away={JS.exec("data-cancel", to: "##{@id}")}
           class={[
-            "w-full max-w-lg rounded-lg border border-neutral-200 bg-white shadow-lg",
+            "w-full rounded-lg border border-neutral-200 bg-white shadow-lg",
+            if(@size == "wide", do: "max-w-4xl", else: "max-w-lg"),
             @scrollable && "max-h-[calc(100dvh-2rem)] overflow-y-auto overscroll-contain"
           ]}
         >
@@ -489,7 +491,7 @@ defmodule SalixWeb.Dashboard.CoreComponents do
   def badge(assigns) do
     ~H"""
     <span class={[
-      "inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs font-medium",
+      "inline-flex items-center gap-1 whitespace-nowrap rounded-full px-2 py-0.5 text-xs font-medium",
       badge_color(@color),
       @class
     ]}>

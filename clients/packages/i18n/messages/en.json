@@ -127,7 +127,6 @@
   "recommendations_status_cleared": "All cleared",
   "recommendations_source_needs_reconnect": "Briefing can’t read {names}. Reconnect to continue.",
   "recommendations_refreshing": "Refreshing briefing",
-  "recommendations_updated": "Briefing updated",
   "recommendations_generating": "Generating your briefing…",
   "recommendations_dismiss": "Don’t remind me",
   "recommendations_dismiss_failed": "Couldn’t remove this item. Try again.",

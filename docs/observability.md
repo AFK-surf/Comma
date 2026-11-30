@@ -31,18 +31,15 @@ Before erasure:
 
 Request DNT suppresses route observations, including Tasks, but not account imports.
 
-First touch and pageviews record UTM source, medium and campaign (64-character slugs), referrer host, page and `locale`.
-They record no raw URLs, query fields, content or click IDs. Respect DNT. Downloads do not prove installs.
-Website pageviews copy the referrer host to `$referring_domain` (`$direct` if none) for web analytics.
-Only the web app sets a User's first touch. Registrations name a reported sign-in `client_kind` and `client_platform`.
-A contact form send records its page and an attempt to open the email app, not its answers or a sent email.
+First touch and pageviews record UTM slugs (<=64 chars), referrer host, page and `locale` (no raw URLs, queries, content or click IDs; respect DNT; downloads != installs).
+Website pageviews copy referrer host to `$referring_domain` (`$direct` if none). Only web sets first touch; registrations name sign-in `client_kind` and `client_platform`. Contact form sends record page and mailto attempt only.
 
 Marketing reports use full UTC+8 days from production. Use `build_sha`. Activation joins Message IDs to `source_message_id`. D7 needs seven cohort days.
 
-Payment funnels, no amounts or provider IDs: `captureCommaBilling` (returns: desktop only) and `CommaWeb.CheckoutAnalytics` share `plan_key` (website entries: signed in; no plan changes). Teams: `cft_` by purchase (`BridgeForTeams.CftAnalytics`); DNT also hides the completion.
+Payment funnels (no amounts/provider IDs): `captureCommaBilling` (returns: desktop only) and `CommaWeb.CheckoutAnalytics` share `plan_key` (website entries: signed in; no plan changes). Teams: `cft_` by purchase (`BridgeForTeams.CftAnalytics`); DNT hides completion.
+Channels (no handles/codes/text): `captureCommaChannelsOpened` and `Comma.Analytics` (`imessage`/`telegram` connect starts, links, disconnects, bound messages).
 
-Desktop events count new and existing profiles, version changes and repeats, not installs.
-Reloads deduplicate locally. Reinstalls keep state. Cleared profiles count as new. DNT and errors lose events.
+Desktop events count profiles, version changes and repeats, not installs. Reloads deduplicate locally; reinstalls keep state; cleared profiles count as new. DNT and errors lose events.
 
 ## Diagnosis order
 

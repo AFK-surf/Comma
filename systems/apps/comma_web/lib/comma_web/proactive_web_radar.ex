@@ -33,8 +33,16 @@ defmodule CommaWeb.ProactiveWebRadar do
   require Logger
   alias Comma.Data.RecommendationProfile
   alias Comma.Repo
-  alias CommaWeb.{HomeMail, MemberPortrait, Proactive, ProactiveCheck, ProactiveEvidence}
-  alias SalixAgent.BillingAvailability
+
+  alias CommaWeb.{
+    HomeMail,
+    MemberPortrait,
+    Proactive,
+    ProactiveCheck,
+    ProactiveEvidence,
+    ProactivePeriodicRetry
+  }
+
   alias SalixAgent.Tools.Web
   alias SalixIM.{Conversations, MailInteraction}
 
@@ -57,7 +65,10 @@ defmodule CommaWeb.ProactiveWebRadar do
   def timeout(_job), do: 180_000
 
   @impl Oban.Worker
-  def perform(%Oban.Job{args: %{"profile_id" => profile_id}}) do
+  def backoff(job), do: ProactivePeriodicRetry.backoff(job)
+
+  @impl Oban.Worker
+  def perform(%Oban.Job{args: %{"profile_id" => profile_id}} = job) do
     Logger.metadata(profile_id: profile_id)
 
     with true <- enabled?(),
@@ -110,7 +121,7 @@ defmodule CommaWeb.ProactiveWebRadar do
 
               {:error, reason} ->
                 Logger.warning("proactive_web_radar failed reason=#{inspect(reason, limit: 3)}")
-                if billing_denied?(reason), do: {:cancel, reason}, else: {:error, reason}
+                ProactivePeriodicRetry.disposition(reason, job, max_snoozes: 2)
             end
 
           {:error, reason} ->
@@ -364,16 +375,6 @@ defmodule CommaWeb.ProactiveWebRadar do
 
   defp personal?(workspace, owner),
     do: Enum.map(workspace["members"] || [], & &1["user_id"]) in [[], [owner]]
-
-  defp billing_denied?(:insufficient_credits), do: true
-
-  defp billing_denied?({:billing_unavailable, decision}) when is_map(decision),
-    do: BillingAvailability.denied?({:billing_unavailable, decision})
-
-  defp billing_denied?({:billing_unavailable, code}) when is_binary(code),
-    do: BillingAvailability.denied?({:billing_unavailable, %{reason: code}})
-
-  defp billing_denied?(_reason), do: false
 
   @doc "Whether automatic Web Radar sweeps are enabled and Exa search is configured."
   def enabled? do

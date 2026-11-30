@@ -127,7 +127,6 @@
   "recommendations_status_cleared": "已全部清空",
   "recommendations_source_needs_reconnect": "简报无法读取 {names}，请重新连接。",
   "recommendations_refreshing": "正在刷新简报",
-  "recommendations_updated": "简报已更新",
   "recommendations_generating": "正在生成你的简报…",
   "recommendations_dismiss": "不再提醒",
   "recommendations_dismiss_failed": "无法移除这一条，请重试。",

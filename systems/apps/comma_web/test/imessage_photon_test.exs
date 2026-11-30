@@ -367,9 +367,17 @@ defmodule CommaWeb.IMessagePhotonTest do
     assert opts[:source_message_id] =~ "m4"
     assert payload.trusted_origin["provider_context"]["chat_id"] == @space
 
-    # The binding and the bound person's message are observed; the unbound
-    # sender's messages and the connection code are not.
+    # The start, binding and bound person's message are observed; the unbound
+    # sender's messages and the connection code text are not.
     events = Comma.AnalyticsTestSupport.collect(analytics)
+
+    assert [started] =
+             Enum.filter(events, &(&1["event"] == "comma_integration_connect_started"))
+
+    assert started["distinct_id"] == user["id"]
+    assert started["properties"]["integration"] == "imessage"
+    assert started["properties"]["workspace_id"] == workspace["id"]
+    assert started["properties"]["initiator_kind"] == "human"
 
     assert [connected] = Enum.filter(events, &(&1["event"] == "comma_integration_connected"))
     assert connected["distinct_id"] == user["id"]
@@ -382,6 +390,7 @@ defmodule CommaWeb.IMessagePhotonTest do
     assert received["properties"]["workspace_id"] == workspace["id"]
     refute Jason.encode!(events) =~ "hello Comma"
     refute Jason.encode!(events) =~ @alice
+    refute Jason.encode!(events) =~ attempt["code"]
 
     connect_id = state["link"]["connection_id"]
 
@@ -405,6 +414,19 @@ defmodule CommaWeb.IMessagePhotonTest do
     api(session, :delete, path, %{}) |> json(200)
     settle_receive({:photon, "DELETE", "/platforms/imessage/assignments/asg-1", _, _})
     refute IMessageLinks.get_link(workspace["id"])
+
+    # A second disconnect removes nothing and adds no second analytics event.
+    api(session, :delete, path, %{}) |> json(200)
+
+    disconnected_events =
+      analytics
+      |> Comma.AnalyticsTestSupport.collect()
+      |> Enum.filter(&(&1["event"] == "comma_integration_disconnected"))
+
+    assert [disconnected] = disconnected_events
+    assert disconnected["distinct_id"] == user["id"]
+    assert disconnected["properties"]["integration"] == "imessage"
+    assert disconnected["properties"]["workspace_id"] == workspace["id"]
 
     assert {:error, _} =
              SalixIM.Provider.call_api(router, "imessage", "imessage.send_message", %{

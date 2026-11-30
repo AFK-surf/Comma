@@ -229,6 +229,173 @@ class GlassSheetTest {
         }
     }
 
+    @Config(sdk = [35], qualifiers = LIGHT)
+    @Test fun `a panel updates both interior and rim when the page behind it changes`() {
+        LiquidGlass.enabled = true
+        Robolectric.buildActivity(ComponentActivity::class.java).use { controller ->
+            val activity = controller.get()
+            activity.setTheme(R.style.Theme_Chat)
+            controller.create()
+            val density = activity.resources.displayMetrics.density
+            var pageColor = Color.rgb(220, 40, 40)
+            val page = object : View(activity) {
+                override fun onDraw(canvas: Canvas) {
+                    canvas.drawColor(pageColor)
+                }
+            }
+            val layout = BackdropBlurLayout(activity).apply {
+                addView(page, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+                setFloatingGroup("tabs", listOf(
+                    GlassShape(dp(PANEL, density), 31f * density),
+                    GlassShape(dp(RectF(352f, 566f, 396f, 628f), density), 22f * density),
+                ), 0f)
+            }
+            activity.setContentView(layout)
+            controller.start().resume().visible()
+            fun snap(): Bitmap {
+                repeat(3) { ShadowLooper.idleMainLooper(16, TimeUnit.MILLISECONDS) }
+                val decor = activity.window.decorView
+                val bmp = Bitmap.createBitmap(decor.width, decor.height, Bitmap.Config.ARGB_8888)
+                var res = -1
+                PixelCopy.request(activity.window, bmp, { res = it }, Handler(Looper.getMainLooper()))
+                ShadowLooper.idleMainLooper()
+                assertEquals(PixelCopy.SUCCESS, res)
+                return bmp
+            }
+
+            val redShot = snap()
+            val redCenter = redShot.getPixel((PANEL.centerX() * density).toInt(), (PANEL.centerY() * density).toInt())
+            assertTrue("expected red-tinted panel interior initially", Color.red(redCenter) > Color.blue(redCenter) + 30)
+            redShot.recycle()
+
+            pageColor = Color.rgb(40, 60, 220)
+            page.invalidate()
+            val blueShot = snap()
+            val blueCenter = blueShot.getPixel((PANEL.centerX() * density).toInt(), (PANEL.centerY() * density).toInt())
+            val blueRim = blueShot.getPixel((PANEL.centerX() * density).toInt(), ((PANEL.top + 6f) * density).toInt())
+            assertTrue("expected panel interior to update to blue", Color.blue(blueCenter) > Color.red(blueCenter) + 30)
+            assertTrue("expected panel rim to update to blue", Color.blue(blueRim) > Color.red(blueRim) + 30)
+            blueShot.recycle()
+        }
+    }
+
+    @Config(sdk = [35], qualifiers = LIGHT)
+    @Test fun `a glass keeps its interior and selection when growing into a panel and folding back`() {
+        LiquidGlass.enabled = true
+        Robolectric.buildActivity(ComponentActivity::class.java).use { controller ->
+            val activity = controller.get()
+            activity.setTheme(R.style.Theme_Chat)
+            controller.create()
+            val density = activity.resources.displayMetrics.density
+            val mark = RectF(CONTROL.left + 4f, CONTROL.top + 4f, CONTROL.left + 80f, CONTROL.bottom - 4f)
+            val markObj = GlassMark(
+                RectF(mark.left * density, mark.top * density, mark.right * density, mark.bottom * density),
+                mark.height() * density / 2f,
+                1f,
+            )
+            val layout = BackdropBlurLayout(activity).apply {
+                addView(View(activity).apply { background = ColorDrawable(GREY) },
+                    ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+                setFloatingGroup("tabs", listOf(GlassShape(dp(CONTROL, density), CONTROL.height() * density / 2f)), 0f)
+                setFloatingMarks("tabs", listOf(markObj))
+            }
+            activity.setContentView(layout)
+            controller.start().resume().visible()
+            fun snap(): Shot {
+                repeat(3) { ShadowLooper.idleMainLooper(16, TimeUnit.MILLISECONDS) }
+                val decor = activity.window.decorView
+                val bmp = Bitmap.createBitmap(decor.width, decor.height, Bitmap.Config.ARGB_8888)
+                var res = -1
+                PixelCopy.request(activity.window, bmp, { res = it }, Handler(Looper.getMainLooper()))
+                ShadowLooper.idleMainLooper()
+                assertEquals(PixelCopy.SUCCESS, res)
+                return Shot(bmp, density)
+            }
+
+            // 1. Control with selection
+            val s0 = snap()
+            assertTrue("control selection initial tone", abs(level(s0, mark.centerX(), mark.centerY()) - 167) <= TOLERANCE)
+            s0.bitmap.recycle()
+
+            // 2. Grow into a large split panel (selection cleared during morph)
+            layout.setFloatingGroup("tabs", listOf(GlassShape(dp(PANEL, density), 31f * density)), 0f)
+            layout.setFloatingMarks("tabs", emptyList())
+            val s1 = snap()
+            val panelCenter = level(s1, PANEL.centerX(), PANEL.centerY())
+            assertTrue("panel interior tone after control->panel transition was $panelCenter", abs(panelCenter - 203) <= TOLERANCE)
+            s1.bitmap.recycle()
+
+            // 3. Fold back to control with selection restored
+            layout.setFloatingGroup("tabs", listOf(GlassShape(dp(CONTROL, density), CONTROL.height() * density / 2f)), 0f)
+            layout.setFloatingMarks("tabs", listOf(markObj))
+            val s2 = snap()
+            val restoredSel = level(s2, mark.centerX(), mark.centerY())
+            val restoredGlass = level(s2, CONTROL.centerX(), CONTROL.centerY())
+            assertTrue("selection must stay visible after panel->control transition ($restoredSel)", abs(restoredSel - 167) <= TOLERANCE)
+            assertTrue("control glass tone after panel->control transition ($restoredGlass)", abs(restoredGlass - 195) <= TOLERANCE)
+            s2.bitmap.recycle()
+        }
+    }
+
+    @Config(sdk = [35], qualifiers = LIGHT)
+    @Test fun `a solid glass surface matches control tones and responds to press and tint`() {
+        LiquidGlass.enabled = true
+        Robolectric.buildActivity(ComponentActivity::class.java).use { controller ->
+            val activity = controller.get()
+            activity.setTheme(R.style.Theme_Chat)
+            controller.create()
+            val density = activity.resources.displayMetrics.density
+            val surface = GlassSurface(activity, R.color.token_bg_primary)
+            val root = android.widget.FrameLayout(activity).apply {
+                setBackgroundColor(activity.getColor(R.color.token_bg_primary))
+                addView(View(activity).apply { background = surface },
+                    android.widget.FrameLayout.LayoutParams((120 * density).roundToInt(), (44 * density).roundToInt()).apply {
+                        leftMargin = (40 * density).roundToInt()
+                        topMargin = (200 * density).roundToInt()
+                    })
+            }
+            activity.setContentView(root)
+            controller.start().resume().visible()
+            fun sampleCenter(): Int {
+                repeat(3) { ShadowLooper.idleMainLooper(16, TimeUnit.MILLISECONDS) }
+                val decor = activity.window.decorView
+                val bmp = Bitmap.createBitmap(decor.width, decor.height, Bitmap.Config.ARGB_8888)
+                var res = -1
+                PixelCopy.request(activity.window, bmp, { res = it }, Handler(Looper.getMainLooper()))
+                ShadowLooper.idleMainLooper()
+                assertEquals(PixelCopy.SUCCESS, res)
+                val px = bmp.getPixel((100f * density).toInt(), (222f * density).toInt())
+                bmp.recycle()
+                return px
+            }
+
+            val rest = sampleCenter()
+            surface.setGlassTint(Color.rgb(30, 90, 220))
+            val tinted = sampleCenter()
+            assertTrue("expected tint to shift surface towards blue", Color.blue(tinted) > Color.red(tinted) + 60)
+
+            surface.setPress(1f, 60f * density, 22f * density)
+            val pressed = sampleCenter()
+            assertTrue("expected press glow to brighten surface", Color.red(pressed) > Color.red(tinted) + 20)
+            assertTrue("expected non-empty rest tone", Color.green(rest) > 200)
+        }
+    }
+
+    @Config(sdk = [35], qualifiers = LIGHT)
+    @Test fun `a top frosted band blurs fine stripes smoothly into a haze`() {
+        LiquidGlass.enabled = false
+        val shot = shoot(Stripes()) { density ->
+            mode = BackdropBlurLayout.Mode.BLUR
+            setTopBand((116 * density).roundToInt(), (54 * density).roundToInt())
+            setTopOverflow(true)
+        }
+        val blurredContrast = contrast(shot, RectF(100f, 10f, 300f, 44f))
+        val sharpContrast = contrast(shot, RectF(100f, 300f, 300f, 360f))
+        assertTrue("expected top band to blur stripes smoothly (contrast=$blurredContrast)", blurredContrast <= 8)
+        assertTrue("expected content below band to stay sharp (contrast=$sharpContrast)", sharpContrast > 150)
+        shot.bitmap.recycle()
+    }
+
     private class Shot(val bitmap: Bitmap, val density: Float)
 
     private fun dp(rect: RectF, density: Float) =

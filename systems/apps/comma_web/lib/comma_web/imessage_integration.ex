@@ -46,14 +46,14 @@ defmodule CommaWeb.IMessageIntegration do
   with `:imessage_handle_required`.
   Otherwise, the attempt is a relay claim command.
   """
-  def start_connect(user, session, workspace_id, attrs \\ %{})
+  def start_connect(user, session, workspace_id, attrs \\ %{}, opts \\ [])
 
-  def start_connect(user, session, workspace_id, %{"handle" => raw_handle}) do
+  def start_connect(user, session, workspace_id, %{"handle" => raw_handle}, opts) do
     with :ok <- require_configured("photon"),
          {:ok, _workspace, _link} <- IMessageLinks.get(user, session, workspace_id),
          handle when is_binary(handle) <- PhotonIMessage.normalize_handle(raw_handle),
          {:ok, line} <- PhotonIMessage.line_for(handle) do
-      create_photon_claim(user, session, workspace_id, handle, line)
+      create_photon_claim(user, session, workspace_id, handle, line, opts)
     else
       nil -> {:error, :invalid_imessage_handle}
       {:error, {:photon, _status, _code}} -> {:error, :imessage_unavailable}
@@ -61,34 +61,49 @@ defmodule CommaWeb.IMessageIntegration do
     end
   end
 
-  def start_connect(user, session, workspace_id, %{"transport" => "photon"}) do
+  def start_connect(user, session, workspace_id, %{"transport" => "photon"}, opts) do
     with :ok <- require_configured("photon"),
          {:ok, _workspace, _link} <- IMessageLinks.get(user, session, workspace_id),
          {:ok, line} <- PhotonIMessage.dedicated_line_for(workspace_id) do
-      create_photon_claim(user, session, workspace_id, nil, line)
+      create_photon_claim(user, session, workspace_id, nil, line, opts)
     else
       {:error, {:photon, _status, _code}} -> {:error, :imessage_unavailable}
       other -> other
     end
   end
 
-  def start_connect(user, session, workspace_id, _attrs) do
+  def start_connect(user, session, workspace_id, _attrs, opts) do
     with :ok <- require_configured("relay"),
-         {:ok, _workspace, claim} <- IMessageLinks.create_claim(user, session, workspace_id) do
+         {:ok, workspace, claim} <- IMessageLinks.create_claim(user, session, workspace_id) do
+      capture_connect_started(user, workspace, claim, opts)
       {:ok, IMessageLinks.public_claim(claim)}
     end
   end
 
-  defp create_photon_claim(user, session, workspace_id, handle, line) do
-    with {:ok, _workspace, claim} <-
+  defp create_photon_claim(user, session, workspace_id, handle, line, opts) do
+    with {:ok, workspace, claim} <-
            IMessageLinks.create_claim(user, session, workspace_id, %{
              transport: "photon",
              sender_handle: handle,
              line_handle: line["line_handle"],
              assignment_id: line["assignment_id"]
            }) do
+      capture_connect_started(user, workspace, claim, opts)
       {:ok, IMessageLinks.public_claim(claim)}
     end
+  end
+
+  defp capture_connect_started(user, workspace, claim, opts) do
+    Comma.Analytics.capture(
+      user["id"],
+      "comma_integration_connect_started",
+      "#{workspace["id"]}:imessage:#{claim.code}",
+      %{
+        "workspace_id" => workspace["id"],
+        "integration" => "imessage",
+        "initiator_kind" => Keyword.get(opts, :initiator_kind, "human")
+      }
+    )
   end
 
   def cancel_connect(user, session, workspace_id, attrs),
@@ -100,6 +115,20 @@ defmodule CommaWeb.IMessageIntegration do
            :ok <- retire_link(link, workspace),
            {:ok, _workspace, removed?} <- IMessageLinks.delete(user, session, workspace_id) do
         release_photon_assignment(link)
+
+        if removed? and link do
+          Comma.Analytics.capture(
+            user["id"],
+            "comma_integration_disconnected",
+            "#{workspace["id"]}:imessage:#{link.connect_id}",
+            %{
+              "workspace_id" => workspace["id"],
+              "integration" => "imessage",
+              "initiator_kind" => "human"
+            }
+          )
+        end
+
         {:ok, %{"disconnected" => removed?}}
       end
     end)

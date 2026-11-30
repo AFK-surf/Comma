@@ -93,6 +93,7 @@ import {
   playNotificationSound,
   playRequestSound,
 } from "./notifications/notificationSound";
+import { captureCommaChannelsOpened } from "../analytics/client";
 import { ShellIconButtonControl } from "./ShellIconButton";
 import { useCommaAuth } from "./auth-context";
 import { useAppShortcutCopy } from "./shortcuts/appShortcutCopy";
@@ -390,9 +391,17 @@ export function AppSettingsRoute({
   const { value: telegram } = useTopic(
     activeCategoryId === "channels" ? { topic: "telegram" } : null
   );
+  const enteredChannels = useRef(false);
   useEffect(() => {
-    if (activeCategoryId === "channels")
-      void call("telegram.refresh", {}).catch(() => undefined);
+    if (activeCategoryId !== "channels") {
+      enteredChannels.current = false;
+      return;
+    }
+    if (!enteredChannels.current) {
+      enteredChannels.current = true;
+      captureCommaChannelsOpened();
+    }
+    void call("telegram.refresh", {}).catch(() => undefined);
   }, [activeCategoryId, call]);
   const telegramWorkspaceId = telegram?.workspace ?? undefined;
   const telegramIntegration = telegram?.state ?? undefined;

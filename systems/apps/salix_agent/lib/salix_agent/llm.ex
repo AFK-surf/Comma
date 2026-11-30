@@ -458,12 +458,19 @@ defmodule SalixAgent.LLM do
   # compaction discards it.
   defp metered_call(kind, llm_opts, call, stream_timing, archive) do
     started = stream_started(stream_timing)
-    archive_request(kind, llm_opts, archive)
+
+    # Synthetic KV-cache keepalive pings carry no new conversation content and
+    # may be killed in flight when real work arrives; skip EventArchive so they
+    # neither duplicate multi-MB prefixes nor leave unredeemed seq holes.
+    archive_event =
+      if opt(llm_opts, :entrypoint) == "cache_keepalive", do: nil, else: archive
+
+    archive_request(kind, llm_opts, archive_event)
 
     # Taken BEFORE the dispatch, and deliberately not inside the try: the arms
     # below cannot run at all if this process is killed, which is how
     # `DependencyJob` cancels a job. See `reserve_response/2`.
-    reservation = reserve_response(llm_opts, archive)
+    reservation = reserve_response(llm_opts, archive_event)
 
     try do
       result =
@@ -471,7 +478,7 @@ defmodule SalixAgent.LLM do
         |> do_metered_call(call, identity(archive), stream_timing)
         |> exhausted_provider_account(llm_opts)
 
-      archive_response(kind, llm_opts, archive, result, reservation)
+      archive_response(kind, llm_opts, archive_event, result, reservation)
 
       emit_platform_telemetry(
         llm_opts,
@@ -486,7 +493,7 @@ defmodule SalixAgent.LLM do
         archive_response(
           kind,
           llm_opts,
-          archive,
+          archive_event,
           {:error, %{exception: Exception.message(exception)}},
           reservation
         )
@@ -517,7 +524,7 @@ defmodule SalixAgent.LLM do
         archive_response(
           kind,
           llm_opts,
-          archive,
+          archive_event,
           {:error, %{kind: caught_kind, reason: reason}},
           reservation
         )
@@ -593,7 +600,8 @@ defmodule SalixAgent.LLM do
         {:error, reason} ->
           {:error, {:billing_unavailable, fee_control_error_decision(context, reason)}}
 
-        _ ->
+        decision ->
+          context = LLMMetering.capture_decision(context, decision)
           started = SystemsClock.monotonic_time(:millisecond)
           llm_opts = put_platform_admit(llm_opts, context)
 
@@ -626,31 +634,36 @@ defmodule SalixAgent.LLM do
 
   defp emit_platform_telemetry(llm_opts, result, duration, ttft_duration) do
     context = dispatch_meter_context(llm_opts)
-    billing = context.billing_context
 
-    metadata = %{
-      surface: ctx(billing, "surface") || "system",
-      provider: context.provider || "other",
-      model_key: context.model || "other",
-      outcome: dispatch_status(result)
-    }
+    if context.entrypoint == "cache_keepalive" do
+      :ok
+    else
+      billing = context.billing_context
 
-    # This dispatch boundary owns TTFT and usage. The Round boundary owns the
-    # logical request across its existing retry loop.
-    attempt_metadata =
-      if is_integer(ttft_duration) and ttft_duration >= 0 do
-        metadata
-        |> Map.put(:ttft, true)
-        |> Map.put(:ttft_duration, ttft_duration)
-      else
-        metadata
-      end
+      metadata = %{
+        surface: ctx(billing, "surface") || "system",
+        provider: context.provider || "other",
+        model_key: context.model || "other",
+        outcome: dispatch_status(result)
+      }
 
-    Salix.Telemetry.emit_llm_attempt(attempt_metadata, duration)
+      # This dispatch boundary owns TTFT and usage. The Round boundary owns the
+      # logical request across its existing retry loop.
+      attempt_metadata =
+        if is_integer(ttft_duration) and ttft_duration >= 0 do
+          metadata
+          |> Map.put(:ttft, true)
+          |> Map.put(:ttft_duration, ttft_duration)
+        else
+          metadata
+        end
 
-    response = response_meta(result)
-    emit_usage(response["usage"] || response[:usage] || %{}, metadata)
-    emit_input_transformations(response["input_transformations"], metadata, context)
+      Salix.Telemetry.emit_llm_attempt(attempt_metadata, duration)
+
+      response = response_meta(result)
+      emit_usage(response["usage"] || response[:usage] || %{}, metadata)
+      emit_input_transformations(response["input_transformations"], metadata, context)
+    end
   end
 
   # Anthropic reports each replayed thinking block that it dropped, or let
@@ -735,7 +748,7 @@ defmodule SalixAgent.LLM do
       opt(identity, :agent_id) || ctx(billing_context, "salix_agent_id") ||
         opt(llm_opts, :agent_id)
 
-    %{
+    base = %{
       entrypoint:
         opt(llm_opts, :entrypoint) || ctx(billing_context, "entrypoint") || "llm_dispatch",
       actor_type: opt(llm_opts, :actor_type) || ctx(billing_context, "actor_type") || "system",
@@ -752,6 +765,11 @@ defmodule SalixAgent.LLM do
       app_revision: SalixAgent.AppRevision.value(),
       started_at_ms: SystemsClock.system_time(:millisecond)
     }
+
+    case opt(llm_opts, :model_purpose) do
+      nil -> base
+      purpose -> Map.put(base, :model_purpose, purpose)
+    end
   end
 
   # A platform Router's request (`SalixAgent.PlatformRouter`) in `deduct`

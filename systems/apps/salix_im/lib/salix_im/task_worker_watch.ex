@@ -825,19 +825,15 @@ defmodule SalixIM.TaskWorkerWatch do
     end
   end
 
-  # The Worker's latest result above the epoch, unless the Router was already
-  # told about that very result. Secondary workers only trigger review when
-  # explicitly mentioning the Router (`explicit_router_mention == true`).
-  defp review(messages, epoch, replied?, seq, primary?) do
+  # Any Worker's latest result above the epoch, unless the Router was already
+  # told about that very result. No primary/secondary distinction.
+  defp review(messages, epoch, replied?, seq, _primary?) do
     result =
       messages
       |> Enum.filter(&(seq.(&1) > epoch and replied?.(&1)))
       |> Enum.max_by(seq)
 
     result_seq = seq.(result)
-
-    review_eligible? =
-      primary? or get_in(result, ["metadata", "explicit_router_mention"]) == true
 
     notified? =
       Enum.any?(messages, fn m ->
@@ -846,7 +842,7 @@ defmodule SalixIM.TaskWorkerWatch do
       end)
 
     case timestamp_ms(result["created_at"]) do
-      result_at when is_integer(result_at) and review_eligible? and not notified? ->
+      result_at when is_integer(result_at) and not notified? ->
         {:review, epoch, result_seq, result_at}
 
       _ ->
@@ -882,15 +878,37 @@ defmodule SalixIM.TaskWorkerWatch do
          session_id when is_binary(session_id) and session_id != "" <-
            get_in(router, ["payload", "session_id"]),
          :ok <- SessionActivity.subscribe(delegator, session_id) do
+      router_pid = router["participant_id"]
+
+      router_woken? =
+        case Conversations.list_group_conversation_messages(
+               state.group_id,
+               state.conversation_id,
+               tail: @messages_window
+             ) do
+          {:ok, msgs} ->
+            case Enum.find(msgs, &(&1["seq"] == result_seq)) do
+              %{"metadata" => %{"wake_targets" => targets}} when is_list(targets) ->
+                router_pid in targets
+
+              _ ->
+                true
+            end
+
+          _ ->
+            true
+        end
+
       %{
         state
         | router_ref: {delegator, session_id},
-          router_participant_id: router["participant_id"],
+          router_participant_id: router_pid,
           review: %{
             worker_ref: worker_ref,
             epoch: epoch,
             result_seq: result_seq,
             result_at: result_at,
+            router_woken?: router_woken?,
             phase: :waiting,
             attempts: 0
           }
@@ -934,7 +952,7 @@ defmodule SalixIM.TaskWorkerWatch do
        when phase != :acted do
     case SessionActivity.get(agent_id, session_id) do
       {:ok, activity} when is_map(activity) ->
-        case router_settled(activity, review.result_at) do
+        case router_settled(activity, review.result_at, Map.get(review, :router_woken?, true)) do
           {:ok, version} -> schedule_review(state, version, activity)
           :busy -> %{cancel_review(state) | review: %{review | phase: :waiting}}
         end
@@ -952,7 +970,12 @@ defmodule SalixIM.TaskWorkerWatch do
   # a second before the result also counts. Delivering the result then wakes
   # the Router within the grace, which changes the activity version, and the
   # timeout re-checks that version before notifying.
-  defp router_settled(%{"state" => "stopped", "version" => version} = activity, result_at)
+  defp router_settled(%{"state" => "stopped", "version" => version}, _result_at, false)
+       when is_binary(version) and version != "" do
+    {:ok, version}
+  end
+
+  defp router_settled(%{"state" => "stopped", "version" => version} = activity, result_at, true)
        when is_binary(version) and version != "" do
     case timestamp_ms(activity["updated_at"]) do
       at when is_integer(at) and at >= div(result_at, 1_000) * 1_000 -> {:ok, version}
@@ -960,7 +983,7 @@ defmodule SalixIM.TaskWorkerWatch do
     end
   end
 
-  defp router_settled(_activity, _result_at), do: :busy
+  defp router_settled(_activity, _result_at, _router_woken?), do: :busy
 
   defp schedule_review(%{review: %{phase: {:scheduled, version, _, _}}} = state, version, _),
     do: state
@@ -1005,7 +1028,8 @@ defmodule SalixIM.TaskWorkerWatch do
          },
          {:review, epoch, ^result_seq, _at} <- decide(messages, ids, :stopped, nil, nil),
          {:ok, activity} <- SessionActivity.get(agent_id, session_id),
-         {:ok, ^version} <- router_settled(activity, review.result_at) do
+         {:ok, ^version} <-
+           router_settled(activity, review.result_at, Map.get(review, :router_woken?, true)) do
       {:ok, loop_view} = loop_result
 
       case send_status_pending(state, epoch, result_seq, loop_view) do

@@ -13,12 +13,18 @@ import { toast } from "@comma/ui/components/toast";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CommaAuthContext } from "../components/auth-context";
 import { MeetingRecorderHost } from "../components/MeetingRecorderHost";
+import {
+  runApplicationMenuCommand,
+  useEnabledApplicationMenuCommands,
+} from "../components/application-menu/useApplicationMenu";
+import { AppCommandPalette } from "../components/search/AppCommandPalette";
 import { MeetingRecorderWindowApp } from "../components/MeetingRecorderWindowApp";
 import { createTestCommaAuthValue } from "./productInboxProjectionHarness";
 
 const navigate = vi.hoisted(() => vi.fn(async () => {}));
 vi.mock("@tanstack/react-router", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@tanstack/react-router")>()),
+  useNavigate: () => navigate,
   useRouter: () => ({ navigate }),
 }));
 const meeting = {
@@ -99,6 +105,10 @@ const block = () =>
   document.querySelector('[data-slot="meeting-recording-block"]') as HTMLElement;
 const named = (calls: [string, unknown][], name: string) =>
   calls.filter(([call]) => call === name).map(([, params]) => params);
+function EnabledMenuProbe() {
+  const enabled = useEnabledApplicationMenuCommands();
+  return <output data-testid="enabled-menu">{enabled.join(",")}</output>;
+}
 
 describe("shared meeting recorder surfaces", () => {
   it("shows the desktop prompt, and both surfaces control the meeting the core shows", async () => {
@@ -249,6 +259,104 @@ describe("shared meeting recorder surfaces", () => {
       "The meeting Task is still preparing its summary files. Retry later."
     );
     expect(named(h.calls, "meetingRecorder.acknowledgeSaved")).toEqual([]);
+  });
+
+  it("registers record-start globally when idle and starts manual recording from Cmd+K", async () => {
+    let revision = 1;
+    let value: MeetingRecorderValue = {
+      clientVisible: true,
+      phase: "idle",
+      revision,
+      generation: 5,
+      meeting: null,
+      capture: { ...capture, status: "idle" },
+      saved: null,
+    };
+    const calls: [string, unknown][] = [];
+    const core = createScriptedCore({
+      values: (topic) => (topic.topic === "meetingRecorder" ? value : undefined),
+      calls: (name, params) => {
+        calls.push([name, params]);
+        if (name === "search.tasks") return { status: "ok", results: [], scope: null };
+        if (name === "search.taskFiles") return { files: [], scope: null };
+        return value;
+      },
+    });
+    const show = (patch: Partial<MeetingRecorderValue>) =>
+      act(async () => {
+        value = { ...value, ...patch, revision: ++revision };
+        core.changed("meetingRecorder");
+      });
+    installNativeBridgeMock({
+      platform: "electron",
+      applicationMenu: {
+        update: vi.fn(async () => {}),
+        onCommand: () => () => {},
+      },
+      audioCapture: {
+        openSaved: vi.fn(async () => ({ status: "opened" as const })),
+      } as never,
+    });
+
+    const onOpenChange = vi.fn();
+    render(
+      core.wrap(
+        <CommaAuthContext.Provider value={createTestCommaAuthValue()}>
+          <MeetingRecorderHost />
+          <EnabledMenuProbe />
+          <AppCommandPalette
+            open
+            onOpenChange={onOpenChange}
+            onActionClose={() => onOpenChange(false)}
+          />
+        </CommaAuthContext.Provider>
+      )
+    );
+
+    await waitFor(() =>
+      expect(screen.getByTestId("enabled-menu")).toHaveTextContent("record-start")
+    );
+    const input = screen.getByRole("combobox");
+    fireEvent.change(input, { target: { value: "录制" } });
+    const startItem = await screen.findByRole("option", { name: /Start Recording/i });
+    fireEvent.click(startItem);
+
+    await waitFor(() =>
+      expect(named(calls, "meetingRecorder.startManual")).toEqual([{ generation: 5 }])
+    );
+
+    // While recording, record-start is withdrawn and pause/stop take over.
+    await show({
+      phase: "recording",
+      meeting: {
+        bundleIdentifier: "surf.comma.manual",
+        key: "manual:1:1",
+        kind: "manual",
+        name: "Meeting",
+        processId: 0,
+        since: 1,
+        status: "active",
+      },
+      capture: { ...capture, status: "recording" },
+    });
+    await waitFor(() => {
+      const text = screen.getByTestId("enabled-menu").textContent ?? "";
+      expect(text).not.toContain("record-start");
+      expect(text).toContain("record-pause");
+      expect(text).toContain("record-stop");
+    });
+
+    // When capture is unavailable, record-start stays disabled.
+    await show({
+      phase: "idle",
+      meeting: null,
+      capture: { ...capture, available: false, status: "unavailable" },
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId("enabled-menu")).toHaveTextContent("")
+    );
+    await act(async () => runApplicationMenuCommand("record-start"));
+    expect(named(calls, "meetingRecorder.startManual")).toHaveLength(1);
   });
 
   it("renders nothing without a core (the web)", () => {

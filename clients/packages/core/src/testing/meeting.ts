@@ -73,11 +73,16 @@ export class FakeMeetingMain implements MeetingPorts {
     this.on("start", () => (this.capture = { ...capture, status: "recording" }));
     this.on("stop", () => {
       this.capture = { ...capture, status: "idle" };
+      this.emit({ kind: "capture", state: this.capture });
       return { status: "ready", recording, sourcePath: "/drive/recording/meeting.m4a" };
     });
     this.on("pause", () => (this.capture = { ...this.capture, status: "paused" }));
     this.on("resume", () => (this.capture = { ...this.capture, status: "recording" }));
-    this.on("cancel", () => (this.capture = { ...capture, status: "idle" }));
+    this.on("cancel", () => {
+      this.capture = { ...capture, status: "idle" };
+      this.emit({ kind: "capture", state: this.capture });
+      return this.capture;
+    });
     this.on("selectMicrophone", () => this.capture);
     this.on("recover", () => "resume");
     this.on("snapshot", () => ({

@@ -22,10 +22,19 @@ import { electronDownloadCache } from "./scripts/electron-download-cache";
 import { macosDisplayNameHook } from "./scripts/macos-display-name";
 import { chromiumLocalesHook, trimVelopackNatives } from "./scripts/package-trim";
 import { sleepGuardLaunchdHook } from "./scripts/sleep-guard-launchd";
+import { resolveElectronPackagerVersion } from "./src/app-version";
 import { getCommaReleaseConfig } from "./src/release-config";
 
 const require = createRequire(import.meta.url);
 const releaseConfig = getCommaReleaseConfig();
+const packageJson = JSON.parse(
+  readFileSync(resolve(import.meta.dirname, "package.json"), "utf8")
+) as { version: string };
+const appVersion = resolveElectronPackagerVersion({
+  flavor: releaseConfig.flavor,
+  packageVersion: packageJson.version,
+  releaseVersion: process.env.COMMA_PACK_VERSION,
+});
 const electronCacheRoot = electronDownloadCache();
 if (electronCacheRoot) {
   console.info(`Electron persistent download cache: ${electronCacheRoot}`);
@@ -129,6 +138,13 @@ const config: ForgeConfig = {
       ? { electronZipDir: process.env.COMMA_ELECTRON_ZIP_DIR }
       : {}),
     appBundleId: releaseConfig.appBundleId,
+    appVersion,
+    // Setting appVersion leaves `author` as the sole property @electron/packager
+    // looks up on Windows; without CompanyName or package.json#author, win32
+    // packaging fails before running resedit.
+    win32metadata: {
+      CompanyName: "Comma",
+    },
     extendInfo: {
       // macOS 14.4+ gates Core Audio process taps on this usage string; without
       // it the tap fails closed instead of prompting.

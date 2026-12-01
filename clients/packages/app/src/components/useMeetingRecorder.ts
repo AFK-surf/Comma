@@ -43,5 +43,13 @@ export function useMeetingRecorder() {
     },
     [call, state.meeting, state.generation]
   );
-  return { state, action, error };
+  const startManual = useCallback(() => {
+    setError(undefined);
+    void call("meetingRecorder.startManual", {
+      generation: state.generation,
+    }).catch((failure: unknown) => {
+      setError(failure instanceof Error ? failure.message : "Recording action failed.");
+    });
+  }, [call, state.generation]);
+  return { state, action, startManual, error };
 }

@@ -154,7 +154,7 @@ describe("Ask Comma", () => {
     expect(t.seen.map((r) => r.method)).toEqual(["GET"]);
   });
 
-  it("chooses again when the chosen Workspace is no longer the account's, and sends there", async () => {
+  it("chooses again when the chosen personal Workspace is no longer the account's, and sends there", async () => {
     const t = setup({
       ...home,
       // The Workspace chosen before is gone: the server refuses its group.
@@ -165,12 +165,40 @@ describe("Ask Comma", () => {
       }),
     });
     await t.store.setSession(session);
-    await t.store.setWorkspace({ id: "wsp_gone", groupId: "grp_gone", name: "Gone" });
+    await t.store.setWorkspace({
+      id: "wsp_gone",
+      groupId: "grp_gone",
+      name: "Gone",
+      kind: "standard",
+    });
     expect(await t.run("Hello")).toMatchObject({
       kind: "sent",
       workspace: { id: "wsp_1" },
     });
     expect(await t.store.workspace()).toMatchObject({ id: "wsp_1" });
+  });
+
+  it("sends nothing to another Workspace when the chosen team Workspace is no longer the account's", async () => {
+    const t = setup({
+      ...home,
+      // The person left the organization: the server refuses the team's group.
+      "POST /v1/comma/groups/grp_team/assistant-chat": () => ({ status: 403 }),
+    });
+    await t.store.setSession(session);
+    const team = {
+      id: "wsp_team",
+      groupId: "grp_team",
+      name: "Team",
+      kind: "team" as const,
+      orgName: "Acme",
+    };
+    await t.store.setWorkspace(team);
+    expect(await t.run("Hello")).toEqual({ kind: "workspace_lost", workspace: team });
+    // Only the refused team Home was asked for: nothing went to the person's own Workspace.
+    expect(t.seen.map((r) => `${r.method} ${r.path.split("?")[0]}`)).toEqual([
+      "POST /v1/comma/groups/grp_team/assistant-chat",
+    ]);
+    expect(await t.store.workspace()).toBeUndefined();
   });
 
   it("forgets a session the server ended and keeps the words in the composer", async () => {

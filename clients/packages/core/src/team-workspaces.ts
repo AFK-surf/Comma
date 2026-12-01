@@ -1,4 +1,6 @@
-// Pending team workspace invitations and same-org colleague discovery/connect (§4.3).
+import { getWorkspaceCapabilities } from "./workspace-capabilities.ts";
+// Pending team workspace invitations, same-org colleague discovery/connect (§4.3), and creating a self-serve Team
+// Workspace (`teamWorkspaces.checkSlug`, `teamWorkspaces.create`).
 import { lazySchema } from "@comma/chat-contract";
 import { CoreError, Priority, type Topic, type Value } from "@comma/core-kernel";
 import { Effect, Option } from "effect";
@@ -6,13 +8,20 @@ import { z } from "zod";
 import { route } from "./api.ts";
 import { workspaceSchema } from "./comma/schemas.ts";
 import type {
+  CreatedTeamWorkspace,
   TeamColleague,
   TeamColleaguesValue,
   TeamWorkspaceInvitation,
   TeamWorkspaceInvitationsValue,
+  TeamWorkspaceSlugAvailability,
 } from "./contract.ts";
 import { type Ctx, Live } from "./ctx.ts";
 import type { TaskRequests } from "./task-requests.ts";
+import {
+  TEAM_NAME_MAX,
+  TEAM_SLUG_MAX,
+  teamSlugFormatValid,
+} from "./team-workspace-slug.ts";
 import { toWorkspaceSummary, type Workspaces } from "./workspaces.ts";
 
 const invitationSchema = lazySchema(() =>
@@ -24,6 +33,8 @@ const invitationSchema = lazySchema(() =>
       org_name: z.string(),
       comma_email: z.string(),
       invited_at: z.string().nullable().optional(),
+      invited_by_name: z.string().nullable().optional(),
+      invited_by_email: z.string().nullable().optional(),
     })
     .strip()
 );
@@ -52,6 +63,30 @@ const declineInvitationResponseSchema = lazySchema(() =>
     })
     .strip()
 );
+
+const slugAvailabilitySchema = lazySchema(() =>
+  z
+    .object({
+      slug: z.string(),
+      available: z.boolean(),
+      reason: z.enum(["invalid_format", "reserved", "taken"]).nullable().catch(null),
+    })
+    .strip()
+);
+
+const createdTeamWorkspaceSchema = lazySchema(() =>
+  z
+    .object({
+      workspace: workspaceSchema,
+      organization: z
+        .object({ id: z.string(), name: z.string(), slug: z.string() })
+        .strip(),
+    })
+    .strip()
+);
+
+/** The last create that did not succeed: a repeat of it sends its key again, so the server resumes it. */
+type CreateAttempt = { name: string; slug: string; key: string };
 
 const colleagueSchema = lazySchema(() =>
   z
@@ -117,6 +152,7 @@ export class TeamWorkspaces {
   #lastInvitationsRefreshAt = Number.NEGATIVE_INFINITY;
   readonly #colleagues = new Map<string, TeamColleaguesValue>();
   #accountKey: string | null = null;
+  #lastCreate: CreateAttempt | null = null;
 
   constructor(ctx: Ctx, workspaces: Workspaces, taskRequests: TaskRequests) {
     this.#ctx = ctx;
@@ -146,6 +182,7 @@ export class TeamWorkspaces {
       const key = ctx.session.accountKey();
       if (key === this.#accountKey) return;
       this.#accountKey = key;
+      this.#lastCreate = null;
       this.#invitations = emptyInvitations;
       this.#lastInvitationsRefreshAt = Number.NEGATIVE_INFINITY;
       this.#colleagues.clear();
@@ -245,6 +282,92 @@ export class TeamWorkspaces {
           );
         },
       },
+      "teamWorkspaces.checkSlug": {
+        run: (p) => {
+          const raw = (p as { slug?: unknown } | null)?.slug;
+          if (typeof raw !== "string" || raw.length > 256)
+            throw CoreError.invalid("slug is required");
+          const slug = raw.trim().toLowerCase();
+          // Out of format the server answers the same, from its own policy: no request for it.
+          if (!teamSlugFormatValid(slug))
+            return Effect.succeed<TeamWorkspaceSlugAvailability>({
+              available: false,
+              normalizedSlug: slug,
+              reason: "invalid_format",
+            });
+          return ctx.session.account().pipe(
+            Effect.flatMap((account) =>
+              ctx.api.request(
+                account,
+                "GET",
+                `/v1/comma/me/team-workspaces/slug-availability?slug=${encodeURIComponent(slug)}`,
+                slugAvailabilitySchema
+              )
+            ),
+            Effect.map(
+              (answer): TeamWorkspaceSlugAvailability => ({
+                available: answer.available,
+                normalizedSlug: answer.slug,
+                reason: answer.available ? null : (answer.reason ?? "taken"),
+              })
+            )
+          );
+        },
+      },
+      "teamWorkspaces.create": {
+        doing: true,
+        run: (p) => {
+          const params = p as { name?: unknown; slug?: unknown } | null;
+          const name = typeof params?.name === "string" ? params.name.trim() : "";
+          if (!name || name.length > TEAM_NAME_MAX)
+            throw CoreError.invalid("name is required");
+          const rawSlug = params?.slug;
+          if (rawSlug !== undefined && typeof rawSlug !== "string")
+            throw CoreError.invalid("slug must be a string");
+          const slug = (rawSlug ?? "").trim().toLowerCase();
+          if (slug.length > TEAM_SLUG_MAX) throw CoreError.invalid("slug is too long");
+          const last = this.#lastCreate;
+          const attempt: CreateAttempt =
+            last && last.name === name && last.slug === slug
+              ? last
+              : { name, slug, key: this.#idempotencyKey() };
+          this.#lastCreate = attempt;
+          return ctx.session.account().pipe(
+            Effect.flatMap((account) =>
+              ctx.api
+                .request(
+                  account,
+                  "POST",
+                  "/v1/comma/me/team-workspaces",
+                  createdTeamWorkspaceSchema,
+                  {
+                    name,
+                    ...(slug ? { slug } : {}),
+                    idempotency_key: attempt.key,
+                  }
+                )
+                .pipe(
+                  Effect.flatMap((created) =>
+                    Effect.gen({ self: this }, function* () {
+                      if (this.#lastCreate === attempt) this.#lastCreate = null;
+                      // The new workspace is in the list before it is selected; a failed read still selects it, and
+                      // the next read shows it.
+                      yield* this.#workspaces
+                        .refresh(Priority.asked, true)
+                        .pipe(Effect.ignore);
+                      if (!account.closed)
+                        this.#workspaces.select(account, created.workspace.id);
+                      return {
+                        workspace: toWorkspaceSummary(created.workspace),
+                        organization: created.organization,
+                      } satisfies CreatedTeamWorkspace;
+                    })
+                  )
+                )
+            )
+          );
+        },
+      },
       "teamColleagues.connect": {
         doing: true,
         run: (p) => {
@@ -283,6 +406,13 @@ export class TeamWorkspaces {
     });
   }
 
+  /** A new create's idempotency key: 128 random bits, hex. */
+  #idempotencyKey(): string {
+    const bytes = new Uint8Array(16);
+    this.#ctx.host.randomBytes(bytes);
+    return [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+  }
+
   #colleagueTopics(): Topic[] {
     return this.#ctx.kernel.store
       .liveTopics()
@@ -310,6 +440,8 @@ export class TeamWorkspaces {
             orgName: item.org_name,
             commaEmail: item.comma_email,
             invitedAt: item.invited_at ?? null,
+            invitedByName: item.invited_by_name ?? null,
+            invitedByEmail: item.invited_by_email ?? null,
           })
         );
         this.#invitations = {
@@ -339,7 +471,7 @@ export class TeamWorkspaces {
       const workspace = this.#workspaces.resolveForAccount(account.value, key, {
         strict: key !== "",
       });
-      if (!workspace || workspace.kind !== "team") {
+      if (!workspace || !getWorkspaceCapabilities(workspace).has("orgSettings")) {
         this.#colleagues.set(key, {
           status: "ready",
           workspaceId: workspace?.id ?? null,

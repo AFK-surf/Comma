@@ -124,9 +124,9 @@ defmodule Comma.Admin do
   @lookup_max_bytes 320
 
   @doc """
-  The accounts an operator's search names: a User by id, the owner of a Workspace named by its id, Salix tenant id or
-  Agent group id, and Users whose email starts with the query. Each read is an exact or prefix lookup on a unique or
-  pattern index, and the result holds at most #{@lookup_limit} accounts.
+  Find a User by id, a Workspace owner by Workspace or Group id, or Users by email prefix.
+  A Tenant id also finds Workspace owners, except in a shared Organization Tenant.
+  The result holds at most #{@lookup_limit} accounts.
   """
   @spec lookup(term()) :: {:ok, map()} | {:error, :invalid_filter}
   def lookup(query) when is_binary(query) do
@@ -170,8 +170,14 @@ defmodule Comma.Admin do
     from(workspace in Workspace,
       where:
         workspace.status != "deleted" and
-          (workspace.id == ^term or workspace.salix_tenant_id == ^term or
-             workspace.salix_group_id == ^term),
+          (workspace.id == ^term or workspace.salix_group_id == ^term or
+             (workspace.salix_tenant_id == ^term and
+                (workspace.kind != "team" or
+                   fragment(
+                     "? IS DISTINCT FROM ?",
+                     workspace.salix_tenant_id,
+                     workspace.org_salix_tenant_id
+                   )))),
       limit: ^@lookup_limit
     )
     |> Repo.all()

@@ -38,6 +38,13 @@ defmodule BridgeForTeams.Application do
     configure_salix_im_diagnostic_sink()
     SystemsRuntime.put_env(:salix_im, :organizations, BridgeForTeams.Orgs)
     SystemsRuntime.put_env(:salix_agent, :owner_alerts, BridgeForTeams.OwnerNotifications)
+
+    SystemsRuntime.put_env(
+      :salix_web,
+      :swarm_organization_drive_access,
+      BridgeForTeams.OrganizationDriveAccess
+    )
+
     configure_salix_schedule_diagnostic_sink()
     SalixStore.StationMembers.register(BridgeForTeams.StationMembers)
 

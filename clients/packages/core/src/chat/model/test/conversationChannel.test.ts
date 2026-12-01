@@ -552,6 +552,36 @@ describe("ConversationChannel", () => {
     expect(person!.createdTasks).toBeUndefined();
   });
 
+  it("preserves groupId on createdTasks for cross-group collaborative task refs", () => {
+    const [agent] = normalizeServerMessages(
+      [
+        taskMessage("agent", {
+          content: [
+            { type: "text", text: "Started a collaboration. " },
+            {
+              type: "conversation_ref",
+              presentation: "inline",
+              kind: "agent_task",
+              conversation_id: "cnv_collab_1",
+              group_id: "grp_collab_iso",
+              title: "Plan launch",
+            },
+          ],
+        }),
+      ],
+      [],
+      "user_chat",
+      "chat"
+    );
+    expect(agent!.createdTasks).toEqual([
+      {
+        conversationId: "cnv_collab_1",
+        groupId: "grp_collab_iso",
+        title: "Plan launch",
+      },
+    ]);
+  });
+
   it("names the Task a person's Quick Chat started, also on a message kept from before the core read it", () => {
     const content = [
       { type: "text", text: "Book a table for four" },

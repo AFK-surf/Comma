@@ -69,7 +69,7 @@
   },
   "meetnative": {
     "repository": "https://github.com/afk-surf/meetnative.git",
-    "revision": "fd6669ef09a92c5e0ba4f73ec7d08a679a6c9cd0"
+    "revision": "1bd0d8199384b5fb1732a7771d455bf1079cdd78"
   },
   "claudeAmd64": {
     "package": "@anthropic-ai/claude-code-linux-x64",

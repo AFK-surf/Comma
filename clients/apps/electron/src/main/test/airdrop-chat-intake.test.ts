@@ -11,6 +11,7 @@ import {
   signedIn,
   startTestCore,
 } from "@comma/core/testing";
+import type { WorkspacesValue } from "@comma/core/contract";
 import { MainChat } from "../modules/chat";
 import { approveAirDropForChat } from "../modules/airdrop/chat-intake";
 import type { AirDropOffer } from "../modules/airdrop";
@@ -219,6 +220,61 @@ describe("AirDrop to chat attachments", () => {
         },
       },
     });
+  });
+  it("names the chat's workspace and refuses the files when it goes away or the app leaves it during the offer", async () => {
+    const team = {
+      id: "wsp_1",
+      groupId: "grp_1",
+      name: "Team",
+      kind: "team" as const,
+      orgName: "Acme",
+    };
+    const own = {
+      id: "wsp_own",
+      groupId: "grp_own",
+      name: "Own",
+      kind: "standard" as const,
+    };
+    for (const after of [
+      // The person left the organization while the offer waited.
+      {
+        status: "ready" as const,
+        activeWorkspaceId: null,
+        workspaces: [own],
+        lost: team,
+      },
+      // The app switched to the person's own workspace while the offer waited.
+      { status: "ready" as const, activeWorkspaceId: own.id, workspaces: [own, team] },
+    ]) {
+      const h = harness({ view: true });
+      await h.retained;
+      let workspaces: WorkspacesValue = {
+        status: "ready",
+        activeWorkspaceId: team.id,
+        workspaces: [own, team],
+      };
+      h.reception.confirm.mockImplementation(async () => {
+        workspaces = after;
+        return true;
+      });
+      const intake = await approveAirDropForChat({
+        ...h.options,
+        workspaces: () => workspaces,
+        locale: "en",
+      });
+      expect(intake).toBeUndefined();
+      expect(h.reception.confirm).toHaveBeenCalledWith(
+        expect.objectContaining({ workspaceLabel: "Acme", workspaceKind: "team" }),
+        h.controller.signal
+      );
+      expect(h.reception.fail).toHaveBeenCalledWith(offer.requestId, "workspace");
+      expect(
+        await h.sessionWhen(
+          (state) => state !== undefined && state.attachmentIntakeInFlight !== true
+        )
+      ).toMatchObject({ draftAttachments: [] });
+      expect(h.picker.importForChat).not.toHaveBeenCalled();
+    }
   });
   it("declining preserves the draft and leaves no pending attachment intake", async () => {
     const h = harness({ view: true });

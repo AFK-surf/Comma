@@ -247,8 +247,7 @@ defmodule SalixAgent.AccountPool do
     end
   end
 
-  def compatible_runtimes("anthropic_messages"), do: ["claude"]
-  def compatible_runtimes(_), do: []
+  defdelegate compatible_runtimes(protocol), to: Store
 
   defp usable_codex?(record),
     do:
@@ -1501,6 +1500,16 @@ defmodule SalixAgent.AccountPool do
     end
   end
 
+  @doc "The catalog entries served by at least one enabled platform API key."
+  def platform_catalog_models(models) do
+    with {:ok, keys} <- Store.usable_api_keys(@platform) do
+      {:ok,
+       Enum.filter(models, fn model ->
+         Enum.any?(keys, &match?({:ok, _, _}, key_route(&1, model["id"])))
+       end)}
+    end
+  end
+
   # Every enabled platform key that serves the model, in serving order
   # (higher `priority` first, then by id), so a failure before output moves
   # to the next. In `deduct`
@@ -2592,14 +2601,10 @@ defmodule SalixAgent.AccountPool do
                       subscription_sign_in(provider, record)
 
                     _ ->
-                      SalixAgent.LLM.Error.http(
-                        provider,
-                        503,
-                        "subscription accounts unavailable"
-                      )
+                      SalixAgent.LLM.Error.subscription_accounts_unavailable(provider)
                   end
                 else
-                  SalixAgent.LLM.Error.http(provider, 503, "subscription accounts unavailable")
+                  SalixAgent.LLM.Error.subscription_accounts_unavailable(provider)
                 end
 
               unavailable =

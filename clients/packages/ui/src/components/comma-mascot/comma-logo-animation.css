@@ -4,7 +4,7 @@
    of the 730-unit view box. A caller's class sizes and colours the mark over
    these defaults, whatever the stylesheet order. */
 :where(.comma-logo-animation) {
-  --comma-logo-cycle: 3.6s;
+  --comma-logo-cycle: 3.4s;
 
   position: relative;
   display: block;
@@ -36,6 +36,10 @@
   fill: currentColor;
 }
 
+.comma-logo-animation__comma-crescent {
+  opacity: 0;
+}
+
 .comma-logo-animation__nested-aperture {
   fill: var(--color-bg-primary);
 }
@@ -46,7 +50,7 @@
   transform-origin: 606.44863px 595.56644px;
 }
 
-/* The default cycle (a 2s zoom, then a 1.4s hold) is one pair of keyframes
+/* The default cycle (a 2s zoom, then a 1.4s hold) is one set of keyframes
    shared by every mark. A mark with its own timing names its own keyframes
    through the two custom properties; the others must not, because adding or
    removing @keyframes restyles every animated element in the document.
@@ -86,11 +90,199 @@
   }
 }
 
+@keyframes comma-logo-outer-exit {
+  0%,
+  30% {
+    opacity: 1;
+  }
+
+  30.8824%,
+  100% {
+    opacity: 0;
+  }
+}
+
+@keyframes comma-logo-nested-fade {
+  0%,
+  17.6072% {
+    opacity: 0;
+  }
+
+  23.9723%,
+  100% {
+    opacity: 1;
+  }
+}
+
+@keyframes comma-logo-aperture-handoff {
+  0% {
+    animation-timing-function: step-end;
+    opacity: 1;
+  }
+
+  29.0882%,
+  100% {
+    opacity: 0;
+  }
+}
+
+@keyframes comma-logo-tail-morph {
+  0% {
+    animation-timing-function: step-end;
+    d: path(
+      "M520.57 663.55C460.61 653.32 415.61 603.12 411.97 542.41C408.33 481.70 447.00 426.48 505.30 409.16C563.60 391.83 626.15 416.96 656.26 469.81C686.37 522.66 676.09 589.28 631.45 630.60C600.92 662.61 550.31 698.19 480.18 708.08C477.45 708.47 475.90 705.16 477.95 703.31C490.73 691.75 505.73 678.04 520.57 663.55Z"
+    );
+    opacity: 1;
+  }
+
+  14.1176% {
+    animation-timing-function: cubic-bezier(0.45, 0, 0.55, 1);
+    d: path(
+      "M520.57 663.55C460.61 653.32 415.61 603.12 411.97 542.41C408.33 481.70 447.00 426.48 505.30 409.16C563.60 391.83 626.15 416.96 656.26 469.81C686.37 522.66 676.09 589.28 631.45 630.60C600.92 662.61 550.31 698.19 480.18 708.08C477.45 708.47 475.90 705.16 477.95 703.31C490.73 691.75 505.73 678.04 520.57 663.55Z"
+    );
+    opacity: 1;
+  }
+
+  27.9412% {
+    animation-timing-function: step-end;
+    d: path(
+      "M520.44 664.27C460.15 653.99 414.90 603.51 411.24 542.46C407.57 481.40 446.46 425.88 505.09 408.45C563.72 391.03 626.62 416.30 656.90 469.45C687.17 522.59 676.83 589.59 631.95 631.13C601.95 658.90 560.74 671.15 520.44 664.27C520.44 664.27 520.44 664.27 520.44 664.27C520.44 664.27 520.44 664.27 520.44 664.27Z"
+    );
+    opacity: 1;
+  }
+
+  29.0882%,
+  100% {
+    d: path(
+      "M520.44 664.27C460.15 653.99 414.90 603.51 411.24 542.46C407.57 481.40 446.46 425.88 505.09 408.45C563.72 391.03 626.62 416.30 656.90 469.45C687.17 522.59 676.83 589.59 631.95 631.13C601.95 658.90 560.74 671.15 520.44 664.27C520.44 664.27 520.44 664.27 520.44 664.27C520.44 664.27 520.44 664.27 520.44 664.27Z"
+    );
+    opacity: 0;
+  }
+}
+
+@keyframes comma-logo-crescent {
+  0% {
+    animation-timing-function: step-end;
+    d: path(
+      "M632.96 630.19C580.71 679.58 498.50 677.88 448.33 626.39C398.16 574.89 398.62 492.66 449.35 441.72C500.09 390.79 582.31 390.00 634.01 439.96C685.71 489.92 687.73 572.13 638.55 624.57C637.42 625.78 635.53 625.87 634.29 624.78C633.05 623.68 632.90 621.80 633.95 620.52C652.31 598.32 640.91 564.56 612.85 558.02C584.79 551.48 559.65 576.73 566.30 604.76C572.95 632.79 606.76 644.05 628.89 625.61C630.16 624.55 632.04 624.69 633.14 625.93C634.24 627.16 634.16 629.05 632.96 630.19Z"
+    );
+    opacity: 0;
+  }
+
+  29.0882% {
+    d: path(
+      "M632.96 630.19C580.71 679.58 498.50 677.88 448.33 626.39C398.16 574.89 398.62 492.66 449.35 441.72C500.09 390.79 582.31 390.00 634.01 439.96C685.71 489.92 687.73 572.13 638.55 624.57C637.42 625.78 635.53 625.87 634.29 624.78C633.05 623.68 632.90 621.80 633.95 620.52C652.31 598.32 640.91 564.56 612.85 558.02C584.79 551.48 559.65 576.73 566.30 604.76C572.95 632.79 606.76 644.05 628.89 625.61C630.16 624.55 632.04 624.69 633.14 625.93C634.24 627.16 634.16 629.05 632.96 630.19Z"
+    );
+    opacity: 1;
+  }
+
+  29.4118% {
+    d: path(
+      "M623.98 637.94C569.29 681.02 490.50 674.03 444.24 622.00C397.99 569.97 400.26 490.91 449.44 441.63C498.62 392.35 577.68 389.91 629.80 436.07C681.92 482.22 689.07 560.99 646.10 615.77C645.15 616.99 643.43 617.31 642.10 616.50C640.77 615.69 640.26 614.02 640.90 612.61C652.11 587.95 636.48 559.44 609.66 555.62C582.85 551.80 559.88 574.81 563.75 601.62C567.63 628.43 596.17 644.00 620.81 632.74C622.22 632.10 623.89 632.61 624.70 633.93C625.51 635.26 625.20 636.98 623.98 637.94Z"
+    );
+    opacity: 1;
+  }
+
+  30.0000% {
+    d: path(
+      "M615.76 643.91C559.49 681.58 483.83 670.39 440.87 618.05C397.91 565.71 401.69 489.32 449.60 441.48C497.51 393.63 573.91 389.96 626.19 432.98C678.47 476.01 689.55 551.69 651.82 607.91C650.99 609.13 649.41 609.60 648.06 609.01C646.70 608.43 645.95 606.96 646.28 605.52C652.20 579.52 633.61 554.33 607.02 552.33C580.43 550.33 558.28 572.45 560.25 599.05C562.21 625.64 587.37 644.26 613.38 638.38C614.82 638.05 616.29 638.80 616.87 640.16C617.46 641.51 616.99 643.09 615.76 643.91Z"
+    );
+    opacity: 1;
+  }
+
+  30.8824% {
+    d: path(
+      "M607.50 649.01C550.18 681.54 477.63 666.63 437.78 614.13C397.92 561.63 403.06 487.75 449.80 441.28C496.54 394.80 570.45 390.08 622.72 430.23C674.99 470.37 689.49 543.00 656.64 600.14C655.94 601.38 654.48 601.96 653.12 601.56C651.75 601.15 650.85 599.87 650.93 598.45C652.39 571.62 631.33 548.92 604.47 548.38C577.60 547.84 555.64 569.68 556.03 596.54C556.42 623.41 579.00 644.60 605.84 643.28C607.26 643.21 608.54 644.13 608.93 645.49C609.33 646.85 608.74 648.31 607.50 649.01Z"
+    );
+    opacity: 1;
+  }
+
+  32.0588% {
+    d: path(
+      "M599.77 653.07C541.85 681.02 472.21 663.01 435.11 610.49C398.00 557.96 404.31 486.31 450.01 441.06C495.72 395.82 567.43 390.25 619.58 427.89C671.73 465.53 689.02 535.35 660.48 592.98C659.86 594.21 658.50 594.89 657.15 594.62C655.79 594.36 654.78 593.23 654.67 591.85C652.54 564.57 629.45 543.70 602.09 544.32C574.73 544.94 552.61 566.83 551.72 594.19C550.82 621.54 571.44 644.84 598.71 647.25C600.08 647.37 601.21 648.40 601.45 649.75C601.70 651.11 601.01 652.47 599.77 653.07Z"
+    );
+    opacity: 1;
+  }
+
+  33.5294% {
+    d: path(
+      "M592.88 656.15C534.73 680.22 467.67 659.72 432.90 607.26C398.13 554.79 405.39 485.05 450.22 440.86C495.05 396.68 564.89 390.44 616.84 425.97C668.80 461.49 688.32 528.84 663.40 586.65C662.87 587.89 661.58 588.63 660.24 588.48C658.90 588.33 657.81 587.31 657.57 585.98C652.57 558.48 627.88 539.00 599.96 540.54C572.05 542.08 549.65 564.16 547.70 592.04C545.76 619.93 564.88 644.91 592.30 650.31C593.63 650.57 594.63 651.67 594.76 653.01C594.90 654.36 594.13 655.63 592.88 656.15Z"
+    );
+    opacity: 1;
+  }
+
+  35.2941% {
+    d: path(
+      "M586.93 658.45C528.76 679.28 463.92 656.82 431.10 604.47C398.27 552.11 406.30 483.97 450.40 440.68C494.49 397.39 562.77 390.62 614.51 424.41C666.25 458.19 687.51 523.43 665.61 581.21C665.13 582.45 663.91 583.25 662.58 583.18C661.25 583.11 660.11 582.19 659.77 580.90C652.50 553.33 626.53 534.92 598.11 537.19C569.68 539.47 546.97 561.77 544.17 590.15C541.37 618.52 559.30 644.83 586.73 652.61C588.02 652.97 588.92 654.12 588.96 655.46C589.01 656.79 588.19 658.00 586.93 658.45Z"
+    );
+    opacity: 1;
+  }
+
+  37.6471% {
+    d: path(
+      "M581.28 660.33C523.24 678.19 460.52 654.01 429.48 601.82C398.45 549.62 407.16 482.97 450.58 440.51C493.99 398.05 560.82 390.82 612.32 423.00C663.81 455.19 686.58 518.44 667.43 576.06C667.02 577.32 665.85 578.16 664.53 578.16C663.21 578.17 662.04 577.33 661.62 576.08C652.35 548.53 625.25 531.06 596.33 533.98C567.41 536.91 544.36 559.45 540.79 588.30C537.22 617.15 554.08 644.63 581.42 654.51C582.66 654.96 583.47 656.15 583.44 657.47C583.41 658.79 582.54 659.94 581.28 660.33Z"
+    );
+    opacity: 1;
+  }
+
+  40.5882% {
+    d: path(
+      "M576.41 661.72C518.60 677.11 457.69 651.55 428.15 599.53C398.62 547.51 407.90 482.11 450.73 440.36C493.57 398.60 559.18 391.00 610.43 421.85C661.68 452.70 685.67 514.25 668.82 571.64C668.45 572.90 667.32 573.78 666.02 573.84C664.71 573.90 663.51 573.13 663.03 571.91C652.13 544.44 624.12 527.74 594.78 531.20C565.43 534.66 542.08 557.43 537.87 586.67C533.66 615.92 549.64 644.34 576.82 655.94C578.02 656.45 578.77 657.68 578.68 658.98C578.58 660.29 577.67 661.39 576.41 661.72Z"
+    );
+    opacity: 1;
+  }
+
+  44.1176% {
+    d: path(
+      "M572.52 662.69C514.96 676.15 455.50 649.57 427.14 597.71C398.77 545.85 408.48 481.44 450.86 440.23C493.24 399.03 557.90 391.15 608.94 420.96C659.98 450.78 684.87 510.97 669.80 568.12C669.47 569.38 668.38 570.30 667.08 570.40C665.78 570.50 664.56 569.78 664.03 568.59C651.90 541.23 623.21 525.11 593.53 528.98C563.85 532.85 540.26 555.79 535.55 585.35C530.84 614.91 546.14 644.04 573.15 656.94C574.32 657.50 575.01 658.74 574.87 660.04C574.73 661.33 573.79 662.40 572.52 662.69Z"
+    );
+    opacity: 1;
+  }
+
+  48.8235% {
+    d: path(
+      "M569.41 663.38C512.10 675.32 453.79 647.96 426.35 596.24C398.91 544.53 408.94 480.90 450.96 440.14C492.98 399.37 556.88 391.28 607.74 420.27C658.60 449.27 684.18 508.39 670.51 565.31C670.20 566.57 669.14 567.51 667.85 567.64C666.56 567.78 665.32 567.09 664.76 565.92C651.67 538.67 622.46 523.01 592.52 527.21C562.58 531.40 538.79 554.48 533.69 584.27C528.59 614.07 543.36 643.75 570.20 657.66C571.35 658.25 572.00 659.51 571.83 660.80C571.65 662.08 570.68 663.12 569.41 663.38Z"
+    );
+    opacity: 1;
+  }
+
+  54.1176% {
+    d: path(
+      "M567.73 663.72C510.56 674.85 452.87 647.08 425.93 595.45C398.98 543.81 409.19 480.61 451.02 440.08C492.84 399.55 556.34 391.35 607.09 419.91C657.85 448.47 683.79 507.00 670.86 563.79C670.58 565.05 669.53 565.99 668.24 566.15C666.96 566.30 665.71 565.63 665.13 564.48C651.54 537.29 622.05 521.88 591.97 526.24C561.89 530.60 538.00 553.76 532.69 583.68C527.38 613.61 541.85 643.57 568.60 658.01C569.74 658.63 570.37 659.89 570.17 661.17C569.98 662.45 569.00 663.47 567.73 663.72Z"
+    );
+    opacity: 1;
+  }
+
+  58.8235%,
+  100% {
+    d: path(
+      "M567.32 663.80C510.19 674.74 452.65 646.87 425.83 595.25C399.00 543.64 409.25 480.54 451.03 440.07C492.81 399.60 556.21 391.36 606.94 419.82C657.67 448.27 683.70 506.66 670.95 563.42C670.66 564.68 669.62 565.63 668.33 565.79C667.05 565.95 665.80 565.28 665.22 564.13C651.51 536.96 621.95 521.60 591.84 526.01C561.73 530.41 537.80 553.58 532.45 583.54C527.09 613.50 541.49 643.53 568.21 658.10C569.35 658.72 569.97 659.98 569.77 661.26C569.57 662.54 568.59 663.56 567.32 663.80Z"
+    );
+    opacity: 1;
+  }
+}
+
 .comma-logo-animation__scene {
   animation: var(--comma-logo-zoom-animation, comma-logo-zoom) var(--comma-logo-cycle)
     var(--motion-loop-logo-zoom) infinite;
   transform: translate(0, 0) scale(1);
   transform-origin: 0 0;
+}
+
+.comma-logo-animation__outer {
+  animation: comma-logo-outer-exit var(--comma-logo-cycle) steps(2) infinite;
+}
+
+.comma-logo-animation__comma {
+  animation: comma-logo-tail-morph var(--comma-logo-cycle) steps(28) infinite;
+}
+
+.comma-logo-animation__comma-crescent {
+  animation: comma-logo-crescent var(--comma-logo-cycle) steps(10) infinite;
+}
+
+.comma-logo-animation__nested-aperture {
+  animation: comma-logo-aperture-handoff var(--comma-logo-cycle) steps(1) infinite;
 }
 
 /* The next comma grows from (606.44863, 595.56644) of the view box.
@@ -108,17 +300,40 @@
 .comma-logo-animation__nested-comma,
 .comma-logo-animation__aperture {
   transform: scale(0);
+  animation:
+    var(--comma-logo-nested-animation, comma-logo-nested) var(--comma-logo-cycle)
+      var(--motion-loop-logo-zoom) infinite,
+    comma-logo-nested-fade var(--comma-logo-cycle) steps(13) infinite;
+}
+
+.comma-logo-animation[data-own-cycle="true"] .comma-logo-animation__outer,
+.comma-logo-animation[data-own-cycle="true"] .comma-logo-animation__comma,
+.comma-logo-animation[data-own-cycle="true"] .comma-logo-animation__comma-crescent,
+.comma-logo-animation[data-own-cycle="true"] .comma-logo-animation__nested-aperture {
+  animation: none;
+}
+
+.comma-logo-animation[data-own-cycle="true"] .comma-logo-animation__nested-comma,
+.comma-logo-animation[data-own-cycle="true"] .comma-logo-animation__aperture {
   animation: var(--comma-logo-nested-animation, comma-logo-nested)
     var(--comma-logo-cycle) var(--motion-loop-logo-zoom) infinite;
 }
 
 .comma-logo-animation__scene,
+.comma-logo-animation__outer,
+.comma-logo-animation__comma,
+.comma-logo-animation__comma-crescent,
+.comma-logo-animation__nested-aperture,
 .comma-logo-animation__nested-comma,
 .comma-logo-animation__aperture {
   animation-delay: var(--comma-logo-delay, 0s);
 }
 
 .comma-logo-animation[data-paused="true"] .comma-logo-animation__scene,
+.comma-logo-animation[data-paused="true"] .comma-logo-animation__outer,
+.comma-logo-animation[data-paused="true"] .comma-logo-animation__comma,
+.comma-logo-animation[data-paused="true"] .comma-logo-animation__comma-crescent,
+.comma-logo-animation[data-paused="true"] .comma-logo-animation__nested-aperture,
 .comma-logo-animation[data-paused="true"] .comma-logo-animation__nested-comma,
 .comma-logo-animation[data-paused="true"] .comma-logo-animation__aperture {
   animation-play-state: paused;
@@ -126,6 +341,10 @@
 
 @media (prefers-reduced-motion: reduce) {
   .comma-logo-animation__scene,
+  .comma-logo-animation__outer,
+  .comma-logo-animation__comma,
+  .comma-logo-animation__comma-crescent,
+  .comma-logo-animation__nested-aperture,
   .comma-logo-animation__nested-comma,
   .comma-logo-animation__aperture {
     animation: none;
@@ -134,6 +353,10 @@
 }
 
 :root[data-comma-reduced-motion="true"] .comma-logo-animation__scene,
+:root[data-comma-reduced-motion="true"] .comma-logo-animation__outer,
+:root[data-comma-reduced-motion="true"] .comma-logo-animation__comma,
+:root[data-comma-reduced-motion="true"] .comma-logo-animation__comma-crescent,
+:root[data-comma-reduced-motion="true"] .comma-logo-animation__nested-aperture,
 :root[data-comma-reduced-motion="true"] .comma-logo-animation__nested-comma,
 :root[data-comma-reduced-motion="true"] .comma-logo-animation__aperture {
   animation: none;

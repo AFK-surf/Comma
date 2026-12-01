@@ -8,7 +8,7 @@ defmodule SalixAgent.SandboxesGatingTest do
   """
   use SystemsClock.Case, async: false
 
-  alias SalixAgent.{ToolDisclosure, ToolPolicy}
+  alias SalixAgent.{Sandboxes, ToolDisclosure, ToolPolicy}
 
   defmodule SandboxesOn do
     @moduledoc false
@@ -55,6 +55,14 @@ defmodule SalixAgent.SandboxesGatingTest do
     |> ToolDisclosure.materialize_prepared(:internal, ctx, im_entries, [])
     |> Map.fetch!("tools")
     |> Enum.map(& &1["name"])
+  end
+
+  test "a Responses API key on a workspace account has no sandbox runtime" do
+    assert Sandboxes.account_runtime(%{
+             "credential" => "api_key",
+             "source" => "openai",
+             "protocol" => "responses"
+           }) == nil
   end
 
   test "the Cloud VM's tool is offered only where the Cloud VM is a place" do
@@ -223,7 +231,16 @@ defmodule SalixAgent.SandboxesGatingTest do
     {:ok, cold} = SalixAgent.RoundConfig.build_round_snapshot(agent, %{})
     assert sandbox_providers(cold.session_config.system_prompt) == [~s("codex")]
 
-    # Nothing changed: the snapshot is kept.
+    # A normal Responses API key cannot be lent to a sandbox.
+    assert {:ok, _} =
+             SalixAgent.SubscriptionStore.create(tenant, %{
+               "id" => "responses-key",
+               "credential" => "api_key",
+               "source" => "openai",
+               "protocol" => "responses",
+               "disabled" => false
+             })
+
     assert {:ok, ^cold} = SalixAgent.RoundConfig.refresh_round_snapshot(agent, cold, %{})
 
     lend(tenant, "claude-team", "claude")

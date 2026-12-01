@@ -40,21 +40,26 @@ describe("the person's presence at the desktop", () => {
     await t.time.pass(ACTIVITY_REPORT_MS, 1_000);
     expect(t.reports()).toBe(2);
 
-    // Five minutes without input: the person is away.
-    t.desktop!.person = { idleSeconds: 300, homeRepliesShown: true };
+    // Just under two minutes without input: still at the computer.
+    t.desktop!.person = { idleSeconds: 119, homeRepliesShown: true };
     await t.time.pass(ACTIVITY_REPORT_MS, 1_000);
-    expect(t.reports()).toBe(2);
+    expect(t.reports()).toBe(3);
+
+    // Two minutes without input: the person is away.
+    t.desktop!.person = { idleSeconds: 120, homeRepliesShown: true };
+    await t.time.pass(ACTIVITY_REPORT_MS, 1_000);
+    expect(t.reports()).toBe(3);
 
     // Back, but a Home reply would not reach them (window closed, notifications off).
     t.desktop!.person = { idleSeconds: 3, homeRepliesShown: false };
     await t.time.pass(ACTIVITY_REPORT_MS, 1_000);
-    expect(t.reports()).toBe(2);
+    expect(t.reports()).toBe(3);
 
     t.desktop!.person = { idleSeconds: 3, homeRepliesShown: true };
     await t.time.pass(ACTIVITY_REPORT_MS, 1_000);
-    expect(t.reports()).toBe(3);
+    expect(t.reports()).toBe(4);
     // The report carries the session it is for, never a credential of its own.
-    expect(t.host.api.seen("POST", PATH)[2]!.lease.sessionId).toBe("session-user-1");
+    expect(t.host.api.seen("POST", PATH)[3]!.lease.sessionId).toBe("session-user-1");
   });
 
   it("asks nothing while signed out, and tells the session of a refused report", async () => {

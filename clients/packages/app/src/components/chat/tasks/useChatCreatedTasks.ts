@@ -29,6 +29,8 @@ export type ChatCreatedTask = {
    */
   archiveVersion: number | undefined;
   conversationId: string;
+  /** Isolated Group id when the Task runs outside the chat's Group (e.g. a Collaborative Task). */
+  groupId?: string | undefined;
   /** Message that announced the task; the reveal highlights it. */
   messageId: string | undefined;
   /** Needs review and unseen since it last updated; drives the blue dot. */
@@ -61,6 +63,7 @@ const NO_TASKS: readonly ChatCreatedTask[] = [];
 
 type CreatedTaskRef = {
   conversationId: string;
+  groupId: string | undefined;
   messageId: string | undefined;
   requestTurnKey: string | undefined;
   title: string | undefined;
@@ -114,6 +117,7 @@ export function useChatCreatedTasks({
         seen.add(task.conversationId);
         refs.push({
           conversationId: task.conversationId,
+          groupId: task.groupId,
           messageId: message.messageId,
           requestTurnKey,
           title: task.title,
@@ -132,7 +136,7 @@ export function useChatCreatedTasks({
   // The rows and marks of the Tasks this conversation created, from the live
   // projection and the reader's marks: a change to any other Task renders
   // nothing here.
-  const projectedTasks = useProjectedTasks(groupId, createdIds);
+  const projectedTasks = useProjectedTasks(groupId, createdRefs);
   const seenReviewMarks = useTaskReviewSeenMarksOf(createdIds);
   const dismissed = useDismissedPanelTasks(createdIds);
 
@@ -203,6 +207,9 @@ export function useChatCreatedTasks({
         statusBucket === "needs_review" &&
         taskReviewNeedsAttention(seenReviewMarks, ref.conversationId, updatedAt);
       const title = known?.title ?? projected?.title ?? ref.title ?? "";
+      const resolvedGroupId = known?.group_id ?? projected?.groupId ?? ref.groupId;
+      const taskGroupId =
+        resolvedGroupId && resolvedGroupId !== groupId ? resolvedGroupId : undefined;
       // A task whose facts held keeps its object. Tasks rarely move, so the
       // same slot is tried first and the index is only built when it misses.
       let before = previous[next.length];
@@ -213,6 +220,7 @@ export function useChatCreatedTasks({
       next.push(
         before &&
           before.archiveVersion === archiveVersion &&
+          before.groupId === taskGroupId &&
           before.messageId === ref.messageId &&
           before.needsAttention === needsAttention &&
           before.loopStop?.text === loopStop?.text &&
@@ -231,6 +239,7 @@ export function useChatCreatedTasks({
           : {
               archiveVersion,
               conversationId: ref.conversationId,
+              ...(taskGroupId === undefined ? {} : { groupId: taskGroupId }),
               messageId: ref.messageId,
               needsAttention,
               loopStop,
@@ -252,6 +261,7 @@ export function useChatCreatedTasks({
     commaMessages,
     createdRefs,
     dismissed,
+    groupId,
     locale,
     projectedTasks,
     seenReviewMarks,
@@ -274,17 +284,21 @@ const NO_PROJECTED_TASKS: ReadonlyMap<string, ProjectedTask> = new Map();
  */
 function useProjectedTasks(
   groupId: string,
-  ids: readonly string[]
+  refs: readonly CreatedTaskRef[]
 ): ReadonlyMap<string, ProjectedTask> {
   const last = useRef(NO_PROJECTED_TASKS);
   return useTopicSelect({ topic: "tasks", workspace: "" }, (value) => {
-    if (ids.length === 0) return NO_PROJECTED_TASKS;
-    const wanted = new Set(ids);
+    if (refs.length === 0) return NO_PROJECTED_TASKS;
+    const expectedGroupById = new Map(
+      refs.map((ref) => [ref.conversationId, ref.groupId ?? groupId] as const)
+    );
     const rows = new Map<string, ProjectedTask>();
     for (const item of value?.items ?? []) {
+      const expectedGroup = expectedGroupById.get(item.conversationId);
       if (
-        item.groupId === groupId &&
-        wanted.has(item.conversationId) &&
+        expectedGroup !== undefined &&
+        (item.groupId === expectedGroup ||
+          (expectedGroup === groupId && Boolean(item.together?.length))) &&
         !rows.has(item.conversationId)
       ) {
         rows.set(item.conversationId, item);

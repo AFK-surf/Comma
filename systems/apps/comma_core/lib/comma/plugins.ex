@@ -29,7 +29,7 @@ defmodule Comma.Plugins do
 
       plugins =
         definitions
-        |> Enum.filter(&(product_plugin?(&1) and ClientCapabilities.allows?(client, &1)))
+        |> Enum.filter(&(product_plugin?(&1) and offered_to_client?(workspace, client, &1)))
         |> Enum.map(&public_plugin(&1, enablement_by_id, installed_plugin_ids))
 
       {:ok, plugins}
@@ -89,8 +89,13 @@ defmodule Comma.Plugins do
     with {:ok, workspace} <- Workspaces.authorize(user, session, workspace_id),
          :ok <- validate_plugin_id(plugin_id),
          {:ok, definition} <- get_product_definition(workspace, plugin_id) do
-      if ClientCapabilities.allows?(client, definition), do: :ok, else: {:error, :not_found}
+      if offered_to_client?(workspace, client, definition), do: :ok, else: {:error, :not_found}
     end
+  end
+
+  defp offered_to_client?(workspace, client, definition) do
+    ClientCapabilities.allows?(client, definition) and
+      (workspace["kind"] != "team" or not device_local?(definition))
   end
 
   @doc """

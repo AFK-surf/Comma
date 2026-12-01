@@ -7,6 +7,7 @@ defmodule CommaWeb.TeamWorkspacesWebTest do
   alias Comma.Data.{TaskRequest, Workspace}
   alias Comma.{Repo, TeamWorkspaces, Workspaces}
   alias CommaWeb.{CftBridgeTools, Router, TaskRequestReceipts, TaskRequestTools}
+  alias SalixStore.Ids
 
   defmodule FakeCftBridge do
     @behaviour Comma.Ports.CftBridge
@@ -18,6 +19,10 @@ defmodule CommaWeb.TeamWorkspacesWebTest do
     def claim_pending_bindings(uid, email), do: call(:claim_pending_bindings, {uid, email})
     @impl true
     def list_pending_invitations(uid), do: call(:list_pending_invitations, uid)
+    @impl true
+    def check_org_slug_availability(uid, slug),
+      do: call(:check_org_slug_availability, {uid, slug})
+
     @impl true
     def accept_member_binding(params), do: call(:accept_member_binding, params)
     @impl true
@@ -37,6 +42,16 @@ defmodule CommaWeb.TeamWorkspacesWebTest do
     @impl true
     def send_to_swarm(org_id, bft_uid, swarm_id, payload),
       do: call(:send_to_swarm, {org_id, bft_uid, swarm_id, payload})
+
+    @impl true
+    def create_self_serve_team_workspace(principal, params),
+      do: call(:create_self_serve_team_workspace, {principal, params})
+
+    @impl true
+    def sole_owner_orgs_for_comma_user(uid), do: call(:sole_owner_orgs_for_comma_user, uid)
+
+    @impl true
+    def get_org_icon(org_id), do: call(:get_org_icon, org_id)
   end
 
   setup do
@@ -48,6 +63,10 @@ defmodule CommaWeb.TeamWorkspacesWebTest do
 
     on_exit(fn ->
       Ecto.Adapters.SQL.Sandbox.stop_owner(billing_owner)
+
+      if SystemsRuntime.Proc.whereis(BillingCore.Repo),
+        do: Ecto.Adapters.SQL.Sandbox.mode(BillingCore.Repo, :auto)
+
       CommaWeb.TestRepoSandbox.stop_owner(comma_owner)
 
       if prev_bridge,
@@ -66,12 +85,12 @@ defmodule CommaWeb.TeamWorkspacesWebTest do
     {user, session["token"]}
   end
 
-  defp provision_active_team!(user, org_id, org_name, bft_uid) do
+  defp provision_active_team!(user, org_id, org_name, bft_uid, tenant_id \\ Ids.new_tenant_id()) do
     {:ok, ws} =
       TeamWorkspaces.provision_for_member(%{
         org_id: org_id,
         org_name: org_name,
-        org_salix_tenant_id: "tnt_#{org_id}",
+        org_salix_tenant_id: tenant_id,
         bft_user_id: bft_uid,
         comma_user_id: user["id"],
         binding_id: "bnd_#{bft_uid}",
@@ -90,6 +109,93 @@ defmodule CommaWeb.TeamWorkspacesWebTest do
       |> put_req_header("content-type", "application/json")
 
     Router.call(conn, Router.init([]))
+  end
+
+  test "Workspace grants preserve personal and organization admission and shared reads" do
+    {owner, token} = create_user_and_token!("capability_owner")
+    {other, other_token} = create_user_and_token!("capability_other")
+    {:ok, standard} = Workspaces.create_for_user(owner["id"], %{"name" => "Personal"})
+    {:ok, guest} = Workspaces.create_guest_for_user(owner["id"], Ids.new_tenant_id())
+    team = provision_active_team!(owner, unique("capability_org"), "Example", "bft_capability")
+
+    personal =
+      ~w(personal_billing personal_llm_accounts local_computers voice personal_im
+                  public_shares external_collaboration external_task_requests personal_recommendations)a
+
+    org = ~w(org_billing org_model_policy org_task_requests team_admin)a
+
+    for workspace <- [standard, guest, team] do
+      id = workspace["id"]
+      from(w in Workspace, where: w.id == ^id) |> Repo.update_all(set: [status: "active"])
+      team? = workspace["kind"] == "team"
+
+      for capability <- [:workspace | personal ++ org] do
+        expected =
+          cond do
+            capability == :workspace -> :ok
+            capability in personal and not team? -> :ok
+            capability in org and team? -> :ok
+            capability == :personal_billing -> {:error, :team_workspace_billing_managed_by_org}
+            capability == :team_admin -> {:error, :not_team_workspace}
+            true -> {:error, :forbidden}
+          end
+
+        case expected do
+          :ok ->
+            assert {:ok, %{"id" => ^id}} =
+                     Workspaces.authorize_capability(owner, %{}, id, capability)
+
+          error ->
+            assert Workspaces.authorize_capability(owner, %{}, id, capability) == error
+        end
+      end
+
+      assert {:error, :forbidden} =
+               Workspaces.authorize_capability(owner, %{}, id, :unclassified)
+
+      assert {:error, :forbidden} =
+               Workspaces.authorize_capability(other, %{}, id, :personal_billing)
+
+      path = "/v1/comma/workspaces/#{id}"
+      assert call_router(:get, path <> "/billing/summary", token).status == 200
+      assert call_router(:get, path <> "/subscription-accounts", token).status == 200
+      assert call_router(:get, path <> "/subscription-accounts", other_token).status == 403
+      assert call_router(:get, path <> "/not-a-route", token).status == 404
+    end
+
+    assert {:error, :not_found} =
+             Workspaces.authorize_capability(owner, %{}, "wsp_missing", :personal_billing)
+
+    assert call_router(:get, "/v1/comma/workspaces/wsp_missing/subscription-accounts", token).status ==
+             404
+  end
+
+  test "a Team Workspace cannot install a still.fail station" do
+    {owner, token} = create_user_and_token!("station_owner")
+    team = provision_active_team!(owner, unique("station_org"), "Example", "bft_station")
+    tenant_id = team["salix_tenant_id"]
+    group_id = team["default_group_id"]
+
+    assert {:ok, _} =
+             Salix.Control.Tenants.create_preallocated(
+               %{"name" => "Example", "product" => "cft"},
+               tenant_id
+             )
+
+    assert {:ok, _} =
+             Salix.Control.Groups.create_preallocated(%{"name" => "Example"}, tenant_id, group_id)
+
+    path = "/v1/comma/workspaces/#{team["id"]}/plugins/stillfail/install"
+
+    response = call_router(:post, path, token, %{"contract" => "unified_v1"})
+    assert response.status == 403
+    assert Jason.decode!(response.resp_body)["error"] == "forbidden"
+  end
+
+  test "Workspace routes require an explicit policy at registration" do
+    assert_raise ArgumentError, ~r/declare a Workspace authorization policy/, fn ->
+      CommaWeb.WorkspaceRoutes.route_options!("/v1/comma/workspaces/:workspace_id/future", [])
+    end
   end
 
   test "all 8 personal billing endpoints return 403 team_workspace_billing_managed_by_org and summary returns managed_by_org" do
@@ -139,7 +245,15 @@ defmodule CommaWeb.TeamWorkspacesWebTest do
 
     # Verify colleague list & connect Contract B shape
     {colleague, _ctoken} = create_user_and_token!("bill_colleague")
-    colleague_ws = provision_active_team!(colleague, org_id, "Bill Corp", "bft_colleague")
+
+    colleague_ws =
+      provision_active_team!(
+        colleague,
+        org_id,
+        "Bill Corp",
+        "bft_colleague",
+        team_ws["salix_tenant_id"]
+      )
 
     colleagues_conn =
       call_router(:get, "/v1/comma/workspaces/#{team_ws["id"]}/team-colleagues", token)
@@ -170,6 +284,50 @@ defmodule CommaWeb.TeamWorkspacesWebTest do
 
     assert connect_conn.status == 200
     assert %{"grant" => %{"mode" => "review"}} = Jason.decode!(connect_conn.resp_body)
+  end
+
+  test "team workspace rejects personal LLM subscription accounts, API keys and model discovery" do
+    {user, token} = create_user_and_token!("byok_web")
+    team_ws = provision_active_team!(user, unique("org_byok"), "Byok Corp", "bft_byok")
+    base = "/v1/comma/workspaces/#{team_ws["id"]}"
+
+    # An account already in the Team Workspace's tenant stays hidden: apps that
+    # list accounts get an empty page.
+    assert {:ok, _profile} =
+             SalixAgent.AccountPool.create(team_ws["salix_tenant_id"], %{
+               "credential_kind" => "provider_api_key",
+               "source" => "custom",
+               "api_key" => "sk-byok-team-secret",
+               "base_url" => "https://models.example.test/v1",
+               "protocol" => "chat_completions",
+               "models" => ["byok-model"]
+             })
+
+    for path <- [base <> "/subscription-accounts", base <> "/subscription-accounts?view=profiles"] do
+      conn = call_router(:get, path, token)
+      assert conn.status == 200, "expected 200 for #{path}, got #{conn.status}: #{conn.resp_body}"
+      assert Jason.decode!(conn.resp_body) == %{"accounts" => [], "next" => ""}
+    end
+
+    endpoints = [
+      {:post, base <> "/subscription-accounts"},
+      {:patch, base <> "/subscription-accounts/acct_1"},
+      {:delete, base <> "/subscription-accounts/acct_1"},
+      {:post, base <> "/subscription-accounts/acct_1/quota"},
+      {:post, base <> "/subscription-accounts/acct_1/quota/reset"},
+      {:post, base <> "/subscription-accounts/oauth"},
+      {:post, base <> "/subscription-accounts/oauth/acct_1"},
+      {:post, base <> "/model-discovery"}
+    ]
+
+    for {method, path} <- endpoints do
+      conn = call_router(method, path, token, %{"api_key" => "sk-test"})
+
+      assert conn.status == 403,
+             "expected 403 for #{method} #{path}, got #{conn.status}: #{conn.resp_body}"
+
+      assert Jason.decode!(conn.resp_body)["error"] == "forbidden"
+    end
   end
 
   test "invitation endpoints degrade safely when BFT is unavailable and work when configured" do
@@ -206,6 +364,7 @@ defmodule CommaWeb.TeamWorkspacesWebTest do
           TeamWorkspaces.provision_for_member(%{
             org_id: org_id,
             org_name: "Invite Corp",
+            org_salix_tenant_id: Ids.new_tenant_id(),
             bft_user_id: "bft_inv_1",
             comma_user_id: uid,
             binding_id: "bnd_1",
@@ -429,7 +588,7 @@ defmodule CommaWeb.TeamWorkspacesWebTest do
     {bob, _token_b} = create_user_and_token!("rcpt_b")
     org_id = unique("org_rcpt")
     ws_a = provision_active_team!(alice, org_id, "Rcpt Corp", "bft_rcpt_a")
-    ws_b = provision_active_team!(bob, org_id, "Rcpt Corp", "bft_rcpt_b")
+    ws_b = provision_active_team!(bob, org_id, "Rcpt Corp", "bft_rcpt_b", ws_a["salix_tenant_id"])
 
     SystemsRuntime.put_env(:comma_core, :cft_bridge_mod, FakeCftBridge)
 
@@ -732,5 +891,402 @@ defmodule CommaWeb.TeamWorkspacesWebTest do
                "default_group_id" => ws_b["default_group_id"],
                "binding_version" => 0
              })
+  end
+
+  test "Team Workspace suspension deletes the group's inbound and voice keys, and a late job spares keys minted after rebinding" do
+    alias Salix.Control.{GroupApiKeys, Groups, Tenants}
+
+    {user, _token} = create_user_and_token!("a4_keys")
+    org_id = unique("org_a4")
+    ws = provision_active_team!(user, org_id, "A4 Corp", unique("bft_a4"))
+
+    {:ok, tenant} = Tenants.create(%{"name" => "A4 Team"})
+    {:ok, group} = Groups.create(%{"name" => "A4 Seat"}, tenant["tenant_id"])
+    tenant_id = tenant["tenant_id"]
+    group_id = group["group_id"]
+
+    from(w in Workspace, where: w.id == ^ws["id"])
+    |> Repo.update_all(set: [salix_tenant_id: tenant_id, salix_group_id: group_id])
+
+    # The same user's keys in another tenant's group (a personal workspace or
+    # another organization's seat) are out of scope.
+    {:ok, other_tenant} = Tenants.create(%{"name" => "A4 Personal"})
+    {:ok, other_group} = Groups.create(%{"name" => "Personal"}, other_tenant["tenant_id"])
+
+    mint = fn tenant_id, group_id, kind ->
+      {:ok, %{"key" => raw}} =
+        GroupApiKeys.create(
+          group_id,
+          tenant_id,
+          %{"name" => "k"},
+          "comma_user:" <> user["id"],
+          kind
+        )
+
+      assert {:ok, _record} = GroupApiKeys.validate(raw)
+      raw
+    end
+
+    inbound = mint.(tenant_id, group_id, "inbound")
+    voice = mint.(tenant_id, group_id, "voice")
+    other_inbound = mint.(other_tenant["tenant_id"], other_group["group_id"], "inbound")
+    other_voice = mint.(other_tenant["tenant_id"], other_group["group_id"], "voice")
+
+    set_seat = fn status, version ->
+      from(w in Workspace, where: w.id == ^ws["id"])
+      |> Repo.update_all(set: [status: status, binding_version: version])
+    end
+
+    suspend_job = fn version ->
+      Comma.Workers.TeamWorkspaceSuspension.perform(%Oban.Job{
+        args: %{
+          "workspace_id" => ws["id"],
+          "user_id" => user["id"],
+          "binding_id" => "bnd_a4",
+          "binding_version" => version
+        }
+      })
+    end
+
+    set_seat.("suspended", 2)
+    assert :ok = suspend_job.(2)
+
+    assert {:error, :unauthorized} = GroupApiKeys.validate(inbound)
+    assert {:error, :unauthorized} = GroupApiKeys.validate(voice)
+    assert {:ok, _record} = GroupApiKeys.validate(other_inbound)
+    assert {:ok, _record} = GroupApiKeys.validate(other_voice)
+
+    # Rebound at v3: a key minted now survives a replay of the v2 job, both
+    # while the seat is active and after a later v4 suspension that has not
+    # yet run its own job.
+    set_seat.("active", 3)
+    rebound_inbound = mint.(tenant_id, group_id, "inbound")
+    rebound_voice = mint.(tenant_id, group_id, "voice")
+
+    assert :ok = suspend_job.(2)
+    assert {:ok, _record} = GroupApiKeys.validate(rebound_inbound)
+    assert {:ok, _record} = GroupApiKeys.validate(rebound_voice)
+
+    set_seat.("suspended", 4)
+    assert :ok = suspend_job.(2)
+    assert {:ok, _record} = GroupApiKeys.validate(rebound_inbound)
+    assert {:ok, _record} = GroupApiKeys.validate(rebound_voice)
+
+    assert :ok = suspend_job.(4)
+    assert {:error, :unauthorized} = GroupApiKeys.validate(rebound_inbound)
+    assert {:error, :unauthorized} = GroupApiKeys.validate(rebound_voice)
+    assert {:ok, _record} = GroupApiKeys.validate(other_inbound)
+  end
+
+  describe "GET /v1/comma/me/team-workspaces/slug-availability" do
+    @slug_path "/v1/comma/me/team-workspaces/slug-availability"
+
+    test "returns the BFT verdict for the signed-in user" do
+      {user, token} = create_user_and_token!("slug_web")
+      SystemsRuntime.put_env(:comma_core, :cft_bridge_mod, FakeCftBridge)
+      test_pid = self()
+
+      FakeCftBridge.set_handler(fn :check_org_slug_availability, {uid, slug} ->
+        send(test_pid, {:checked, uid, slug})
+
+        case slug do
+          " Acme " -> {:ok, %{slug: "acme", available: true, reason: nil}}
+          "pricing" -> {:ok, %{slug: "pricing", available: false, reason: :reserved}}
+          "spam" -> {:error, :rate_limited}
+          "down" -> {:error, :rate_limiter_unavailable}
+        end
+      end)
+
+      conn = call_router(:get, @slug_path <> "?slug=%20Acme%20", token)
+      assert conn.status == 200
+
+      assert Jason.decode!(conn.resp_body) == %{
+               "slug" => "acme",
+               "available" => true,
+               "reason" => nil
+             }
+
+      user_id = user["id"]
+      assert_received {:checked, ^user_id, " Acme "}
+
+      conn = call_router(:get, @slug_path <> "?slug=pricing", token)
+      assert conn.status == 200
+      assert %{"available" => false, "reason" => "reserved"} = Jason.decode!(conn.resp_body)
+
+      conn = call_router(:get, @slug_path <> "?slug=spam", token)
+      assert conn.status == 429
+      assert get_resp_header(conn, "retry-after") == ["2"]
+
+      conn = call_router(:get, @slug_path <> "?slug=down", token)
+      assert conn.status == 503
+
+      conn = call_router(:get, @slug_path, token)
+      assert conn.status == 400
+      assert Jason.decode!(conn.resp_body)["error"] == "invalid_slug"
+    end
+
+    test "requires a signed-in registered user" do
+      conn = Router.call(conn(:get, @slug_path <> "?slug=acme"), Router.init([]))
+      assert conn.status == 401
+      refute CommaWeb.GuestRoutes.allowed?("GET", @slug_path)
+    end
+
+    test "fails closed when BFT is not configured" do
+      {_user, token} = create_user_and_token!("slug_web_down")
+      SystemsRuntime.delete_env(:comma_core, :cft_bridge_mod)
+
+      conn = call_router(:get, @slug_path <> "?slug=acme", token)
+      assert conn.status == 503
+      assert Jason.decode!(conn.resp_body)["error"] == "bft_subsystem_unavailable"
+    end
+  end
+
+  describe "POST /v1/comma/me/team-workspaces" do
+    @create_path "/v1/comma/me/team-workspaces"
+
+    test "creates the Organization through CFT and returns the ready Team Workspace" do
+      {user, token} = create_user_and_token!("create_web")
+      SystemsRuntime.put_env(:comma_core, :cft_bridge_mod, FakeCftBridge)
+      test_pid = self()
+      org_id = unique("org_create")
+
+      # CFT provisions the creator's Team Workspace through Comma, as `accept_member_binding/1` does.
+      FakeCftBridge.set_handler(fn :create_self_serve_team_workspace, {principal, params} ->
+        send(test_pid, {:create, principal, params})
+
+        {:ok, ws} =
+          TeamWorkspaces.provision_for_member(%{
+            org_id: org_id,
+            org_name: params.name,
+            org_salix_tenant_id: Ids.new_tenant_id(),
+            bft_user_id: "bft_create",
+            comma_user_id: principal.comma_user_id,
+            binding_id: "bnd_create",
+            binding_version: 1
+          })
+
+        {:ok,
+         %{
+           org_id: org_id,
+           org_name: params.name,
+           org_slug: "acme-labs",
+           billing_tier: "self_serve",
+           role: "owner",
+           binding_id: "bnd_create",
+           binding_version: 1,
+           workspace_id: ws["id"],
+           workspace: ws
+         }}
+      end)
+
+      conn =
+        call_router(:post, @create_path, token, %{
+          "name" => "Acme Labs",
+          "slug" => "acme-labs",
+          "idempotency_key" => "create-key-1"
+        })
+
+      assert conn.status == 201
+      body = Jason.decode!(conn.resp_body)
+
+      assert body["organization"] == %{
+               "id" => org_id,
+               "name" => "Acme Labs",
+               "slug" => "acme-labs",
+               "billing_tier" => "self_serve",
+               "role" => "owner"
+             }
+
+      assert body["workspace"]["kind"] == "team"
+      assert body["workspace"]["org_id"] == org_id
+      assert body["workspace"]["owner_user_id"] == user["id"]
+      assert {:ok, %{"kind" => "team"}} = Workspaces.get(body["workspace"]["id"])
+
+      user_id = user["id"]
+      email = user["email"]
+
+      assert_received {:create,
+                       %{
+                         comma_user_id: ^user_id,
+                         kind: "registered",
+                         email: ^email,
+                         email_verified: true,
+                         status: "active",
+                         source: "comma_client"
+                       },
+                       %{name: "Acme Labs", slug: "acme-labs", idempotency_key: "create-key-1"}}
+
+      # The idempotency key may also come in the standard header.
+      conn =
+        conn(:post, @create_path, Jason.encode!(%{"name" => "Acme Labs"}))
+        |> put_req_header("authorization", "Bearer " <> token)
+        |> put_req_header("content-type", "application/json")
+        |> put_req_header("idempotency-key", "create-key-2")
+        |> Router.call(Router.init([]))
+
+      assert conn.status == 201
+      assert_received {:create, _principal, %{slug: nil, idempotency_key: "create-key-2"}}
+    end
+
+    test "maps CFT refusals to HTTP statuses" do
+      {_user, token} = create_user_and_token!("create_web_err")
+      SystemsRuntime.put_env(:comma_core, :cft_bridge_mod, FakeCftBridge)
+
+      FakeCftBridge.set_handler(fn :create_self_serve_team_workspace, {_principal, params} ->
+        {:error, String.to_existing_atom(params.name)}
+      end)
+
+      for {reason, status} <- [
+            {"slug_taken", 409},
+            {"idempotency_key_conflict", 409},
+            {"reserved_slug", 422},
+            {"invalid_slug", 422},
+            {"invalid_name", 422},
+            {"invalid_idempotency_key", 400},
+            {"self_serve_org_limit_reached", 429},
+            {"rate_limited", 429},
+            {"rate_limiter_unavailable", 503},
+            {"team_workspace_provisioning_failed", 503},
+            {"guest_not_allowed", 403}
+          ] do
+        conn = call_router(:post, @create_path, token, %{"name" => reason})
+        assert conn.status == status, reason
+        assert Jason.decode!(conn.resp_body)["error"] == reason
+      end
+
+      conn = call_router(:post, @create_path, token, %{"name" => "rate_limited"})
+      assert get_resp_header(conn, "retry-after") == ["60"]
+
+      SystemsRuntime.delete_env(:comma_core, :cft_bridge_mod)
+      conn = call_router(:post, @create_path, token, %{"name" => "Down"})
+      assert conn.status == 503
+      assert Jason.decode!(conn.resp_body)["error"] == "bft_subsystem_unavailable"
+    end
+
+    test "requires a signed-in, registered, active account" do
+      conn = Router.call(conn(:post, @create_path, "{}"), Router.init([]))
+      assert conn.status == 401
+      refute CommaWeb.GuestRoutes.allowed?("POST", @create_path)
+
+      {user, token} = create_user_and_token!("create_web_guest")
+      SystemsRuntime.put_env(:comma_core, :cft_bridge_mod, FakeCftBridge)
+      FakeCftBridge.set_handler(fn op, _args -> flunk("CFT called: #{op}") end)
+
+      from(u in Comma.Accounts.User, where: u.id == ^user["id"])
+      |> Repo.update_all(set: [kind: "guest", email: "#{unique("g")}@guest.comma.invalid"])
+
+      conn = call_router(:post, @create_path, token, %{"name" => "Guest Co"})
+      assert conn.status == 403
+    end
+  end
+
+  describe "Team Workspace org projection in the workspace payload" do
+    # 1x1 PNG.
+    @png Base.decode64!(
+           "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+         )
+
+    defp png_data_url, do: "data:image/png;base64," <> Base.encode64(@png)
+    defp sha256(data), do: :crypto.hash(:sha256, data) |> Base.encode16(case: :lower)
+
+    defp project_org!(ws_id, icon_hash) do
+      from(w in Workspace, where: w.id == ^ws_id)
+      |> Repo.update_all(
+        set: [org_slug: "acme", org_icon_hash: icon_hash, org_status: "active", org_role: "admin"]
+      )
+    end
+
+    defp active_standard!(user) do
+      {:ok, ws} = Workspaces.create_for_user(user["id"], %{"name" => "Mine"})
+      from(w in Workspace, where: w.id == ^ws["id"]) |> Repo.update_all(set: [status: "active"])
+      ws
+    end
+
+    test "the list carries a Team Workspace's org fields and an icon URL, never the icon" do
+      {user, token} = create_user_and_token!("org_payload")
+      team = provision_active_team!(user, unique("org_payload"), "Acme", "bft_payload")
+      standard = active_standard!(user)
+      hash = sha256(png_data_url())
+      project_org!(team["id"], hash)
+
+      conn = call_router(:get, "/v1/comma/workspaces", token)
+      assert conn.status == 200
+      refute conn.resp_body =~ "data:image"
+      data = Jason.decode!(conn.resp_body)["data"]
+
+      assert %{
+               "org_slug" => "acme",
+               "org_icon_hash" => ^hash,
+               "org_status" => "active",
+               "org_role" => "admin"
+             } = listed_team = Enum.find(data, &(&1["id"] == team["id"]))
+
+      assert listed_team["org_icon_url"] ==
+               "/v1/comma/workspaces/#{team["id"]}/org-icon?v=#{hash}"
+
+      listed_standard = Enum.find(data, &(&1["id"] == standard["id"]))
+
+      for key <- ~w(org_slug org_icon_hash org_icon_url org_status org_role),
+          do: assert(listed_standard[key] == nil)
+
+      project_org!(team["id"], nil)
+      conn = call_router(:get, "/v1/comma/workspaces/#{team["id"]}", token)
+      assert %{"org_slug" => "acme", "org_icon_url" => nil} = Jason.decode!(conn.resp_body)
+    end
+
+    test "org-icon serves the caller's Team Workspace icon and refuses everything else" do
+      {user, token} = create_user_and_token!("org_icon")
+      {_other, other_token} = create_user_and_token!("org_icon_other")
+      org_id = unique("org_icon")
+      team = provision_active_team!(user, org_id, "Acme", "bft_icon")
+      standard = active_standard!(user)
+      path = "/v1/comma/workspaces/#{team["id"]}/org-icon"
+      SystemsRuntime.put_env(:comma_core, :cft_bridge_mod, FakeCftBridge)
+      test_pid = self()
+      Process.put(:org_icon, {:ok, png_data_url()})
+
+      FakeCftBridge.set_handler(fn :get_org_icon, ^org_id ->
+        send(test_pid, :icon_read)
+        Process.get(:org_icon)
+      end)
+
+      conn = call_router(:get, path <> "?v=x", token)
+      assert conn.status == 200
+      assert conn.resp_body == @png
+      assert get_resp_header(conn, "content-type") == ["image/png"]
+      etag = ~s("#{sha256(png_data_url())}")
+      assert get_resp_header(conn, "etag") == [etag]
+      assert get_resp_header(conn, "cache-control") == ["private, max-age=86400"]
+
+      conn =
+        conn(:get, path)
+        |> put_req_header("authorization", "Bearer " <> token)
+        |> put_req_header("if-none-match", ~s(W/"old", #{etag}))
+        |> Router.call(Router.init([]))
+
+      assert conn.status == 304
+      assert conn.resp_body == ""
+
+      Process.put(:org_icon, {:ok, nil})
+      assert call_router(:get, path, token).status == 404
+
+      Process.put(:org_icon, {:ok, "data:image/gif;base64," <> Base.encode64("GIF89a")})
+      conn = call_router(:get, path, token)
+      assert conn.status == 404
+      assert Jason.decode!(conn.resp_body)["error"] == "org_icon_unsupported"
+
+      Process.put(:org_icon, {:error, :bft_subsystem_unavailable})
+      assert call_router(:get, path, token).status == 503
+
+      for _ <- 1..5, do: assert_received(:icon_read)
+
+      # Another account's Team Workspace, and a personal workspace, never reach CFT.
+      assert call_router(:get, path, other_token).status == 403
+
+      assert call_router(:get, "/v1/comma/workspaces/#{standard["id"]}/org-icon", token).status ==
+               403
+
+      refute_received :icon_read
+    end
   end
 end

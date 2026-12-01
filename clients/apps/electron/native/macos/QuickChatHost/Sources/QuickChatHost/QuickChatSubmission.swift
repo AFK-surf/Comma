@@ -11,18 +11,21 @@ final class QuickChatSubmission {
     }
 
     @discardableResult
-    func send(requestId: String, source: TranscriptSource) -> Task<Void, Never>? {
+    func send(requestId: String, source: TranscriptSource, workspace: String? = nil) -> Task<Void, Never>? {
         guard sources[requestId] == nil else { return nil }
         sources[requestId] = source
-        emit(.preparing(requestId: requestId, text: source.text))
+        emit(.preparing(requestId: requestId, text: source.text, workspace: workspace))
         return Task {
             let local = await source.finish()
             guard sources[requestId] != nil else { return }
-            emit(.preparing(requestId: requestId, text: local, update: true))
+            emit(.preparing(requestId: requestId, text: local, update: true, workspace: workspace))
             let words = await source.serverWords(waitForSlot: true)
             guard sources.removeValue(forKey: requestId) != nil else { return }
             source.stop()
-            emit(.submit(requestId: requestId, text: words ?? local, draft: "", audio: nil, prepared: true))
+            emit(.submit(
+                requestId: requestId, text: words ?? local, draft: "", audio: nil, prepared: true,
+                workspace: workspace
+            ))
         }
     }
 

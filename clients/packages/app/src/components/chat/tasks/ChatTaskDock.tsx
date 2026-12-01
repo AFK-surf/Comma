@@ -94,7 +94,11 @@ export const ChatTaskDock = memo(function ChatTaskDock({
   const handleArchive = useCallback(
     (task: ChatCreatedTask) =>
       archive(
-        { group_id: groupId, id: task.conversationId, updated_at: task.archiveVersion },
+        {
+          group_id: task.groupId ?? groupId,
+          id: task.conversationId,
+          updated_at: task.archiveVersion,
+        },
         "archive"
       ),
     [archive, groupId]
@@ -111,7 +115,7 @@ export const ChatTaskDock = memo(function ChatTaskDock({
       open?.({
         ariaLabel: copy.tasks_open({ title }),
         conversationId: task.conversationId,
-        groupId,
+        groupId: task.groupId ?? groupId,
         title,
         workspaceId,
       });

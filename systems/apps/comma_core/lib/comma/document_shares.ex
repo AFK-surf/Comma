@@ -53,7 +53,7 @@ defmodule Comma.DocumentShares do
     with {:ok, index} <- block_index(index),
          true <- is_binary(message_id) and message_id != "",
          {:ok, workspace} <- authorize_task(user, session, group_id, conversation_id),
-         :ok <- disallow_team_share(workspace),
+         :ok <- Workspaces.Capabilities.check(workspace["kind"], :public_shares),
          {:ok, message} <- read_message(workspace, conversation_id, message_id),
          {:ok, artifact} <- document_artifact(message, index) do
       case upsert_share(workspace, user, conversation_id, artifact["file_name"], %{
@@ -68,9 +68,6 @@ defmodule Comma.DocumentShares do
       {:error, _reason} = error -> error
     end
   end
-
-  defp disallow_team_share(%{"kind" => "team"}), do: {:error, :forbidden}
-  defp disallow_team_share(_workspace), do: :ok
 
   # A concurrent first publish loses the active-share constraint race; it then
   # moves the winner's share instead of failing.
@@ -94,7 +91,7 @@ defmodule Comma.DocumentShares do
   def reset(user, session, group_id, conversation_id, file_name) do
     with {:ok, file_name} <- document_name(file_name),
          {:ok, workspace} <- authorize_task(user, session, group_id, conversation_id),
-         :ok <- disallow_team_share(workspace) do
+         :ok <- Workspaces.Capabilities.check(workspace["kind"], :public_shares) do
       Repo.transaction(fn ->
         case active_share(conversation_id, file_name, lock: true) do
           nil ->

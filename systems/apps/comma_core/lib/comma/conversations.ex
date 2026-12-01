@@ -78,24 +78,42 @@ defmodule Comma.Conversations do
                  cursor: Keyword.get(opts, :cursor)
                ),
              {:ok, conversations} <- present_tasks(workspace, page["data"] || [], user, archive) do
-          conversations =
-            if is_nil(Keyword.get(opts, :cursor)) and is_nil(workspace["home_group_id"]) do
-              collab_tasks =
-                hosted_collaboration_tasks(workspace, user, archive, limit)
+          cursor = Keyword.get(opts, :cursor)
 
-              (conversations ++ collab_tasks)
-              |> Enum.uniq_by(& &1["id"])
-              |> Enum.sort_by(&(&1["updated_at"] || 0), :desc)
-              |> Enum.take(limit)
+          {conversations, has_more, next_cursor} =
+            if is_nil(workspace["home_group_id"]) do
+              {collab_tasks, collab_has_more} =
+                hosted_collaboration_tasks(workspace, user, archive, limit, cursor)
+
+              if collab_tasks == [] and not collab_has_more do
+                {conversations, page["has_more"] == true, page["next_cursor"]}
+              else
+                merged =
+                  (conversations ++ collab_tasks)
+                  |> Enum.uniq_by(& &1["id"])
+                  |> Enum.sort_by(&task_list_sort_key/1)
+
+                {taken, overflow} = Enum.split(merged, limit)
+                has_more = overflow != [] or page["has_more"] == true or collab_has_more
+
+                next_cursor =
+                  if has_more and taken != [] do
+                    encode_task_list_cursor(List.last(taken))
+                  else
+                    nil
+                  end
+
+                {taken, has_more, next_cursor}
+              end
             else
-              conversations
+              {conversations, page["has_more"] == true, page["next_cursor"]}
             end
 
           {:ok,
            %{
              "data" => conversations,
-             "has_more" => page["has_more"] == true,
-             "next_cursor" => page["next_cursor"]
+             "has_more" => has_more,
+             "next_cursor" => next_cursor
            }}
         end
       end
@@ -502,10 +520,26 @@ defmodule Comma.Conversations do
         nil
 
       visible_kind?(context, conversation_id, kind) ->
-        change_json(context, conversation_id, kind, change_name(event), mutation[:seq], version)
+        change_json(
+          context,
+          mutation[:source_group_id],
+          conversation_id,
+          kind,
+          change_name(event),
+          mutation[:seq],
+          version
+        )
 
       visible_kind?(context, conversation_id, previous_kind) ->
-        change_json(context, conversation_id, previous_kind, "delete", nil, version)
+        change_json(
+          context,
+          mutation[:source_group_id],
+          conversation_id,
+          previous_kind,
+          "delete",
+          nil,
+          version
+        )
 
       true ->
         nil
@@ -531,10 +565,10 @@ defmodule Comma.Conversations do
   defp change_name(:conversation_delete), do: "delete"
   defp change_name(_upsert), do: "upsert"
 
-  defp change_json(context, conversation_id, kind, change, seq, version) do
+  defp change_json(context, source_group_id, conversation_id, kind, change, seq, version) do
     frame = %{
       "type" => "conversation_changed",
-      "group_id" => context.group_id,
+      "group_id" => source_group_id || context.group_id,
       "conversation_id" => conversation_id,
       "kind" => kind,
       "change" => change,
@@ -1232,7 +1266,7 @@ defmodule Comma.Conversations do
     end
   end
 
-  defp hosted_collaboration_tasks(workspace, %{"id" => user_id} = user, archive, limit)
+  defp hosted_collaboration_tasks(workspace, %{"id" => user_id} = user, archive, limit, cursor)
        when is_binary(user_id) do
     import Ecto.Query
 
@@ -1244,30 +1278,128 @@ defmodule Comma.Conversations do
           c.workspace_id == ^workspace["id"] and c.host_user_id == ^user_id and
             c.group_id != ^default_group_id,
         group_by: [c.group_id, c.conversation_id],
-        order_by: [desc: max(c.inserted_at)],
-        limit: ^limit,
         select: {c.group_id, c.conversation_id}
       )
       |> Comma.Repo.all()
 
-    Enum.flat_map(pairs, fn {collab_group_id, conversation_id} ->
-      collab_ws =
-        workspace
-        |> Map.put("default_group_id", collab_group_id)
-        |> Map.put("home_group_id", default_group_id)
+    if pairs == [] do
+      {[], false}
+    else
+      group_ids = pairs |> Enum.map(&elem(&1, 0)) |> Enum.uniq()
+      conversation_ids = pairs |> Enum.map(&elem(&1, 1)) |> Enum.uniq()
 
-      with {:ok, resolved} <- Comma.Salix.Client.impl().resolve_workspace_scope(collab_ws),
-           {:ok, %{"kind" => "agent_task"} = salix_conv} <-
-             Comma.Salix.Client.impl().get_group_conversation(resolved, conversation_id),
-           {:ok, [presented]} <- present_tasks(resolved, [salix_conv], user, archive) do
-        [presented]
-      else
-        _ -> []
+      case Comma.Salix.Client.list_groups_conversations(
+             workspace,
+             group_ids,
+             kind: "agent_task",
+             archive: archive,
+             limit: limit,
+             cursor: cursor,
+             conversation_ids: conversation_ids
+           ) do
+        {:ok, %{"data" => raw_convs} = collab_page} ->
+          case present_multi_group_tasks(workspace, raw_convs, user, archive) do
+            {:ok, presented} -> {presented, collab_page["has_more"] == true}
+            _ -> {[], false}
+          end
+
+        {:error, :salix_client_not_configured} ->
+          hosted_collaboration_tasks_fallback(workspace, user, archive, limit, cursor, pairs)
+
+        _ ->
+          {[], false}
       end
-    end)
+    end
   end
 
-  defp hosted_collaboration_tasks(_workspace, _user, _archive, _limit), do: []
+  defp hosted_collaboration_tasks(_workspace, _user, _archive, _limit, _cursor), do: {[], false}
+
+  defp hosted_collaboration_tasks_fallback(workspace, user, archive, limit, cursor, pairs) do
+    default_group_id = workspace["default_group_id"]
+    decoded_cursor = decode_task_list_cursor(cursor)
+
+    items =
+      pairs
+      |> Enum.flat_map(fn {collab_group_id, conversation_id} ->
+        collab_ws =
+          workspace
+          |> Map.put("default_group_id", collab_group_id)
+          |> Map.put("home_group_id", default_group_id)
+
+        with {:ok, resolved} <- Comma.Salix.Client.impl().resolve_workspace_scope(collab_ws),
+             {:ok, %{"kind" => "agent_task"} = salix_conv} <-
+               Comma.Salix.Client.impl().get_group_conversation(resolved, conversation_id),
+             {:ok, [presented]} <- present_tasks(resolved, [salix_conv], user, archive) do
+          [presented]
+        else
+          _ -> []
+        end
+      end)
+      |> Enum.filter(&after_task_list_cursor?(&1, decoded_cursor))
+      |> Enum.sort_by(&task_list_sort_key/1)
+
+    {taken, overflow} = Enum.split(items, limit)
+    {taken, overflow != []}
+  end
+
+  defp present_multi_group_tasks(workspace, salix_conversations, user, archive) do
+    home_group_id = workspace["default_group_id"]
+
+    presented =
+      for conversation <- salix_conversations,
+          conv_group_id =
+            conversation["group_id"] || conversation["agent_group_id"] || home_group_id,
+          conv_ws =
+            workspace
+            |> Map.put("default_group_id", conv_group_id)
+            |> Map.put("home_group_id", home_group_id),
+          binding = canonical_binding(conv_ws, conversation, user),
+          archive_kept?(binding, archive),
+          do: {binding, conversation}
+
+    with {:ok, bindings} <- put_task_loops(Enum.map(presented, &elem(&1, 0)), workspace) do
+      {:ok,
+       Enum.zip_with(bindings, presented, fn binding, {_binding, conversation} ->
+         present_binding(binding, conversation)
+       end)}
+    end
+  end
+
+  defp task_list_sort_key(task), do: {-task_list_timestamp(task), task["id"] || ""}
+
+  defp task_list_timestamp(%{"status" => "archived", "archived_at" => ts}) when is_integer(ts),
+    do: ts
+
+  defp task_list_timestamp(task), do: task["updated_at"] || task["created_at"] || 0
+
+  defp encode_task_list_cursor(task) do
+    %{
+      "updated_at" => task_list_timestamp(task),
+      "conversation_id" => task["id"] || ""
+    }
+    |> Jason.encode!()
+    |> Base.url_encode64(padding: false)
+  end
+
+  defp decode_task_list_cursor(value) when value in [nil, ""], do: nil
+
+  defp decode_task_list_cursor(value) do
+    with {:ok, json} <- Base.url_decode64(to_string(value), padding: false),
+         {:ok, %{"updated_at" => ts, "conversation_id" => cid}}
+         when is_integer(ts) and is_binary(cid) <- Jason.decode(json) do
+      {ts, cid}
+    else
+      _ -> nil
+    end
+  end
+
+  defp after_task_list_cursor?(_task, nil), do: true
+
+  defp after_task_list_cursor?(task, {c_ts, c_id}) do
+    ts = task_list_timestamp(task)
+    id = task["id"] || ""
+    ts < c_ts or (ts == c_ts and id > c_id)
+  end
 
   defp hosted_collaboration_group_map(workspace, %{"id" => user_id}, ids)
        when is_binary(user_id) and is_list(ids) and ids != [] do

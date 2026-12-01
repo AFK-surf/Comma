@@ -218,6 +218,12 @@ The current video page reads its whole file through the core's download and play
 A failed image keeps its card size and shows the file name. A tap retries, or opens a message's own attachment in another app.
 A long press offers Retry while the card has no picture and Open file for a message's own attachment.
 
+A text selection's toolbar offers Share as image. It opens the selection as the desktop's share card: the selection in ink,
+about two lines of the text before and after it fading into the page, the Task's title, and the App Store and Google Play codes.
+A selection of more than 600 visible characters shows a notice and stays selected.
+The sheet saves the PNG to the gallery or opens the system share sheet with it. Neither asks for a permission:
+the picture is added to `Pictures/comma` through MediaStore, and the share target reads one cached file through a read grant.
+
 ## Mini Apps
 
 Apps is a page of the tab bar's menu. It lists the current Workspace's own, shared and installed apps. Search reads this list. It makes no request per app.

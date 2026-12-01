@@ -49,6 +49,8 @@ targets:
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         # The composer's microphone records for dictation.
         INFOPLIST_KEY_NSMicrophoneUsageDescription: Talk with Comma in a voice call, or dictate a message.
+        # The share sheet's Save Image asks for add-only access.
+        INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription: Save the share images you make from your chats to your Photos.
         SWIFT_OBJC_BRIDGING_HEADER: $(COMMA_APPLE_DIR)/iOS/Core/Comma-Bridging-Header.h
         CLANG_CXX_LANGUAGE_STANDARD: c++20
         HEADER_SEARCH_PATHS:

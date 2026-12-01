@@ -19,6 +19,7 @@ Role instructions do not replace server tool authorization. See [Tools](tools-in
 ## Where a Task runs
 
 A Task names its place with `runs_on`, or leaves it to the Worker's station binding, the Group's default place (`default_task_place`: `salix`, `sandbox`, `station {device_id}`, or `cloud_vm` where it is not retired) and then automatic placement ([TaskPlacement](../systems/apps/salix_im/lib/salix_im/task_placement.ex)). Automatic placement of a runtime-model Task tries an authorized VMM Station, the requesting member's own connected Station, then a sandbox of the Task's own where the Cloud VM is retired, else the Group's Cloudflare Cloud VM. A Loop Task runs in Salix or an explicit/bound sandbox (`{kind: sandbox}`), not a Group default.
+A Team Workspace's Task runs only in Salix or a sandbox: a station or Cloud VM place, binding or default is refused (`team_workspace_cloud_only`), and automatic placement takes a sandbox ([Team Workspaces run only in the cloud](architecture/DOMAIN_CONCEPTS.md#team-workspaces-run-only-in-the-cloud)).
 Where a Group's Cloud VM is retired (`SalixAgent.Sandboxes.cloud_vm_retired?/1`: `cloud_vm_retired` on the Group or `SALIX_CLOUD_VM_RETIRED`), `runs_on {kind: cloud_vm}`, a Worker binding and a Group default of it are refused (`cloud_vm_retired`, which tells the Router what to give instead). A Group VM on its Agent VMM Host is named as its station (`{kind: station, device_id}`, the VM's device id); for a Cloudflare VM that form is refused too. A retired Cloudflare VM is not woken or made again; machine work goes to a sandbox Task ([Cloud VM stations](architecture/DOMAIN_CONCEPTS.md#cloud-vm-stations)). Elsewhere the Cloud VM serves as before ([compute and devices](compute-devices.md#execution-environments)).
 
 ### Cloud VM cutover
@@ -112,6 +113,7 @@ Turn rules, miniskill selections, and interaction-tool reminders are stored.
 Chat and Responses send later runtime messages as `get_runtime_message` calls.
 Anthropic gets runtime state as `system` messages and external content as user text.
 Requests show a settled `end_turn` call and result the record omits.
+Input stored during a model call follows that call's reply in each later request: the reply keeps the prefix its request sent.
 Only kernel-built messages change role; text and external tags cannot.
 Handovers, prompt changes, acknowledged attachments, archive advances, and extended tool-result groups can prevent cache reuse.
 Tests prove request structure, not live cache hits, cost, or rule-following.

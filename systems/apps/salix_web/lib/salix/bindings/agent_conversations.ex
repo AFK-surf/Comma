@@ -364,7 +364,17 @@ defmodule Salix.Bindings.AgentConversations do
   # sleeps, wakes, or was never made is kept for it and given to it once
   # Salix has it up (`SalixWeb.StationTasks`). A Loop Task never asks: it runs
   # inside Salix.
+  #
+  # A Team Workspace runs only in the cloud (`SalixAgent.TeamWorkspace`): it
+  # refuses a station and the Cloud VM (`team_workspace_cloud_only`), and
+  # automatic placement gives it a sandbox.
   @impl SalixIM.Ports.TaskCreate
+  def runs_on(scope, %{"kind" => kind} = request) when kind in ["station", "cloud_vm"] do
+    if SalixAgent.TeamWorkspace.cloud_only?(scope.group_id),
+      do: {:error, :team_workspace_cloud_only},
+      else: resolve_runs_on(scope, request)
+  end
+
   def runs_on(scope, request), do: resolve_runs_on(scope, request)
 
   @impl SalixIM.Ports.TaskCreate

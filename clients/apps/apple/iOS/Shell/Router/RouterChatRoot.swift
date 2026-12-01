@@ -23,7 +23,7 @@ struct RouterChatRoot: View {
                 .background(CommaTheme.bgPrimary)
             } else {
                 // The desktop shows the animated mark while a conversation loads.
-                CommaLogoAnimation(ink: CommaTheme.textPlaceholder, aperture: CommaTheme.bgPrimary)
+                CommaLogoAnimation(ink: CommaTheme.textPlaceholder)
                     .frame(width: 32, height: 32)
                     .frame(maxWidth: .infinity, maxHeight: .infinity).background(CommaTheme.bgPrimary)
             }

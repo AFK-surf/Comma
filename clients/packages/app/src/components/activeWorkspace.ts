@@ -1,5 +1,10 @@
 import { useCall, useTopic } from "@comma/core-client";
-import type { ResolvedWorkspace, WorkspacesValue } from "@comma/core/contract";
+import {
+  getWorkspaceCapabilities,
+  type ResolvedWorkspace,
+  type WorkspaceCapability,
+  type WorkspacesValue,
+} from "@comma/core/contract";
 import { useCallback, useEffect } from "react";
 import { useOptionalCommaClientSettings } from "./commaClientSettings";
 
@@ -22,14 +27,9 @@ export function useIsTeamWorkspace(enabled = true): boolean {
   return useActiveWorkspace(enabled)?.workspace?.kind === "team";
 }
 
-/**
- * Whether a thing lives in a team workspace: the workspace `workspaceId`, else
- * the one whose Group is `groupId`, else the active one. Things of a team
- * workspace stay inside its organization, so they have no public link.
- * Undefined while neither the list nor the active workspace is known: a
- * surface then neither reads nor offers a public link.
- */
-export function useIsTeamScope(
+/** Whether the resolved workspace grants the feature. Undefined while its scope loads. */
+export function useWorkspaceCapabilityInScope(
+  capability: WorkspaceCapability,
   scope: { workspaceId?: string | undefined; groupId?: string | undefined } = {}
 ): boolean | undefined {
   const list = useWorkspaces();
@@ -42,9 +42,13 @@ export function useIsTeamScope(
           : undefined) ??
         (groupId ? list.workspaces.find((w) => w.groupId === groupId) : undefined))
       : undefined;
-  if (listed) return listed.kind === "team";
-  if (active?.status === "ready") return active.workspace?.kind === "team";
-  return list?.status === "ready" ? false : undefined;
+  if (listed) return getWorkspaceCapabilities(listed).has(capability);
+  if (active?.status === "ready" || list?.status === "ready") {
+    return getWorkspaceCapabilities(
+      active?.status === "ready" ? (active.workspace ?? {}) : {}
+    ).has(capability);
+  }
+  return undefined;
 }
 
 /**
@@ -53,8 +57,10 @@ export function useIsTeamScope(
  */
 export function usePeopleEnabled(enabled = true): boolean {
   const settingEnabled = useOptionalCommaClientSettings()?.peopleEnabled ?? false;
-  const isTeam = useIsTeamWorkspace(enabled);
-  return settingEnabled || isTeam;
+  const orgPeople = getWorkspaceCapabilities(
+    useActiveWorkspace(enabled)?.workspace
+  ).has("orgPeople");
+  return settingEnabled || orgPeople;
 }
 
 /**
@@ -71,7 +77,10 @@ export function usePeopleEnabledState(enabled = true): {
   if (!resolved || resolved.status === "loading") {
     return { enabled: false, loading: true };
   }
-  return { enabled: resolved.workspace?.kind === "team", loading: false };
+  return {
+    enabled: getWorkspaceCapabilities(resolved.workspace).has("orgPeople"),
+    loading: false,
+  };
 }
 
 /** The id of the workspace the app works in; undefined while the list is read. */

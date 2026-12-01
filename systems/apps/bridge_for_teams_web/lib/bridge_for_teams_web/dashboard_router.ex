@@ -526,6 +526,18 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
       :unbind_member_comma
     )
 
+    post(
+      "/orgs/:org/members/:user_id/comma-binding/invite/resend",
+      DashboardAPIController,
+      :resend_member_comma_invite
+    )
+
+    delete(
+      "/orgs/:org/members/:user_id/comma-binding/invite",
+      DashboardAPIController,
+      :revoke_member_comma_invite
+    )
+
     patch(
       "/orgs/:org/members/:user_id/credit-cap",
       DashboardAPIController,

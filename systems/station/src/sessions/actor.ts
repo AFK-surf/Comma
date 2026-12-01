@@ -736,6 +736,22 @@ export class SessionActor {
           usedBytes += Buffer.byteLength(block, "utf8");
         }
       }
+      const rosterSelf = Array.isArray(roster) ? roster.find((r: any) => r?.session === this.key) : null;
+      const mySlot =
+        (typeof selfSlot?.slot === "string" && selfSlot.slot !== "" ? selfSlot.slot : null) ??
+        (typeof rosterSelf?.slot === "string" && rosterSelf.slot !== "" ? rosterSelf.slot : null) ??
+        "worker";
+      const rulesBlock = [
+        "[Task Group Chat]",
+        `- You are @${mySlot}. Start chat_post with @<slot> (or @router) to wake only those participant(s); post without a leading @ (or with @all) to wake everyone else in this Task.`,
+        `- Mid-sentence @<slot> mentions do not route. If a message does not need anything from you, end your turn silently with chat_state(kind="all_done") without calling chat_post.`,
+        `- Ending your own turn (kind="all_done") only marks your own turn idle; it never overrides @<slot> routing or auto-sets the Task to ready_for_review. Do not use chat_state(kind="waiting") just to wait for a teammate's reply.`,
+      ].join("\n");
+      const rulesBytes = Buffer.byteLength((parts.length > 0 ? "\n\n" : "") + rulesBlock, "utf8");
+      if (usedBytes + rulesBytes <= MAX_BYTES) {
+        parts.push(rulesBlock);
+        usedBytes += rulesBytes;
+      }
       const minN = Math.min(...pending.map((p) => Number(p.message.n) || 0));
       if (minN > 1) {
         const prior = store.entriesBefore(threadId, minN, MAX_SCAN);

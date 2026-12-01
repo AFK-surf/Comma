@@ -136,6 +136,9 @@ describe("PeopleRoute in team workspace", () => {
       "teamColleagues.connect",
       { workspace: "ws_team", targetWorkspaceId: "ws_priya" },
     ]);
+
+    // External email invite is hidden in Team workspace StartTogether composer.
+    expect(screen.queryByRole("button", { name: "Invite by email" })).toBeNull();
   });
 });
 

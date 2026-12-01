@@ -126,6 +126,7 @@ export const fileSourceSchema = lazySchema(() =>
         ref: z.string().min(1).max(4096),
       })
       .strict(),
+    z.object({ source: z.literal("team-icon"), workspace: id, revision: id }).strict(),
   ])
 );
 
@@ -488,6 +489,11 @@ export function fileRequest(
     return {
       method: "GET" as const,
       path: route`/v1/comma/workspaces/${source.workspace}/task-requests/${source.request}/sender-avatar/${source.revision}`,
+    };
+  if (source.source === "team-icon")
+    return {
+      method: "GET" as const,
+      path: route`/v1/comma/workspaces/${source.workspace}/team-admin/icon`,
     };
   if (source.source === "link-preview-avatar")
     return {

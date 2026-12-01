@@ -165,6 +165,22 @@ defmodule SalixStore.GroupApiKeys do
   end
 
   @doc """
+  Delete every key of one group in one tenant, of both kinds. Returns the
+  deleted `%{"key_id", "kind"}` pairs so the caller can notify live voice
+  calls. A row of another tenant that names the same group id is untouched.
+  """
+  @spec delete_by_group(String.t(), String.t()) :: [map()]
+  def delete_by_group(group_id, tenant_id) when is_binary(group_id) and is_binary(tenant_id) do
+    {_count, deleted} =
+      Row
+      |> where([r], r.group_id == ^group_id and r.tenant_id == ^tenant_id)
+      |> select([r], %{"key_id" => r.key_id, "kind" => r.kind})
+      |> Repo.delete_all()
+
+    deleted
+  end
+
+  @doc """
   Record a use, but only when the stored mark is older than `min_interval_s`:
   a busy caller writes one row per minute, not one per message.
   """

@@ -1521,6 +1521,7 @@ p.bft-health-reasons {
 
 .bft-member-inline-actions {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 2px;
 }

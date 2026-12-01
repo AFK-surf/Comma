@@ -53,6 +53,8 @@ struct ChatTranscriptView: View {
     @State var screenLink: ScreenLinkRef?
     /// The message whose text the long-press menu opened for selection, in its bubbles.
     @State var selectingText: MessageSelectionController?
+    /// The share card of a selection, in the system share sheet.
+    @State var sharingImage: ShareImageRequest?
     var body: some View {
         ZStack {
             // The room the transcript is offered inside its safe area, which a short transcript fills. A clear view
@@ -80,6 +82,7 @@ struct ChatTranscriptView: View {
         .sheet(item: $dynamicUI) { ui in
             NavigationStack { PhoneDynamicUIView(model: PhoneDynamicUIModel(store: store, workspace: pane.workspace, ui: ui), pane: pane) }.commaSheet([.large])
         }
+        .sheet(item: $sharingImage) { ShareImageSheet(request: $0).presentationDetents([.medium, .large]).ignoresSafeArea() }
         // A device's screen takes the whole display, as from the Simulators list.
         .fullScreenCover(item: $screenLink) { link in
             NavigationStack { ScreenLinkPage(scope: WorkspaceSettingsScope(store: store, workspace: pane.workspace), link: link) }

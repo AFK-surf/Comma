@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   configureElectronAboutPanel,
   resolveElectronDisplayVersion,
+  resolveElectronPackagerVersion,
 } from "../src/app-version";
 
 describe("resolveElectronDisplayVersion", () => {
@@ -76,6 +77,55 @@ describe("resolveElectronDisplayVersion", () => {
       ).toThrow(/version/i);
     }
   );
+});
+
+describe("resolveElectronPackagerVersion", () => {
+  it.each([
+    {
+      name: "embeds the published production release version into the app bundle",
+      input: {
+        flavor: "prod" as const,
+        packageVersion: "0.0.1",
+        releaseVersion: "1.0.22",
+      },
+      expected: "1.0.22",
+    },
+    {
+      name: "embeds the published staging release version into the app bundle",
+      input: {
+        flavor: "staging" as const,
+        packageVersion: "0.0.1",
+        releaseVersion: "1.0.22-staging.280",
+      },
+      expected: "1.0.22-staging.280",
+    },
+    {
+      name: "falls back to the numeric package version for local staging builds",
+      input: { flavor: "staging" as const, packageVersion: "0.0.1" },
+      expected: "0.0.1",
+    },
+    {
+      name: "keeps the numeric package version for dev builds even if COMMA_PACK_VERSION is set",
+      input: {
+        flavor: "dev" as const,
+        packageVersion: "0.0.1",
+        releaseVersion: "9.9.9",
+      },
+      expected: "0.0.1",
+    },
+  ])("$name", ({ input, expected }) => {
+    expect(resolveElectronPackagerVersion(input)).toBe(expected);
+  });
+
+  it("rejects an invalid release version", () => {
+    expect(() =>
+      resolveElectronPackagerVersion({
+        flavor: "prod",
+        packageVersion: "0.0.1",
+        releaseVersion: "1.0.22-staging.280",
+      })
+    ).toThrow(/version/i);
+  });
 });
 
 describe("configureElectronAboutPanel", () => {

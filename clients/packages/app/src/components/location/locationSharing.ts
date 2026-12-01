@@ -3,8 +3,9 @@ import {
   getNativeBridge,
   type SystemLocationAuthorization,
 } from "@comma/native-bridge";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { location as devicePosition } from "../apps/miniAppDevices";
+import { useActiveWorkspace, useWorkspaces } from "../activeWorkspace";
 import { useCommaAppPreferences } from "../commaAppPreferences";
 
 /** The browser's first reading, which also asks the person, may take this long. */
@@ -177,21 +178,43 @@ async function locationGranted(): Promise<boolean> {
  */
 function useAnswerLocationRequests(sharing: boolean) {
   const call = useCall();
+  const activeWorkspace = useActiveWorkspace(sharing);
+  const workspacesList = useWorkspaces(sharing);
+  const activeWorkspaceId =
+    activeWorkspace?.status === "ready" ? activeWorkspace.workspace?.id : undefined;
+  const otherWorkspaceGroupIds = useMemo(
+    () =>
+      new Set(
+        workspacesList?.status === "ready" && activeWorkspaceId
+          ? workspacesList.workspaces
+              .filter((workspace) => workspace.id !== activeWorkspaceId)
+              .map((workspace) => workspace.groupId)
+          : []
+      ),
+    [activeWorkspaceId, workspacesList]
+  );
   const { value } = useTopic(sharing ? { topic: "agentLocationRequests" } : null);
   const requests = sharing ? value?.requests : undefined;
   const tried = useRef(new Set<string>());
   // Read after the position arrives: sharing turned off or this window gone meanwhile sends nothing.
   const current = useRef(sharing);
+  const blockedGroupIds = useRef(otherWorkspaceGroupIds);
   useEffect(() => {
     current.current = sharing;
+    blockedGroupIds.current = otherWorkspaceGroupIds;
     return () => {
       current.current = false;
     };
-  }, [sharing]);
+  }, [otherWorkspaceGroupIds, sharing]);
   useEffect(() => {
     const waiting = new Set(requests?.map((request) => request.id));
     for (const id of tried.current) if (!waiting.has(id)) tried.current.delete(id);
-    const fresh = (requests ?? []).filter((request) => !tried.current.has(request.id));
+    // Never auto-answer location requests belonging to another workspace (e.g. a Team workspace
+    // whose location sharing is off while Personal is active).
+    const scoped = (requests ?? []).filter(
+      (request) => !otherWorkspaceGroupIds.has(request.group)
+    );
+    const fresh = scoped.filter((request) => !tried.current.has(request.id));
     if (fresh.length === 0) return;
     for (const request of fresh) tried.current.add(request.id);
     void (async () => {
@@ -212,7 +235,8 @@ function useAnswerLocationRequests(sharing: boolean) {
       void call("locationSharing.report", {
         position: { latitude, longitude, accuracy, readAt: Date.parse(at) },
       }).catch(() => undefined);
-      for (const request of fresh)
+      for (const request of fresh) {
+        if (blockedGroupIds.current.has(request.group)) continue;
         // Answered elsewhere or refused: the card shows how it stands.
         void call("agentRequests.shareLocation", {
           group: request.group,
@@ -222,6 +246,7 @@ function useAnswerLocationRequests(sharing: boolean) {
           longitude,
           accuracy,
         }).catch(() => undefined);
+      }
     })();
-  }, [call, requests]);
+  }, [call, otherWorkspaceGroupIds, requests]);
 }

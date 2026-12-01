@@ -7,7 +7,7 @@
 // answer is one request. One list is kept per workspace the account opened (a handful).
 import { lazySchema } from "@comma/chat-contract";
 import { CoreError, Priority, share, type Topic, type Value } from "@comma/core-kernel";
-import { Effect, Option } from "effect";
+import { Effect, Option, Result } from "effect";
 import { z } from "zod";
 import { route } from "./api.ts";
 import type {
@@ -352,12 +352,17 @@ export class Collaborations {
           route`/v1/comma/workspaces/${String(topic.workspace)}/collaborations/${String(topic.task)}/members`,
           z.object({ data: z.array(memberSchema) }).strip()
         )
-        .pipe(Effect.option);
-      this.#members.set(
-        membersKey(topic),
-        Option.isSome(read) ? (read.value.data as CollaborationMember[]) : []
-      );
-      ctx.kernel.store.invalidate(topic);
+        .pipe(Effect.result);
+      if (Result.isSuccess(read)) {
+        this.#members.set(
+          membersKey(topic),
+          read.success.data as CollaborationMember[]
+        );
+        ctx.kernel.store.invalidate(topic);
+      } else if (read.failure.status === 403 || read.failure.status === 404) {
+        this.#members.set(membersKey(topic), []);
+        ctx.kernel.store.invalidate(topic);
+      }
     });
   }
 

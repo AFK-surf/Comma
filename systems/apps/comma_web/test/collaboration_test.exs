@@ -782,6 +782,216 @@ defmodule CommaWeb.CollaborationTest do
              List.last(shown.())
   end
 
+  test "Home shared task carries uploaded images into the task folder and strips local-only paths" do
+    host = person("share-upload-host", workspace: true)
+    member = person("share-upload-member")
+    stranger = person("share-upload-stranger")
+    linked!(host, member)
+    grant_credits!(host.workspace)
+    group = host.workspace["default_group_id"]
+    Mock.script([])
+
+    home =
+      req(host, :post, "/v1/comma/groups/#{group}/assistant-chat", json: %{})
+      |> expect_status(200)
+      |> Map.fetch!("id")
+
+    {:ok, %{"router_agent_id" => router}} = SalixIM.GroupDirectory.get_group(group)
+
+    # Token intentionally includes a hyphen to verify task_file_display_name preserves the real name.
+    token = "AbCd-EfGhIjKlMnOpQrStU"
+    upload_path = "/uploads/#{token}-avatar-bug.png"
+    png_bytes = <<137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13>>
+    assert {:ok, _} = SalixAgent.Workspace.write(router, upload_path, png_bytes)
+
+    say = fn id, text ->
+      req(host, :post, "/v1/comma/groups/#{group}/conversations/#{home}/messages",
+        json: %{"client_request_id" => id, "message" => %{"type" => "text", "text" => text}}
+      )
+      |> expect_status(202)
+    end
+
+    shown = fn ->
+      {:ok, messages} =
+        SalixIM.Conversations.list_group_conversation_messages(group, home, limit: 30)
+
+      Enum.reject(messages, &(&1["actor_type"] == "system"))
+    end
+
+    mention = "[share-upload-member](comma:share/#{member.user["id"]})"
+
+    message_with_upload =
+      mention <>
+        " Avatar looks broken\n\nAttached files in your workspace:\n" <>
+        "- avatar-bug.png (workspace file: #{upload_path})"
+
+    say.("share-upload-000001", message_with_upload)
+    settle()
+
+    assert [
+             %{"text" => reply_text},
+             %{
+               "type" => "conversation_ref",
+               "conversation_id" => task_id,
+               "group_id" => task_group
+             }
+           ] = List.last(shown.())["content"]
+
+    assert reply_text ==
+             "Started a collaboration with share-upload-member. They are invited to it in their Inbox."
+
+    # The collaborative task's first message points to the task-isolated upload path, never the Router's /uploads/ path.
+    {:ok, task_messages} =
+      SalixIM.Conversations.list_group_conversation_messages(task_group, task_id, limit: 10)
+
+    first_user_msg = Enum.find(task_messages, &(&1["actor_type"] == "user"))
+    first_text = first_user_msg["content"] |> Enum.map_join("\n", &(&1["text"] || ""))
+    assert first_text =~ "Avatar looks broken"
+    refute first_text =~ upload_path
+
+    [_, dest_path] =
+      Regex.run(
+        ~r/\(workspace file: (\/task\/#{Regex.escape(task_id)}\/uploads\/u_[0-9a-f]{20}-avatar-bug\.png)\)/,
+        first_text
+      )
+
+    # The collaboration worker can read the image directly from its workspace.
+    {:ok, %{"task_worker_agent_id" => worker}} =
+      SalixIM.Conversations.get_group_conversation_record(task_group, task_id)
+
+    assert {:ok, ^png_bytes} = SalixAgent.Workspace.read(worker, dest_path)
+
+    # Member accepts the invite; both host and member list & download the image, stranger gets 404.
+    %{"data" => [%{"id" => collab_id, "status" => "invited"}]} =
+      req(member, :get, "/v1/comma/collaborations") |> expect_status(200)
+
+    req(member, :post, "/v1/comma/collaborations/#{collab_id}/accept") |> expect_status(200)
+
+    files_url = "/v1/comma/collaborations/#{task_group}/#{task_id}/files"
+
+    for reader <- [host, member] do
+      %{"files" => listed} = req(reader, :get, files_url) |> expect_status(200)
+
+      assert [%{"name" => "avatar-bug.png", "path" => ^dest_path, "uploaded" => true}] =
+               Enum.filter(listed, & &1["uploaded"])
+
+      assert req(reader, :get, files_url <> "?path=" <> URI.encode_www_form(dest_path),
+               decode_body: false
+             ).body == png_bytes
+    end
+
+    req(stranger, :get, files_url <> "?path=" <> URI.encode_www_form(dest_path))
+    |> expect_status(404)
+
+    # Real idempotent retry through start_from_router re-enters create_collaborative_task
+    # and carry_collaboration_uploads without creating a second task or duplicate upload.
+    {:ok, home_msgs} =
+      SalixIM.Conversations.list_group_conversation_messages(group, home, limit: 10)
+
+    router_user_msg = Enum.find(home_msgs, &(&1["actor_type"] == "user"))
+    router_msg_id = router_user_msg["message_id"] || router_user_msg["id"]
+    assert is_binary(router_msg_id) and router_msg_id != ""
+
+    retry_key =
+      "router-share-" <>
+        (:crypto.hash(:sha256, "#{home}\n#{router_msg_id}")
+         |> Base.url_encode64(padding: false))
+
+    retry_content =
+      "Avatar looks broken\n\nAttached files in your workspace:\n" <>
+        "- avatar-bug.png (workspace file: #{upload_path})"
+
+    assert {:ok, %{"task_id" => ^task_id, "group_id" => ^task_group}} =
+             CommaWeb.CollaborationEndpoints.start_from_router(
+               group,
+               host.user["id"],
+               [member.user["id"]],
+               retry_content,
+               retry_key
+             )
+
+    %{"files" => listed_again} = req(host, :get, files_url) |> expect_status(200)
+    assert length(Enum.filter(listed_again, & &1["uploaded"])) == 1
+
+    # Image-only collaboration (no prose) uses the attached file name as title.
+    say.(
+      "share-upload-000002",
+      mention <>
+        "\n\nAttached files in your workspace:\n- avatar-bug.png (workspace file: #{upload_path})"
+    )
+
+    settle()
+
+    assert [
+             %{"text" => "Started a collaboration with share-upload-member." <> _},
+             %{
+               "type" => "conversation_ref",
+               "conversation_id" => image_only_task_id,
+               "group_id" => image_only_group
+             }
+           ] = List.last(shown.())["content"]
+
+    {:ok, image_only_conv} =
+      SalixIM.Conversations.get_group_conversation_record(image_only_group, image_only_task_id)
+
+    assert image_only_conv["title"] == "avatar-bug.png"
+
+    # Sender-local file block is stripped completely without leaking host paths, and Home says so.
+    say.(
+      "share-upload-000003",
+      mention <>
+        " Review this\n\nAttached local files on the sender's computer:\n" <>
+        "- secret.png (local path: /Users/host/Desktop/secret.png)"
+    )
+
+    settle()
+
+    assert [
+             %{"text" => local_reply},
+             %{
+               "type" => "conversation_ref",
+               "conversation_id" => local_task_id,
+               "group_id" => local_task_group
+             }
+           ] = List.last(shown.())["content"]
+
+    assert local_reply =~ "The file from your computer stays in Home: attach it to the Task."
+
+    {:ok, local_task_msgs} =
+      SalixIM.Conversations.list_group_conversation_messages(
+        local_task_group,
+        local_task_id,
+        limit: 10
+      )
+
+    local_first_text =
+      local_task_msgs
+      |> Enum.find(&(&1["actor_type"] == "user"))
+      |> Map.fetch!("content")
+      |> Enum.map_join("\n", &(&1["text"] || ""))
+
+    assert local_first_text == "Review this"
+    refute local_first_text =~ "Attached local files"
+    refute local_first_text =~ "secret.png"
+
+    # Missing upload fails cleanly without creating a broken task.
+    missing_path = "/uploads/BBBBBBBBBBBBBBBBBBBBBB-missing.png"
+
+    say.(
+      "share-upload-000004",
+      mention <>
+        " Check missing\n\nAttached files in your workspace:\n" <>
+        "- missing.png (workspace file: #{missing_path})"
+    )
+
+    settle()
+
+    assert [%{"text" => missing_reply}] = List.last(shown.())["content"]
+
+    assert missing_reply ==
+             "Could not start a collaboration with share-upload-member: missing.png could not be passed to it; attach it again."
+  end
+
   test "someone not yet on Comma is invited by email and takes the seat by signing in with it" do
     host = person("host3", workspace: true)
     start = "/v1/comma/workspaces/#{host.workspace["id"]}/collaborations"
@@ -992,6 +1202,183 @@ defmodule CommaWeb.CollaborationTest do
     req(outsider, :get, path) |> expect_status(404)
     req(member, :get, path) |> expect_status(404)
     req(host, :get, path) |> expect_status(404)
+  end
+
+  test "paginating the host's Task list merges home and isolated collaborative Tasks without dropping items" do
+    host = person("page-host", workspace: true)
+    member = person("page-member")
+    grant_credits!(host.workspace)
+    linked!(host, member)
+    home_group_id = host.workspace["default_group_id"]
+
+    home_ids =
+      for idx <- 1..3 do
+        {:ok, conv} =
+          SalixIM.ConversationServer.create_group_conversation(home_group_id, %{
+            "kind" => "agent_task",
+            "title" => "Home Task #{idx}",
+            "status" => "completed"
+          })
+
+        conv["conversation_id"]
+      end
+
+    collab_pairs =
+      for idx <- 1..2 do
+        %{"task" => %{"id" => task_id, "group_id" => collab_group_id}} =
+          req(host, :post, "/v1/comma/workspaces/#{host.workspace["id"]}/collaborations",
+            json: started([member.user["id"]], "page-collab-#{idx}")
+          )
+          |> expect_status(201)
+
+        assert collab_group_id != home_group_id
+        {task_id, collab_group_id}
+      end
+
+    # Paginate with limit=2 across all pages and confirm zero dropped or duplicated Tasks.
+    collect_pages = fn collect_pages, cursor, acc ->
+      query =
+        if cursor,
+          do:
+            "/v1/comma/groups/#{home_group_id}/conversations?limit=2&cursor=#{URI.encode_www_form(cursor)}",
+          else: "/v1/comma/groups/#{home_group_id}/conversations?limit=2"
+
+      page = req(host, :get, query) |> expect_status(200)
+      items = page["data"]
+      assert length(items) <= 2
+
+      if page["has_more"] do
+        assert is_binary(page["next_cursor"]) and page["next_cursor"] != ""
+        collect_pages.(collect_pages, page["next_cursor"], acc ++ items)
+      else
+        assert is_nil(page["next_cursor"])
+        acc ++ items
+      end
+    end
+
+    all_items = collect_pages.(collect_pages, nil, [])
+    all_ids = Enum.map(all_items, & &1["id"])
+    expected_ids = MapSet.new(home_ids ++ Enum.map(collab_pairs, &elem(&1, 0)))
+
+    assert length(all_ids) == length(Enum.uniq(all_ids))
+    assert MapSet.subset?(expected_ids, MapSet.new(all_ids))
+
+    # Each collaborative Task preserves its isolated group_id in the merged list.
+    by_id = Map.new(all_items, &{&1["id"], &1})
+
+    for {task_id, collab_group_id} <- collab_pairs do
+      assert by_id[task_id]["group_id"] == collab_group_id
+    end
+  end
+
+  test "creating and updating an isolated collaborative Task invalidates the host home Group's Task list stream" do
+    host = person("sse-host", workspace: true)
+    member = person("sse-member")
+    grant_credits!(host.workspace)
+    linked!(host, member)
+    home_group_id = host.workspace["default_group_id"]
+
+    {:ok, _sub} =
+      SalixIM.ConversationServer.subscribe_group_conversation_list(
+        home_group_id,
+        "agent_task",
+        self()
+      )
+
+    %{"task" => %{"id" => task_id, "group_id" => collab_group_id}} =
+      req(host, :post, "/v1/comma/workspaces/#{host.workspace["id"]}/collaborations",
+        json: started([member.user["id"]], "sse-collab-1")
+      )
+      |> expect_status(201)
+
+    assert collab_group_id != home_group_id
+
+    assert_received {:group_conversation_list_invalidated, ^home_group_id, "agent_task", ^task_id,
+                     version_after_create}
+
+    {:messages, before_rename} = Process.info(self(), :messages)
+    before_count = length(before_rename)
+
+    req(host, :patch, "/v1/comma/groups/#{collab_group_id}/conversations/#{task_id}",
+      json: %{"title" => "Renamed Collaborative Task"}
+    )
+    |> expect_status(200)
+
+    # Flush cast queue on the home Group actor deterministically before checking mailbox.
+    {:ok, %{"version" => latest_version}} =
+      SalixIM.ConversationServer.subscribe_group_conversation_list(
+        home_group_id,
+        "agent_task",
+        self()
+      )
+
+    assert latest_version != version_after_create
+
+    {:messages, after_rename} = Process.info(self(), :messages)
+
+    assert Enum.any?(Enum.drop(after_rename, before_count), fn
+             {:group_conversation_list_invalidated, ^home_group_id, "agent_task", ^task_id,
+              ^latest_version} ->
+               true
+
+             _ ->
+               false
+           end)
+  end
+
+  test "host retains isolated collaborative Group access and authorize_group_owner after sole collaborator row is deleted" do
+    host = person("survive-host", workspace: true)
+    member = person("survive-member")
+    outsider = person("survive-outsider")
+    grant_credits!(host.workspace)
+    linked!(host, member)
+    home_group_id = host.workspace["default_group_id"]
+
+    %{"task" => %{"id" => task_id, "group_id" => collab_group_id}} =
+      req(host, :post, "/v1/comma/workspaces/#{host.workspace["id"]}/collaborations",
+        json: started([member.user["id"]], "survive-collab-1")
+      )
+      |> expect_status(201)
+
+    assert {:ok, %{"default_group_id" => ^collab_group_id, "home_group_id" => ^home_group_id}} =
+             Comma.Workspaces.authorize_group_owner(
+               host.workspace["id"],
+               collab_group_id,
+               host.user["id"]
+             )
+
+    assert {:error, :not_found} =
+             Comma.Workspaces.authorize_group_owner(
+               host.workspace["id"],
+               collab_group_id,
+               outsider.user["id"]
+             )
+
+    # Simulate sole collaborator deleting their personal account (TaskCollaborator row removed).
+    import Ecto.Query
+
+    {deleted_count, _} =
+      from(c in Comma.Data.TaskCollaborator, where: c.conversation_id == ^task_id)
+      |> Comma.Repo.delete_all()
+
+    assert deleted_count == 1
+
+    # Host still opens the isolated Task (200, not 404) and share-owner auth still succeeds.
+    conv =
+      req(host, :get, "/v1/comma/groups/#{collab_group_id}/conversations/#{task_id}")
+      |> expect_status(200)
+
+    assert conv["id"] == task_id
+
+    assert {:ok, %{"default_group_id" => ^collab_group_id, "home_group_id" => ^home_group_id}} =
+             Comma.Workspaces.authorize_group_owner(
+               host.workspace["id"],
+               collab_group_id,
+               host.user["id"]
+             )
+
+    req(outsider, :get, "/v1/comma/groups/#{collab_group_id}/conversations/#{task_id}")
+    |> expect_status(404)
   end
 
   defp started(people, request_id),

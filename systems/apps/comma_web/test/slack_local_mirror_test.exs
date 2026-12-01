@@ -803,4 +803,44 @@ defmodule CommaWeb.SlackLocalMirrorTest do
 
     assert Agent.get(info_calls, & &1) == ["C0BEVT4QPC7"]
   end
+
+  test "does not negative-cache missing_scope user lookups across tokens in the same workspace" do
+    assert :error ==
+             SlackLocalMirror.classify_user_info(
+               {:ok, %{"ok" => false, "error" => "missing_scope"}}
+             )
+
+    assert nil ==
+             SlackLocalMirror.user_profile("T123", "U0SCOPE1", fn ->
+               SlackLocalMirror.classify_user_info(
+                 {:ok, %{"ok" => false, "error" => "missing_scope"}}
+               )
+             end)
+
+    assert :miss == SlackLocalMirror.cached_user_profile("T123", "U0SCOPE1")
+
+    assert %{"name" => "zanwei.guo"} =
+             SlackLocalMirror.user_profile("T123", "U0SCOPE1", fn ->
+               SlackLocalMirror.classify_user_info(
+                 {:ok,
+                  %{
+                    "ok" => true,
+                    "user" => %{"profile" => %{"display_name" => "zanwei.guo"}}
+                  }}
+               )
+             end)
+
+    assert {:ok, %{"name" => "zanwei.guo"}} =
+             SlackLocalMirror.cached_user_profile("T123", "U0SCOPE1")
+
+    # Genuine permanent misses (`user_not_found`) still negative-cache.
+    assert nil ==
+             SlackLocalMirror.user_profile("T123", "U0GONE1", fn ->
+               SlackLocalMirror.classify_user_info(
+                 {:ok, %{"ok" => false, "error" => "user_not_found"}}
+               )
+             end)
+
+    assert :not_found == SlackLocalMirror.cached_user_profile("T123", "U0GONE1")
+  end
 end

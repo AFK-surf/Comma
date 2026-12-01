@@ -42,10 +42,10 @@ defmodule BridgeForTeams.Schema.OrgCreationInvite do
       :used_org_id,
       :note
     ])
+    |> BridgeForTeams.OrgSlug.normalize_changes(:org_name, :org_slug)
     |> validate_required([:code_hash, :org_name, :org_slug])
     |> validate_length(:code_hash, min: 1)
-    |> validate_length(:org_name, min: 1)
-    |> validate_length(:org_slug, min: 1)
+    |> BridgeForTeams.OrgSlug.validate_changes(:org_name, :org_slug)
     |> unique_constraint(:code_hash)
   end
 

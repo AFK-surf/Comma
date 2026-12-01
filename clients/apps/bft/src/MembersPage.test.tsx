@@ -53,6 +53,9 @@ const t3AdminFixtureRaw = {
         team_workspace_id: null,
         comma_email: "priya@acme.test",
         comma_user_id: null,
+        invited_at: "2026-11-20T08:00:00Z",
+        invited_by_name: "Maya Chen",
+        invited_by_email: "maya@acme.test",
         cap_credits: null,
         cap_is_custom: false,
         used_credits: null,
@@ -159,6 +162,41 @@ describe("MembersPage team workspace contract A", () => {
     expect(screen.getAllByRole("button", { name: "Adjust" })).toHaveLength(1);
     expect(screen.getAllByRole("button", { name: "Unbind" })).toHaveLength(2);
     expect(screen.getAllByRole("button", { name: "Bind" })).toHaveLength(1);
+  });
+
+  it("offers resend and withdraw for a pending invitation instead of unbind", async () => {
+    const user = userEvent.setup();
+    const parsed = membersSchema.parse(t3AdminFixtureRaw);
+    const resendCommaInvite = vi.fn().mockResolvedValue(parsed);
+    const revokeCommaInvite = vi.fn().mockResolvedValue(parsed);
+    render(
+      <MembersPage
+        members={{ state: "ready", data: parsed }}
+        onRetry={vi.fn()}
+        org="acme"
+        orgName="Acme Robotics"
+        writes={makeWrites({ resendCommaInvite, revokeCommaInvite })}
+      />
+    );
+
+    expect(screen.getByText("Invited by Maya Chen")).toBeInTheDocument();
+    // Only the active row keeps Unbind; the pending row withdraws instead.
+    expect(screen.getAllByRole("button", { name: "Unbind" })).toHaveLength(1);
+
+    await user.click(screen.getByRole("button", { name: "Resend" }));
+    const resend = screen.getByRole("dialog", { name: "Resend invitation" });
+    expect(
+      within(resend).getByText(/never the member's personal workspace/)
+    ).toBeInTheDocument();
+    await user.click(within(resend).getByRole("button", { name: "Send again" }));
+    expect(resendCommaInvite).toHaveBeenCalledWith("usr_pending");
+
+    await user.click(screen.getByRole("button", { name: "Withdraw" }));
+    const revoke = screen.getByRole("dialog", { name: "Withdraw invitation" });
+    await user.click(
+      within(revoke).getByRole("button", { name: "Withdraw invitation" })
+    );
+    expect(revokeCommaInvite).toHaveBeenCalledWith("usr_pending");
   });
 
   it("hides pool dollar figures for non-admin viewers without rendering $0", () => {

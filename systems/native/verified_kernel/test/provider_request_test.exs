@@ -372,6 +372,67 @@ defmodule SalixVerifiedKernel.ProviderRequestTest do
     assert [%{"signature" => "bound"}] = replayed.(body.(acked, direct))
   end
 
+  # Vertex AI binds replayed Claude thinking to the messages in front of it. Input
+  # that arrived during the model call is stored before the reply. Shown there,
+  # it changed that prefix, and Vertex AI rejected the next request.
+  test "input that arrived during a model call follows the reply" do
+    thinking = %{"type" => "thinking", "thinking" => "", "signature" => "bound"}
+
+    reply = %{
+      id: 5,
+      role: "assistant",
+      content: "Done.",
+      request_input_through: 1,
+      record_input_through: 3,
+      provider_meta: %{
+        "anthropic_thinking" => [thinking],
+        "anthropic_thinking_model" => "claude-sonnet-5-5"
+      }
+    }
+
+    read = %{id: 1, role: "runtime", type: "reminder", content: "read before the call"}
+    request_input = %{id: 4, role: "runtime", type: "reminder", content: "sent with the call"}
+
+    during = [
+      %{id: 2, role: "runtime", type: "tool_call_completed", content: "late result"},
+      %{id: 3, role: "user", content: "late question"}
+    ]
+
+    seen = session(%{messages: [read, request_input, reply]})
+    next = session(%{messages: [read | during] ++ [request_input, reply]})
+    vertex = cfg("https://us-east5-aiplatform.googleapis.com/v1/projects/p/locations/us-east5")
+
+    wire = fn state ->
+      state
+      |> Session.query(:provider_dispatch, {nil, "anthropic", vertex, [], "stream"})
+      |> then(&call(:normalize, &1))
+      |> without_cache_markers()
+    end
+
+    seen_wire = wire.(seen)
+    next_wire = wire.(next)
+
+    assert next_wire["system"] == seen_wire["system"]
+    assert List.starts_with?(next_wire["messages"], seen_wire["messages"])
+
+    assert [%{"role" => "assistant", "content" => [^thinking | _]} | after_reply] =
+             next_wire["messages"]
+
+    assert JSON.encode!(after_reply) =~ "late result"
+    assert JSON.encode!(after_reply) =~ "late question"
+  end
+
+  defp without_cache_markers(value) when is_map(value),
+    do:
+      value
+      |> Map.delete("cache_control")
+      |> Map.new(fn {k, v} -> {k, without_cache_markers(v)} end)
+
+  defp without_cache_markers(value) when is_list(value),
+    do: Enum.map(value, &without_cache_markers/1)
+
+  defp without_cache_markers(value), do: value
+
   defp cfg(base_url) do
     SalixVerifiedKernel.Provider.call(
       :config,

@@ -103,8 +103,8 @@ import { resolveElectronStartupSession } from "./startup-session";
 import {
   BROWSER_INSPECTION_COMPOSER_WEB_PREFERENCES,
   BROWSER_SIDEBAR_PARTITION,
-  BROWSER_SIDEBAR_WEB_PREFERENCES,
   browserFacingUserAgent,
+  browserSidebarWebPreferences,
   registerBrowserSidebarPagePreload,
 } from "./modules/browser-sidebar";
 import { clipBrowserSidebarView } from "./browser-sidebar-view";
@@ -381,12 +381,33 @@ function resolveStatusTrayIconPath() {
   return resolve(__dirname, "../../build/icons/tray/CommaTemplate.png");
 }
 
+const registeredBrowserPartitions = new Set<string>();
+
+function ensureBrowserSidebarPartitionReady(partition: string) {
+  if (registeredBrowserPartitions.has(partition)) return;
+  registeredBrowserPartitions.add(partition);
+  registerBrowserSidebarPagePreload(
+    session.fromPartition(partition),
+    join(__dirname, "browser-page-preload.js")
+  );
+}
+
+async function clearBrowserSidebarPartitionStorage(partition: string) {
+  const browserSession = session.fromPartition(partition);
+  await Promise.all([
+    browserSession.clearStorageData(),
+    browserSession.clearCache(),
+    browserSession.clearAuthCache(),
+    browserSession.clearHostResolverCache(),
+  ]);
+}
+
 /**
  * Settings › Browser imports another Chromium browser's cookies into the
  * browser sidebar. The E2E fixture replaces the browser data folder and the
  * keychain item, so the import also runs where no real browser exists.
  */
-function createBrowserImportPlatform() {
+function createBrowserImportPlatform(partition: string = BROWSER_SIDEBAR_PARTITION) {
   const fixturePassword = e2eHooks.browserImportKeychainPassword;
   if (process.platform !== "darwin" && fixturePassword === undefined) return undefined;
   const keychain =
@@ -398,7 +419,7 @@ function createBrowserImportPlatform() {
     applicationSupportDirectory:
       e2eHooks.browserImportDirectory ?? app.getPath("appData"),
     clock: mainClock,
-    cookies: session.fromPartition(BROWSER_SIDEBAR_PARTITION).cookies,
+    cookies: session.fromPartition(partition).cookies,
     readKeychainPassword: keychain
       ? (service, account) => keychain.readGenericPassword(service, account)
       : async () => ({ status: "found", password: fixturePassword ?? "" }),
@@ -1667,6 +1688,9 @@ async function createElectronMainContext() {
     windowAppearance: opaqueWindowBackgrounds,
     browserAppBundleIdentifier: releaseConfig.appBundleId,
     browserImportPlatform: createBrowserImportPlatform(),
+    resolveBrowserImportPlatform: (partition) => createBrowserImportPlatform(partition),
+    ensureBrowserSidebarPartitionReady,
+    clearBrowserSidebarPartitionStorage,
     browserHybridPasskeys: createHybridPasskeys(),
     browserSitePermissionPlatform: createSitePermissionPlatform(
       app.getLocale(),
@@ -1687,12 +1711,14 @@ async function createElectronMainContext() {
         logger: log,
       })
     ),
-    createBrowserSidebarView: () =>
-      clipBrowserSidebarView(
+    createBrowserSidebarView: (_ownerWindowId, partition) => {
+      ensureBrowserSidebarPartitionReady(partition);
+      return clipBrowserSidebarView(
         new WebContentsView({
-          webPreferences: BROWSER_SIDEBAR_WEB_PREFERENCES,
+          webPreferences: browserSidebarWebPreferences(partition),
         })
-      ),
+      );
+    },
     createBrowserInspectionComposerView: () =>
       new WebContentsView({
         webPreferences: BROWSER_INSPECTION_COMPOSER_WEB_PREFERENCES,
@@ -1940,10 +1966,7 @@ function startElectronApp() {
       });
       app.setAppUserModelId(releaseConfig.appUserModelId);
       app.userAgentFallback = browserFacingUserAgent(app.userAgentFallback);
-      registerBrowserSidebarPagePreload(
-        session.fromPartition(BROWSER_SIDEBAR_PARTITION),
-        join(__dirname, "browser-page-preload.js")
-      );
+      ensureBrowserSidebarPartitionReady(BROWSER_SIDEBAR_PARTITION);
       const devServerUrl = forgeRendererURL();
       registerAppProtocol(devServerUrl, {
         clock: mainClock,
@@ -2343,10 +2366,16 @@ function resetMain(): Promise<void> {
     onboardingWindow = createOnboardingWindowPresenter();
     await resetProcessServices(preferences?.keepAwakeWhenLidClosed === true);
     // The windows' browser data, the HTTP cache with it: a cached answer is what an earlier run was told.
+    const browserPartitionsToClear = new Set<string>([
+      BROWSER_SIDEBAR_PARTITION,
+      ...registeredBrowserPartitions,
+    ]);
     await Promise.all(
       [
         session.defaultSession,
-        session.fromPartition(BROWSER_SIDEBAR_PARTITION),
+        ...Array.from(browserPartitionsToClear, (partition) =>
+          session.fromPartition(partition)
+        ),
       ].flatMap((browserSession) => [
         browserSession.clearStorageData(),
         browserSession.clearCache(),

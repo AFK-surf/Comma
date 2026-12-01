@@ -69,9 +69,11 @@ it.each(["saved", "retained"] as const)(
       };
     });
     let menuCommand: ((id: ApplicationMenuCommand) => void) | undefined;
+    const menuUpdate = vi.fn(async () => {});
     installNativeBridgeMock({
       platform: "electron",
       applicationMenu: {
+        update: menuUpdate,
         onCommand: (listener) => {
           menuCommand = listener;
           return () => {
@@ -108,8 +110,14 @@ it.each(["saved", "retained"] as const)(
       </CommaAuthContext.Provider>
     );
     if (resultKind === "saved") {
-      await act(async () => menuCommand?.("record-start"));
-      await waitFor(() => expect(start).toHaveBeenCalledTimes(1));
+      fireEvent.click(await screen.findByRole("button", { name: "Voice input" }));
+      await waitFor(() =>
+        expect(menuUpdate).toHaveBeenLastCalledWith(
+          expect.objectContaining({
+            items: expect.arrayContaining([{ id: "record-stop", enabled: true }]),
+          })
+        )
+      );
       await act(async () => menuCommand?.("record-stop"));
     } else {
       fireEvent.click(await screen.findByRole("button", { name: "Voice input" }));

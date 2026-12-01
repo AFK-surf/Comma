@@ -27,7 +27,7 @@ import {
   copyTextToClipboard,
   openUrlInExternalBrowser,
 } from "../chat/thread/inline/linkActions";
-import { useIsTeamScope } from "../activeWorkspace";
+import { useWorkspaceCapabilityInScope } from "../activeWorkspace";
 import { TaskConversationPreview } from "../search/TaskConversationPreview";
 import type { TaskConversationPreviewTarget } from "../search/taskConversationPreviewLoader";
 
@@ -110,9 +110,12 @@ function TaskShareDialog({
   // Each opening reads the link again: it is its own visit.
   const [visit] = useState(() => String(++shareVisits));
   // A team workspace's Task stays in its organization: it has no public link to read or make.
-  const team = useIsTeamScope({ workspaceId, groupId });
+  const publicShares = useWorkspaceCapabilityInScope("publicShares", {
+    workspaceId,
+    groupId,
+  });
   const { value: state } = useTopic(
-    team === false
+    publicShares === true
       ? { topic: "taskShare", group: groupId, conversation: conversationId, visit }
       : null
   );
@@ -208,7 +211,7 @@ function TaskShareDialog({
           />
         </div>
 
-        {team ? (
+        {publicShares === false ? (
           <p
             className="flex min-h-4xl items-center text-sm text-tertiary"
             data-testid="task-share-team-unavailable"

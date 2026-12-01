@@ -141,6 +141,7 @@ function renderClaim({
     workspaceId: "ws_primary",
     alreadyRedeemed: false,
     importStatus: "queued",
+    returnUrl: "https://t.me/CommaTestBot",
   },
   workspace = {
     status: "ready",
@@ -150,12 +151,14 @@ function renderClaim({
       name: "Alice HQ",
     },
   } as ResolvedWorkspace,
+  openReturnUrl = vi.fn(),
 }: {
   token?: string;
   sessionKind?: "signed_out" | "guest" | "registered";
   previewResult?: ImGuestClaimPreviewResult;
   redeemResult?: ImGuestClaimRedeemResult | (() => Promise<ImGuestClaimRedeemResult>);
   workspace?: ResolvedWorkspace;
+  openReturnUrl?: (url: string) => void;
 } = {}) {
   const previewSpy = vi.fn(async (_params: unknown) => previewResult);
   const redeemSpy = vi.fn(async (_params: unknown) =>
@@ -175,12 +178,12 @@ function renderClaim({
   render(
     scripted.wrap(
       <CommaSessionHostProvider controller={controller}>
-        <ImClaimRoute token={token} />
+        <ImClaimRoute openReturnUrl={openReturnUrl} token={token} />
       </CommaSessionHostProvider>
     )
   );
 
-  return { controller, guestBeginSignUp, previewSpy, redeemSpy };
+  return { controller, guestBeginSignUp, openReturnUrl, previewSpy, redeemSpy };
 }
 
 describe("ImClaimRoute", () => {
@@ -285,6 +288,7 @@ describe("ImClaimRoute", () => {
           workspaceId: "ws_primary",
           alreadyRedeemed: false,
           importStatus: "completed",
+          returnUrl: "https://t.me/CommaTestBot",
         };
       },
     });
@@ -305,5 +309,63 @@ describe("ImClaimRoute", () => {
     expect(
       screen.getByText("Your preview chat history has been imported into Comma.")
     ).toBeVisible();
+  });
+
+  it("returns iMessage users to the dedicated line instead of a blank sms: composer", async () => {
+    const user = userEvent.setup({ delay: null });
+    const openReturnUrl = vi.fn();
+    renderClaim({
+      sessionKind: "registered",
+      openReturnUrl,
+      previewResult: {
+        status: "valid",
+        provider: "imessage",
+        peerHint: "p***@outlook.sg",
+        expiresAt: 1_900_000_000,
+      },
+      redeemResult: {
+        status: "connected",
+        provider: "imessage",
+        workspaceId: "ws_primary",
+        alreadyRedeemed: false,
+        importStatus: "queued",
+        returnUrl: "sms:+14156054351",
+      },
+    });
+
+    await waitFor(() => expect(screen.getByTestId("im-claim-confirm")).toBeVisible());
+    await user.click(screen.getByRole("button", { name: "Connect iMessage" }));
+    await waitFor(() => expect(screen.getByTestId("im-claim-success")).toBeVisible());
+
+    await user.click(screen.getByRole("button", { name: "Return to iMessage" }));
+    expect(openReturnUrl).toHaveBeenCalledWith("sms:+14156054351");
+  });
+
+  it("omits the Return to iMessage button when no line returnUrl is available", async () => {
+    const user = userEvent.setup({ delay: null });
+    renderClaim({
+      sessionKind: "registered",
+      previewResult: {
+        status: "valid",
+        provider: "imessage",
+        peerHint: "p***@outlook.sg",
+        expiresAt: 1_900_000_000,
+      },
+      redeemResult: {
+        status: "connected",
+        provider: "imessage",
+        workspaceId: "ws_primary",
+        alreadyRedeemed: false,
+        importStatus: "queued",
+        returnUrl: null,
+      },
+    });
+
+    await waitFor(() => expect(screen.getByTestId("im-claim-confirm")).toBeVisible());
+    await user.click(screen.getByRole("button", { name: "Connect iMessage" }));
+    await waitFor(() => expect(screen.getByTestId("im-claim-success")).toBeVisible());
+
+    expect(screen.queryByRole("button", { name: "Return to iMessage" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Open Comma" })).toBeVisible();
   });
 });

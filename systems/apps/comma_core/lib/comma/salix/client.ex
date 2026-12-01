@@ -578,7 +578,19 @@ defmodule Comma.Salix.Client do
   @callback put_drive_binding(workspace :: map(), attrs :: map()) ::
               {:ok, map()} | {:error, term()}
 
-  @optional_callbacks drive_binding: 1, put_drive_binding: 2
+  @callback list_groups_conversations(
+              workspace :: map(),
+              group_ids :: [String.t()],
+              opts :: keyword()
+            ) :: {:ok, map()} | {:error, term()}
+
+  @callback collaboration_group_workspace_id(group_id :: String.t()) ::
+              {:ok, String.t()} | {:error, term()}
+
+  @optional_callbacks drive_binding: 1,
+                      put_drive_binding: 2,
+                      list_groups_conversations: 3,
+                      collaboration_group_workspace_id: 1
 
   def impl, do: SystemsRuntime.get_env(:comma_core, :salix_client, Comma.Salix.Runtime)
 
@@ -610,6 +622,12 @@ defmodule Comma.Salix.Client do
       Logger.warning("task pull requests not read: #{Exception.message(error)}")
       {:ok, %{}}
   end
+
+  def list_groups_conversations(workspace, group_ids, opts),
+    do: call_optional(:list_groups_conversations, [workspace, group_ids, opts])
+
+  def collaboration_group_workspace_id(group_id),
+    do: call_optional(:collaboration_group_workspace_id, [group_id])
 
   def drive_binding(workspace), do: call_optional(:drive_binding, [workspace])
 

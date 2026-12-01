@@ -1574,8 +1574,10 @@ defmodule SalixIM.StationTaskWatch do
          {:ok, messages} <- read_messages(state),
          {result_seq, epoch, _at} when result_seq == review.result_seq <-
            pending_result(messages, state) do
+      result_msg = Enum.find(messages, &(seq(&1) == result_seq))
+
       with :idle <- worker_settled(state, review),
-           {:ok, router_pid} <- router_settled(state, review) do
+           {:ok, router_pid} <- router_settled(state, review, result_msg) do
         tell_status(state, router_pid, epoch)
       else
         :running -> arm_review(state, config()[:recheck_ms])
@@ -1835,15 +1837,28 @@ defmodule SalixIM.StationTaskWatch do
 
   # The Router's Session stopped no earlier than the result's second, so its
   # last turn had the result to act on: its participant id, or `:busy`.
-  defp router_settled(state, review) do
+  defp router_settled(state, review, result_msg) do
     with delegator when is_binary(delegator) and delegator != "" <- state.delegator_agent_id,
          {:ok, router} <- ConversationActor.get_agent_participant(state.owner, delegator),
          session_id when is_binary(session_id) and session_id != "" <-
            get_in(router, ["payload", "session_id"]),
-         {:ok, %{"state" => "stopped"} = activity} <- SessionActivity.get(delegator, session_id),
-         at when is_integer(at) <- timestamp_ms(activity["updated_at"]),
-         true <- at >= div(review.at, 1_000) * 1_000 do
-      {:ok, router["participant_id"]}
+         {:ok, %{"state" => "stopped"} = activity} <- SessionActivity.get(delegator, session_id) do
+      router_pid = router["participant_id"]
+      wake_targets = is_map(result_msg) && get_in(result_msg, ["metadata", "wake_targets"])
+      router_woken? = not is_list(wake_targets) or router_pid in wake_targets
+
+      if not router_woken? do
+        # Peer-only @<slot> exchange settled without waking Router: notify Router now.
+        {:ok, router_pid}
+      else
+        case timestamp_ms(activity["updated_at"]) do
+          at when is_integer(at) and at >= div(review.at, 1_000) * 1_000 ->
+            {:ok, router_pid}
+
+          _ ->
+            :busy
+        end
+      end
     else
       _ -> :busy
     end

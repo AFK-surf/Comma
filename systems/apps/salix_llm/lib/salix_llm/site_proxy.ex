@@ -198,60 +198,18 @@ defmodule SalixLlm.SiteProxy do
   defp marshal_anthropic(cfg, req, stream?) do
     {system, turns} = split_system(req[:messages] || [])
 
-    # The kernel owns the endpoint: on Vertex AI the model's own
-    # `:rawPredict` or `:streamRawPredict` path and the Vertex credential header.
-    {url, headers} =
-      SalixVerifiedKernel.Provider.endpoint(
-        "anthropic",
-        Map.delete(cfg, :transport),
+    {url, body, headers} =
+      SalixVerifiedKernel.Provider.site_anthropic(
+        %{cfg | max_tokens: effective_max_tokens(cfg, req, nil)},
+        Enum.map(turns, &anthropic_message/1),
+        system,
+        req[:temperature],
+        req[:top_p],
         if(stream?, do: "stream", else: "complete")
       )
 
-    # Vertex AI names the model in that path and takes the API version in the body.
-    head =
-      if String.contains?(url, "/publishers/anthropic/models/"),
-        do: {"anthropic_version", "vertex-2023-10-16"},
-        else: {"model", cfg.model}
-
-    body =
-      Map.new([
-        head,
-        # The Anthropic API requires max_tokens (willow defaults 4096).
-        {"max_tokens", effective_max_tokens(cfg, req, 4096)},
-        {"messages", Enum.map(turns, &anthropic_message/1)}
-      ])
-      |> put_present("system", system)
-      |> put_sampling(cfg.model, req)
-
-    body = if stream?, do: Map.put(body, "stream", true), else: body
-
     {url, body, Enum.uniq(headers ++ [{"accept-encoding", "identity"}])}
   end
-
-  # Current Claude models reject `temperature` and `top_p` with a 400
-  # ("`temperature` is deprecated for this model"), and API version 2026-10-21
-  # rejects them on every Claude model. A Claude request drops them; another
-  # model on this protocol (MiniMax, Kimi) keeps them.
-  defp put_sampling(body, model, req) do
-    if claude?(model),
-      do: body,
-      else:
-        body
-        |> put_present("temperature", req[:temperature])
-        |> put_present("top_p", req[:top_p])
-  end
-
-  # The last path segment names the model: `claude-sonnet-5-5`,
-  # `anthropic/claude-sonnet-5.5`.
-  defp claude?(model) when is_binary(model),
-    do:
-      model
-      |> String.downcase()
-      |> String.split("/")
-      |> List.last()
-      |> String.starts_with?("claude-")
-
-  defp claude?(_model), do: false
 
   defp marshal_responses(cfg, req, stream?) do
     url = String.trim_trailing(cfg.base_url, "/") <> "/responses"

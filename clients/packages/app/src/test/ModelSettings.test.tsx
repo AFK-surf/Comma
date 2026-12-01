@@ -161,6 +161,8 @@ async function openModels(state: State, answers: Record<string, Answer> = {}) {
         workspace,
         catalog: shown,
         ...modelsView(shown, state.profiles),
+        cloudTaskModels: [],
+        sandboxTaskRuns: [],
         moreProfiles: false,
         agents: {
           workspace_id: workspace,

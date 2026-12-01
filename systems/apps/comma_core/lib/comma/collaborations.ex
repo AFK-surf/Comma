@@ -49,7 +49,7 @@ defmodule Comma.Collaborations do
   def start(user, session, workspace_id, attrs) when is_map(attrs) do
     with {:ok, workspace} <- authorize_host(user, session, workspace_id),
          {:ok, emails} <- emails(attrs["emails"], user["email"]),
-         :ok <- disallow_team_external_emails(workspace, emails),
+         :ok <- authorize_external_emails(workspace, emails),
          {:ok, people} <- people(attrs["people"], user["id"], emails),
          emails = emails -- people_emails(people),
          :ok <- email_daily_quota(user["id"], length(emails)),
@@ -57,14 +57,19 @@ defmodule Comma.Collaborations do
          {:ok, request_id} <- request_id(attrs["client_request_id"]),
          :ok <- all_contacts(workspace, user["id"], people),
          title = title(attrs["title"], content),
-         {:ok, task} <-
-           Comma.Salix.Client.impl().create_collaborative_task(workspace, %{
+         task_attrs =
+           %{
              "title" => title,
              "content" => content,
              "client_request_id" => "comma-collaboration:" <> user["id"] <> ":" <> request_id,
              "owner_user_id" => workspace["owner_user_id"],
              "collaboration" => %{"host_user_id" => user["id"], "members" => people}
-           }) do
+           }
+           |> then(fn map ->
+             if attrs["carry_uploads"] == true, do: Map.put(map, "carry_uploads", true), else: map
+           end),
+         {:ok, task} <-
+           Comma.Salix.Client.impl().create_collaborative_task(workspace, task_attrs) do
       now = now()
 
       rows =
@@ -355,10 +360,10 @@ defmodule Comma.Collaborations do
     :ok
   end
 
-  defp disallow_team_external_emails(%{"kind" => "team"}, emails) when emails != [],
-    do: {:error, :forbidden}
+  defp authorize_external_emails(_workspace, []), do: :ok
 
-  defp disallow_team_external_emails(_workspace, _emails), do: :ok
+  defp authorize_external_emails(workspace, _emails),
+    do: Workspaces.Capabilities.check(workspace["kind"], :external_collaboration)
 
   defp list_rows(user, domain) do
     base =
@@ -759,9 +764,29 @@ defmodule Comma.Collaborations do
 
   defp request_id(_value), do: {:error, {:bad_request, "client_request_id is required"}}
 
-  # The given title, else the message's first line.
+  # The given title, else the message's first line (falling back to the first
+  # attached file name when the message carries only workspace attachments).
   defp title(title, content) do
-    if(is_binary(title) and String.trim(title) != "", do: title, else: content)
+    raw =
+      if is_binary(title) and String.trim(title) != "" do
+        title
+      else
+        first_line = content |> String.split("\n", parts: 2) |> hd() |> String.trim()
+
+        if first_line in ["Attached files in your workspace:", "I've attached some files:"] do
+          case Regex.run(
+                 ~r/^- (.+?) \(workspace file: \/(?:uploads|task)\/[^)\n]+\)$/m,
+                 content
+               ) do
+            [_whole, name] -> name
+            nil -> first_line
+          end
+        else
+          first_line
+        end
+      end
+
+    raw
     |> String.split("\n", parts: 2)
     |> hd()
     |> String.trim()

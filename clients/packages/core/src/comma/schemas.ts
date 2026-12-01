@@ -23,6 +23,16 @@ export const workspaceSchema = lazySchema(() =>
       kind: z.enum(["standard", "guest", "team"]).optional().catch(undefined),
       org_id: z.string().nullable().optional(),
       org_name: z.string().nullable().optional(),
+      // A Team Workspace's CFT org projection; null on other kinds and from an older server.
+      org_slug: z.string().nullable().optional().catch(undefined),
+      org_icon_url: z.string().nullable().optional().catch(undefined),
+      org_icon_hash: z.string().nullable().optional().catch(undefined),
+      org_role: z
+        .enum(["owner", "admin", "member"])
+        .nullable()
+        .optional()
+        .catch(undefined),
+      org_status: z.string().nullable().optional().catch(undefined),
       cft_connected: z.boolean().optional(),
       owner_user_id: z.string().optional(),
       billing_account_id: z.string().optional(),
@@ -143,6 +153,18 @@ export const mcpServersSchema = lazySchema(() =>
           })
           .strip()
       ),
+      organization_servers: z
+        .array(
+          z.object({
+            id: z.string(),
+            name: z.string(),
+            url: z.string().nullable(),
+            transport: z.string().nullable(),
+            bound: z.boolean(),
+            bound_groups_count: z.number(),
+          })
+        )
+        .optional(),
       authorizationUrl: z.string().optional(),
     })
     .strip()
@@ -1858,6 +1880,7 @@ export const agentModelsSchema = lazySchema(() =>
     workspace_id: z.string(),
     agents: z.object({ router: settingsAgentSchema }),
     task_model: taskModelSchema,
+    cloud_task_model_ids: z.array(z.string()).max(5000).optional(),
     // A server older than the default place leaves it out: Tasks run inside Salix there.
     task_place: taskPlaceSchema.catch({ place: { kind: "salix" }, sandboxes: false }),
   })

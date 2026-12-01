@@ -76,7 +76,7 @@ struct MessageBubbles: View {
                 Group {
                     if let selection {
                         SelectableBubbleText(text: SelectableMessageText.person(Self.inline(text), color: UIColor(CommaTheme.textPrimary)),
-                                             controller: selection)
+                                             breaks: .lines, controller: selection)
                     } else {
                         Text(Self.inline(text)).font(font).foregroundStyle(CommaTheme.textPrimary)
                     }
@@ -92,7 +92,7 @@ struct MessageBubbles: View {
                     if let selection {
                         let color = UIColor(colors?.text ?? .white)
                         SelectableBubbleText(text: SelectableMessageText.person(Self.inline(text), color: color), tint: color,
-                                             controller: selection)
+                                             breaks: .lines, controller: selection)
                     } else {
                         Text(Self.inline(text)).font(font).foregroundStyle(colors?.text ?? .white)
                             .tint(colors?.text ?? .white)

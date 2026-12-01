@@ -330,7 +330,7 @@ defmodule CommaWeb.AgentRequestEndpoints do
            true <- shown_in?(request, conversation_id) || {:error, :not_found},
            oauth = get_in(request, ["request_payload", "oauth_authorization"]),
            %{"kind" => kind} <- oauth["input"] || {:error, {:conflict, :no_input}},
-           :ok <- may_fill(kind, oauth, user, workspace_id, group_id),
+           :ok <- may_fill(kind, oauth, user, session, workspace_id, group_id),
            {:ok, answered} <-
              fill(
                kind,
@@ -346,21 +346,41 @@ defmodule CommaWeb.AgentRequestEndpoints do
     end)
   end
 
-  defp may_fill("app", _oauth, user, workspace_id, group_id) do
+  # The app given becomes the Tenant's own provider app, which every Group of
+  # the Tenant then authorizes through: a Tenant-level write
+  # (`CommaWeb.TenantConfigWrites`). In a Team Workspace only an org owner or
+  # admin gives it, and never from a Collaborative Task Group.
+  defp may_fill("app", _oauth, user, session, workspace_id, group_id) do
     case Comma.Workspaces.authorize_group_owner(workspace_id, group_id, user["id"]) do
-      {:ok, _workspace} -> :ok
-      _not_owner -> {:error, :forbidden}
+      {:ok, %{"kind" => "team"} = workspace} when not is_map_key(workspace, "home_group_id") ->
+        CommaWeb.TenantConfigWrites.authorize_client(
+          user,
+          session,
+          workspace,
+          "oauth_provider_app_put"
+        )
+
+      # A Collaborative Task Group hosted in the Team Workspace.
+      {:ok, %{"kind" => "team"}} ->
+        {:error, :forbidden}
+
+      {:ok, _workspace} ->
+        :ok
+
+      _not_owner ->
+        {:error, :forbidden}
     end
   end
 
   # A login in a Task's sandbox says whose it is on its card.
-  defp may_fill("paste", %{"owner" => owner}, user, _workspace_id, _group_id) do
+  defp may_fill("paste", %{"owner" => owner}, user, _session, _workspace_id, _group_id) do
     if owner == "comma_user|" <> user["id"], do: :ok, else: {:error, :forbidden}
   end
 
-  defp may_fill("paste", _oauth, _user, _workspace_id, _group_id), do: {:error, :forbidden}
+  defp may_fill("paste", _oauth, _user, _session, _workspace_id, _group_id),
+    do: {:error, :forbidden}
 
-  defp may_fill(_kind, %{"state" => state}, user, _workspace_id, _group_id) do
+  defp may_fill(_kind, %{"state" => state}, user, _session, _workspace_id, _group_id) do
     case SalixStore.OAuth.AuthState.get(state) do
       {:ok, %{"owner" => owner}} when is_binary(owner) and owner != "" ->
         if owner == "comma_user|" <> user["id"], do: :ok, else: {:error, :forbidden}
@@ -694,6 +714,15 @@ defmodule CommaWeb.AgentRequestEndpoints do
     do: json(conn, 400, %{error: "bad_request", message: message})
 
   defp error(conn, {:error, {:conflict, _}}), do: json(conn, 409, %{error: "conflict"})
+
+  # Refused by the org (`CommaWeb.TenantConfigWrites`).
+  defp error(conn, {:error, reason})
+       when reason in ~w(insufficient_role not_member not_bound inactive_bft_user guest_not_allowed
+                         unverified_email inactive_account team_workspace_inactive
+                         bft_subsystem_unavailable)a do
+    {status, code} = CommaWeb.TeamWorkspaceAdminAuth.http_error(reason)
+    json(conn, status, %{error: Atom.to_string(code)})
+  end
 
   defp error(conn, reason) do
     Logger.info("agent request route failed: #{inspect(reason) |> String.slice(0, 300)}")

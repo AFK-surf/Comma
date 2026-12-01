@@ -166,7 +166,7 @@ defmodule Salix.Control.Plugins do
       "default_enabled" => true,
       "refs" => %{
         "tool_refs" =>
-          ~w(im.connects_list im.provider_apis_list im_api.internal.search_conversations im_api.internal.read_conversation im_api.internal.list_conversation_participants im_api.internal.get_conversation_participant_status im_api.internal.add_agent_participant im_api.internal.update_conversation im_api.internal.send_message im_api.internal.task.create im_api.internal.task.update im_api.internal.task.list im_api.internal.list_task_files im_api.internal.usage.query im_api.internal.station_task.list)
+          ~w(im.connects_list im.provider_apis_list im_api.internal.search_conversations im_api.internal.read_conversation im_api.internal.list_conversation_participants im_api.internal.get_conversation_participant_status im_api.internal.add_agent_participant im_api.internal.update_conversation im_api.internal.send_message im_api.internal.task.create im_api.internal.task.add_session im_api.internal.task.update im_api.internal.task.list im_api.internal.list_task_files im_api.internal.usage.query im_api.internal.station_task.list)
       }
     },
     %{

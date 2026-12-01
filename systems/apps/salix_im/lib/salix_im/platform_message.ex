@@ -3,14 +3,10 @@ defmodule SalixIM.PlatformMessage do
 
   require Logger
 
-  @providers ~w(slack telegram feishu wechat imessage signal discord lark)
-  @text_operations ~w(slack.post_message slack.reply_message slack.post_channel_message slack.send_dm
-    telegram.send_message telegram.remove_reply_keyboard wechat.reply_text
-    feishu.send_message feishu.send_text feishu.reply_text imessage.send_message
-    signal.send_message lark.send_message)
-  @media_operations ~w(slack.upload_file telegram.send_photo telegram.send_document
-    wechat.reply_image wechat.reply_file wechat.reply_video feishu.send_image feishu.send_file
-    feishu.reply_file imessage.send_image imessage.send_file)
+  alias SalixIM.Provider.OperationRegistry
+
+  @providers OperationRegistry.home_providers()
+  @personal_providers OperationRegistry.personal_providers()
 
   # Home readers are every Group user. An unreadable Group record presents
   # nothing.
@@ -165,12 +161,12 @@ defmodule SalixIM.PlatformMessage do
 
   defp record_success({:ok, sent} = result, scope, connect, api, params, upload) do
     # Without a receipt identity a retry could append the same send twice.
-    with true <- api in @text_operations or api in @media_operations,
-         %{} = message <- outbound(connect["provider"], api, params, sent),
+    with kind when not is_nil(kind) <- OperationRegistry.home_send_kind(api),
+         %{} = message <- outbound(connect["provider"], api, params, sent, kind),
          key when is_binary(key) <- receipt_key(scope, connect, api, params, sent) do
       reply_source = reply_source(scope, connect, params, sent)
       copy_of = if personal_copy?(connect), do: copy_text(params)
-      image = sent_image(api, params, upload)
+      image = sent_image(kind, params, upload)
       context = SystemsObservability.Context.capture()
 
       case SystemsRuntime.TaskSupervisor.start_child(SalixIM.ConversationProjectionTasks, fn ->
@@ -185,9 +181,6 @@ defmodule SalixIM.PlatformMessage do
 
       result
     else
-      false ->
-        result
-
       nil ->
         result
     end
@@ -204,11 +197,10 @@ defmodule SalixIM.PlatformMessage do
   defp record_success(result, _scope, _connect, _api, _params, _upload), do: result
 
   # The bytes the provider read for this send's own path, if it read any.
-  defp sent_image(api, %{"path" => path}, {upload_path, data})
-       when api in @media_operations and is_binary(path),
-       do: if(String.trim(path) == upload_path, do: data)
+  defp sent_image(:media, %{"path" => path}, {upload_path, data}) when is_binary(path),
+    do: if(String.trim(path) == upload_path, do: data)
 
-  defp sent_image(_api, _params, _upload), do: nil
+  defp sent_image(_kind, _params, _upload), do: nil
 
   # A send to the owner's bound personal chat may be a second copy of a Home
   # reply unless the current source is a message from that same chat. Other
@@ -220,7 +212,7 @@ defmodule SalixIM.PlatformMessage do
          "provider" => provider,
          "connect_id" => connect_id
        })
-       when provider in ~w(telegram wechat) do
+       when provider in @personal_providers do
     origin = SalixIM.Provider.current_tool_context()["trusted_origin"]
 
     not (is_map(origin) and value(origin, :provider) == provider and
@@ -502,7 +494,7 @@ defmodule SalixIM.PlatformMessage do
 
   defp source_reply(_scope, _connect), do: nil
 
-  defp outbound(provider, api, params, sent) do
+  defp outbound(provider, api, params, sent, kind) do
     text =
       if provider == "imessage",
         do: params["text"],
@@ -519,9 +511,7 @@ defmodule SalixIM.PlatformMessage do
       end
 
     media =
-      if api in @media_operations or
-           (api in ["signal.send_message", "lark.send_message", "feishu.send_message"] and
-              params["path"]) do
+      if kind == :media or (kind == :text_with_path and params["path"]) do
         name = if is_map(sent), do: sent["filename"]
         [media_block(name || params["path"], api)]
       else

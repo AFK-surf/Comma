@@ -25,6 +25,13 @@ defmodule SalixVerifiedKernel.Provider do
   def endpoint(protocol, cfg, mode),
     do: call(:endpoint, {protocol, Map.delete(cfg, :transport), mode})
 
+  def site_anthropic(cfg, messages, system, temperature, top_p, mode),
+    do:
+      call(
+        :site_anthropic,
+        {Map.delete(cfg, :transport), messages, system, temperature, top_p, mode}
+      )
+
   def stream(resident, operation, payload) do
     case SalixVerifiedKernel.invoke_provider_stream(resident, operation, payload) do
       {next, {:ok, {:value, value}}} -> {next, value}

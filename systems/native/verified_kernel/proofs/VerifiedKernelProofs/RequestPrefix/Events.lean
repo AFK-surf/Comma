@@ -471,10 +471,10 @@ theorem runs_share_prefix {s s' delta delta' cfg tools mode body body' : Term} {
       .ok (body', K')) :
     let pr := String.fromUTF8! name
     let md := String.fromUTF8! (Provider.bytes mode)
-    ∃ D Y tools' b₁ b₂, tools = list tools' ∧
-      (∃ X j k, Provider.Request.body pr cfg (wireMessages pr cfg (D ++ X)) (wire pr tools') md j = .ok (b₁, k)) ∧
+    ∃ D Y X X' tools' b₁ b₂, tools = list tools' ∧
+      (∃ j k, Provider.Request.body pr cfg (wireMessages pr cfg (D ++ X)) (wire pr tools') md j = .ok (b₁, k)) ∧
       (∃ j k, Provider.encode (Provider.scrub b₁) j = .ok (body, k)) ∧
-      (∃ X j k, Provider.Request.body pr cfg (wireMessages pr cfg (D ++ (Y ++ X))) (wire pr tools') md j = .ok (b₂, k)) ∧
+      (∃ j k, Provider.Request.body pr cfg (wireMessages pr cfg (D ++ (Y ++ X'))) (wire pr tools') md j = .ok (b₂, k)) ∧
       (∃ j k, Provider.encode (Provider.scrub b₂) j = .ok (body', k)) ∧
       (∃ C C', (∃ j k, Session.Request.context s j = .ok (list C, k)) ∧
         (∃ j k, Session.Request.context s' j = .ok (list (C ++ C'), k)) ∧
@@ -482,7 +482,7 @@ theorem runs_share_prefix {s s' delta delta' cfg tools mode body body' : Term} {
           (inlineOne host (watermark s)) ∧
         Y = C'.map (inlineOne host (watermark s'))) ∧
       ∀ b₀ j k, Provider.Request.body pr cfg (wireMessages pr cfg D) (wire pr tools') md j = .ok (b₀, k) →
-        ProviderLoop.ClosedHistory (wireMessages pr cfg D) →
+        ProviderLoop.ClosedHistory (wireMessages pr cfg D) → Undisturbed D X → Undisturbed D (Y ++ X') →
         ProviderLoop.headOf pr b₁ = ProviderLoop.headOf pr b₀ ∧ ProviderLoop.headOf pr b₂ = ProviderLoop.headOf pr b₀ ∧
           ProviderLoop.messagesOf pr b₀ <+: ProviderLoop.messagesOf pr b₁ ∧
           ProviderLoop.messagesOf pr b₀ <+: ProviderLoop.messagesOf pr b₂ :=

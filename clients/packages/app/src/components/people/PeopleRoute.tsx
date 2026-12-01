@@ -1,3 +1,4 @@
+import { getWorkspaceCapabilities } from "@comma/core/contract";
 import { useCall, useTopic, type TaskRequestContact } from "@comma/core-client";
 import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
 import { Button } from "@comma/ui/components/Button";
@@ -36,7 +37,7 @@ import {
 } from "react-aria-components";
 import { nativePlatformClipboard } from "../../nativePlatformActions";
 import {
-  useIsTeamWorkspace,
+  useActiveWorkspace,
   usePeopleEnabledState,
   useWorkspacePreference,
 } from "../activeWorkspace";
@@ -74,7 +75,9 @@ export function PeopleRoute() {
   const call = useCall();
   const navigate = useNavigate();
   const { enabled: peopleEnabled, loading: peopleLoading } = usePeopleEnabledState();
-  const isTeamWorkspace = useIsTeamWorkspace();
+  const isTeamWorkspace = getWorkspaceCapabilities(useActiveWorkspace()?.workspace).has(
+    "orgPeople"
+  );
   const prefer = useWorkspacePreference();
   const { value } = useTopic(
     peopleEnabled && prefer !== undefined ? { topic: "taskRequests", prefer } : null
@@ -150,12 +153,13 @@ export function PeopleRoute() {
     detail = (
       <StartTogether
         everyone={sorted}
+        isTeamWorkspace={isTeamWorkspace}
         onCancel={() =>
           setPane(
             together[0] ? { kind: "person", id: together[0].id } : { kind: "none" }
           )
         }
-        byEmail={pane.byEmail === true}
+        byEmail={!isTeamWorkspace && pane.byEmail === true}
         onChange={(ids) => setPane({ kind: "start", with: ids })}
         people={together}
         workspace={workspace}
@@ -583,6 +587,7 @@ function Profile({
 function StartTogether({
   byEmail,
   everyone,
+  isTeamWorkspace,
   onCancel,
   onChange,
   people,
@@ -591,6 +596,7 @@ function StartTogether({
   /** Opened to invite someone by email: the address is asked for first. */
   byEmail: boolean;
   everyone: readonly TaskRequestContact[];
+  isTeamWorkspace: boolean;
   onCancel: () => void;
   onChange: (ids: readonly string[]) => void;
   people: readonly TaskRequestContact[];
@@ -604,22 +610,23 @@ function StartTogether({
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string>();
   const [key] = useState(newKey);
-  // People not yet on Comma, by the address they will sign in with.
+  // People not yet on Comma, by the address they will sign in with (personal workspaces only).
   const [emails, setEmails] = useState<readonly string[]>([]);
-  const [inviting, setInviting] = useState(byEmail);
+  const [inviting, setInviting] = useState(!isTeamWorkspace && byEmail);
+  const activeEmails = isTeamWorkspace ? [] : emails;
   const field = useRef<HTMLTextAreaElement>(null);
   useEffect(() => field.current?.focus(), []);
   const body = text.trim();
   const names = new Intl.ListFormat(locale, { type: "conjunction" }).format([
     ...people.map(nameOf),
-    ...emails,
+    ...activeEmails,
   ]);
   const faces = [
     ...people,
     // Someone not yet on Comma shows as an address ("@"), as a Task's seat given by email does.
-    ...emails.map((email) => ({ id: email, name: "@", email, avatar: null })),
+    ...activeEmails.map((email) => ({ id: email, name: "@", email, avatar: null })),
   ];
-  const nobody = people.length === 0 && emails.length === 0;
+  const nobody = people.length === 0 && activeEmails.length === 0;
   const start = () => {
     if (!workspace || body === "" || pending || nobody) return;
     setPending(true);
@@ -627,7 +634,7 @@ function StartTogether({
     call("collaborations.start", {
       workspace,
       people: people.map((p) => p.id),
-      ...(emails.length > 0 ? { emails: [...emails] } : {}),
+      ...(activeEmails.length > 0 ? { emails: [...activeEmails] } : {}),
       content: body,
       key,
     }).then(
@@ -662,7 +669,7 @@ function StartTogether({
         <p className="m-0 max-w-(--container-sm) text-xs text-balance text-tertiary">
           {m.station_task_together_note()}
         </p>
-        {emails.length > 0 ? (
+        {activeEmails.length > 0 ? (
           <p className="m-0 max-w-(--container-sm) text-xs text-balance text-tertiary">
             {m.people_invite_email_note()}
           </p>
@@ -712,28 +719,30 @@ function StartTogether({
             />
             <div className="flex items-center gap-sm">
               <PeoplePicker
-                emails={emails}
+                emails={activeEmails}
                 everyone={everyone}
                 faces={faces}
                 onChange={(ids) => {
                   setError(undefined);
                   // An address unchecked is taken off; the rest are People.
-                  setEmails(emails.filter((email) => ids.includes(email)));
-                  onChange(ids.filter((id) => !emails.includes(id)));
+                  setEmails(activeEmails.filter((email) => ids.includes(email)));
+                  onChange(ids.filter((id) => !activeEmails.includes(id)));
                 }}
                 people={people}
               />
-              {/* Someone not yet on Comma: by the email they will sign in with. */}
-              <Tooltip content={m.people_invite_email()} placement="top">
-                <Button
-                  aria-label={m.people_invite_email()}
-                  hierarchy="tertiary-gray"
-                  iconLeading={<EmailPlusIcon />}
-                  iconOnly
-                  onPress={() => setInviting(true)}
-                  size="xs"
-                />
-              </Tooltip>
+              {/* Someone not yet on Comma: by the email they will sign in with (personal workspaces only). */}
+              {!isTeamWorkspace ? (
+                <Tooltip content={m.people_invite_email()} placement="top">
+                  <Button
+                    aria-label={m.people_invite_email()}
+                    hierarchy="tertiary-gray"
+                    iconLeading={<EmailPlusIcon />}
+                    iconOnly
+                    onPress={() => setInviting(true)}
+                    size="xs"
+                  />
+                </Tooltip>
+              ) : null}
               <Button
                 className="ml-auto"
                 hierarchy="tertiary-gray"
@@ -758,7 +767,7 @@ function StartTogether({
           </div>
         </div>
       </div>
-      {inviting ? (
+      {!isTeamWorkspace && inviting ? (
         <InviteEmailDialog
           onAdd={(email) => {
             setEmails((list) => (list.includes(email) ? list : [...list, email]));

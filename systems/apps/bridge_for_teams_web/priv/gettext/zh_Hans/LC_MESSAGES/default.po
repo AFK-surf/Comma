@@ -2937,6 +2937,34 @@ msgid "Couldn't unbind Comma workspace."
 msgstr "无法解绑 Comma 工作空间。"
 
 #: lib/bridge_for_teams_web/controllers/dashboard_members.ex
+msgid "Only organization admins can manage Comma workspace invitations."
+msgstr "只有组织管理员可以管理 Comma 工作空间邀请。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_members.ex
+msgid "Couldn't resend the invitation."
+msgstr "无法重发邀请。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_members.ex
+msgid "Couldn't withdraw the invitation."
+msgstr "无法撤回邀请。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_members.ex
+msgid "This member has no pending invitation. Reload the page."
+msgstr "这位成员没有待处理的邀请，请刷新页面。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_members.ex
+msgid "The invitation was sent recently. Wait a few minutes before you resend it."
+msgstr "邀请刚发出不久，请过几分钟再重发。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_members.ex
+msgid "Too many invitations were sent from this organization. Try again later."
+msgstr "这个组织发出的邀请过多，请稍后再试。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_members.ex
+msgid "Invitations can't be sent right now. Try again later."
+msgstr "暂时无法发送邀请，请稍后再试。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_members.ex
 msgid "Member does not have an active Team Comma Workspace."
 msgstr "该成员没有处于活跃状态的团队 Comma 工作空间。"
 

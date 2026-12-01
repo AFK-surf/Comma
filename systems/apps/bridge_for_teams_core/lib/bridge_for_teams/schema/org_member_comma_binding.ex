@@ -30,6 +30,8 @@ defmodule BridgeForTeams.Schema.OrgMemberCommaBinding do
     field :bound_at, :utc_datetime_usec
     field :accepted_at, :utc_datetime_usec
     field :revoked_at, :utc_datetime_usec
+    # Monthly credit cap chosen at invitation; applied when the workspace activates.
+    field :initial_cap_credits, :integer
 
     belongs_to :org, BridgeForTeams.Schema.Organization
     belongs_to :user, BridgeForTeams.Schema.User
@@ -68,7 +70,8 @@ defmodule BridgeForTeams.Schema.OrgMemberCommaBinding do
       :bound_by_user_id,
       :bound_at,
       :accepted_at,
-      :revoked_at
+      :revoked_at,
+      :initial_cap_credits
     ])
     |> update_change(:comma_email, &normalize_email/1)
     |> update_change(:comma_user_id, &blank_to_nil/1)
@@ -77,6 +80,7 @@ defmodule BridgeForTeams.Schema.OrgMemberCommaBinding do
     |> validate_required([:org_id, :user_id, :comma_email, :binding_version, :status])
     |> validate_inclusion(:status, @statuses)
     |> validate_number(:binding_version, greater_than_or_equal_to: 1)
+    |> validate_number(:initial_cap_credits, greater_than_or_equal_to: 0)
     |> unique_constraint([:org_id, :user_id],
       name: :org_member_comma_bindings_org_id_user_id_index
     )

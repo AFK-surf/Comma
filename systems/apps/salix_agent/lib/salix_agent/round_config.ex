@@ -308,7 +308,12 @@ defmodule SalixAgent.RoundConfig do
   # The snapshot is the Agent's and is shared by its Sessions; a Session with
   # its own model choice (`SalixAgent.ModelChoice`) replaces only the model.
   defp session_llm_opts(snapshot, %{model: model}) when is_map(model) and map_size(model) > 0,
-    do: SalixAgent.LlmResolver.session_llm(model, snapshot.runtime_config[:tenant_id])
+    do:
+      SalixAgent.LlmResolver.session_llm(model, %{
+        "tenant_id" => snapshot.runtime_config[:tenant_id],
+        "group_id" => snapshot.runtime_config[:group_id],
+        "role" => snapshot.role
+      })
 
   defp session_llm_opts(snapshot, _session_context), do: {:ok, snapshot.llm_opts}
 
@@ -509,7 +514,7 @@ defmodule SalixAgent.RoundConfig do
       end
 
     cloud_vm_retired = SalixAgent.Sandboxes.cloud_vm_retired?(group)
-    {workspace_kind, org_id} = resolve_workspace_domain(ctx[:group_id], group)
+    {workspace_kind, org_id, workspace_status} = resolve_workspace_domain(ctx[:group_id], group)
 
     %{
       task_model_selection: SalixAgent.TaskRouting.automatic?(group["task_model_selection"]),
@@ -519,7 +524,8 @@ defmodule SalixAgent.RoundConfig do
       sandbox_runtimes: sandbox_runtimes(role, cloud_vm_retired, ctx[:tenant_id]),
       router_reply_style: router_reply_style(role, group, ctx[:group_id]),
       workspace_kind: workspace_kind,
-      org_id: org_id
+      org_id: org_id,
+      workspace_status: workspace_status
     }
   end
 
@@ -531,8 +537,11 @@ defmodule SalixAgent.RoundConfig do
            function_exported?(workspaces_mod, :get_by_group, 1) do
         try do
           case apply(workspaces_mod, :get_by_group, [group_id]) do
-            {:ok, %{"kind" => kind} = ws} when is_binary(kind) -> {kind, ws["org_id"]}
-            _ -> nil
+            {:ok, %{"kind" => kind} = ws} when is_binary(kind) ->
+              {kind, ws["org_id"], ws["status"]}
+
+            _ ->
+              nil
           end
         rescue
           _ -> nil
@@ -542,8 +551,8 @@ defmodule SalixAgent.RoundConfig do
       end
 
     case from_comma do
-      {kind, org_id} -> {kind, org_id}
-      nil -> {group["workspace_kind"], group["org_id"]}
+      {kind, org_id, status} -> {kind, org_id, status}
+      nil -> {group["workspace_kind"], group["org_id"], group["workspace_status"]}
     end
   end
 
@@ -556,7 +565,8 @@ defmodule SalixAgent.RoundConfig do
         memory_ask_worker_enabled: false,
         router_reply_style: nil,
         workspace_kind: nil,
-        org_id: nil
+        org_id: nil,
+        workspace_status: nil
     }
 
   defp isolate_group_flags(flags, _policy), do: flags

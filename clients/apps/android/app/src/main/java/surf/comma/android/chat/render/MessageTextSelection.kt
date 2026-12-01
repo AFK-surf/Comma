@@ -19,10 +19,12 @@ import androidx.activity.findViewTreeOnBackPressedDispatcherOwner
 import androidx.core.graphics.ColorUtils
 import surf.comma.android.R
 import surf.comma.android.chat.model.ChatRole
+import surf.comma.android.chat.share.ShareCardText
+import surf.comma.android.chat.share.ShareImageSheet
 import surf.comma.android.ui.MessageActionsPopup
 import kotlin.math.roundToInt
 
-/** One active bubble: existing layout, system handles, magnifier and floating copy toolbar. */
+/** One active bubble: existing layout, system handles, magnifier and the floating toolbar (copy, share as image). */
 internal class MessageTextSelection(
     private val cell: ChatMessageCell,
     private val geometry: MessageSelectionGeometry,
@@ -107,12 +109,14 @@ internal class MessageTextSelection(
         mode = cell.startActionMode(object : ActionMode.Callback2() {
             override fun onCreateActionMode(actionMode: ActionMode, menu: Menu): Boolean {
                 menu.add(0, android.R.id.copy, 0, android.R.string.copy).setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
-                menu.add(0, android.R.id.selectAll, 1, android.R.string.selectAll).setShowAsAction(MenuItem.SHOW_AS_ACTION_IF_ROOM)
+                menu.add(0, R.id.message_share_image, 1, R.string.share_image_action).setShowAsAction(MenuItem.SHOW_AS_ACTION_IF_ROOM)
+                menu.add(0, android.R.id.selectAll, 2, android.R.string.selectAll).setShowAsAction(MenuItem.SHOW_AS_ACTION_IF_ROOM)
                 return true
             }
             override fun onPrepareActionMode(actionMode: ActionMode, menu: Menu) = false
             override fun onActionItemClicked(actionMode: ActionMode, item: MenuItem): Boolean = when (item.itemId) {
                 android.R.id.copy -> { copy(); true }
+                R.id.message_share_image -> { shareImage(); true }
                 android.R.id.selectAll -> { selectAll(); true }
                 else -> false
             }
@@ -146,6 +150,18 @@ internal class MessageTextSelection(
     fun copy() {
         MessageActionsPopup.copyMessage(cell.context, selectedText)
         finish()
+    }
+
+    /**
+     * Opens the selection's share card, with the message's text around it. A selection too long for one card stays
+     * selected, to shorten.
+     */
+    fun shareImage() {
+        val share = (if (wholeMessage) ShareCardText.selection(fullText, 0, fullText.length)
+            else ShareCardText.selection(geometry.text, start, end)) ?: return
+        val context = cell.context
+        val title = (cell.parent as? ChatTimelineView)?.shareTitle?.invoke().orEmpty()
+        if (ShareImageSheet.open(context, share, title)) finish()
     }
 
     fun moveHandle(isStart: Boolean, x: Float, y: Float) {

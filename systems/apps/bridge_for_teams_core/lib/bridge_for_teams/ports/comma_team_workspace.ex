@@ -12,12 +12,29 @@ defmodule BridgeForTeams.Ports.CommaTeamWorkspace do
   @type provision_params :: %{
           org_id: String.t(),
           org_name: String.t(),
-          org_salix_tenant_id: String.t() | nil,
+          org_salix_tenant_id: String.t(),
           bft_user_id: String.t(),
           comma_user_id: String.t(),
           binding_id: String.t(),
           binding_version: pos_integer(),
-          idempotency_key: String.t()
+          idempotency_key: String.t(),
+          org_projection_version: non_neg_integer(),
+          org_slug: String.t() | nil,
+          org_icon_hash: String.t() | nil,
+          org_status: String.t() | nil,
+          org_model_policy: map() | nil,
+          org_role: String.t() | nil
+        }
+
+  @typedoc """
+  A versioned org projection (`BridgeForTeams.TeamWorkspaceProjection`):
+  `org` carries the org-level snapshot, `member` one member's org role.
+  """
+  @type org_projection_params :: %{
+          required(:org_id) => String.t(),
+          required(:version) => non_neg_integer(),
+          optional(:org) => map(),
+          optional(:member) => %{String.t() => String.t() | nil}
         }
 
   @type suspend_params :: %{
@@ -35,6 +52,10 @@ defmodule BridgeForTeams.Ports.CommaTeamWorkspace do
 
   @callback suspend_member_workspace(suspend_params()) ::
               :ok | {:error, :stale_binding_version | term()}
+
+  @callback apply_org_projection(org_projection_params()) :: {:ok, map()} | {:error, term()}
+
+  @optional_callbacks apply_org_projection: 1
 
   @doc "Returns the configured adapter module."
   @spec impl() :: module()

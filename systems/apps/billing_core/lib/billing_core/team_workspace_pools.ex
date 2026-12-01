@@ -620,6 +620,12 @@ defmodule BillingCore.TeamWorkspacePools do
 
   def get_member_summary(_, _, _), do: :not_team_member
 
+  @doc """
+  The org's pool balance, current window, and per-member cap and usage rows in
+  one query. `:bft_user_ids` limits the member rows to those users (a page of a
+  member list, or one caller); the pool totals still cover the whole org.
+  Without it, every member row of the org is returned.
+  """
   @spec get_org_usage_snapshot(String.t(), DateTime.t(), keyword()) ::
           {:ok, %{pool: map(), members_by_bft_user_id: %{optional(String.t()) => map()}}}
   def get_org_usage_snapshot(org_id, at \\ SystemsClock.utc_now(), opts \\ [])
@@ -627,6 +633,12 @@ defmodule BillingCore.TeamWorkspacePools do
   def get_org_usage_snapshot(org_id, %DateTime{} = at, opts) when is_binary(org_id) do
     repo = Keyword.get(opts, :repo) || default_repo()
     sql = Keyword.get(opts, :sql_runner) || Ecto.Adapters.SQL
+
+    member_filter =
+      case Keyword.get(opts, :bft_user_ids) do
+        ids when is_list(ids) -> Enum.filter(ids, &is_binary/1)
+        _all -> nil
+      end
 
     [
       [
@@ -695,6 +707,7 @@ defmodule BillingCore.TeamWorkspacePools do
            AND u.bft_user_id = c.bft_user_id
            AND u.window_id = w.id
           WHERE c.org_id = $1
+            AND ($3::text[] IS NULL OR c.bft_user_id = ANY($3::text[]))
         )
         SELECT
           (SELECT row_to_json(p) FROM pool_row p) AS pool_json,
@@ -708,7 +721,7 @@ defmodule BillingCore.TeamWorkspacePools do
             '[]'::jsonb
           ) AS members_json
         """,
-        [org_id, at]
+        [org_id, at, member_filter]
       ).rows
 
     pool_map = decode_json(pool_json)

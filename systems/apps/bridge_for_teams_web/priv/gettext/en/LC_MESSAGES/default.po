@@ -2821,6 +2821,34 @@ msgid "Couldn't unbind Comma workspace."
 msgstr ""
 
 #: lib/bridge_for_teams_web/controllers/dashboard_members.ex
+msgid "Only organization admins can manage Comma workspace invitations."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_members.ex
+msgid "Couldn't resend the invitation."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_members.ex
+msgid "Couldn't withdraw the invitation."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_members.ex
+msgid "This member has no pending invitation. Reload the page."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_members.ex
+msgid "The invitation was sent recently. Wait a few minutes before you resend it."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_members.ex
+msgid "Too many invitations were sent from this organization. Try again later."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_members.ex
+msgid "Invitations can't be sent right now. Try again later."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_members.ex
 msgid "Member does not have an active Team Comma Workspace."
 msgstr ""
 

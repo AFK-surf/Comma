@@ -24,7 +24,9 @@ defmodule SalixAgent.Sandboxes do
   Elsewhere the Cloud VM works as before, and a sandbox is offered beside it.
   """
 
-  alias SalixStore.{CasRecord, Ids, Keys}
+  alias SalixAgent.{PlatformModels, SubscriptionStore}
+  alias SalixStore.{CasRecord, Ids, Keys, StationRuntime}
+  import StationRuntime, only: [is_supported: 1]
 
   @field "cloud_vm_retired"
 
@@ -101,29 +103,33 @@ defmodule SalixAgent.Sandboxes do
   """
   @spec runtimes(String.t(), String.t() | nil) :: {:ok, [String.t()]} | {:error, term()}
   def runtimes(tenant_id, account_id \\ nil) when is_binary(tenant_id) do
-    with {:ok, accounts} <- SalixAgent.SubscriptionStore.station_accounts(tenant_id) do
+    with {:ok, accounts} <- SubscriptionStore.station_accounts(tenant_id, account_id) do
       platform =
-        if match?({:ok, _}, SalixAgent.PlatformModels.station_tier()), do: ["codex"], else: []
+        case PlatformModels.station_tier() do
+          {:ok, %{"station_runtime" => runtime}} -> [runtime]
+          {:error, _reason} -> []
+        end
 
       {:ok,
        accounts
-       |> selected(account_id)
        |> Enum.map(&account_runtime/1)
+       |> Enum.reject(&is_nil/1)
        |> Enum.concat(platform)
        |> Enum.uniq()
        |> Enum.sort()}
     end
   end
 
-  # A Task that selected one account is lent only that one
-  # (`SalixWeb.StationProfiles`), even when it is not among them.
-  defp selected(accounts, id) when is_binary(id), do: Enum.filter(accounts, &(&1["id"] == id))
-  defp selected(accounts, _none), do: accounts
+  @doc "The station runtime an account supports, by subscription source or API key protocol."
+  @spec account_runtime(map()) :: String.t() | nil
+  def account_runtime(%{"credential" => "subscription", "source" => source})
+      when is_supported(source),
+      do: source
 
-  @doc "The runtime a lent account runs: a subscription's source; an Anthropic API key's, Claude."
-  @spec account_runtime(map()) :: String.t()
-  def account_runtime(%{"credential" => "subscription", "source" => source}), do: source
-  def account_runtime(_api_key), do: "claude"
+  def account_runtime(%{"credential" => "api_key"} = account),
+    do: StationRuntime.account_key_runtime(account["protocol"])
+
+  def account_runtime(_account), do: nil
 
   @doc """
   The answers for Group `group_id` in one map, for a product that asks over

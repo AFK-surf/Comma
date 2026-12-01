@@ -1,3 +1,4 @@
+import { getWorkspaceCapabilities } from "@comma/core/contract";
 import {
   browserCookieImportInputSchema,
   browserSitePermissionsInputSchema,
@@ -66,7 +67,37 @@ import {
 } from "./element-inspector";
 
 export const BROWSER_SIDEBAR_PARTITION = "persist:comma-browser-sidebar";
+const BROWSER_SIDEBAR_TEAM_PARTITION_PREFIX = "persist:comma-browser-sidebar-ws-";
 const BROWSER_SIDEBAR_ROLE = "browser-sidebar";
+
+/**
+ * Returns the Electron session partition for `workspace`. Personal/standard
+ * workspaces keep `BROWSER_SIDEBAR_PARTITION` so existing sign-ins remain
+ * intact; each team workspace gets its own persistent partition so cookies,
+ * localStorage, and imported browser sessions never bleed between Personal and
+ * Team (or across different Team organizations).
+ */
+export function browserSidebarPartition(
+  workspace?:
+    | { id?: string | null | undefined; kind?: string | null | undefined }
+    | null
+    | undefined
+): string {
+  if (workspace?.id && getWorkspaceCapabilities(workspace).has("isolatedBrowser")) {
+    const safeId = workspace.id.replace(/[^A-Za-z0-9_-]/g, "_");
+    if (safeId.length > 0) return `${BROWSER_SIDEBAR_TEAM_PARTITION_PREFIX}${safeId}`;
+  }
+  return BROWSER_SIDEBAR_PARTITION;
+}
+
+export function browserSidebarWebPreferences(
+  partition: string = BROWSER_SIDEBAR_PARTITION
+) {
+  return {
+    ...BROWSER_SIDEBAR_WEB_PREFERENCES,
+    partition,
+  } as const;
+}
 const BROWSER_SIDEBAR_CLOSE_CONFIRMATION_TIMEOUT_MS = 250;
 const BROWSER_SIDEBAR_CAPTURE_ATTEMPTS = 3;
 
@@ -251,7 +282,7 @@ type WindowOpenResponse =
   | {
       action: "allow";
       overrideBrowserWindowOptions: {
-        webPreferences: typeof BROWSER_SIDEBAR_WEB_PREFERENCES;
+        webPreferences: ReturnType<typeof browserSidebarWebPreferences>;
       };
     };
 
@@ -402,6 +433,7 @@ interface ActiveBrowserSidebar {
   inspectionComposer?: BrowserInspectionComposer | undefined;
   owner: BrowserSidebarOwnerWindowLike;
   ownerWindowId: string;
+  partition: string;
   /** Answers the page's passkey requests with a phone, where available. */
   passkeys?: BrowserTabPasskeys | undefined;
   reason?: string | undefined;
@@ -453,7 +485,16 @@ export class NativeBrowserSidebarService implements BrowserSidebarProvider {
     string,
     Map<string, ActiveBrowserSidebar>
   >();
-  readonly #createView: (ownerWindowId: string) => BrowserSidebarViewLike;
+  readonly #createView: (
+    ownerWindowId: string,
+    partition: string
+  ) => BrowserSidebarViewLike;
+  readonly #resolvePartition: () => string;
+  readonly #ensurePartitionReady: ((partition: string) => void) | undefined;
+  readonly #clearPartitionStorage: ((partition: string) => Promise<void>) | undefined;
+  readonly #resolveBrowserImport:
+    | ((partition: string) => BrowserImportPlatform | undefined)
+    | undefined;
   readonly #createComposerView: (() => BrowserSidebarViewLike) | undefined;
   readonly #composerUrl: string | undefined;
   readonly #getCallerWindowId: () => string;
@@ -498,8 +539,9 @@ export class NativeBrowserSidebarService implements BrowserSidebarProvider {
   }
 
   async listImportProfiles(): Promise<BrowserImportProfiles> {
-    if (!this.#browserImport) return { profiles: [] };
-    return { profiles: await listBrowserImportProfiles(this.#browserImport) };
+    const platform = this.#browserImportForCurrentPartition();
+    if (!platform) return { profiles: [] };
+    return { profiles: await listBrowserImportProfiles(platform) };
   }
 
   /**
@@ -510,9 +552,10 @@ export class NativeBrowserSidebarService implements BrowserSidebarProvider {
     input: BrowserCookieImportInput
   ): Promise<BrowserCookieImportResult> {
     const parsed = browserCookieImportInputSchema.parse(input);
-    if (!this.#browserImport) return { status: "unavailable" };
+    const platform = this.#browserImportForCurrentPartition();
+    if (!platform) return { status: "unavailable" };
     if (this.#cookieImport) return { status: "busy" };
-    const running = importBrowserCookies(this.#browserImport, parsed).catch(
+    const running = importBrowserCookies(platform, parsed).catch(
       (): BrowserCookieImportResult => ({ status: "failed" })
     );
     this.#cookieImport = running;
@@ -523,11 +566,22 @@ export class NativeBrowserSidebarService implements BrowserSidebarProvider {
     }
   }
 
+  #browserImportForCurrentPartition(): BrowserImportPlatform | undefined {
+    const partition = this.#resolvePartition();
+    return this.#resolveBrowserImport
+      ? this.#resolveBrowserImport(partition)
+      : this.#browserImport;
+  }
+
   constructor({
     browserImport,
+    clearPartitionStorage,
     clock = realMainClock,
     createView,
+    ensurePartitionReady,
     hybridPasskeys,
+    resolveBrowserImport,
+    resolvePartition,
     sitePermissions,
     handleAppLink,
     createComposerView,
@@ -542,12 +596,18 @@ export class NativeBrowserSidebarService implements BrowserSidebarProvider {
   }: {
     /** Absent where cookies cannot be imported, such as on other platforms. */
     browserImport?: BrowserImportPlatform | undefined;
+    clearPartitionStorage?: ((partition: string) => Promise<void>) | undefined;
     clock?: MainClock | undefined;
     sitePermissions?: BrowserSitePermissions | undefined;
     handleAppLink?: ((url: string) => boolean) | undefined;
-    createView: (ownerWindowId: string) => BrowserSidebarViewLike;
+    createView: (ownerWindowId: string, partition: string) => BrowserSidebarViewLike;
+    ensurePartitionReady?: ((partition: string) => void) | undefined;
     /** Absent where no phone can answer, such as without Bluetooth. */
     hybridPasskeys?: HybridPasskeys | undefined;
+    resolveBrowserImport?:
+      | ((partition: string) => BrowserImportPlatform | undefined)
+      | undefined;
+    resolvePartition?: (() => string) | undefined;
     createComposerView?: (() => BrowserSidebarViewLike) | undefined;
     composerUrl?: string | undefined;
     getCallerWindowId?: (() => string) | undefined;
@@ -567,10 +627,14 @@ export class NativeBrowserSidebarService implements BrowserSidebarProvider {
     surfaces: BrowserSidebarSurfaces;
   }) {
     this.#browserImport = browserImport;
+    this.#clearPartitionStorage = clearPartitionStorage;
     this.#clock = clock;
     this.#meetingProbe = new BrowserMeetingProbe({ clock });
     this.#createView = createView;
+    this.#ensurePartitionReady = ensurePartitionReady;
     this.#hybridPasskeys = hybridPasskeys;
+    this.#resolveBrowserImport = resolveBrowserImport;
+    this.#resolvePartition = resolvePartition ?? (() => BROWSER_SIDEBAR_PARTITION);
     this.#sitePermissions = sitePermissions;
     this.#handleAppLink = handleAppLink;
     this.#createComposerView = createComposerView;
@@ -824,8 +888,9 @@ export class NativeBrowserSidebarService implements BrowserSidebarProvider {
       throw new Error(`Browser tab ${tabId} is already owned by another session.`);
     }
 
+    const partition = this.#resolvePartition();
     const previous = this.#active(ownerWindowId, parsed.sessionId);
-    if (previous && !previous.closing) {
+    if (previous && !previous.closing && previous.partition === partition) {
       if (previous.tabId !== tabId) {
         throw new Error(
           `Browser session ${parsed.sessionId} cannot change its tab identity.`
@@ -883,7 +948,8 @@ export class NativeBrowserSidebarService implements BrowserSidebarProvider {
       await this.#evictBeforeOpening(ownerWindowId);
     }
     this.#hideOtherSessions(ownerWindowId, parsed.sessionId);
-    const view = this.#createView(ownerWindowId);
+    this.#ensurePartitionReady?.(partition);
+    const view = this.#createView(ownerWindowId, partition);
     const webContents = view.webContents;
     const destructionSignal = createDestructionSignal();
     const active: ActiveBrowserSidebar = {
@@ -897,6 +963,7 @@ export class NativeBrowserSidebarService implements BrowserSidebarProvider {
       navigationUrl: normalizeBrowserSidebarUrl(parsed.url),
       owner,
       ownerWindowId,
+      partition,
       sessionId: parsed.sessionId,
       tabId,
       url: normalizeBrowserSidebarUrl(parsed.url),
@@ -918,6 +985,7 @@ export class NativeBrowserSidebarService implements BrowserSidebarProvider {
       });
       installBrowserSidebarSecurity(webContents, {
         clock: this.#clock,
+        partition,
         sitePermissions: this.#sitePermissions,
         handleAppLink: this.#handleAppLink,
       });
@@ -950,7 +1018,7 @@ export class NativeBrowserSidebarService implements BrowserSidebarProvider {
         id: active.id,
         lifecycle: "creating",
         ownerWindowId,
-        partition: BROWSER_SIDEBAR_PARTITION,
+        partition,
         role: BROWSER_SIDEBAR_ROLE,
         view,
       });
@@ -1417,6 +1485,57 @@ export class NativeBrowserSidebarService implements BrowserSidebarProvider {
         )
       )
     );
+  }
+
+  /**
+   * Closes any live browser sidebar views whose session partition does not
+   * match `keepPartition`, so switching between Personal and Team workspaces
+   * never leaves views from another workspace's partition alive.
+   */
+  async closeOtherPartitions(keepPartition: string) {
+    const ownerWindowIds = Array.from(this.#activeByOwnerWindowId.keys());
+    await Promise.all(
+      ownerWindowIds.map((ownerWindowId) =>
+        this.#enqueueOwnerOperation(ownerWindowId, async () => {
+          const sessions = this.#activeByOwnerWindowId.get(ownerWindowId);
+          if (!sessions) return;
+          const staleSessionIds = Array.from(sessions.values())
+            .filter((active) => active.partition !== keepPartition)
+            .map((active) => active.sessionId);
+          for (const sessionId of staleSessionIds) {
+            this.#preemptSession(ownerWindowId, sessionId);
+            await this.#closeSession(ownerWindowId, sessionId).catch(() => undefined);
+          }
+        })
+      )
+    );
+  }
+
+  /**
+   * Closes any live browser views belonging to a Team workspace and clears
+   * its persistent Electron session storage (cookies, localStorage, caches).
+   * Never clears the shared Personal partition.
+   */
+  async purgeWorkspacePartition(workspaceId: string) {
+    const partition = browserSidebarPartition({ id: workspaceId, kind: "team" });
+    if (partition === BROWSER_SIDEBAR_PARTITION) return;
+    const ownerWindowIds = Array.from(this.#activeByOwnerWindowId.keys());
+    await Promise.all(
+      ownerWindowIds.map((ownerWindowId) =>
+        this.#enqueueOwnerOperation(ownerWindowId, async () => {
+          const sessions = this.#activeByOwnerWindowId.get(ownerWindowId);
+          if (!sessions) return;
+          const targetSessionIds = Array.from(sessions.values())
+            .filter((active) => active.partition === partition)
+            .map((active) => active.sessionId);
+          for (const sessionId of targetSessionIds) {
+            this.#preemptSession(ownerWindowId, sessionId);
+            await this.#closeSession(ownerWindowId, sessionId).catch(() => undefined);
+          }
+        })
+      )
+    );
+    await this.#clearPartitionStorage?.(partition);
   }
 
   async #closeForOwner(ownerWindowId: string) {
@@ -2530,10 +2649,12 @@ export function installBrowserSidebarSecurity(
   webContents: BrowserSidebarWebContentsLike,
   {
     clock = realMainClock,
+    partition = BROWSER_SIDEBAR_PARTITION,
     sitePermissions,
     handleAppLink,
   }: {
     clock?: MainClock | undefined;
+    partition?: string | undefined;
     sitePermissions?: BrowserSitePermissions | undefined;
     handleAppLink?: ((url: string) => boolean) | undefined;
   } = {}
@@ -2577,7 +2698,7 @@ export function installBrowserSidebarSecurity(
     return {
       action: "allow",
       overrideBrowserWindowOptions: {
-        webPreferences: BROWSER_SIDEBAR_WEB_PREFERENCES,
+        webPreferences: browserSidebarWebPreferences(partition),
       },
     };
   });
@@ -2587,6 +2708,7 @@ export function installBrowserSidebarSecurity(
   webContents.on("did-create-window", (window) => {
     installBrowserSidebarSecurity(window.webContents, {
       clock,
+      partition,
       sitePermissions,
       handleAppLink,
     });

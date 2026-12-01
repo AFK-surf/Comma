@@ -96,8 +96,7 @@ defmodule SalixIM.TaskConversationInput do
                    "metadata" =>
                      attrs["conversation_metadata"]
                      |> Kernel.||(%{})
-                     |> stringify()
-                     |> put_present("human_wakeup_policy", attrs["human_wakeup_policy"]),
+                     |> stringify(),
                    "labels" => attrs["labels"],
                    "latest_artifact" => attrs["latest_artifact"],
                    "artifact_manifest" => attrs["artifact_manifest"]

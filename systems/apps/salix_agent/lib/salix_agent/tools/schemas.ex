@@ -50,7 +50,11 @@ defmodule SalixAgent.Tools.Schemas do
           "description" =>
             "Visible file path to write. Supports ordinary VFS paths and writable session runtime files such as editable skills under /.runtime/skills."
         },
-        "content" => %{"type" => "string", "description" => "File content (10MB cap)"}
+        "content" => %{"type" => "string", "description" => "File content (10MB cap)"},
+        "if_match" => %{
+          "type" => "string",
+          "description" => "For /org files, require the ETag returned by fs.stat_file."
+        }
       },
       "required" => ["path", "content"]
     },
@@ -95,7 +99,8 @@ defmodule SalixAgent.Tools.Schemas do
       "properties" => %{
         "prefix" => %{
           "type" => "string",
-          "description" => "Path prefix to list under; empty lists all visible file paths"
+          "description" =>
+            "Path prefix to list under. Use /org for the shared Organization Drive in a Team Workspace or CFT Swarm."
         }
       },
       "required" => []

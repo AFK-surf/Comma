@@ -341,7 +341,7 @@ defmodule SalixWeb.StationTasksTest do
              StationTasks.invite(invitation)
   end
 
-  test "inviting a still.fail station attaches comma-managed memory snapshot on the wire",
+  test "inviting a CFT still.fail station attaches comma-managed memory snapshot without episodes",
        context do
     {:ok, router} =
       SalixAgent.Control.create(
@@ -356,11 +356,18 @@ defmodule SalixWeb.StationTasksTest do
 
     router_agent_id = router["agent_id"]
 
-    {:ok, event} =
+    {:ok, user_event} =
       SalixAgent.AgentWorkspace.prepare_write(
         router_agent_id,
         "/memory/semantic/user.md",
-        "User likes concise Chinese updates."
+        "Team likes concise Chinese updates."
+      )
+
+    {:ok, episode_event} =
+      SalixAgent.AgentWorkspace.prepare_write(
+        router_agent_id,
+        "/memory/episodes/2026-11-28.md",
+        "Daily episode should not be forwarded."
       )
 
     {:ok, _} =
@@ -368,7 +375,7 @@ defmodule SalixWeb.StationTasksTest do
         router_agent_id,
         "invite-mem-test:#{SystemsRuntime.Proc.unique_integer([:positive])}",
         %{"ok" => true},
-        [event],
+        [user_event, episode_event],
         actor_type: "system"
       )
 
@@ -378,6 +385,7 @@ defmodule SalixWeb.StationTasksTest do
     run_id =
       connect!(sf_view, %{
         "device_kind" => "stillfail",
+        "product" => "cft",
         "capabilities" => %{"execution_boundary" => "stillfail-connect"}
       })
 
@@ -403,7 +411,94 @@ defmodule SalixWeb.StationTasksTest do
                      }}
 
     assert memory_content =~ "### /memory/semantic/user.md"
-    assert memory_content =~ "User likes concise Chinese updates."
+    assert memory_content =~ "Team likes concise Chinese updates."
+    refute memory_content =~ "/memory/episodes/"
+    refute memory_content =~ "Daily episode should not be forwarded."
+  end
+
+  test "inviting a personal Comma still.fail station omits start.memory on the wire", context do
+    {:ok, router} =
+      SalixAgent.Control.create(
+        %{"group_id" => context.view.group_id, "name" => "Router", "role" => "router"},
+        context.view.tenant_id
+      )
+
+    {:ok, _} =
+      Salix.Control.Groups.update(context.view.group_id, %{
+        "router_agent_id" => router["agent_id"]
+      })
+
+    router_agent_id = router["agent_id"]
+
+    {:ok, event} =
+      SalixAgent.AgentWorkspace.prepare_write(
+        router_agent_id,
+        "/memory/semantic/user.md",
+        "Private personal preference."
+      )
+
+    {:ok, _} =
+      SalixAgent.AgentActor.commit_workspace_operation(
+        router_agent_id,
+        "invite-personal-mem-test:#{SystemsRuntime.Proc.unique_integer([:positive])}",
+        %{"ok" => true},
+        [event],
+        actor_type: "system"
+      )
+
+    sf_device = "sf-personal-dev-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+    sf_view = %{context.view | device_id: sf_device}
+
+    run_id =
+      connect!(sf_view, %{
+        "device_kind" => "stillfail",
+        "owner_user_id" => "usr_ann",
+        "workspace_id" => "ws_ann",
+        "capabilities" => %{"execution_boundary" => "stillfail-connect"}
+      })
+
+    invitation = %{
+      tenant_id: sf_view.tenant_id,
+      group_id: sf_view.group_id,
+      conversation_id: "cnv_task_personal",
+      device_id: sf_device,
+      start: %{"requester" => "ann"}
+    }
+
+    assert {:ok, "ember:c-1"} = StationTasks.invite(invitation)
+
+    assert_received {:asked, ^run_id, "task.invite",
+                     %{"task" => "cnv_task_personal", "start" => wire_start}}
+
+    refute Map.has_key?(wire_start, "memory")
+  end
+
+  test "inviting a CFT still.fail station with empty router memory omits start.memory on the wire",
+       context do
+    sf_device = "sf-empty-dev-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+    sf_view = %{context.view | device_id: sf_device}
+
+    run_id =
+      connect!(sf_view, %{
+        "device_kind" => "stillfail",
+        "product" => "cft",
+        "capabilities" => %{"execution_boundary" => "stillfail-connect"}
+      })
+
+    invitation = %{
+      tenant_id: sf_view.tenant_id,
+      group_id: sf_view.group_id,
+      conversation_id: "cnv_task_empty_mem",
+      device_id: sf_device,
+      start: %{"requester" => "ann"}
+    }
+
+    assert {:ok, "ember:c-1"} = StationTasks.invite(invitation)
+
+    assert_received {:asked, ^run_id, "task.invite",
+                     %{"task" => "cnv_task_empty_mem", "start" => wire_start}}
+
+    refute Map.has_key?(wire_start, "memory")
   end
 
   test "a station taking part is given the Task from its start, then each Message added",

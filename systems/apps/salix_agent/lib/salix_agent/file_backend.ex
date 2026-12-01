@@ -6,12 +6,14 @@ defmodule SalixAgent.FileBackend do
   a read-only runtime session file. `/.runtime/skills/...` is a skill projection
   mount backed by SkillStore. `/drive/...` is the user's Comma Drive
   (`SalixAgent.DriveMount`), whose writes are applied as the tool runs and
-  return no journal event.
+  return no journal event. `/org/...` is the Organization Drive. It commits
+  writes to the shared manifest as the tool runs.
   """
 
   alias SalixAgent.{
     AgentWorkspace,
     DriveMount,
+    OrganizationDriveMount,
     RuntimeFiles,
     SkillProjection,
     SkillStore,
@@ -27,6 +29,9 @@ defmodule SalixAgent.FileBackend do
     ctx = normalize_ctx(ctx)
 
     cond do
+      OrganizationDriveMount.matches?(path) ->
+        OrganizationDriveMount.read(ctx, path)
+
       SkillProjection.matches?(path) ->
         case SkillProjection.read(ctx, path) do
           {:ok, body} -> {:ok, body, false}
@@ -50,6 +55,16 @@ defmodule SalixAgent.FileBackend do
     end
   end
 
+  @doc "Read the file and return the precondition for an edit."
+  def read_for_edit(ctx, path) do
+    if OrganizationDriveMount.matches?(path) do
+      with {:ok, body, etag} <- OrganizationDriveMount.read_for_edit(normalize_ctx(ctx), path),
+           do: {:ok, body, [if_match: etag]}
+    else
+      with {:ok, body, _truncated} <- read(ctx, path), do: {:ok, body, []}
+    end
+  end
+
   @doc "Stream a file from the agent-visible filesystem."
   @spec stream(ctx(), String.t()) ::
           {:ok, Enumerable.t(), non_neg_integer()} | {:error, :not_found} | {:error, term()}
@@ -57,6 +72,9 @@ defmodule SalixAgent.FileBackend do
     ctx = normalize_ctx(ctx)
 
     cond do
+      OrganizationDriveMount.matches?(path) ->
+        OrganizationDriveMount.stream(ctx, path)
+
       SkillProjection.matches?(path) ->
         SkillProjection.stream(ctx, path)
 
@@ -78,6 +96,9 @@ defmodule SalixAgent.FileBackend do
     ctx = normalize_ctx(ctx)
 
     cond do
+      OrganizationDriveMount.matches?(path) ->
+        OrganizationDriveMount.stream(ctx, path)
+
       SkillProjection.matches?(path) ->
         SkillProjection.stream(ctx, path)
 
@@ -93,19 +114,24 @@ defmodule SalixAgent.FileBackend do
   end
 
   @doc """
-  List visible file paths. The Drive mount contributes only when `prefix`
-  names it (`/drive/...`): a whole-tree listing does not sweep the Drive.
+  List visible file paths. An explicit `/org` prefix uses the Organization
+  Drive. The Comma Drive contributes only for an explicit `/drive` prefix.
   """
-  @spec list(ctx(), String.t()) :: [String.t()]
+  @spec list(ctx(), String.t()) :: [String.t()] | {:error, term()}
   def list(ctx, prefix \\ "") do
     ctx = normalize_ctx(ctx)
 
-    (RuntimeFiles.file_paths(ctx, prefix) ++
-       SkillProjection.file_paths(ctx, prefix) ++
-       DriveMount.file_paths(ctx, prefix) ++
-       AgentWorkspace.list(ctx_agent_id(ctx), prefix))
-    |> Enum.uniq()
-    |> Enum.sort()
+    if OrganizationDriveMount.matches?(prefix) do
+      OrganizationDriveMount.list(ctx, prefix)
+    else
+      (RuntimeFiles.file_paths(ctx, prefix) ++
+         SkillProjection.file_paths(ctx, prefix) ++
+         DriveMount.file_paths(ctx, prefix) ++
+         AgentWorkspace.list(ctx_agent_id(ctx), prefix))
+      |> Enum.reject(&OrganizationDriveMount.matches?/1)
+      |> Enum.uniq()
+      |> Enum.sort()
+    end
   end
 
   @doc "Stat a visible file path."
@@ -114,6 +140,9 @@ defmodule SalixAgent.FileBackend do
     ctx = normalize_ctx(ctx)
 
     cond do
+      OrganizationDriveMount.matches?(path) ->
+        OrganizationDriveMount.stat(ctx, path)
+
       SkillProjection.matches?(path) ->
         SkillProjection.stat(ctx, path)
 
@@ -129,11 +158,18 @@ defmodule SalixAgent.FileBackend do
   end
 
   @doc "Prepare a write event for the correct backend."
-  @spec prepare_write(ctx(), String.t(), binary()) :: {:ok, map()} | {:error, term()}
-  def prepare_write(ctx, path, content) when is_binary(content) do
+  @spec prepare_write(ctx(), String.t(), binary(), keyword()) ::
+          {:ok, map() | nil} | {:error, term()}
+  def prepare_write(ctx, path, content, opts \\ []) when is_binary(content) do
     ctx = normalize_ctx(ctx)
 
     cond do
+      OrganizationDriveMount.matches?(path) ->
+        OrganizationDriveMount.prepare_write(ctx, path, content, opts)
+
+      opts != [] ->
+        {:error, :unsupported_write_precondition}
+
       SkillProjection.matches?(path) ->
         with :ok <- authorize_skill_write(ctx, path, "skill_file_write"),
              {:ok, skill, rel_path, _entry} <- SkillProjection.resolve_file(ctx, path) do
@@ -158,6 +194,9 @@ defmodule SalixAgent.FileBackend do
     ctx = normalize_ctx(ctx)
 
     cond do
+      OrganizationDriveMount.matches?(path) ->
+        OrganizationDriveMount.prepare_write_stream(ctx, path, stream, opts)
+
       SkillProjection.matches?(path) ->
         with :ok <- authorize_skill_write(ctx, path, "skill_file_write"),
              {:ok, skill, rel_path, _entry} <- SkillProjection.resolve_file(ctx, path) do
@@ -181,6 +220,9 @@ defmodule SalixAgent.FileBackend do
     ctx = normalize_ctx(ctx)
 
     cond do
+      OrganizationDriveMount.matches?(path) ->
+        OrganizationDriveMount.prepare_delete(ctx, path)
+
       SkillProjection.matches?(path) ->
         with :ok <- authorize_skill_write(ctx, path, "skill_file_delete"),
              {:ok, skill, rel_path, _entry} <- SkillProjection.resolve_file(ctx, path) do
@@ -228,9 +270,13 @@ defmodule SalixAgent.FileBackend do
   def prepare_move(ctx, from, to) do
     ctx = normalize_ctx(ctx)
 
-    with {:ok, copy_events, size} <- prepare_copy(ctx, from, to),
-         {:ok, delete_event} <- prepare_delete(ctx, from) do
-      {:ok, copy_events ++ journal(delete_event), size}
+    if OrganizationDriveMount.matches?(from) or OrganizationDriveMount.matches?(to) do
+      {:error, :organization_drive_move_unsupported}
+    else
+      with {:ok, copy_events, size} <- prepare_copy(ctx, from, to),
+           {:ok, delete_event} <- prepare_delete(ctx, from) do
+        {:ok, copy_events ++ journal(delete_event), size}
+      end
     end
   end
 
@@ -239,7 +285,11 @@ defmodule SalixAgent.FileBackend do
   def normal_path?(path),
     do:
       not RuntimeFiles.matches?(path) and not SkillProjection.matches?(path) and
-        not DriveMount.matches?(path)
+        not DriveMount.matches?(path) and not OrganizationDriveMount.matches?(path)
+
+  @doc "True when a read uses the skill projection."
+  def skill_path?(path),
+    do: not OrganizationDriveMount.matches?(path) and SkillProjection.matches?(path)
 
   # The Drive mount applies its change as the tool runs and returns no event.
   defp journal(nil), do: []

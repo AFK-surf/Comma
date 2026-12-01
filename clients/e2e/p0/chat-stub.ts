@@ -1152,6 +1152,21 @@ export async function startChatSmokeStub({
     if (
       req.method === "POST" &&
       path ===
+        `/v1/comma/groups/${chatSmokeWorkspace.group_id}/router-notifications/read`
+    ) {
+      const body = (await readJson(req)) as { message_id?: string };
+      writeJson(res, {
+        conversation_id: chatSmokeWorkspaceChat.id,
+        unread_count: 0,
+        latest_message_id: body.message_id ?? null,
+        latest_seq: 0,
+      });
+      return;
+    }
+
+    if (
+      req.method === "POST" &&
+      path ===
         `/v1/comma/groups/${chatSmokeWorkspace.group_id}/conversations/${chatSmokeTaskConversation.id}/accept`
     ) {
       const body = (await readJson(req)) as { review_version?: number };

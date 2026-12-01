@@ -97,6 +97,57 @@ const bodies = (host: FakeHost) =>
     .map((r) => (r.body as { message: { text: string } }).message.text);
 
 describe("a window's view of a conversation", () => {
+  it("keeps an unsent draft of a team workspace's chat where it is when the workspace goes away, and sends it nowhere", async () => {
+    const { host, client, time, watch } = setup();
+    echoSends(host);
+    const team = {
+      id: "wsp_1",
+      group_id: "grp_1",
+      name: "Team",
+      kind: "team",
+      org_name: "Acme",
+    };
+    const own = { id: "wsp_own", group_id: "grp_own", name: "Own", kind: "standard" };
+    host.api.on("GET", "/v1/comma/workspaces", { data: [own, team] });
+    const active = watch<{ workspace: { id: string } | null; lost?: { id: string } }>({
+      topic: "workspace",
+    });
+    const home = watch<{ status: string }>({ topic: "workspaceChat" });
+    const shown = watch<ChatViewValue>(view);
+    await time.pass(100);
+    await client.call("workspace.select", { workspace: "wsp_1" });
+    await client.call("chatView.setDraft", { ...named, draft: "Q4 numbers for Acme" });
+    await time.pass(100);
+
+    const before = host.api.requests.length;
+    // The person left the organization while the draft waited.
+    host.api.on("GET", "/v1/comma/workspaces", { data: [own] });
+    await client.call("workspace.refresh", {});
+    await time.pass(1_500);
+
+    expect(active.value()).toMatchObject({ workspace: null, lost: { id: "wsp_1" } });
+    // Home does not move to the person's own workspace, and the draft stays as typed in its chat.
+    expect(home.value()?.status).toBe("hidden");
+    expect(shown.value()?.state).toMatchObject({ draft: "Q4 numbers for Acme" });
+    const quick = await client
+      .call("quickChat.sendMessage", {
+        client_request_id: "0b8f2c4e-4f1a-4c6d-9b7e-2a1d3c5e7f90",
+        text: "Q4 numbers for Acme",
+      })
+      .catch((error: { code: string }) => error);
+    expect(quick).toMatchObject({ code: "workspace_lost" });
+    await time.pass(1_500);
+    // Nothing was posted since: no message, and no Home of the person's own workspace.
+    expect(
+      host.api.requests
+        .slice(before)
+        .filter((r) => r.method === "POST")
+        .map((r) => r.path)
+    ).toEqual([]);
+    expect(bodies(host)).toEqual([]);
+    client.close();
+  });
+
   it("retains the conversation while the window shows it, and lets it go after", async () => {
     const { host, client, time, watch } = setup();
     host.api.on("GET", base, conversation([message("m1", "Hi")]));

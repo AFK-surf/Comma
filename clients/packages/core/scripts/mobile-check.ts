@@ -22,8 +22,11 @@ const here = dirname(fileURLToPath(import.meta.url));
  * Raised from 1_830_000 to 1_860_000 for team workspace contracts (`team-workspaces.ts`), pending invitations and
  * same-org colleagues topics, and multi-workspace domain isolation.
  * Raised from 1_860_000 to 1_870_000 for IM guest Magic Link claim preview and redemption (`im-guest.ts`).
+ * Raised from 1_870_000 to 1_880_000 for the Team Workspace settings topics and calls (`team-admin.ts`): the org
+ * overview, its member page, and the org profile, model policy, leave and member writes.
+ * Raised to 1_890_000 for Team Workspace organization MCP topics and admin calls on top of the existing core.
  */
-const MAX_BUNDLE_BYTES = 1_870_000;
+const MAX_BUNDLE_BYTES = 1_890_000;
 const dir = mkdtempSync(join(tmpdir(), "comma-mobile-check-"));
 try {
   const script = join(dir, "core.js");

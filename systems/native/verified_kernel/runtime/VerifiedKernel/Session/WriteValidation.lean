@@ -2,6 +2,7 @@ import VerifiedKernel.Session.History
 import VerifiedKernel.Session.Replies
 import VerifiedKernel.Encoding
 import VerifiedKernel.Session.Ops
+import VerifiedKernel.Session.ProviderReplies
 
 /-! # Write validation
 
@@ -178,9 +179,6 @@ def validObligationKey (key : Term) : Bool :=
 private def standalone : List String :=
   ["tool_disclosure_revision", "skill_projection_revision", "runtime_context_version", "migration_notice_version"]
 
-private def failureReplyProviders : List String :=
-  ["telegram", "internal", "slack", "feishu", "imessage", "wechat", "signal", "wecom"]
-
 /-! ## One event -/
 
 def validateEvent (raw : Term) : KernelM Term := do
@@ -229,7 +227,7 @@ def validateEvent (raw : Term) : KernelM Term := do
     let detail := get "event"
     let id := detail.get (b "tool_call_id")
     let valid := detail.isMap && detail.has (b "kind") && detail.has (b "tool_call_id") &&
-      isString (detail.get (b "kind")) failureReplyProviders && id.isBinary && id != b ""
+      ProviderReplies.failureProvider (detail.get (b "kind")) && id.isBinary && id != b ""
     return if valid then ok else err (a "invalid_runtime_failure_reply")
   if type == b "tool_result_stored" then return ← validateStoredResult event
   if type == b "visible_reply_repair" then

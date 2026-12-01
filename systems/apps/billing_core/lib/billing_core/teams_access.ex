@@ -1,14 +1,21 @@
 defmodule BillingCore.TeamsAccess do
   @moduledoc "Teams access reads paid subscription allocations, independently of model credits."
 
-  @doc "Read one account's current licensed seats. Existing accounts retain their current policy."
+  @doc """
+  Read one account's Teams billing tier and current licensed seats.
+
+    * `{:ok, :unmanaged}` - operator or invite Organization (platform default entitlement).
+    * `{:ok, :self_serve}` - self-serve Organization: admission without seats, and no
+      platform entitlement. Model, compute, and storage spend only paid or manual credits.
+    * `{:ok, seats}` - managed Organization with a paid current `teams_seats` allocation.
+  """
   def check(account_id) when is_binary(account_id) do
     repo = SystemsRuntime.get_env(:billing_core, :repo, BillingCore.Repo)
 
     case Ecto.Adapters.SQL.query(
            repo,
            """
-           SELECT a.teams_subscription_required, a.status,
+           SELECT a.teams_subscription_required, a.teams_self_serve, a.status,
              COALESCE((
                SELECT max((p.value->>'teams_seats')::bigint)
                FROM billing_subscription_cycles c
@@ -23,9 +30,10 @@ defmodule BillingCore.TeamsAccess do
            [account_id, SystemsClock.utc_now()],
            timeout: 1_000
          ) do
-      {:ok, %{rows: [[false, _, _]]}} -> {:ok, :unmanaged}
-      {:ok, %{rows: [[true, "active", seats]]}} when seats > 0 -> {:ok, seats}
-      {:ok, %{rows: [[true, _, _]]}} -> {:error, :teams_subscription_required}
+      {:ok, %{rows: [[false, false, _, _]]}} -> {:ok, :unmanaged}
+      {:ok, %{rows: [[false, true, _, _]]}} -> {:ok, :self_serve}
+      {:ok, %{rows: [[true, _, "active", seats]]}} when seats > 0 -> {:ok, seats}
+      {:ok, %{rows: [[true, _, _, _]]}} -> {:error, :teams_subscription_required}
       {:ok, %{rows: []}} -> {:error, :billing_account_not_found}
       {:error, _} -> {:error, :billing_unavailable}
     end

@@ -270,8 +270,25 @@ defmodule CommaWeb.IMGuestFlowTest do
     assert claimed["provider"] == "imessage"
     assert claimed["workspace_id"] == account_ws["id"]
     assert claimed["already_redeemed"] == false
+    assert claimed["return_url"] == "sms:#{@line}"
     import_id = claimed["import"]["import_id"]
     assert is_binary(import_id)
+
+    # Idempotent replay by the same user preserves return_url for the success screen.
+    replay_conn =
+      conn(
+        :post,
+        "/v1/comma/integrations/im-guest/claim",
+        Jason.encode!(%{"token" => claim_token})
+      )
+      |> put_req_header("content-type", "application/json")
+      |> put_req_header("authorization", "Bearer " <> session["token"])
+      |> CommaWeb.Router.call(CommaWeb.Router.init([]))
+
+    assert replay_conn.status == 200
+    replayed = Jason.decode!(replay_conn.resp_body)
+    assert replayed["already_redeemed"] == true
+    assert replayed["return_url"] == "sms:#{@line}"
 
     # iMessage confirmation sent to user (in English, matching their conversation language).
     settle_receive({:photon_sent, %{"content" => %{"text" => confirm_text}}})
@@ -390,6 +407,7 @@ defmodule CommaWeb.IMGuestFlowTest do
     body = Jason.decode!(ok_conn.resp_body)
     assert body["provider"] == "telegram"
     assert body["workspace_id"] == account_ws["id"]
+    assert body["return_url"] == "https://t.me/CommaTestBot"
 
     # Telegram user spoke Chinese -> conversion confirmation arrives in Chinese!
     settle_receive({:telegram_sent, _path, %{"text" => confirm_text}})

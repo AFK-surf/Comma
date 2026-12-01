@@ -33,7 +33,7 @@ defmodule SalixAgent.PlatformModels do
 
   alias SalixAgent.AccountPool
   alias SalixAgent.SubscriptionStore, as: Store
-  alias SalixStore.{Keys, S3}
+  alias SalixStore.{Keys, S3, StationRuntime}
 
   @agent_tiers ~w(router worker)
   @tiers @agent_tiers ++ ~w(summary transcription)
@@ -233,15 +233,15 @@ defmodule SalixAgent.PlatformModels do
   def record(_tier), do: {:error, :invalid_model_configuration}
 
   @doc """
-  The `worker` tier's record when Codex can run it: a Workload's station is
-  lent it as a Codex profile (`SalixWeb.StationLLM`), so its endpoint must
-  speak `responses`.
+  The `worker` tier's record and runtime for the profile lent to a Workload's
+  station. The platform proxy (`SalixWeb.StationLLM`) serves Responses for Codex.
   """
   @spec station_tier() :: {:ok, map()} | {:error, term()}
   def station_tier do
     with {:ok, template} <- record("worker"),
-         "responses" <- get_in(template, ["provider_config", "protocol"]) do
-      {:ok, template}
+         protocol = get_in(template, ["provider_config", "protocol"]),
+         runtime when is_binary(runtime) <- StationRuntime.platform_runtime(protocol) do
+      {:ok, Map.put(template, "station_runtime", runtime)}
     else
       {:error, _} = error -> error
       _ -> {:error, :platform_model_not_responses}

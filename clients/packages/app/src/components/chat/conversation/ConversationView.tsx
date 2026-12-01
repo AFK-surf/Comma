@@ -220,6 +220,7 @@ import {
 import { useChatSuggestions } from "../suggestions/useChatSuggestions";
 import { workerStarting } from "../thread/activity/workerStarting";
 import { useMarkLoadedTaskReviewSeen } from "../tasks/useMarkLoadedTaskReviewSeen";
+import { useMarkHomeRouterRead } from "./useMarkHomeRouterRead";
 import {
   MiniAppTaskContext,
   useShareMiniAppTask,
@@ -535,8 +536,13 @@ export const ConversationView = memo(function ConversationView({
           }
         : undefined,
       openInSidebar: onOpenConversationRef
-        ? ({ conversationId, title }) =>
-            onOpenConversationRef({ conversationId, kind: "agent_task", title })
+        ? ({ conversationId, groupId: targetGroupId, title }) =>
+            onOpenConversationRef({
+              conversationId,
+              groupId: targetGroupId,
+              kind: "agent_task",
+              title,
+            })
         : undefined,
     };
   }, [inlineTaskLinkAdapter, onOpenConversationRef, router]);
@@ -754,6 +760,12 @@ export const ConversationView = memo(function ConversationView({
     groupId: isTask ? state.conversation?.group_id : undefined,
     renderedUpdatedAt: isTask ? state.conversation?.updated_at : undefined,
     workspaceId,
+  });
+
+  useMarkHomeRouterRead({
+    enabled: variant === "home" && surfaceActive,
+    groupId: threadGroupId || undefined,
+    latestAssistantMessageId,
   });
 
   const showHomeStarterControls =
@@ -2408,7 +2420,7 @@ export const ConversationView = memo(function ConversationView({
       return renderInlineTaskLink(resolvedInlineTaskLinkAdapter, {
         ariaLabel: messages.tasks_open({ title: taskTitle }),
         conversationId: task.conversationId,
-        groupId: threadGroupId,
+        groupId: task.groupId ?? threadGroupId,
         title: taskTitle,
         workspaceId: threadWorkspaceId,
       });

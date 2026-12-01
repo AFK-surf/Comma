@@ -145,6 +145,7 @@ export const CommaLogoAnimation = ({
       {...spanProps}
       className={["comma-logo-animation", className].filter(Boolean).join(" ")}
       data-slot="comma-logo-animation"
+      data-own-cycle={ownCycle ? "true" : undefined}
       data-paused={paused}
       style={
         {
@@ -225,6 +226,7 @@ export const CommaLogoAnimation = ({
             d={commaPath}
             mask={apertureMask}
           />
+          <path className="comma-logo-animation__comma-crescent" />
         </svg>
         <span className="comma-logo-animation__nested-comma">
           <svg aria-hidden="true" viewBox={viewBox} xmlns="http://www.w3.org/2000/svg">

@@ -169,6 +169,13 @@ export function airDropToastProps(
   const { requestId } = transfer;
   const sender = transfer.senderName ?? messages.airdrop_unknown_sender();
   const chat = transfer.chatTitle ?? "";
+  // With several workspaces, the offer says which one's chat takes the files.
+  const destination = transfer.workspaceLabel
+    ? messages.airdrop_chat_destination_workspace({
+        chat,
+        workspace: transfer.workspaceLabel,
+      })
+    : messages.airdrop_chat_destination({ chat });
   const files = transfer.files.map((file, index) => {
     const src = file.preview && previewUrl(index);
     return {
@@ -197,7 +204,7 @@ export function airDropToastProps(
             onPress: () => act("decline", requestId),
           },
         ],
-        description: messages.airdrop_chat_destination({ chat }),
+        description: destination,
         files,
         onClose: dismiss,
         onHoldChange,
@@ -206,7 +213,7 @@ export function airDropToastProps(
       };
     case "receiving":
       return {
-        description: messages.airdrop_chat_destination({ chat }),
+        description: destination,
         files,
         onHoldChange,
         ...(transfer.progress === undefined ? {} : { progress: transfer.progress }),
@@ -238,9 +245,11 @@ export function airDropToastProps(
             ? messages.airdrop_failed_no_chat()
             : transfer.failure === "directory"
               ? messages.airdrop_failed_directory()
-              : transfer.failure === "attach"
-                ? messages.airdrop_failed_attach()
-                : messages.airdrop_failed_transfer(),
+              : transfer.failure === "workspace"
+                ? messages.airdrop_failed_workspace()
+                : transfer.failure === "attach"
+                  ? messages.airdrop_failed_attach()
+                  : messages.airdrop_failed_transfer(),
         files: [],
         onClose: dismiss,
         onHoldChange,

@@ -962,6 +962,46 @@ describe("useStickToBottom", () => {
     rerender(<StickHarness dependencyKey="msg_1|assistant_2|assistant_3" />);
     expect(viewport.scrollTop).toBe(600);
   });
+
+  it("preserves the visible reading anchor across viewport width resizes while scrolled away", () => {
+    const { container } = render(<StickHarness dependencyKey="msg_1" withTurn />);
+    const viewport = queryViewport(container);
+    const message = container.querySelector<HTMLElement>("article")!;
+    message.dataset.messageId = "msg_anchor";
+
+    let messageDocTop = 440;
+    setElementMetric(viewport, "clientHeight", 200);
+    setElementMetric(viewport, "clientWidth", 600);
+    setElementMetric(viewport, "scrollHeight", 1_000);
+    setElementRect(viewport, () => ({ bottom: 200, left: 0, right: 600, top: 0 }));
+    setElementRect(message, () => ({
+      bottom: messageDocTop - viewport.scrollTop + 60,
+      left: 0,
+      right: 600,
+      top: messageDocTop - viewport.scrollTop,
+    }));
+
+    fireEvent.click(screen.getByTestId("content-resize"));
+    fireEvent.click(screen.getByTestId("scroll-intent"));
+    viewport.scrollTop = 400;
+    fireEvent.scroll(viewport);
+    fireEvent(viewport, new Event("scrollend"));
+    expect(message.getBoundingClientRect().top).toBe(40);
+
+    // Narrowing the viewport wraps earlier messages by +180px.
+    setElementMetric(viewport, "clientWidth", 420);
+    setElementMetric(viewport, "scrollHeight", 1_180);
+    messageDocTop = 620;
+    fireEvent.click(screen.getByTestId("viewport-resize"));
+
+    expect(viewport.scrollTop).toBe(580);
+    expect(message.getBoundingClientRect().top).toBe(40);
+
+    // A content-only growth at the same width leaves the reader's scroll offset alone.
+    setElementMetric(viewport, "scrollHeight", 1_300);
+    fireEvent.click(screen.getByTestId("content-resize"));
+    expect(viewport.scrollTop).toBe(580);
+  });
 });
 
 /** The next animation frame, run when the test says (jsdom's own frames run on real time). */

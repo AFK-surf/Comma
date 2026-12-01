@@ -2984,49 +2984,10 @@ defmodule SalixIM.ConversationActor do
 
   defp maybe_clear_pending_review_on_delegation(_conversation, _rec, _state, updates), do: updates
 
-  # Atomically records `metadata["pending_review"]` in the exact same commit as
-  # the primary worker's terminal declaration (`all_done` / `need_help`) on a
-  # multi-session sandbox Task. Never triggers on `:committed_retry` (idempotent
-  # replay of an old terminal post cannot resurrect `pending_review`).
-  defp maybe_record_pending_review_on_primary_declared(
-         %{
-           "kind" => "agent_task",
-           "status" => "active",
-           "runs_on" => %{"kind" => "sandbox"}
-         } = conversation,
-         %{"metadata" => %{"declared" => declared}},
-         %{"actor_type" => "agent", "role_label" => "worker"} = participant,
-         participant_identity_state,
-         :uncommitted,
-         conversation_updates
-       )
-       when declared in ["all_done", "need_help"] and is_map(participant_identity_state) do
-    schedule_id = get_in(conversation, ["schedule", "schedule_id"])
-    scheduled? = is_binary(schedule_id) and String.trim(schedule_id) != ""
-
-    if not scheduled? and active_worker_count(participant_identity_state) > 1 and
-         SalixIM.TaskSessionSlots.primary_worker?(participant) do
-      declared_seq = (conversation["message_tail_seq"] || 0) + 1
-      membership_revision = conversation["membership_revision"] || 0
-
-      base_meta =
-        Map.get(conversation_updates, "metadata", conversation["metadata"] || %{})
-
-      pending_review = %{
-        "declared_seq" => declared_seq,
-        "membership_revision" => membership_revision
-      }
-
-      Map.put(
-        conversation_updates,
-        "metadata",
-        Map.put(base_meta, "pending_review", pending_review)
-      )
-    else
-      conversation_updates
-    end
-  end
-
+  # Multi-session Tasks never auto-record `pending_review` / auto-enter
+  # `ready_for_review` on a worker's `all_done`/`need_help`. When all sessions
+  # settle idle, `StationTaskWatch` notifies the Router and an agent actively
+  # decides whether to update the Task status.
   defp maybe_record_pending_review_on_primary_declared(
          _conversation,
          _rec,
@@ -3486,8 +3447,13 @@ defmodule SalixIM.ConversationActor do
       "execution.suggested_actions, attach one native question block (type=\"question\", prompt, " <>
       "choices with action \"reply\" or \"close\"). Never start a Task or write to a station in " <>
       "this turn. " <>
+      "Treat research as background context already weighed by screening, never as post-screening " <>
+      "evidence or the item being handed off. " <>
       "Withhold it only when evidence the screening did not have, such as a Home message, " <>
-      "linked_after_screening or a source read after the handoff, shows it resolved or " <>
+      "linked_after_screening or a source read after the handoff, shows this exact item " <>
+      "(matching its title, url, account_id, source_ref and the account or mailbox its text " <>
+      "names — never a different alert or account from research or an earlier Home turn) is " <>
+      "already resolved or " <>
       "answered: then record " <>
       "proactive.act quiet with reason_kind new_evidence and name that evidence. " <>
       "Use proactive.act with track only to update source state, never to send. " <>
@@ -3506,8 +3472,13 @@ defmodule SalixIM.ConversationActor do
       "question block (type=\"question\", prompt, choices with action \"reply\" or \"close\") " <>
       "only when execution.actionable is true with execution.suggested_actions; otherwise send " <>
       "plain text only. Never start a Task or write to a station in this turn. " <>
+      "Treat research as background context already weighed by screening, never as post-screening " <>
+      "evidence or the item being handed off. " <>
       "Withhold it only when evidence the screening did not have, such as a Home message, " <>
-      "linked_after_screening or a source read after the handoff, shows it resolved or " <>
+      "linked_after_screening or a source read after the handoff, shows this exact item " <>
+      "(matching its title, url, account_id, source_ref and the account or mailbox its text " <>
+      "names — never a different item or account from research or an earlier Home turn) is " <>
+      "already resolved or " <>
       "answered: then record proactive.act quiet with reason_kind new_evidence and name that " <>
       "evidence. Do not treat this insight as permission for unrelated actions.\n"
   end
@@ -3531,6 +3502,7 @@ defmodule SalixIM.ConversationActor do
         evidence =
           %{
             "key" => command["key"],
+            "account_id" => value["account_id"],
             "generation" => value["generation"],
             "source_ref" => value["thread_id"],
             "observation_id" => value["message_id"],
@@ -8119,7 +8091,7 @@ defmodule SalixIM.ConversationActor do
          {:ok, rec} <- bind_task_uploads(conversation, rec, request_disposition) do
       rec = assign_standalone_thread(rec)
 
-      {rec, conversation_updates, routing_outcome} =
+      {rec, conversation_updates} =
         apply_multi_session_routing(
           conversation,
           participant,
@@ -8230,38 +8202,26 @@ defmodule SalixIM.ConversationActor do
                       participant_identity_state
                     )
 
-                  case maybe_append_handoff_cap_notice(
-                         participant_identity_state,
-                         routing_outcome,
-                         target_ids,
-                         message,
-                         status
-                       ) do
-                    :ok ->
-                      notify_target_ids =
-                        case get_in(message, ["metadata", "wake_targets"]) do
-                          wake_targets when is_list(wake_targets) -> wake_targets
-                          _ -> target_ids
-                        end
+                  notify_target_ids =
+                    case get_in(message, ["metadata", "wake_targets"]) do
+                      wake_targets when is_list(wake_targets) -> wake_targets
+                      _ -> target_ids
+                    end
 
-                      case SalixIM.SendTiming.measure("im_send_delivery", fn ->
-                             memberships =
-                               if is_map(participant_identity_state),
-                                 do: Map.values(participant_identity_state.memberships),
-                                 else: []
+                  case SalixIM.SendTiming.measure("im_send_delivery", fn ->
+                         memberships =
+                           if is_map(participant_identity_state),
+                             do: Map.values(participant_identity_state.memberships),
+                             else: []
 
-                             notify_conversation_consumers(
-                               updated_conversation,
-                               notify_target_ids,
-                               memberships
-                             )
-                           end) do
-                        {:ok, delivery} -> {:ok, merge_delivery_result(committed, delivery)}
-                        {:error, reason} -> {:error_after_commit, reason, committed}
-                      end
-
-                    {:error, reason} ->
-                      {:error_after_commit, {:handoff_cap_notice_failed, reason}, committed}
+                         notify_conversation_consumers(
+                           updated_conversation,
+                           notify_target_ids,
+                           memberships
+                         )
+                       end) do
+                    {:ok, delivery} -> {:ok, merge_delivery_result(committed, delivery)}
+                    {:error, reason} -> {:error_after_commit, reason, committed}
                   end
               end
 
@@ -9738,7 +9698,7 @@ defmodule SalixIM.ConversationActor do
          _state,
          :committed_retry
        ),
-       do: {rec, %{}, :not_applicable}
+       do: {rec, %{}}
 
   defp apply_multi_session_routing(
          conversation,
@@ -9763,7 +9723,7 @@ defmodule SalixIM.ConversationActor do
            opts
          ) do
       :not_applicable ->
-        {rec, %{}, :not_applicable}
+        {rec, %{}}
 
       routing ->
         metadata =
@@ -9773,12 +9733,7 @@ defmodule SalixIM.ConversationActor do
 
         rec = Map.put(rec, "metadata", metadata)
 
-        conv_updates =
-          if is_integer(routing.next_handoff_count),
-            do: %{"worker_handoff_count" => routing.next_handoff_count},
-            else: %{}
-
-        {rec, conv_updates, routing}
+        {rec, %{}}
     end
   end
 
@@ -9791,116 +9746,7 @@ defmodule SalixIM.ConversationActor do
          _state,
          _disposition
        ),
-       do: {rec, %{}, :not_applicable}
-
-  defp maybe_append_handoff_cap_notice(
-         %__MODULE__{conversation_kind: "agent_task"} = state,
-         routing_outcome,
-         base_targets,
-         %{"message_id" => source_message_id} = message,
-         status
-       )
-       when status in [:inserted, :exists] and is_binary(source_message_id) do
-    # On PG `:exists` replay, the compact identity record lacks `metadata`; read
-    # the persisted message so we recover `handoff_cap_reached` and the frozen
-    # `handoff_cap_router_targets`.
-    resolved_message =
-      cond do
-        is_map(message["metadata"]) ->
-          {:ok, message}
-
-        status == :exists ->
-          Conversations.get_group_conversation_message(
-            state.group_id,
-            state.conversation_id,
-            source_message_id
-          )
-
-        true ->
-          {:ok, message}
-      end
-
-    case resolved_message do
-      {:ok, %{"metadata" => %{"handoff_cap_reached" => true} = metadata}} ->
-        router_targets =
-          case metadata["handoff_cap_router_targets"] do
-            targets when is_list(targets) ->
-              Enum.filter(targets, &(is_binary(&1) and &1 != ""))
-
-            _ ->
-              router_pid =
-                case routing_outcome do
-                  %{router_pid: pid} when is_binary(pid) ->
-                    pid
-
-                  _ ->
-                    state.memberships
-                    |> Map.values()
-                    |> Enum.find(fn p ->
-                      p["actor_type"] == "agent" and p["state"] != "inactive" and
-                        p["role_label"] == "delegator"
-                    end)
-                    |> then(&(&1 && &1["participant_id"]))
-                end
-
-              if is_binary(router_pid) and router_pid in base_targets, do: [router_pid], else: []
-          end
-
-        if router_targets != [] do
-          attrs = %{
-            "actor_type" => "system",
-            "role_label" => "runtime",
-            "idempotency_key" => "worker-handoff-cap:" <> source_message_id,
-            "content" =>
-              "Peer worker-to-worker handoff limit (8 consecutive hops) reached. " <>
-                "The latest worker message was committed without waking another worker. " <>
-                "Send a Router or human message to reset the handoff counter and direct the next step.",
-            "delivery_filter" => %{"participant_ids" => router_targets},
-            "mentions" => %{"participant_ids" => router_targets},
-            "metadata" => %{
-              "message_type" => "worker_handoff_cap",
-              "source_message_id" => source_message_id,
-              "wake_targets" => router_targets
-            }
-          }
-
-          case do_append_group_conversation_message(state, attrs, :system, router_targets) do
-            {:ok, _} = reply ->
-              _ = notify_message_created(state, reply, "")
-              :ok
-
-            {:error, reason} ->
-              Logger.warning(
-                "worker_handoff_cap notice failed for conversation=#{state.conversation_id} source=#{source_message_id}: #{inspect(reason)}"
-              )
-
-              {:error, reason}
-
-            {:error_after_commit, reason, _committed} ->
-              Logger.warning(
-                "worker_handoff_cap notice delivery failed for conversation=#{state.conversation_id} source=#{source_message_id}: #{inspect(reason)}"
-              )
-
-              {:error, reason}
-          end
-        else
-          :ok
-        end
-
-      {:ok, _not_capped} ->
-        :ok
-
-      {:error, reason} ->
-        Logger.warning(
-          "worker_handoff_cap replay lookup failed for conversation=#{state.conversation_id} source=#{source_message_id}: #{inspect(reason)}"
-        )
-
-        {:error, reason}
-    end
-  end
-
-  defp maybe_append_handoff_cap_notice(_state, _routing, _base_targets, _message, _status),
-    do: :ok
+       do: {rec, %{}}
 
   defp commit_conversation_message(store_pid, rec, nil, conversation_updates),
     do: append_conversation_message(store_pid, rec, conversation_updates)

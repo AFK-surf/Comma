@@ -105,7 +105,13 @@ defmodule CommaWeb.MemberPortrait do
 
     with %RecommendationProfile{} = profile <- Repo.get(RecommendationProfile, profile_id),
          {:ok, %{"status" => "active"} = user} <- Comma.Accounts.get_user(profile.user_id),
-         {:ok, workspace} <- Comma.Workspaces.authorize_standard(user, %{}, profile.workspace_id),
+         {:ok, workspace} <-
+           Comma.Workspaces.authorize_capability(
+             user,
+             %{},
+             profile.workspace_id,
+             :personal_recommendations
+           ),
          true <- workspace["owner_user_id"] == profile.user_id,
          true <- personal?(workspace, profile.user_id),
          {:ok, workspace, ctx, home} <-

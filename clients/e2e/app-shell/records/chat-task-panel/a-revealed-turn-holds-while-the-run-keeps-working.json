@@ -9549,6 +9549,39 @@
   {
    "at": 1864,
    "dir": "rest"
+  },
+  {
+   "at": 1920,
+   "dir": "out",
+   "data": {
+    "id": 44,
+    "call": "notifications.readRouter",
+    "params": {
+     "group": "grp-smoke",
+     "messageId": "msg-assistant-thinking-1"
+    }
+   }
+  },
+  {
+   "at": 1920,
+   "dir": "rest"
+  },
+  {
+   "at": 1920,
+   "dir": "in",
+   "data": {
+    "id": 44,
+    "ok": {
+     "conversationId": "cnv_public_chat_smoke",
+     "unreadCount": 0,
+     "latestMessageId": "msg-assistant-thinking-1",
+     "latestSeq": 0
+    }
+   }
+  },
+  {
+   "at": 1920,
+   "dir": "rest"
   }
  ]
 }

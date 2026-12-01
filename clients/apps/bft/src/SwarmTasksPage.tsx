@@ -668,6 +668,10 @@ function PlaceAndModel({
 }) {
   const place = chosenPlace(targets, draft);
   const listed = place?.models[draft.runtime] ?? [];
+  const runtimes =
+    place?.kind === "sandbox"
+      ? stationRuntimes.filter((runtime) => runtime in place.models)
+      : stationRuntimes;
   return (
     <>
       <Dropdown
@@ -700,7 +704,7 @@ function PlaceAndModel({
           <Dropdown
             className="bft-form-field"
             disabled={disabled}
-            items={stationRuntimes.map((runtime) => ({
+            items={runtimes.map((runtime) => ({
               id: runtime,
               label: t.runtimes[runtime],
             }))}

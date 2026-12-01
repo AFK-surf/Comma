@@ -47,7 +47,23 @@ defmodule SalixAgent.AgentManagement.Ports do
   (`SalixAgent.TaskModel`), or nil: a BridgeForTeams org's default Task model.
   """
   @callback default_task_model(map()) :: {:ok, map() | nil} | {:error, term()}
-  @optional_callbacks default_task_model: 1
+
+  @doc """
+  The model an Agent or an internal Session of the Group runs under the
+  product's model policy (`SalixAgent.AgentModel.choice/1`,
+  `SalixAgent.LlmResolver.session_llm/2`). Every round asks, so a policy
+  change applies to the next round. `choice` is the model it runs without a
+  policy. `context` names the Agent's `role` and the `source` of `choice`:
+  `:platform_default` (the Agent follows the platform model of its role),
+  `:pinned` (the Agent's own choice) or `:session` (a Session's own choice).
+  The `:execution` purpose may attach a credential route. The `:selection`
+  purpose returns the model choice for display and configuration.
+  The answer is the choice to run, nil for the platform model of the role,
+  or an error that stops the round. A product without a policy answers
+  `choice`.
+  """
+  @callback govern_model(map(), map(), map()) :: {:ok, map() | nil} | {:error, term()}
+  @optional_callbacks default_task_model: 1, govern_model: 3
 
   def project_id(scope), do: impl().project_id(scope)
   def internal_worker(scope, model, create), do: impl().internal_worker(scope, model, create)
@@ -63,6 +79,14 @@ defmodule SalixAgent.AgentManagement.Ports do
          function_exported?(impl, :default_task_model, 1),
        do: impl.default_task_model(scope),
        else: {:ok, nil}
+  end
+
+  def govern_model(scope, choice, context) do
+    impl = impl()
+
+    if SystemsRuntime.Proc.ensure_loaded?(impl) and function_exported?(impl, :govern_model, 3),
+      do: impl.govern_model(scope, choice, context),
+      else: {:ok, choice}
   end
 
   defp impl,

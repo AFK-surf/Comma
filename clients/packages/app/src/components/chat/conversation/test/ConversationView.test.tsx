@@ -4152,12 +4152,99 @@ describe("ConversationView", () => {
       fireEvent.click(task);
       expect(onOpenConversationRef).toHaveBeenCalledWith({
         conversationId: "cnv1_menu",
+        groupId: "grp_1",
         kind: "agent_task",
         title: "Fix login",
       });
       expect(task).toHaveAttribute("href", "/tasks/wsp_1/grp_1/cnv1_menu");
     }
   );
+
+  it("preserves an isolated collaboration task groupId when opening an inline task chip in the sidebar", async () => {
+    const onOpenConversationRef = vi.fn();
+    renderConversation(
+      <ConversationViewWithDraft
+        actions={createActions()}
+        groupId="grp_home"
+        onOpenConversationRef={onOpenConversationRef}
+        state={state({
+          messages: [
+            message("msg_collab", "assistant", "Started a collaboration.", {
+              parts: [
+                { kind: "markdown", text: "Started a collaboration. " },
+                {
+                  kind: "inline-task",
+                  task: {
+                    conversationId: "cnv_collab_1",
+                    groupId: "grp_collab_iso",
+                    status: "active",
+                    title: "Plan launch",
+                    unavailable: false,
+                  },
+                },
+              ],
+            }),
+          ],
+        })}
+        variant="home"
+        workspaceId="wsp_1"
+      />
+    );
+
+    const task = await screen.findByRole("link", {
+      name: "Open task: Plan launch",
+    });
+    fireEvent.click(task);
+    expect(onOpenConversationRef).toHaveBeenCalledWith({
+      conversationId: "cnv_collab_1",
+      groupId: "grp_collab_iso",
+      kind: "agent_task",
+      title: "Plan launch",
+    });
+    expect(task).toHaveAttribute("href", "/tasks/wsp_1/grp_collab_iso/cnv_collab_1");
+  });
+
+  it("forwards groupId even when opening a same-group child task from an isolated collaborative task", async () => {
+    const onOpenConversationRef = vi.fn();
+    renderConversation(
+      <ConversationViewWithDraft
+        actions={createActions()}
+        groupId="grp_collab_iso"
+        onOpenConversationRef={onOpenConversationRef}
+        state={state({
+          messages: [
+            message("msg_child", "assistant", "Spawned helper", {
+              parts: [
+                { kind: "markdown", text: "Spawned helper " },
+                {
+                  kind: "inline-task",
+                  task: {
+                    conversationId: "cnv_child_task",
+                    status: "running",
+                    title: "Child sandbox task",
+                    unavailable: false,
+                  },
+                },
+              ],
+            }),
+          ],
+        })}
+        variant="rail"
+        workspaceId="wsp_1"
+      />
+    );
+
+    const card = await screen.findByTestId("chat-inline-task-cnv_child_task");
+    fireEvent.click(card);
+
+    expect(onOpenConversationRef).toHaveBeenCalledOnce();
+    expect(onOpenConversationRef).toHaveBeenCalledWith({
+      conversationId: "cnv_child_task",
+      groupId: "grp_collab_iso",
+      kind: "agent_task",
+      title: "Child sandbox task",
+    });
+  });
 
   it("opens a text context menu with Copy on user bubbles", async () => {
     const user = userEvent.setup();

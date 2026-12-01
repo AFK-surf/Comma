@@ -9,8 +9,12 @@ defmodule SalixIM.ShareMention do
 
   As for a model mention (`SalixIM.ModelMentionTask`), the committed message
   is delivered to no participant and is the at-most-once receipt: one shared
-  task per message. It carries words only: files the message attached stay in
-  the Router chat, and the answer says so. A message that also names people
+  task per message. Uploaded workspace files named in the message
+  (`(workspace file: /uploads/…)`) are carried into the collaborative task's
+  own isolated `/task/<conversation_id>/uploads/` folder before its first
+  message is written. Files kept on the sender's computer (`local_file` blocks
+  or local path blocks) stay in the Router chat and are stripped from the
+  shared message, and the answer says so. A message that also names people
   for Task requests starts nothing and sends nothing: the answer asks for two
   messages, so no half of it runs.
 
@@ -25,21 +29,35 @@ defmodule SalixIM.ShareMention do
 
   @mention ~r/\[([^\]\n]{1,200})\]\(comma:share\/([A-Za-z0-9][A-Za-z0-9_-]{0,127})\)/u
   @request ~r/\[([^\]\n]{1,200})\]\(comma:request\/([A-Za-z0-9][A-Za-z0-9_-]{0,127})\)/u
-  @upload ~r/\(workspace file: \/uploads\/[^)]+\)/
+  @upload ~r/\(workspace file: (\/uploads\/[A-Za-z0-9_-]{22}-[A-Za-z0-9._-]{1,255})\)/
+  @local_files_header "Attached local files on the sender's computer:"
+  @local_file_line ~r/\A- .+ \(local path: .+\)\z/
+  @attached_only_text "I've attached some files:"
 
   @type person :: %{id: String.t(), name: String.t()}
   @type mention :: %{
           people: [person(), ...],
           text: String.t(),
-          files: non_neg_integer(),
+          local_files: non_neg_integer(),
           requests: non_neg_integer()
         }
 
   @doc """
+  Unique uploaded workspace paths (`/uploads/<token>-<name>`) referenced by
+  `(workspace file: …)` lines in `text`, in order of appearance.
+  """
+  @spec upload_paths(String.t()) :: [String.t()]
+  def upload_paths(text) when is_binary(text),
+    do: @upload |> Regex.scan(text, capture: :all_but_first) |> List.flatten() |> Enum.uniq()
+
+  def upload_paths(_text), do: []
+
+  @doc """
   The people a message names for a shared task, in order and each once, their
-  names as written, the text without the mentions (request mentions too), how
-  many files the message carries and how many request mentions it has.
-  `:none` when it names nobody for a shared task.
+  names as written, the text without the mentions (request mentions and sender
+  local-path blocks too), how many files on the person's computer the message
+  carries and how many request mentions it has. `:none` when it names nobody
+  for a shared task.
   """
   @spec parse(String.t(), term()) :: {:ok, mention()} | :none
   def parse(text, content \\ nil)
@@ -56,7 +74,16 @@ defmodule SalixIM.ShareMention do
           |> String.replace(@request, "")
           |> String.trim()
 
-        uploads = length(Regex.scan(@upload, rest))
+        {clean_text, stripped_local_paths} = strip_local_files(rest)
+        has_uploads? = upload_paths(clean_text) != []
+        local_files = stripped_local_paths + length(ConversationMessage.local_file_refs(content))
+
+        clean_text =
+          if local_files > 0 and not has_uploads? and clean_text == @attached_only_text do
+            ""
+          else
+            clean_text
+          end
 
         {:ok,
          %{
@@ -64,8 +91,8 @@ defmodule SalixIM.ShareMention do
              found
              |> Enum.map(fn [_whole, name, id] -> %{id: id, name: String.trim(name)} end)
              |> Enum.uniq_by(& &1.id),
-           text: rest |> String.replace(@upload, "") |> String.trim(),
-           files: uploads + length(ConversationMessage.local_file_refs(content)),
+           text: clean_text,
+           local_files: local_files,
            requests: length(Regex.scan(@request, text))
          }}
     end
@@ -153,13 +180,24 @@ defmodule SalixIM.ShareMention do
     {[
        text(
          "Started a collaboration with #{names(mention.people)}. " <>
-           "They are invited to it in their Inbox." <> files_note(mention)
+           "They are invited to it in their Inbox." <> local_files_note(mention)
        ),
        ref
      ],
      "The person started a collaboration with #{names(mention.people)} directly from Home " <>
        "(conversation #{task_id}), so you were not asked. You cannot read it: what is said in it " <>
        "belongs to its people. This is context only, not a request."}
+  end
+
+  defp answer({:error, {:upload, path, reason}}, mention) do
+    Logger.warning("salix shared task upload share failed reason=#{inspect(reason)}")
+
+    {[
+       text(
+         "Could not start a collaboration with #{names(mention.people)}: " <>
+           "#{upload_name(path)} could not be passed to it; attach it again."
+       )
+     ], nil}
   end
 
   defp answer({:error, reason}, mention) do
@@ -186,11 +224,51 @@ defmodule SalixIM.ShareMention do
     Enum.join(init, ", ") <> " and " <> last
   end
 
-  defp files_note(%{files: 0}), do: ""
-  defp files_note(%{files: 1}), do: " It carries words only: the file stays here."
-  defp files_note(%{files: count}), do: " It carries words only: the #{count} files stay here."
+  defp upload_name(path) do
+    case Regex.run(~r/\A\/uploads\/[A-Za-z0-9_-]{22}-(.+)\z/, path) do
+      [_path, name] -> name
+      nil -> path
+    end
+  end
+
+  defp strip_local_files(text) do
+    {kept, stripped} =
+      text
+      |> String.split("\n\n")
+      |> Enum.reduce({[], 0}, fn block, {acc, count} ->
+        case String.split(block, "\n") do
+          [@local_files_header | lines] when lines != [] ->
+            if Enum.all?(lines, &Regex.match?(@local_file_line, &1)) do
+              {acc, count + length(lines)}
+            else
+              {[block | acc], count}
+            end
+
+          _ ->
+            {[block | acc], count}
+        end
+      end)
+
+    cleaned = kept |> Enum.reverse() |> Enum.join("\n\n") |> String.trim()
+
+    if stripped > 0 and cleaned == @attached_only_text do
+      {"", stripped}
+    else
+      {cleaned, stripped}
+    end
+  end
+
+  defp local_files_note(%{local_files: 0}), do: ""
+
+  defp local_files_note(%{local_files: 1}),
+    do: " The file from your computer stays in Home: attach it to the Task."
+
+  defp local_files_note(%{local_files: count}),
+    do: " The #{count} files from your computer stay in Home: attach them to the Task."
 
   defp refusal(:billing_unavailable), do: "not enough credits."
+
+  defp refusal({:bad_request, message}) when is_binary(message) and message != "", do: message
 
   defp refusal(reason) when reason in [:forbidden, :host_unknown],
     do: "only the Workspace's owner can start one from here."

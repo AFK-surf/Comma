@@ -334,6 +334,13 @@ class LiveChatScreen(
         updateChromePatches()
     }
 
+    /** The title a share card of this chat's text carries: an open Task's. Unset, the card has none. */
+    var shareTitle: (() -> String)?
+        get() = timeline.shareTitle
+        set(value) {
+            timeline.shareTitle = value
+        }
+
     /** A task card in the transcript was tapped; unset, the task opens as a full page. */
     var onOpenTaskCard: ((taskId: String, known: TaskSummary?) -> Unit)?
         get() = tasks.onOpenCard

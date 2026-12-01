@@ -599,7 +599,8 @@ defmodule BridgeForTeams.TeamWorkspaceBindingsTest do
                  from r in ReconcileOutbox,
                    where:
                      r.aggregate == "team_workspace_binding" and
-                       r.aggregate_id == ^binding.id and r.status == "pending"
+                       r.aggregate_id == ^binding.id and r.op == "team_workspace_sync" and
+                       r.status == "pending"
                )
 
       assert outbox.payload["binding_version"] == 2

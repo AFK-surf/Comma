@@ -21,6 +21,13 @@ vi.mock("../analytics/client", () => ({
 }));
 
 const harness = vi.hoisted(() => ({
+  activeWorkspace: null as {
+    groupId: string;
+    id: string;
+    kind?: "standard" | "team" | "guest";
+    name: string;
+    orgName?: string;
+  } | null,
   /** The chat API Home's rails read; the Routines read is opt-in per test. */
   chatApi: {} as Record<string, unknown>,
   chatState: { status: "loading" } as
@@ -106,9 +113,10 @@ vi.mock("../components/activeWorkspace", async (importOriginal) => {
     ...actual,
     useActiveWorkspace: () => ({
       status: "ready" as const,
-      selected: false,
-      workspace: null,
+      selected: Boolean(harness.activeWorkspace),
+      workspace: harness.activeWorkspace,
     }),
+    useWorkspaceCapabilityInScope: () => harness.activeWorkspace?.kind !== "team",
   };
 });
 
@@ -225,6 +233,7 @@ const homeUi = (
 
 describe("HomeRoute startup draft", () => {
   beforeEach(() => {
+    harness.activeWorkspace = null;
     analytics.begin.mockClear();
     analytics.finish.mockClear();
     harness.chatState = { status: "loading" };
@@ -885,6 +894,28 @@ describe("HomeRoute startup draft", () => {
     expect(
       screen.queryByRole("heading", { name: "What do you want to do" })
     ).toBeNull();
+  });
+
+  it("hides the Routine left rail in a Team workspace so Home stays two-column", () => {
+    harness.activeWorkspace = {
+      groupId: "grp_team",
+      id: "ws_team",
+      kind: "team",
+      name: "Acme Corp",
+      orgName: "Acme Corp",
+    };
+    harness.chatState = readyState();
+    harness.conversationState.status = "ready";
+    harness.conversationState.errorKind = undefined;
+    harness.conversationState.messages = [];
+    harness.conversationState.pending = [];
+
+    render(homeUi("ws_team"));
+
+    const homeLayout = screen.getByTestId("home-responsive-layout");
+    expect(screen.queryByTestId("home-greet-rail")).toBeNull();
+    expect(homeLayout).toContainElement(screen.getByTestId("chat-empty"));
+    expect(homeLayout).toContainElement(screen.getByTestId("home-tasks-rail"));
   });
 });
 

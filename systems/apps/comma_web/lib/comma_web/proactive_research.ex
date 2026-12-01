@@ -53,6 +53,22 @@ defmodule CommaWeb.ProactiveResearch do
     weekly daily digest roundup newsletter report alert notice notification info help
     click here link view open check look make get just also only more some other over
     after before about still already available today tomorrow yesterday
+    body sender messagetext bodypreview snippet excerpt html
+  ))
+  @local_generic_tokens MapSet.new(~w(
+    account accounts security sign-in signin login device devices password verify
+    verification confirm confirmation activity policy policies support settings
+    service services change changes important recent recently apple google microsoft
+    outlook gmail github slack linear notion contact recovery request review accept
+    decline expire expires protect secure access action required need anything
+    nothing dont recognize unrecognized description location attachments attachment
+    unsubscribe privacy legal terms copyright rights reserved received noticed
+    ignore reply replies
+  ))
+  @local_cjk_generic MapSet.new(~w(
+    安全 提醒 提示 账号 账户 密码 登录 验证 设备 本人 操作 忽略 无需 点击 查看 详情
+    邮件 确认 更改 修改 保护 风险 异常 恢复 联系 收据 发票 订阅 续费 自动 扣款 账单
+    订单 支付 付款 金额 客服 支持 隐私 条款 下载 购买 感谢
   ))
   @cjk_stop_list ~w(
     我们 你们 他们 这个 那个 已经 可以 需要 请看 一下 一个 没有 不是 就是 如果 因为
@@ -132,14 +148,20 @@ defmodule CommaWeb.ProactiveResearch do
   def local_context(%{"relationship" => "in_your_junk_folder"}, _env), do: []
 
   def local_context(matter, env) when is_map(matter) and is_map(env) do
+    ctx_excerpt =
+      (get_in(matter, ["context", "text"]) || "")
+      |> strip_urls()
+      |> slice_utf8_word(320)
+
     query =
       [
         matter["title"],
         matter["excerpt"],
-        slice_utf8(get_in(matter, ["context", "text"]) || "", 320)
+        ctx_excerpt
       ]
       |> Enum.filter(&is_binary/1)
       |> Enum.join(" ")
+      |> strip_urls()
       |> String.replace(~r/\s+/u, " ")
       |> String.trim()
 
@@ -193,13 +215,19 @@ defmodule CommaWeb.ProactiveResearch do
       personal?: personal?,
       memory_docs: memory_docs,
       pool_docs: pool_docs,
-      station_docs: station_docs
+      station_docs: station_docs,
+      memory_frequent: frequent_doc_tokens(memory_docs),
+      pool_frequent: frequent_doc_tokens(pool_docs ++ station_docs)
     }
   end
 
   @doc "Builds the production read-only lookup environment for one matter."
   def from_runtime(workspace, ctx, profile, exclude_url \\ nil, snap \\ nil) do
     snap = snap || snapshot(workspace, ctx, profile)
+    memory_frequent = Map.get(snap, :memory_frequent) || frequent_doc_tokens(snap.memory_docs)
+
+    pool_frequent =
+      Map.get(snap, :pool_frequent) || frequent_doc_tokens(snap.pool_docs ++ snap.station_docs)
 
     pool_docs =
       (snap.pool_docs ++ snap.station_docs)
@@ -218,7 +246,9 @@ defmodule CommaWeb.ProactiveResearch do
         |> search_documents(query, 2,
           min_hits: @local_min_hits,
           min_score: @local_min_score,
-          require_distinctive: true
+          require_distinctive: true,
+          exclude_generic: true,
+          frequent_tokens: memory_frequent
         )
         |> Enum.map(fn doc ->
           %{"path" => doc["path"], "excerpt" => slice_utf8(doc["text"], @max_snippet_bytes)}
@@ -234,7 +264,9 @@ defmodule CommaWeb.ProactiveResearch do
         |> search_documents(query, 2,
           min_hits: @local_min_hits,
           min_score: @local_min_score,
-          require_distinctive: true
+          require_distinctive: true,
+          exclude_generic: true,
+          frequent_tokens: pool_frequent
         )
         |> Enum.map(&pool_match/1)
       end,
@@ -299,6 +331,8 @@ defmodule CommaWeb.ProactiveResearch do
 
     web_pages = List.wrap(kase["web"])
     web_searches = List.wrap(kase["web_search"])
+    memory_frequent = frequent_doc_tokens(memory_docs)
+    pool_frequent = frequent_doc_tokens(pool_docs)
 
     %{
       memory: fn query ->
@@ -313,7 +347,9 @@ defmodule CommaWeb.ProactiveResearch do
         |> search_documents(query, 2,
           min_hits: @local_min_hits,
           min_score: @local_min_score,
-          require_distinctive: true
+          require_distinctive: true,
+          exclude_generic: true,
+          frequent_tokens: memory_frequent
         )
         |> Enum.map(fn doc ->
           %{"path" => doc["path"], "excerpt" => slice_utf8(doc["text"], @max_snippet_bytes)}
@@ -329,7 +365,9 @@ defmodule CommaWeb.ProactiveResearch do
         |> search_documents(query, 2,
           min_hits: @local_min_hits,
           min_score: @local_min_score,
-          require_distinctive: true
+          require_distinctive: true,
+          exclude_generic: true,
+          frequent_tokens: pool_frequent
         )
         |> Enum.map(&pool_match/1)
       end,
@@ -582,20 +620,57 @@ defmodule CommaWeb.ProactiveResearch do
 
   @doc false
   def search_documents(docs, query, limit, opts \\ []) when is_list(docs) and is_binary(query) do
-    q_ascii = ascii_tokens(query)
-    q_cjk_runs = cjk_runs(query)
+    exclude_generic? = Keyword.get(opts, :exclude_generic, false)
+    frequent_tokens = Keyword.get(opts, :frequent_tokens) || MapSet.new()
+
+    q_ascii =
+      query
+      |> ascii_tokens()
+      |> then(fn list ->
+        if exclude_generic? do
+          Enum.reject(
+            list,
+            &(MapSet.member?(@local_generic_tokens, &1) or MapSet.member?(frequent_tokens, &1))
+          )
+        else
+          list
+        end
+      end)
+
+    q_cjk_runs =
+      query
+      |> cjk_runs()
+      |> then(fn runs ->
+        if exclude_generic? do
+          runs
+          |> Enum.map(fn run ->
+            Enum.reject(run, fn {_idx, bg} ->
+              MapSet.member?(@local_cjk_generic, bg) or MapSet.member?(frequent_tokens, bg)
+            end)
+          end)
+          |> Enum.reject(&(&1 == []))
+        else
+          runs
+        end
+      end)
+
     q_down = String.downcase(String.trim(query))
     min_hits = Keyword.get(opts, :min_hits, 1)
     min_score = Keyword.get(opts, :min_score, 1)
     require_distinctive? = Keyword.get(opts, :require_distinctive, false)
 
-    if q_ascii == [] and q_cjk_runs == [] and q_down == "" do
+    if (q_ascii == [] and q_cjk_runs == [] and (exclude_generic? or q_down == "")) or docs == [] do
       []
     else
+      q_ascii_matchers = Enum.map(q_ascii, &{&1, compile_ascii_token_regex(&1)})
+
       docs
       |> Enum.map(fn doc ->
         haystack = String.downcase((doc["title"] || "") <> "\n" <> (doc["text"] || ""))
-        {hits, score, has_distinctive?} = score_text(haystack, q_down, q_ascii, q_cjk_runs)
+
+        {hits, score, has_distinctive?} =
+          score_text(haystack, q_down, q_ascii_matchers, q_cjk_runs, exclude_generic?)
+
         {hits, score, has_distinctive?, doc}
       end)
       |> Enum.filter(fn {hits, score, has_distinctive?, _doc} ->
@@ -608,15 +683,16 @@ defmodule CommaWeb.ProactiveResearch do
     end
   end
 
-  defp score_text(haystack, q_down, q_ascii, q_cjk_runs) do
+  defp score_text(haystack, q_down, q_ascii_matchers, q_cjk_runs, exclude_generic?) do
     exact_bonus =
-      if q_down != "" and String.length(q_down) <= 80 and String.contains?(haystack, q_down),
-        do: 6,
-        else: 0
+      if not exclude_generic? and q_down != "" and String.length(q_down) <= 80 and
+           String.contains?(haystack, q_down),
+         do: 6,
+         else: 0
 
     {ascii_hits, ascii_score, ascii_dist} =
-      Enum.reduce(q_ascii, {0, 0, false}, fn token, {hits, acc, dist} ->
-        if String.contains?(haystack, token) do
+      Enum.reduce(q_ascii_matchers, {0, 0, false}, fn {token, regex}, {hits, acc, dist} ->
+        if ascii_token_present?(haystack, token, regex) do
           weight =
             cond do
               String.contains?(token, [".", "/", "-", "_"]) -> 4
@@ -652,6 +728,28 @@ defmodule CommaWeb.ProactiveResearch do
 
     {ascii_hits + cjk_hits, exact_bonus + ascii_score + cjk_score, ascii_dist or cjk_dist}
   end
+
+  defp compile_ascii_token_regex(token) do
+    escaped = Regex.escape(token)
+
+    pattern =
+      if String.length(token) >= 4 and not String.contains?(token, [".", "/", "-", "_"]) do
+        "(?:^|[^a-z0-9])" <> escaped <> "(?:s|es)?(?:$|[^a-z0-9])"
+      else
+        "(?:^|[^a-z0-9])" <> escaped <> "(?:$|[^a-z0-9])"
+      end
+
+    case Regex.compile(pattern, "u") do
+      {:ok, regex} -> regex
+      _ -> nil
+    end
+  end
+
+  defp ascii_token_present?(haystack, _token, %Regex{} = regex),
+    do: Regex.match?(regex, haystack)
+
+  defp ascii_token_present?(haystack, token, nil),
+    do: String.contains?(haystack, token)
 
   defp distinctive_token?(token) do
     cond do
@@ -697,7 +795,7 @@ defmodule CommaWeb.ProactiveResearch do
     ~r/[a-z][a-z0-9._\/-]{2,}|[a-z]\d+|\d+(?:\.\d+)+/u
     |> Regex.scan(down)
     |> List.flatten()
-    |> Enum.map(&String.trim(&1, "._/-"))
+    |> Enum.map(&String.replace(&1, ~r/^[._\/-]+|[._\/-]+$/u, ""))
     |> Enum.reject(&(&1 == "" or MapSet.member?(@english_stop, &1)))
     |> Enum.uniq()
   end
@@ -764,6 +862,56 @@ defmodule CommaWeb.ProactiveResearch do
 
     Map.put(entry, "matches", matches)
   end
+
+  defp frequent_doc_tokens(docs) when is_list(docs) and length(docs) >= 4 do
+    threshold = max(3, ceil(length(docs) * 0.10))
+
+    docs
+    |> Enum.reduce(%{}, fn doc, counts ->
+      text = ((doc["title"] || "") <> "\n" <> (doc["text"] || "")) |> strip_urls()
+
+      cjk =
+        text
+        |> cjk_runs()
+        |> Enum.flat_map(fn run -> Enum.map(run, &elem(&1, 1)) end)
+
+      doc_tokens = MapSet.new(ascii_tokens(text) ++ cjk)
+
+      Enum.reduce(doc_tokens, counts, fn token, acc ->
+        Map.update(acc, token, 1, &(&1 + 1))
+      end)
+    end)
+    |> Enum.reduce(MapSet.new(), fn {token, df}, acc ->
+      if df >= threshold, do: MapSet.put(acc, token), else: acc
+    end)
+  end
+
+  defp frequent_doc_tokens(_docs), do: MapSet.new()
+
+  defp strip_urls(text) when is_binary(text) do
+    text
+    |> String.replace(~r/https?:\/\/[^\s<>\]\)"'）】，。；、|]+/iu, " ")
+    |> String.replace(~r/mailto:[^\s<>\]\)"'）】，。；、|]+/iu, " ")
+  end
+
+  defp strip_urls(_other), do: ""
+
+  defp slice_utf8_word(text, max_bytes)
+       when is_binary(text) and byte_size(text) <= max_bytes,
+       do: text
+
+  defp slice_utf8_word(text, max_bytes) when is_binary(text) and max_bytes > 0 do
+    sliced = slice_utf8(text, max_bytes)
+    next = String.slice(text, String.length(sliced), 1)
+
+    if Regex.match?(~r/[A-Za-z0-9._\/-]/u, next) do
+      String.replace(sliced, ~r/[A-Za-z0-9._\/-]+$/u, "")
+    else
+      sliced
+    end
+  end
+
+  defp slice_utf8_word(_other, _max_bytes), do: ""
 
   defp slice_utf8(text, max_bytes) when is_binary(text) and byte_size(text) <= max_bytes, do: text
 

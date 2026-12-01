@@ -225,11 +225,50 @@ import CommaCore
         save(window, name)
     }
 
-    private func capture<V: View>(_ name: String, view: V, ready: @escaping @MainActor () -> Bool) async throws {
+    func testDeclinedRequestDetailsRenderMutedBubbleAndNotice() async throws {
+        let h = try PeopleFixtures.harness(); await h.start()
+        let now = Int(Date.now.timeIntervalSince1970)
+        h.core.serve("taskRequests") { _ in
+            let declinedSent: [String: Any] = [
+                "id": "sent-declined-1",
+                "title": "Build GTA 6",
+                "content": "Build GTA 6",
+                "status": "declined",
+                "created_at": now - 3_600,
+                "workspace": ["id": "maya-w", "name": "Maya's workspace", "owner": PeopleFixtures.maya],
+            ]
+            let declinedReceived: [String: Any] = [
+                "id": "recv-declined-1",
+                "title": "Export last quarter billing CSV",
+                "content": "Please export last quarter's billing CSV for all team members.",
+                "status": "declined",
+                "created_at": now - 3_600,
+                "sender": PeopleFixtures.maya,
+            ]
+            return [
+                "workspace": "w1",
+                "incoming": [],
+                "received": [declinedReceived],
+                "sent": [declinedSent],
+                "grants": [], "targets": [], "links": [], "own": "review", "people": [], "error": false,
+            ] as [String: Any]
+        }
+        let model = PhoneTaskRequestsModel(store: h.store, workspace: try XCTUnwrap(h.store.workspace))
+        let follow = Task { await model.feed.follow() }
+        defer { follow.cancel() }
+        await until { model.feed.loaded }
+        let sent = try XCTUnwrap(model.rows("sent").first)
+        let received = try XCTUnwrap(model.rows("received").first)
+        try await capture("people-10-sent-declined-light", view: PhoneRequestDetail(model: model, request: sent, incoming: false), style: .light) { true }
+        try await capture("people-10-sent-declined-dark", view: PhoneRequestDetail(model: model, request: sent, incoming: false), style: .dark) { true }
+        try await capture("people-11-received-declined-light", view: PhoneRequestDetail(model: model, request: received, incoming: true), style: .light) { true }
+    }
+
+    private func capture<V: View>(_ name: String, view: V, style: UIUserInterfaceStyle = .light, ready: @escaping @MainActor () -> Bool) async throws {
         let scene = try scene()
         let original = scene.windows.first(where: \.isKeyWindow)
         let window = UIWindow(windowScene: scene)
-        window.overrideUserInterfaceStyle = .light
+        window.overrideUserInterfaceStyle = style
         window.rootViewController = UIHostingController(rootView: NavigationStack { view }.environment(AppNavigation(tab: .people)))
         window.makeKeyAndVisible()
         defer { window.isHidden = true; window.rootViewController = nil; original?.makeKeyAndVisible() }

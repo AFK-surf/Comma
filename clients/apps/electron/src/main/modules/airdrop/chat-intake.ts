@@ -1,18 +1,28 @@
 import { readdir, stat } from "node:fs/promises";
 import type { ChatAttachmentIntakeOutcome, MainChat, MainChatReceived } from "../chat";
 import type { LocalFilePickerService } from "../local-files";
+import type { WorkspacesValue } from "@comma/core/contract";
 import type { AirDropIntake, AirDropOffer } from ".";
+import { readMainLocale, type MainLocaleSource } from "../../main-locale";
+import { mainWorkspaceLabel, workspaceIn } from "../../workspace-label";
 import type { AirDropReception } from "./reception";
 
 /**
  * An AirDrop offer for a window's chat. The core decides where the files go and whether they can (`MainChat.receive`):
  * the draft of the conversation the window shows, held while the person changes conversation, and the room that draft
  * has. Main asks the person, receives the files, keeps them on this Mac and registers the ones the core can attach.
+ *
+ * With several workspaces the offer names the chat's workspace. The files are received only while that workspace is
+ * still the account's and, when it was the one the app worked in at the offer, still is: a team workspace that went
+ * away or a switch to another workspace while the person decided refuses them.
  */
 export async function approveAirDropForChat(options: {
   offer: AirDropOffer;
   signal: AbortSignal;
   surfaceId?: string | undefined;
+  /** The account's workspaces as the core last said them (`workspaces`). */
+  workspaces?: (() => WorkspacesValue | undefined) | undefined;
+  locale?: MainLocaleSource | undefined;
   chat: MainChat;
   picker: Pick<LocalFilePickerService, "importForChat">;
   reception: Pick<
@@ -38,6 +48,25 @@ export async function approveAirDropForChat(options: {
     return undefined;
   }
   const { intake, workspaceId } = received;
+  const workspaces = options.workspaces ?? (() => undefined);
+  const atOffer = workspaces();
+  const target = workspaceIn(atOffer, workspaceId);
+  const label = options.locale
+    ? mainWorkspaceLabel(atOffer, workspaceId, readMainLocale(options.locale))
+    : undefined;
+  const offered = {
+    ...presentation,
+    ...(label ? { workspaceLabel: label } : {}),
+    ...(target?.kind ? { workspaceKind: target.kind } : {}),
+  };
+  const wasActive = atOffer?.activeWorkspaceId === workspaceId;
+  /** Whether the chat's workspace can still take the files as the person was asked. */
+  const workspaceHolds = () => {
+    const now = workspaces();
+    if (!now || now.status !== "ready") return atOffer === undefined;
+    if (!now.workspaces.some((w) => w.id === workspaceId)) return false;
+    return !wasActive || now.activeWorkspaceId === workspaceId;
+  };
   let settled = false;
   const finish = (outcome: ChatAttachmentIntakeOutcome) => {
     if (settled) return;
@@ -56,8 +85,13 @@ export async function approveAirDropForChat(options: {
   try {
     await intake.refresh();
     assertCurrent();
-    if (!(await reception.confirm(presentation, signal))) {
+    if (!(await reception.confirm(offered, signal))) {
       finish({ cancelled: true, errorCount: 0 });
+      return undefined;
+    }
+    if (!workspaceHolds()) {
+      finish({ cancelled: true, errorCount: 0 });
+      reception.fail(offer.requestId, "workspace");
       return undefined;
     }
     await intake.refresh();

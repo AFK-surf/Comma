@@ -1,15 +1,16 @@
 import { getActiveCommaConfig } from "@comma/config";
 import { useCall } from "@comma/core-client";
-import { useCommaMessages } from "@comma/i18n/react";
+import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
 import { Dialog } from "@comma/ui/components/dialog";
 import { useState } from "react";
 import { openNativePlatformExternalUrl } from "../nativePlatformActions";
-import { useWorkspacePreference } from "./activeWorkspace";
+import { useWorkspacePreference, useWorkspaces } from "./activeWorkspace";
 
 type Step =
   | { kind: "confirm" }
   | { kind: "type-email" }
   | { kind: "subscription" }
+  | { kind: "sole-owner"; orgs: string[] }
   | { kind: "code"; challengeId: string };
 
 function errorCode(error: unknown): string | undefined {
@@ -17,10 +18,20 @@ function errorCode(error: unknown): string | undefined {
   return typeof code === "string" ? code : undefined;
 }
 
+/** The organizations the core says the account alone owns (`sole_owner_must_transfer`'s `detail.orgs`). */
+function soleOwnerOrgs(error: unknown): string[] {
+  const orgs = (error as { detail?: { orgs?: unknown } } | null)?.detail?.orgs;
+  return Array.isArray(orgs)
+    ? orgs.filter((name): name is string => typeof name === "string")
+    : [];
+}
+
 /**
  * Settings › Danger zone › Delete account: confirm, type the account email, get a code by email, delete with it. A subscription that still
- * renews blocks deletion until renewal is turned off in the billing portal. Once deleted, the session ends and the
- * app shows sign-in.
+ * renews blocks deletion until renewal is turned off in the billing portal, and so does being the only owner of an
+ * organization, until its ownership is transferred. While the account is in team workspaces, the first step says
+ * that deleting the account deletes only personal workspaces: each team workspace stays with its organization, and
+ * the person loses access to it. Once deleted, the session ends and the app shows sign-in.
  */
 export function AccountDeletionDialog({
   email,
@@ -30,6 +41,8 @@ export function AccountDeletionDialog({
   onClose: () => void;
 }) {
   const m = useCommaMessages();
+  const locale = useCommaLocale();
+  const workspaces = useWorkspaces();
   const call = useCall();
   const workspace = useWorkspacePreference();
   const [step, setStep] = useState<Step>({ kind: "confirm" });
@@ -46,6 +59,8 @@ export function AccountDeletionDialog({
     } catch (failure) {
       const reason = errorCode(failure);
       if (reason === "subscription_active") setStep({ kind: "subscription" });
+      else if (reason === "sole_owner_must_transfer")
+        setStep({ kind: "sole-owner", orgs: soleOwnerOrgs(failure) });
       else if (reason === "invalid_verification_code")
         setError(m.settings_delete_account_invalid_code());
       else if (reason === "rate_limited")
@@ -93,6 +108,31 @@ export function AccountDeletionDialog({
       if (!open) onClose();
     },
   };
+
+  const list = (names: string[]) =>
+    new Intl.ListFormat(locale, { type: "conjunction" }).format(names);
+
+  if (step.kind === "sole-owner")
+    return (
+      <Dialog
+        {...shared}
+        title={m.settings_delete_account_sole_owner_title()}
+        description={
+          step.orgs.length > 0
+            ? m.settings_delete_account_sole_owner_description({
+                orgs: list(step.orgs),
+              })
+            : m.settings_delete_account_sole_owner_description_unnamed()
+        }
+        actions={[
+          {
+            label: m.common_close(),
+            hierarchy: "primary",
+            onPress: onClose,
+          },
+        ]}
+      />
+    );
 
   if (step.kind === "subscription")
     return (
@@ -172,11 +212,35 @@ export function AccountDeletionDialog({
       />
     );
 
+  const teamWorkspaces =
+    workspaces?.status === "ready"
+      ? workspaces.workspaces
+          .filter((listed) => listed.kind === "team")
+          .map((listed) => listed.name)
+      : [];
+
   return (
     <Dialog
       {...shared}
       title={m.settings_delete_account()}
-      description={error ?? m.settings_delete_account_confirm_description({ email })}
+      description={
+        error ?? (
+          <>
+            {m.settings_delete_account_confirm_description({ email })}
+            {teamWorkspaces.length > 0 ? (
+              <span className="mt-md block">
+                {teamWorkspaces.length === 1
+                  ? m.settings_delete_account_team_workspace({
+                      workspace: teamWorkspaces[0] ?? "",
+                    })
+                  : m.settings_delete_account_team_workspaces({
+                      workspaces: list(teamWorkspaces),
+                    })}
+              </span>
+            ) : null}
+          </>
+        )
+      }
       actions={[
         cancel,
         {

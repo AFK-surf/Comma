@@ -36,6 +36,8 @@ const scripted = () =>
               presets: [],
               profiles: [],
               moreProfiles: false,
+              cloudTaskModels: [],
+              sandboxTaskRuns: [],
               models: [
                 {
                   id: "gpt-5.5",

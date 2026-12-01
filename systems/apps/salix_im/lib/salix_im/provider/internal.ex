@@ -231,48 +231,6 @@ defmodule SalixIM.Provider.Internal do
   defp call_api(
          %{agent: %{"role" => "router"}} = scope,
          "internal.task.update",
-         %{"human_wakeup_policy" => policy} = params
-       ) do
-    with :ok <-
-           validate_param_keys(
-             params,
-             ~w(conversation_id human_wakeup_policy),
-             "im_api.internal.task.update"
-           ),
-         {:ok, id} <- required_string(params, "conversation_id"),
-         true <- policy in SalixIM.TaskSessionSlots.human_wakeup_policies(),
-         :ok <- authorize_task_update(scope),
-         {:ok, %{"kind" => "agent_task"}} <- get_conversation(scope.group_id, id),
-         :ok <- authorize_conversation_update(scope, id),
-         {:ok, _updated} <-
-           SalixIM.ConversationServer.update_group_conversation_metadata_key(
-             scope.group_id,
-             id,
-             "human_wakeup_policy",
-             policy
-           ) do
-      {:ok,
-       %{
-         "conversation_id" => id,
-         "conversation_kind" => "agent_task",
-         "human_wakeup_policy" => policy,
-         "updated" => true
-       }}
-    else
-      false ->
-        {:error, "human_wakeup_policy must be \"primary_only\" or \"all_sessions\""}
-
-      {:ok, _} ->
-        {:error, "not an agent_task conversation"}
-
-      {:error, reason} ->
-        {:error, control_error(reason)}
-    end
-  end
-
-  defp call_api(
-         %{agent: %{"role" => "router"}} = scope,
-         "internal.task.update",
          %{"github" => github} = params
        ) do
     with :ok <-
@@ -1228,7 +1186,6 @@ defmodule SalixIM.Provider.Internal do
         |> put_present("automatic_task_place", if(place_source == :automatic, do: true))
         |> put_present("sessions", multi_session.sessions)
         |> put_present("initial_wake", multi_session.initial_wake)
-        |> put_present("human_wakeup_policy", multi_session.human_wakeup_policy)
         |> then(fn map ->
           if initial_attachments == [],
             do: map,
@@ -3302,21 +3259,16 @@ defmodule SalixIM.Provider.Internal do
     has_initial_wake? =
       Map.has_key?(params, "initial_wake") and not is_nil(params["initial_wake"])
 
-    has_policy? =
-      Map.has_key?(params, "human_wakeup_policy") and not is_nil(params["human_wakeup_policy"])
-
-    with {:ok, initial_wake} <- validate_initial_wake(params["initial_wake"]),
-         {:ok, human_wakeup_policy} <- validate_human_wakeup_policy(params["human_wakeup_policy"]) do
+    with {:ok, initial_wake} <- validate_initial_wake(params["initial_wake"]) do
       if not has_sessions? do
-        if (has_initial_wake? or has_policy?) and scope.agent["role"] != "router" do
+        if has_initial_wake? and scope.agent["role"] != "router" do
           {:error,
            {:bad_request, "multi-session options are only allowed for Router task.create"}}
         else
           {:ok,
            %{
              sessions: nil,
-             initial_wake: initial_wake,
-             human_wakeup_policy: human_wakeup_policy
+             initial_wake: initial_wake
            }}
         end
       else
@@ -3334,8 +3286,7 @@ defmodule SalixIM.Provider.Internal do
           {:ok,
            %{
              sessions: pre_normalized,
-             initial_wake: initial_wake || "primary",
-             human_wakeup_policy: human_wakeup_policy || "primary_only"
+             initial_wake: initial_wake || "primary"
            }}
         end
       end
@@ -3446,20 +3397,6 @@ defmodule SalixIM.Provider.Internal do
 
   defp validate_initial_wake(_),
     do: {:error, {:bad_request, "initial_wake must be \"primary\" or \"all\""}}
-
-  defp validate_human_wakeup_policy(nil), do: {:ok, nil}
-
-  defp validate_human_wakeup_policy(value) when is_binary(value) do
-    if value in SalixIM.TaskSessionSlots.human_wakeup_policies(),
-      do: {:ok, value},
-      else:
-        {:error,
-         {:bad_request, "human_wakeup_policy must be \"primary_only\" or \"all_sessions\""}}
-  end
-
-  defp validate_human_wakeup_policy(_),
-    do:
-      {:error, {:bad_request, "human_wakeup_policy must be \"primary_only\" or \"all_sessions\""}}
 
   defp validate_sessions_list(sessions) when is_list(sessions) do
     max = SalixIM.TaskSessionSlots.max_task_worker_sessions()

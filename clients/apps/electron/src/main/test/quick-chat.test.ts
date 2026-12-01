@@ -1,7 +1,11 @@
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
-import type { ProductInboxListResult, QuickChatMessage } from "@comma/core/contract";
+import type {
+  ProductInboxListResult,
+  QuickChatMessage,
+  WorkspacesValue,
+} from "@comma/core/contract";
 import type { NotchHostEvent, NotchTaskItem } from "@comma/native-bridge";
 import {
   signedInSessionSnapshotSchema,
@@ -101,6 +105,7 @@ function createFixture(overrides: Partial<QuickChatServiceOptions> = {}) {
   const notchListeners = new Set<(event: NotchHostEvent) => void>();
   let locale: CommaLocale = "en";
   let listListener: ((list: ProductInboxListResult) => void) | undefined;
+  let workspacesListener: ((value: WorkspacesValue) => void) | undefined;
   const unsubscribeTasks = vi.fn(() => {
     listListener = undefined;
   });
@@ -161,6 +166,12 @@ function createFixture(overrides: Partial<QuickChatServiceOptions> = {}) {
       listListener = listener;
       return unsubscribeTasks;
     },
+    subscribeWorkspaces: (listener) => {
+      workspacesListener = listener;
+      return () => {
+        workspacesListener = undefined;
+      };
+    },
     transcribe,
     ...overrides,
   });
@@ -173,7 +184,20 @@ function createFixture(overrides: Partial<QuickChatServiceOptions> = {}) {
     notch,
     openRoute,
     selectWorkspace,
-    publishList: (value: ProductInboxListResult) => listListener?.(value),
+    /** The Task list in focus, and the workspaces it names with the one the app works in. */
+    publishList: (value: ProductInboxListResult) => {
+      listListener?.(value);
+      workspacesListener?.({
+        status: "ready",
+        activeWorkspaceId: value.activeWorkspaceId ?? null,
+        workspaces: (value.workspaces ?? []).map((w) => ({
+          id: w.id,
+          groupId: w.group_id,
+          name: w.name,
+        })),
+      });
+    },
+    publishWorkspaces: (value: WorkspacesValue) => workspacesListener?.(value),
     service,
     setLocale: (next: CommaLocale) => {
       locale = next;
@@ -404,12 +428,13 @@ describe("QuickChatService", () => {
       expect.objectContaining({ id, title: "Friday design review" }),
     ]);
 
-    // The row is that Task now: a click opens the Task's chat, not Home.
+    // The row is that Task now: a click makes its workspace the app's, then opens the Task's chat, not Home.
     click(fixture, id);
+    expect(fixture.selectWorkspace).toHaveBeenCalledExactlyOnceWith("workspace-1");
+    await vi.advanceTimersByTimeAsync(0);
     expect(fixture.openRoute).toHaveBeenCalledExactlyOnceWith(
       "/inbox/workspace-1/group-1/task-1"
     );
-    expect(fixture.selectWorkspace).not.toHaveBeenCalled();
 
     // A Task that stops running leaves the Notch, as the renderer's rows do.
     fixture.publishList(list([{ ...task, status: "done", statusBucket: "done" }]));
@@ -1179,6 +1204,133 @@ describe("QuickChatService", () => {
       workspace: "workspace-1",
     });
     fixture.service.close();
+  });
+
+  describe("with several workspaces", () => {
+    const own = {
+      id: "workspace-1",
+      groupId: "group-1",
+      name: "Ada",
+      kind: "standard" as const,
+    };
+    const team = {
+      id: "workspace-team",
+      groupId: "group-team",
+      name: "Team",
+      kind: "team" as const,
+      orgName: "Acme",
+    };
+    const both: WorkspacesValue = {
+      status: "ready",
+      activeWorkspaceId: own.id,
+      workspaces: [own, team],
+    };
+
+    it("sends to the target chosen in Quick Chat without switching the app, until its row is clicked", async () => {
+      const fixture = createFixture();
+      fixture.sendMessage.mockResolvedValueOnce({
+        workspace_id: team.id,
+        group_id: team.groupId,
+        conversation_id: "home-team",
+        message_id: "message-1",
+      });
+      const host = await readyHost(fixture, { list: false });
+      fixture.publishWorkspaces(both);
+      await expect(host.nextCommand()).resolves.toEqual({
+        type: "workspaces",
+        items: [
+          { id: own.id, label: "Personal" },
+          // Where the words go and who pays, before Return.
+          { id: team.id, label: "Acme · Company funded" },
+        ],
+        target: own.id,
+      });
+
+      host.emitEvent({
+        requestId,
+        text: "Plan the review",
+        type: "submit",
+        workspace: team.id,
+      });
+      expect(fixture.sendMessage).toHaveBeenCalledExactlyOnceWith({
+        client_request_id: requestId,
+        text: "Plan the review",
+        workspace: team.id,
+      });
+      expect(fixture.lastShown()?.items).toEqual([
+        expect.objectContaining({ subtitle: "Acme · Sending…", workspaceId: team.id }),
+      ]);
+      await expect(host.nextCommand()).resolves.toMatchObject({ ok: true, requestId });
+      // The app still works in the person's own workspace.
+      expect(fixture.selectWorkspace).not.toHaveBeenCalled();
+
+      click(fixture, `quick-chat:${requestId}`);
+      expect(fixture.selectWorkspace).toHaveBeenCalledExactlyOnceWith(team.id);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(fixture.openRoute).toHaveBeenCalledExactlyOnceWith(
+        `/?workspace=${team.id}`
+      );
+      fixture.service.close();
+    });
+
+    it("sends nothing anywhere while the team workspace the app worked in is gone", async () => {
+      const fixture = createFixture();
+      const host = await readyHost(fixture, { list: false });
+      fixture.publishWorkspaces({ ...both, activeWorkspaceId: team.id });
+      await expect(host.nextCommand()).resolves.toMatchObject({ target: team.id });
+      // The person left the organization: the core names no workspace, not the person's own.
+      fixture.publishWorkspaces({
+        status: "ready",
+        activeWorkspaceId: null,
+        workspaces: [own],
+        lost: team,
+      });
+      // The helper keeps the words and sends nothing until the person chooses another.
+      await expect(host.nextCommand()).resolves.toEqual({
+        type: "workspaces",
+        items: [{ id: own.id, label: "Personal" }],
+        target: null,
+        lost: {
+          label: "Acme · Unavailable",
+          message:
+            "The Acme workspace is no longer available. Press Tab to choose another, then send.",
+        },
+      });
+
+      const id = `quick-chat:${requestId}`;
+      host.emitEvent({ requestId, text: "Ship the release notes", type: "submit" });
+      await expect(host.nextCommand()).resolves.toMatchObject({ ok: false, requestId });
+      // A target chosen before it went is refused the same way.
+      const second = nthRequest(2);
+      host.emitEvent({
+        requestId: second,
+        text: "And the changelog",
+        type: "submit",
+        workspace: team.id,
+      });
+      await expect(host.nextCommand()).resolves.toMatchObject({
+        ok: false,
+        requestId: second,
+      });
+      expect(fixture.sendMessage).not.toHaveBeenCalled();
+      expect(fixture.lastShown()?.items).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            id,
+            status: "failed",
+            subtitle: "Acme · Company workspace unavailable. Not sent.",
+          }),
+        ])
+      );
+
+      // A click takes the row out; it never sends the words to the person's own workspace.
+      click(fixture, id);
+      expect(fixture.sendMessage).not.toHaveBeenCalled();
+      expect(fixture.lastShown()?.items.map((item) => item.id)).toEqual([
+        `quick-chat:${second}`,
+      ]);
+      fixture.service.close();
+    });
   });
 
   it("runs no helper while Settings turns Quick Chat off, and starts one when it is on again", async () => {

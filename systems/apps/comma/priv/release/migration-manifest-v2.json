@@ -7295,6 +7295,18 @@
       ]
     },
     {
+      "id": "billing-20261201000101",
+      "owner": "billing_core",
+      "store": "postgres",
+      "version": 20261201000101,
+      "phase": "expand",
+      "source": "systems/apps/billing_core/priv/repo/migrations/20261201000101_add_teams_self_serve_tier.exs",
+      "checksum": "sha256:cb26652e8724b8706960d60ce0a68130b48b9441c8a4bef530aee59a73ec826e",
+      "postconditions": [
+        "billing_core.migration-ledger/20261201000101=teams-self-serve-tier-ready"
+      ]
+    },
+    {
       "id": "comma-20261130040000",
       "owner": "comma_core",
       "store": "postgres",
@@ -7331,6 +7343,66 @@
         "postgres.table/ifc_scope_labels=absent",
         "postgres.table/ifc_scope_members=absent",
         "postgres.table/ifc_tag_clearances=absent"
+      ]
+    },
+    {
+      "id": "bridge-20261201054100",
+      "owner": "bridge_for_teams",
+      "store": "postgres",
+      "version": 20261201054100,
+      "source": "systems/apps/bridge_for_teams_core/priv/repo/migrations/20261201054100_add_org_team_projection_version.exs",
+      "checksum": "sha256:94be10af2200df3191986ec11ff8e991909c68e77d157e9d3adbe6754af7a0dc",
+      "postconditions": [
+        "bridge_for_teams.migration-ledger/20261201054100=applied-and-schema-ready"
+      ]
+    },
+    {
+      "id": "comma-20261201054200",
+      "owner": "comma_core",
+      "store": "postgres",
+      "version": 20261201054200,
+      "source": "systems/apps/comma_core/priv/repo/migrations/20261201054200_add_team_workspace_org_projection.exs",
+      "checksum": "sha256:57074b596fb4bad35b02eff81f14fefbbb7b06d2c06814639c4731d675d358fb",
+      "postconditions": [
+        "comma_core.migration-ledger/20261201054200=team-workspace-org-projection-ready"
+      ]
+    },
+    {
+      "id": "bridge-20261201060000",
+      "owner": "bridge_for_teams",
+      "store": "postgres",
+      "version": 20261201060000,
+      "phase": "expand",
+      "source": "systems/apps/bridge_for_teams_core/priv/repo/migrations/20261201060000_add_initial_cap_credits_to_org_member_comma_bindings.exs",
+      "checksum": "sha256:0d734af1fdd528481652a369b7ef1cabb527ee248eac0fd39fbcab9cd8aa955e",
+      "postconditions": [
+        "bridge_for_teams.migration-ledger/20261201060000=applied-and-schema-ready"
+      ]
+    },
+    {
+      "id": "comma-20261201093100",
+      "owner": "comma_core",
+      "store": "postgres",
+      "version": 20261201093100,
+      "phase": "expand",
+      "source": "systems/apps/comma_core/priv/repo/migrations/20261201093100_share_team_workspace_tenants.exs",
+      "checksum": "sha256:8b8332aeaf6632a177952db27cdbfe65e9befc5b964f880fb8f9c286b455bec3",
+      "postconditions": [
+        "postgres.comma_workspaces.salix_tenant_id=unique-for-standard-workspaces",
+        "postgres.comma_workspaces_tenant_lookup_idx=workspace-tenant-lookup-excluding-shared-team-workspaces"
+      ],
+      "repair": "transaction_rollback_then_exact_retry; after_commit_forward_repair_preserving_workspace_scopes"
+    },
+    {
+      "id": "salix-20261201093500",
+      "owner": "salix_store",
+      "store": "postgres",
+      "version": 20261201093500,
+      "source": "systems/apps/salix_store/priv/repo/migrations/20261201093500_create_organization_drive_files.exs",
+      "checksum": "sha256:04d6b97869928f2dd048f8d45e8e83db7791c5aa48ec3cfaedadfa15ce5e76dc",
+      "postconditions": [
+        "postgres.table/organization_drive_files=present",
+        "postgres.index/organization_drive_files_pkey=valid"
       ]
     }
   ],

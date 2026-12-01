@@ -58,6 +58,13 @@ export interface ModelPickerProps {
   label: string;
   value: ModelPickerValue;
   builtin: { label: string; icon: ReactNode };
+  /**
+   * Off: the built-in is not a choice in the list; it only names the trigger while no model is chosen, as a picker
+   * that adds a model to a list does ("Add model").
+   */
+  offerBuiltin?: boolean;
+  /** The panel closes once a model with no effort to choose is picked, as a menu that adds one does. */
+  closeOnPick?: boolean;
   /** Names a current choice that is not among `models`, such as an older setting. */
   currentLabel?: string;
   /** Marks that choice's maker; the built-in's mark would misname it. */
@@ -91,6 +98,8 @@ export function ModelPicker({
   label,
   value,
   builtin,
+  offerBuiltin = true,
+  closeOnPick = false,
   currentLabel,
   currentIcon,
   models,
@@ -170,6 +179,7 @@ export function ModelPicker({
     } else {
       setAwaitingEffort(false);
       onChange(picked);
+      if (closeOnPick) setOpen(false);
     }
   };
 
@@ -217,9 +227,12 @@ export function ModelPicker({
           </span>
           {current ? (
             <>
-              <span className="shrink-0 text-tertiary">
-                {value.effort ?? labels.defaultEffort}
-              </span>
+              {/* A model with no effort to choose reads by its name alone. */}
+              {current.efforts.length > 0 || value.effort ? (
+                <span className="shrink-0 text-tertiary">
+                  {value.effort ?? labels.defaultEffort}
+                </span>
+              ) : null}
               {chooseAccount ? (
                 <span className="min-w-0 truncate text-tertiary">
                   {valueAccount?.name ?? labels.auto}
@@ -255,15 +268,17 @@ export function ModelPicker({
               ) : null}
               <ScrollArea className="max-h-80" edgeEffect="mask">
                 <div className="flex flex-col gap-xxs">
-                  <button
-                    type="button"
-                    aria-pressed={draft.model === null}
-                    className={optionClass(draft.model === null)}
-                    onClick={() => pickModel(null)}
-                  >
-                    {builtin.icon}
-                    <span className="truncate">{builtin.label}</span>
-                  </button>
+                  {offerBuiltin ? (
+                    <button
+                      type="button"
+                      aria-pressed={draft.model === null}
+                      className={optionClass(draft.model === null)}
+                      onClick={() => pickModel(null)}
+                    >
+                      {builtin.icon}
+                      <span className="truncate">{builtin.label}</span>
+                    </button>
+                  ) : null}
                   {[...families].map(([family, members]) => (
                     <fieldset
                       key={family}

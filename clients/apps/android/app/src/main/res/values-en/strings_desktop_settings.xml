@@ -266,6 +266,10 @@
     <string name="ds_requests_decline_reason">Reason (optional)</string>
     <string name="ds_requests_decline_title">Decline this request?</string>
     <string name="ds_requests_declined">Declined</string>
+    <string name="ds_requests_declined_by">%1$s declined your request</string>
+    <string name="ds_requests_declined_by_someone">Someone declined your request</string>
+    <string name="ds_requests_declined_by_you">You declined this request</string>
+    <string name="ds_requests_declined_detail">No task was created.</string>
     <string name="ds_requests_delete">Delete</string>
     <string name="ds_requests_delete_description">It will be removed from your lists across devices. The recipient\'s task is not affected.</string>
     <string name="ds_requests_delete_request">Delete request</string>

@@ -4527,6 +4527,7 @@ export function createdTasksOf(
     seen.add(id);
     created.push({
       conversationId: id,
+      ...(part.task.groupId === undefined ? {} : { groupId: part.task.groupId }),
       ...(part.task.title === undefined ? {} : { title: part.task.title }),
       ...(part.task.updatedAt === undefined ? {} : { updatedAt: part.task.updatedAt }),
     });
@@ -4536,6 +4537,7 @@ export function createdTasksOf(
     seen.add(ref.conversationId);
     created.push({
       conversationId: ref.conversationId,
+      ...(ref.groupId === undefined ? {} : { groupId: ref.groupId }),
       ...(ref.title === undefined ? {} : { title: ref.title }),
     });
   }

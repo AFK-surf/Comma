@@ -16,8 +16,10 @@ defmodule CommaWeb.ProactiveReplay do
   `outlook` messages, as Microsoft Graph lists the inbox, are read through the
   Outlook member source, and its `outlook_junk` messages as the junk folder;
   a scenario's `only` keeps the labeled ones. A case's
-  or scenario's `matters` are the owner's earlier Home matters, and its
-  `notebook` the owner's notebook as the screening reads it.
+  or scenario's `matters` are the owner's earlier Home matters, its
+  `notebook` the owner's notebook as the screening reads it, and optional
+  `memberIdentity` the verified identity map passed to screening (defaulting
+  to the case's `owner` fields when omitted).
   """
 
   alias Comma.Data.MemberSourceItem
@@ -68,7 +70,9 @@ defmodule CommaWeb.ProactiveReplay do
       items ->
         items = items ++ injected(kase, scenario, items, now)
         pending = Enum.filter(items, &pending?(&1, since))
-        synthetic = calendar_prep_items(kase, scenario, now) ++ web_radar_items(kase, scenario, now)
+
+        synthetic =
+          calendar_prep_items(kase, scenario, now) ++ web_radar_items(kase, scenario, now)
 
         views =
           (pending
@@ -468,8 +472,18 @@ defmodule CommaWeb.ProactiveReplay do
     portrait_terms = MemberPortrait.targets(portrait)["terms"] || []
     view = ProactiveCheck.attach_portrait_terms(view, portrait_terms)
 
+    identity = member_identity(kase)
+
     input =
-      ProactiveCheck.attention_input([view], home(kase), portrait, now, matters, kase["notebook"])
+      ProactiveCheck.attention_input(
+        [view],
+        home(kase),
+        portrait,
+        now,
+        matters,
+        kase["notebook"],
+        identity
+      )
 
     allow_investigate? = view["relationship"] != "in_your_junk_folder"
     env = CommaWeb.ProactiveResearch.from_replay(kase, view["url"])
@@ -499,7 +513,8 @@ defmodule CommaWeb.ProactiveReplay do
              ProactiveCheck.decide(answer, view, now, matters,
                allow_investigate: allow_investigate?,
                related_context: local,
-               notebook: kase["notebook"]
+               notebook: kase["notebook"],
+               member_identity: identity
              ) do
         case round1 do
           {:investigate, queries} ->
@@ -530,7 +545,8 @@ defmodule CommaWeb.ProactiveReplay do
                        allow_investigate: false,
                        related_context: local,
                        research: findings,
-                       notebook: kase["notebook"]
+                       notebook: kase["notebook"],
+                       member_identity: identity
                      )
                  ) do
               {:ok, final} -> {{:ok, final}, bytes + bytes2, research_log, messages2}
@@ -711,4 +727,33 @@ defmodule CommaWeb.ProactiveReplay do
       %{"check" => name, "labels" => labels, "pass" => check.(labels)}
     end)
   end
+
+  defp member_identity(%{"memberIdentity" => %{} = identity}) when map_size(identity) > 0,
+    do: identity
+
+  defp member_identity(%{"owner" => %{} = owner}) do
+    slack_account =
+      %{
+        "toolkit" => "slack",
+        "userId" => owner["user"],
+        "name" => owner["handle"]
+      }
+      |> Enum.reject(fn {_k, v} -> not is_binary(v) or String.trim(v) == "" end)
+      |> Map.new()
+
+    accounts = if Map.has_key?(slack_account, "userId"), do: [slack_account], else: []
+
+    identity =
+      %{
+        "name" => owner["name"],
+        "email" => owner["mail"] || owner["email"],
+        "accounts" => accounts
+      }
+      |> Enum.reject(fn {_k, v} -> v in [nil, "", []] end)
+      |> Map.new()
+
+    if map_size(identity) > 0, do: identity, else: nil
+  end
+
+  defp member_identity(_kase), do: nil
 end

@@ -879,6 +879,37 @@ function membersPage(slug: string) {
 const failure = (status: number, code: string, message: string) =>
   reply(status, { ok: false, error: { code, message, details: {} } });
 
+function memberInviteWrite(slug: string, method: string, userId: string) {
+  const members = memberState[slug];
+  const page = membersPage(slug);
+  if (!members || !page) return notFound();
+  if (!page.viewer.can_manage) {
+    return failure(403, "forbidden", "Only admins can manage members.");
+  }
+  const index = members.findIndex((candidate) => candidate.user_id === userId);
+  const current = members[index];
+  if (!current) return failure(404, "member_not_found", "Member not found.");
+  const status = current.team_workspace.status;
+  if (status !== "pending_signup" && status !== "pending_acceptance") {
+    return failure(
+      409,
+      "invite_not_pending",
+      "This member has no pending invitation. Reload the page."
+    );
+  }
+  if (method === "DELETE") {
+    members[index] = {
+      ...current,
+      team_workspace: {
+        ...current.team_workspace,
+        status: "unbound",
+        binding_version: (current.team_workspace.binding_version ?? 0) + 1,
+      },
+    };
+  }
+  return reply(200, { ok: true, data: membersPage(slug) });
+}
+
 function memberWrite(
   slug: string,
   method: string,
@@ -6659,6 +6690,10 @@ export const mockFetch: typeof fetch = async (input, init) => {
       if (method === "GET") {
         const data = rest === "" ? membersPage(slug) : undefined;
         return data ? reply(200, { ok: true, data }) : notFound();
+      }
+      const invite = /^\/([^/]+)\/comma-binding\/invite(?:\/resend)?$/.exec(rest);
+      if (invite) {
+        return memberInviteWrite(slug, method, decodeURIComponent(invite[1] ?? ""));
       }
       const body =
         typeof init?.body === "string"

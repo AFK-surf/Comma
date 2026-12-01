@@ -6,7 +6,9 @@ defmodule Comma.AccountDeletion do
   email, and confirms with it (`schedule/2`). Confirming refuses while a
   subscription of an owned Workspace still renews (the User cancels renewal
   in the Stripe portal first; a subscription that no longer renews ends by
-  itself), signs the account out everywhere and sets `deletion_scheduled_at`
+  itself) or while the User is the only owner of a Comma for Teams
+  Organization (asking for the code refuses both too), signs the account out
+  everywhere and sets `deletion_scheduled_at`
   seven days ahead. Signing in again before then takes the deletion back
   (`cancel/2`, called by `Comma.Accounts.Sessions`).
 
@@ -45,6 +47,7 @@ defmodule Comma.AccountDeletion do
   }
 
   alias Comma.{AuthChallenges, Operations, Repo}
+  alias Comma.Ports.CftBridge
   alias Ecto.Multi
 
   @operation_type "account_deletion"
@@ -83,10 +86,15 @@ defmodule Comma.AccountDeletion do
 
   def operation_type, do: @operation_type
 
-  @doc "Mails the signed-in User the code that confirms deletion."
+  @doc """
+  Mails the signed-in User the code that confirms deletion. Refuses with
+  `{:error, :sole_owner_must_transfer, orgs}` while the User is the only owner
+  of a Comma for Teams Organization (see `no_sole_owned_org/1`).
+  """
   def request_code(user_id, attrs) when is_binary(user_id) and is_map(attrs) do
     with {:ok, user} <- deletable_user(user_id),
-         :ok <- no_renewing_subscription(user_id) do
+         :ok <- no_renewing_subscription(user_id),
+         :ok <- no_sole_owned_org(user_id) do
       AuthChallenges.request_account_deletion(user, attrs)
     end
   end
@@ -98,6 +106,7 @@ defmodule Comma.AccountDeletion do
   def schedule(user_id, attrs) when is_binary(user_id) and is_map(attrs) do
     with {:ok, _user} <- deletable_user(user_id),
          :ok <- no_renewing_subscription(user_id),
+         :ok <- no_sole_owned_org(user_id),
          :ok <- AuthChallenges.verify_account_deletion(user_id, attrs) do
       since = SystemsClock.system_time(:second)
       scheduled_at = DateTime.add(SystemsClock.timestamp(:utc_datetime_usec), @grace_seconds)
@@ -232,6 +241,34 @@ defmodule Comma.AccountDeletion do
       )
 
     if rows == [], do: :ok, else: {:error, :subscription_active}
+  end
+
+  @doc """
+  An Organization must keep an owner, so a User who is the only owner of one
+  transfers ownership or adds an owner first. Only a User with a live Team
+  Workspace can own one through Comma, so only that User needs Comma for
+  Teams: when it does not answer, the check fails closed with
+  `:bft_subsystem_unavailable`.
+  """
+  def no_sole_owned_org(user_id) do
+    team_workspace? =
+      Repo.exists?(
+        from(w in Workspace,
+          where:
+            w.owner_user_id == ^user_id and w.kind == "team" and
+              w.status not in ["suspended", "deleted"]
+        )
+      )
+
+    if team_workspace? do
+      case CftBridge.sole_owner_orgs_for_comma_user(user_id) do
+        {:ok, []} -> :ok
+        {:ok, orgs} when is_list(orgs) -> {:error, :sole_owner_must_transfer, orgs}
+        _unavailable -> {:error, :bft_subsystem_unavailable}
+      end
+    else
+      :ok
+    end
   end
 
   defp schedule_locked(user_id, scheduled_at) do

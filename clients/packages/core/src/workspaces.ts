@@ -1,3 +1,4 @@
+import { getWorkspaceCapabilities } from "./workspace-capabilities.ts";
 // The account's workspaces (kept on the device, `doc` "workspaces") and its default workspace while it is provisioned
 // (the `onboardingWorkspace` topic: every workspace-scoped call the onboarding makes answers `workspace_provisioning`
 // until it is ready).
@@ -27,6 +28,12 @@ import type { SessionLease } from "./host.ts";
 export const WORKSPACES_DOC = "workspaces";
 /** The account's meta key for the workspace the app works in (`workspace.select`). */
 export const ACTIVE_WORKSPACE_META = "activeWorkspace";
+/**
+ * The account's meta key for the team workspace the app worked in when it left the list (`WorkspaceSummary`), kept
+ * until another workspace is selected. While the selection still names it, nothing falls back to another workspace:
+ * a message meant for the organization must not go to the person's own workspace.
+ */
+export const LOST_WORKSPACE_META = "lostWorkspace";
 /** Longest workspace id `workspace.select` keeps. */
 const MAX_WORKSPACE_ID = 256;
 export const ONBOARDING_WORKSPACE: Topic = { topic: "onboardingWorkspace" };
@@ -48,6 +55,13 @@ export function toWorkspaceSummary(workspace: Workspace): WorkspaceSummary {
     ...(workspace.kind !== undefined ? { kind: workspace.kind } : {}),
     ...(workspace.org_id !== undefined ? { orgId: workspace.org_id } : {}),
     ...(workspace.org_name !== undefined ? { orgName: workspace.org_name } : {}),
+    ...(workspace.org_slug != null ? { orgSlug: workspace.org_slug } : {}),
+    ...(workspace.org_icon_url != null ? { orgIconUrl: workspace.org_icon_url } : {}),
+    ...(workspace.org_icon_hash != null
+      ? { orgIconHash: workspace.org_icon_hash }
+      : {}),
+    ...(workspace.org_role != null ? { orgRole: workspace.org_role } : {}),
+    ...(workspace.org_status != null ? { orgStatus: workspace.org_status } : {}),
     ...(workspace.cft_connected !== undefined
       ? { cftConnected: workspace.cft_connected }
       : {}),
@@ -108,10 +122,7 @@ export class Workspaces {
                   CoreError.invalid("workspace is not in active list")
                 );
               }
-              if (account.meta<string>(ACTIVE_WORKSPACE_META) !== workspace) {
-                account.setMeta(ACTIVE_WORKSPACE_META, workspace);
-                this.#changed();
-              }
+              this.select(account, workspace);
               return Effect.succeed(null);
             })
           );
@@ -153,6 +164,15 @@ export class Workspaces {
     this.#listeners.add(listener);
   }
 
+  /** Makes `workspace` the one the app works in for `account` (`workspace.select` checks it is in the list first). */
+  select(account: Account, workspace: string): void {
+    const wasLost = account.meta<WorkspaceSummary>(LOST_WORKSPACE_META) !== null;
+    const changed = account.meta<string>(ACTIVE_WORKSPACE_META) !== workspace;
+    if (wasLost) account.setMeta(LOST_WORKSPACE_META, null);
+    if (changed) account.setMeta(ACTIVE_WORKSPACE_META, workspace);
+    if (wasLost || changed) this.#changed();
+  }
+
   /** The workspace a surface works in for `prefer` (none: the one the app works in), as the `workspace` topic says it. */
   resolve(prefer: string): ResolvedWorkspace {
     return this.#resolved(prefer);
@@ -170,17 +190,64 @@ export class Workspaces {
   ): Workspace | null | undefined {
     const list = this.list(account);
     if (!list) return undefined;
+    return this.#pick(account, list, prefer, opts?.strict === true);
+  }
+
+  /**
+   * The team workspace the app worked in, gone from the account's list, while the selection still names it; null
+   * otherwise. Every resolution without a matching `prefer` is then null instead of another workspace.
+   */
+  lost(account: Account): WorkspaceSummary | null {
+    const list = this.list(account);
+    return list ? this.#lostIn(account, list) : null;
+  }
+
+  #lostIn(account: Account, list: readonly Workspace[]): WorkspaceSummary | null {
+    const lost = account.meta<WorkspaceSummary>(LOST_WORKSPACE_META);
+    if (!lost?.id || account.meta<string>(ACTIVE_WORKSPACE_META) !== lost.id)
+      return null;
+    return list.some((w) => w.id === lost.id) ? null : lost;
+  }
+
+  #pick(
+    account: Account,
+    list: readonly Workspace[],
+    prefer: string,
+    strict: boolean
+  ): Workspace | null {
     if (prefer) {
       const matched = list.find((w) => w.id === prefer);
       if (matched) return matched;
-      if (opts?.strict) return null;
+      if (strict) return null;
     }
     const active = account.meta<string>(ACTIVE_WORKSPACE_META) ?? "";
     if (active) {
       const matchedActive = list.find((w) => w.id === active);
       if (matchedActive) return matchedActive;
+      if (this.#lostIn(account, list)) return null;
     }
     return list[0] ?? null;
+  }
+
+  /**
+   * Before a new list is kept: when the workspace the app works in is a team workspace the new list no longer has,
+   * the selection keeps naming it and the account remembers it as lost (`LOST_WORKSPACE_META`).
+   */
+  #noteLost(
+    account: Account,
+    before: readonly Workspace[] | null,
+    after: readonly Workspace[]
+  ): void {
+    if (!before) return;
+    const current = this.#pick(account, before, "", false);
+    if (
+      !current ||
+      getWorkspaceCapabilities(current).has("autoRecoverWorkspace") ||
+      after.some((w) => w.id === current.id)
+    )
+      return;
+    account.setMeta(ACTIVE_WORKSPACE_META, current.id);
+    account.setMeta(LOST_WORKSPACE_META, toWorkspaceSummary(current));
   }
 
   #workspacesValue(): WorkspacesValue {
@@ -198,10 +265,12 @@ export class Workspaces {
       this.#cachedList = list;
       this.#cachedSummaries = list.map(toWorkspaceSummary);
     }
+    const lost = resolved ? null : this.#lostIn(account!, list);
     return {
       status: "ready",
       activeWorkspaceId: resolved?.id ?? null,
       workspaces: this.#cachedSummaries,
+      ...(lost ? { lost } : {}),
     };
   }
 
@@ -216,12 +285,13 @@ export class Workspaces {
         workspace: null,
         ...selected,
       };
-    const workspace =
-      list.find((w) => w.id === prefer) ?? list.find((w) => w.id === active) ?? list[0];
+    const workspace = this.#pick(account!, list, prefer, false);
+    const lost = workspace ? null : this.#lostIn(account!, list);
     return {
       status: "ready",
       workspace: workspace ? toWorkspaceSummary(workspace) : null,
       ...selected,
+      ...(lost ? { lost } : {}),
     };
   }
 
@@ -268,6 +338,7 @@ export class Workspaces {
             .pipe(
               Effect.tap((page) =>
                 Effect.sync(() => {
+                  this.#noteLost(account, this.list(account), page.data);
                   if (account.putDoc(WORKSPACES_DOC, page.data, ctx.now())) {
                     this.#listFailure = null;
                     this.#changed();

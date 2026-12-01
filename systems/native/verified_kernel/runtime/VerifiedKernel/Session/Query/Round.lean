@@ -1,5 +1,6 @@
 import VerifiedKernel.Session.Ops
 import VerifiedKernel.Session.Kernel
+import VerifiedKernel.Session.ProviderReplies
 import VerifiedKernel.Session.Query.StateCore
 import VerifiedKernel.Session.Query.Reply
 
@@ -324,38 +325,19 @@ def replyTargets (origin : Term) : KernelM Term := do
   if actor != b "provider_user" || !destination.isMap then return list []
   let connect := textKey destination "connect_id"
   if !connect.isBinary || connect == b "" then return list []
-  let route := Term.map [(b "connect_id", connect)]
-  let (tools, route) ← if provider == b "slack" then do
-      if ← channelOnboardingOrigin origin then pure ([], route) else do
-        let channel := textKey destination "channel_id"
-        let thread := (textKey destination "thread_ts").default (textKey destination "message_ts")
-        if !channel.isBinary || channel == b "" || !thread.isBinary || thread == b "" then
-          pure ([], route)
-        else pure (["im_api.slack.reply_message"],
-          route.put (b "channel") channel |>.put (b "thread_ts") thread)
-    else if provider == b "feishu" then do
-      let message := textKey destination "message_id"
-      if !message.isBinary || message == b "" then pure ([], route)
-      else pure (["im_api.feishu.reply_text", "im_api.feishu.reply_file"],
-        route.put (b "message_id") message)
-    else if provider == b "imessage" then do
-      let chat := textKey destination "chat_id"
-      if !chat.isBinary || chat == b "" then pure ([], route)
-      else pure (["im_api.imessage.send_message", "im_api.imessage.send_image",
-        "im_api.imessage.send_file"],
-        route.put (b "chat_id") chat)
-    else if provider == b "wechat" then
-      pure (["im_api.wechat.reply_text", "im_api.wechat.reply_image", "im_api.wechat.reply_file"], route)
-    else if provider == b "signal" then do
-      let chat := textKey destination "chat_id"
-      if !chat.isBinary || chat == b "" then pure ([], route)
-      else pure (["im_api.signal.send_message"], route.put (b "chat_id") chat)
-    else if provider == b "wecom" then do
-      let chat := textKey destination "chat_id"
-      if !chat.isBinary || chat == b "" then pure ([], route)
-      else pure (["im_api.wecom.send_message"], route.put (b "chat_id") chat)
-    else pure ([], route)
-  return list (tools.map (fun tool => Term.map [(b "tool", b tool), (b "params", route)]))
+  let some route := ProviderReplies.routeFor provider | return list []
+  if route.excludeOnboarding then
+    if ← channelOnboardingOrigin origin then return list []
+  let mut params := Term.map [(b "connect_id", connect)]
+  for param in route.params do
+    let value := textKey destination param.contextKey
+    let value := match param.fallbackKey with
+      | some key => value.default (textKey destination key)
+      | none => value
+    if !value.isBinary || value == b "" then return list []
+    params := params.put (b param.name) value
+  return list (route.operations.map (fun operation =>
+    Term.map [(b "tool", b ("im_api." ++ route.provider ++ "." ++ operation)), (b "params", params)]))
 
 /-- The report target of a Worker's own Task: the internal `agent_task`
 Conversation that `origin` came from. Empty for any other origin. -/

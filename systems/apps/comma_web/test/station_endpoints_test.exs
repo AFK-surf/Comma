@@ -938,6 +938,100 @@ defmodule CommaWeb.StationEndpointsTest do
              )
   end
 
+  # Owner decision, 2026-12-01: a Team Workspace runs only in the cloud, never
+  # on a member's own computer. A token issued before is refused too.
+  test "a Team Workspace enrolls, installs, meshes and places Tasks on no computer",
+       ctx do
+    ws = "/v1/comma/workspaces/#{ctx.workspace.id}"
+    personal_token = enrollment_token(ctx)
+
+    team!(ctx.workspace)
+
+    # A token issued before is refused before it is consumed.
+    assert %{status: 403, body: %{"error" => "forbidden"}} =
+             enroll(ctx, keypair(), personal_token)
+
+    assert %{status: 403} = post(ctx, ctx.session, ws <> "/stations/enrollments", %{})
+    assert %{status: 403} = post(ctx, ctx.session, ws <> "/connector-token", %{})
+
+    assert %{status: 403} =
+             post(ctx, ctx.session, ws <> "/connector-token", %{"installation" => true})
+
+    assert %{status: 403} =
+             post(ctx, ctx.session, ws <> "/local-file-refs", %{
+               "stable_device_id" => "dev-desktop",
+               "local_file_ref" => "lfr_1"
+             })
+
+    assert %{status: 403} =
+             post(ctx, ctx.session, ws <> "/compute-nodes/agent-vmm/registrations", %{})
+
+    # The Router's install tool and a device's own mesh are refused as well.
+    tenant = ctx.workspace.salix_tenant_id
+    group = ctx.workspace.salix_group_id
+
+    assert {:error, :team_workspace_cloud_only} =
+             CommaWeb.Stations.DeviceInstall.station_command(tenant, group, "Mac", %{
+               user_id: ctx.user["id"]
+             })
+
+    assert {:error, :forbidden} = Comma.Stations.device_mesh(tenant, group, ctx.user["id"])
+
+    # A phone's scan of a nearby device is ignored: no offer, no Message.
+    assert %{status: 202, body: %{"devices" => [%{"outcome" => "ignored"}]}} =
+             post(ctx, ctx.session, ws <> "/nearby-devices", %{
+               "request_id" => "req_team_scan",
+               "reporter_device_id" => "phone_1",
+               "devices" => [
+                 %{
+                   "name" => "Comma-ABCD",
+                   "model" => "t-circle-s3",
+                   "state" => "unprovisioned",
+                   "short_id" => "ABCD"
+                 }
+               ]
+             })
+
+    # Tasks: a station, the Cloud VM or a Worker bound to either is refused;
+    # automatic placement takes a sandbox and offers no computer.
+    scope = %{tenant_id: tenant, group_id: group, agent_id: "agt_any"}
+
+    for place <- [%{"kind" => "station", "device_id" => "dev-desktop"}, %{"kind" => "cloud_vm"}] do
+      assert {:error, :team_workspace_cloud_only} =
+               Salix.Bindings.AgentConversations.runs_on(scope, place)
+
+      assert {:error, {:bad_request, "a Team Workspace runs only in the cloud" <> _}} =
+               SalixAgent.StationBinding.runs_on(place, group)
+    end
+
+    assert {:error, :team_workspace_cloud_only} =
+             SalixAgent.TaskPlace.put(tenant, group, %{
+               "kind" => "station",
+               "device_id" => "dev-desktop"
+             })
+
+    assert {:ok, []} = SalixWeb.TaskStations.personal_computers(scope)
+
+    refute Salix.Bindings.AgentConversations.runs_on(scope, %{"kind" => "sandbox"}) ==
+             {:error, :team_workspace_cloud_only}
+
+    assert {:ok, %{"kind" => "sandbox"}} =
+             SalixAgent.StationBinding.runs_on(%{"kind" => "sandbox"}, group)
+  end
+
+  test "a personal Workspace's Task may still name a computer", ctx do
+    group = ctx.workspace.salix_group_id
+    scope = %{tenant_id: ctx.workspace.salix_tenant_id, group_id: group, agent_id: "agt_any"}
+    place = %{"kind" => "station", "device_id" => "dev-desktop"}
+
+    refute SalixAgent.TeamWorkspace.cloud_only?(group)
+
+    refute Salix.Bindings.AgentConversations.runs_on(scope, place) ==
+             {:error, :team_workspace_cloud_only}
+
+    assert {:ok, ^place} = SalixAgent.StationBinding.runs_on(place, group)
+  end
+
   # ── helpers ──────────────────────────────────────────────────────────────
 
   # Salix's marker is outside this test's transaction.
@@ -980,6 +1074,22 @@ defmodule CommaWeb.StationEndpointsTest do
     })
 
     workspace
+  end
+
+  defp team!(%Workspace{} = workspace) do
+    org = "org_cloud_#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+    workspace
+    |> Ecto.Changeset.change(
+      kind: "team",
+      org_id: org,
+      org_name: "Cloud Corp",
+      org_salix_tenant_id: "tnt_" <> org,
+      bft_user_id: "bft_" <> org,
+      binding_id: "bnd_" <> org,
+      binding_version: 1
+    )
+    |> Repo.update!()
   end
 
   defp enrollment_token(ctx) do

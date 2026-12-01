@@ -144,6 +144,7 @@ defmodule BridgeForTeamsWeb.RuntimeAuthControllerTest do
            }
 
     assert request(ctx, ctx.admin, put_in(body, ["target", "provider"], "codex")).status == 400
+    {:ok, _} = Memberships.put_org_member(ctx.org.id, user_fixture().id, "owner")
     {:ok, _} = Memberships.put_org_member(ctx.org.id, ctx.admin.id, "member")
     {:ok, _} = Memberships.put_project_member(ctx.project.id, ctx.admin.id, "user")
     assert request(ctx, ctx.admin, body).status == 403

@@ -76,6 +76,7 @@ import { registerFiles } from "./files.ts";
 import { LoopbackSignIns } from "./sign-in-loopback.ts";
 import { Models } from "./models.ts";
 import { RouterKeys } from "./router-keys.ts";
+import { TeamAdmin } from "./team-admin.ts";
 import { Tailnet } from "./tailnet.ts";
 import { Search } from "./search.ts";
 import { Skills } from "./skills.ts";
@@ -163,6 +164,7 @@ export class Core {
   readonly telegram: Telegram;
   readonly linear: Linear;
   readonly routerKeys: RouterKeys;
+  readonly teamAdmin: TeamAdmin;
   readonly taskRequests: TaskRequests;
   readonly collaborations: Collaborations;
   readonly tailnet: Tailnet;
@@ -345,12 +347,18 @@ export class Core {
     this.routerKeys = new RouterKeys(ctx, this.workspaces);
     this.taskRequests = new TaskRequests(ctx, this.workspaces);
     this.teamWorkspaces = new TeamWorkspaces(ctx, this.workspaces, this.taskRequests);
+    this.teamAdmin = new TeamAdmin(ctx, this.workspaces);
     this.collaborations = new Collaborations(ctx, this.workspaces);
     this.tasks.onTaskRequestsChanged = () => this.taskRequests.changed();
     this.tailnet = new Tailnet(ctx, this.workspaces);
     this.labels = new Labels(ctx);
     this.agentRequests = new AgentRequests(ctx);
-    this.locationSharing = new LocationSharing(ctx);
+    this.locationSharing = new LocationSharing(ctx, this.workspaces);
+    this.agentRequests.locationAllowed = (groupId) =>
+      this.locationSharing.isEnabledForGroup(groupId);
+    this.locationSharing.onChange(() =>
+      this.agentRequests.invalidateLocationRequests()
+    );
     this.condensed = new Condensed(ctx, this.workspaces);
     this.voice = new Voice(ctx, this.workspaces);
     this.notifications = new Notifications(ctx);
@@ -453,8 +461,8 @@ export class Core {
     this.history = new History(ctx);
     this.chat = new Chat(ctx, this.workspaces);
     this.chat.hosted = this.stationConversations;
-    // Each message the person sends carries this device's position while they share it.
-    this.chat.clientLocation = () => this.locationSharing.current();
+    // Each message the person sends carries this device's position only while the target workspace shares it.
+    this.chat.clientLocation = (groupId) => this.locationSharing.current(groupId);
     // A Task's own conversation, as a chat read it, is the newest word on the Task: its cards and docks take it.
     this.chat.onTaskRead = (task) => this.taskSummaries.record(task);
     this.quickChat.chat = this.chat;
@@ -486,7 +494,8 @@ export class Core {
     if (host.meeting)
       this.meeting = new MeetingRecorder(ctx, host.meeting, () => this.chat.locale);
     else registerNoMeetingRecorder(ctx);
-    if (host.voiceCall) this.voiceCall = new VoiceCall(ctx, host.voiceCall);
+    if (host.voiceCall)
+      this.voiceCall = new VoiceCall(ctx, host.voiceCall, this.workspaces);
     else registerNoVoiceCall(ctx);
     this.webSession?.start();
     this.electronSession?.start();

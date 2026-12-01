@@ -55,7 +55,10 @@ defmodule SalixAgent.Tools.Stations do
                     "Give model {\"kind\":\"runtime\",\"provider\":\"claude\"|\"codex\"} only to " <>
                     "choose a runtime its task_models lists, with a model id only from that list. " <>
                     "It must be connected. When several are connected and the request does not say " <>
-                    "which, ask which with a question card."
+                    "which, ask which with a question card. The station keeps its own team " <>
+                    "engineering rules and skills; in the Task brief, include only the minimal " <>
+                    "background needed for this task (never dump unrelated personal private " <>
+                    "memory), and distill lasting facts from its reply back into memory."
 
   @doc "How to reach a still.fail station, for a tool that was pointed at one."
   def stillfail_note, do: @stillfail_note

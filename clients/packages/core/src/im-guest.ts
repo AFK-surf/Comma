@@ -42,6 +42,7 @@ const redeemResponseSchema = lazySchema(() =>
       provider: providerSchema,
       workspace_id: z.string().nullable().optional(),
       already_redeemed: z.boolean().optional(),
+      return_url: z.string().max(256).nullable().optional(),
       import: z
         .object({
           status: z.string().optional(),
@@ -52,6 +53,21 @@ const redeemResponseSchema = lazySchema(() =>
     })
     .strip()
 );
+
+const IMESSAGE_RETURN_URL = /^sms:(?:\+[1-9]\d{6,14}|[^\s@]+@[^\s@]+\.[a-z]{2,})$/i;
+const TELEGRAM_RETURN_URL = /^https:\/\/t\.me\/[A-Za-z][A-Za-z0-9_]{3,31}$/;
+
+function sanitizeReturnUrl(
+  provider: ImGuestProvider,
+  raw: string | null | undefined
+): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (provider === "imessage") {
+    return IMESSAGE_RETURN_URL.test(trimmed) ? trimmed : null;
+  }
+  return TELEGRAM_RETURN_URL.test(trimmed) ? trimmed : null;
+}
 
 const RETRYABLE_CONFLICT_CODES = new Set([
   "workspace_provisioning",
@@ -198,6 +214,10 @@ export function registerImGuest(ctx: Ctx): void {
                   workspaceId: outcome.data.workspace_id ?? null,
                   alreadyRedeemed: outcome.data.already_redeemed === true,
                   importStatus: outcome.data.import?.status ?? null,
+                  returnUrl: sanitizeReturnUrl(
+                    outcome.data.provider,
+                    outcome.data.return_url
+                  ),
                 } satisfies ImGuestClaimRedeemResult;
               }
 

@@ -202,8 +202,8 @@ import CommaCore
         let h = try StoreHarness(); PhoneMigrationFixtures.configure(h.core)
         h.core.serve("models") { _ in
             var agents = PhoneFeatureFixtures.agents
-            agents["task_place"] = ["place": ["kind": "salix"], "sandboxes": true, "sandbox_runtimes": ["codex"]]
-            return ["workspace": "w1", "catalog": PhoneFeatureFixtures.catalog, "presets": [], "profiles": [], "models": [], "agents": agents, "error": false]
+            agents["task_place"] = ["place": ["kind": "salix"], "sandboxes": true]
+            return ["workspace": "w1", "catalog": PhoneFeatureFixtures.catalog, "presets": [], "profiles": [], "models": [], "sandboxTaskRuns": [["runtime": "codex"]], "agents": agents, "error": false]
         }
         await h.start()
         let m = PhoneNewTaskModel(store: h.store, workspace: try XCTUnwrap(h.store.workspace))

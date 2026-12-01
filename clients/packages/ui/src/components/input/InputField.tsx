@@ -20,6 +20,8 @@ export interface InputFieldProps extends Omit<
   fieldSize?: InputFieldSize;
   destructive?: boolean;
   leadingIcon?: ReactNode;
+  /** Fixed text before the value, inside the field (a URL's `comma.surf/`). */
+  leadingText?: ReactNode;
   trailingIcon?: ReactNode;
   showHelpIcon?: boolean;
   suppressFocusRing?: boolean;
@@ -37,6 +39,7 @@ export const InputField = ({
   fieldSize = "md",
   destructive = false,
   leadingIcon,
+  leadingText,
   trailingIcon,
   showHelpIcon = false,
   suppressFocusRing = false,
@@ -107,6 +110,7 @@ export const InputField = ({
               {...(ariaLabel !== undefined ? { "aria-label": ariaLabel } : {})}
               {...(disabled !== undefined ? { isDisabled: disabled } : {})}
               {...(leadingIcon !== undefined ? { leadingIcon } : {})}
+              {...(leadingText !== undefined ? { leadingText } : {})}
               {...(trailing !== undefined ? { trailingIcon: trailing } : {})}
               {...(placeholder !== undefined ? { placeholder } : {})}
               {...(type !== undefined ? { type } : {})}

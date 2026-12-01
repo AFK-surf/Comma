@@ -232,9 +232,9 @@ class TaskToolsTest {
 
     private fun form(core: Core) = NewTaskForm(calls(core), NewTaskForm.Labels("Comma cloud", "Write code", "Sandbox", "Default", "Unavailable", "Comma built-in"))
 
-    private fun models(vararg profiles: JSONObject) = TopicValue.Value<JSONObject?>(JSONObject().put("workspace", "wsp_1").put("catalog", JSONObject())
+    private fun models() = TopicValue.Value<JSONObject?>(JSONObject().put("workspace", "wsp_1").put("catalog", JSONObject())
         .put("models", JSONArray().put(JSONObject().put("id", "gpt").put("name", "GPT").put("serving", JSONArray().put("p1"))))
-        .put("profiles", JSONArray().apply { profiles.forEach { put(it) } }))
+        .put("profiles", JSONArray()))
 
     @Test
     fun theFirstOnlineComputerIsChosenAndOfflineOnesCannotStart() {
@@ -257,7 +257,11 @@ class TaskToolsTest {
     fun aCodingTaskNamesItsRepositoryBranchAndAccountAndARetryKeepsItsKey() = runBlocking {
         val core = Core()
         val form = form(core)
-        form.modelsChanged(models(JSONObject().put("id", "p1").put("source", "codex").put("subscription", true).put("usable", true).put("name", "Me")))
+        val shown = models().value!!.put("sandboxTaskRuns", JSONArray()
+            .put(JSONObject().put("runtime", "codex").put("accountId", "p1").put("accountName", "Me"))
+            .put(JSONObject().put("runtime", "codex").put("accountId", "p1").put("accountName", "Me").put("model", "gpt").put("modelName", "GPT"))
+            .put(JSONObject().put("runtime", "claude")))
+        form.modelsChanged(TopicValue.Value<JSONObject?>(shown))
         form.stationsChanged(TopicValue.Value(JSONObject().put("workspace", "wsp_1").put("stations", JSONArray())))
         form.chooseEnvironment("sandbox")
         form.selectRepository(CodingRepo("acme", "app", "main"))
@@ -287,7 +291,8 @@ class TaskToolsTest {
     fun aSandboxIsOfferedNoRuntimeWithoutAnAccountItCanRunOn() {
         val form = form(Core())
         val shown = models().value!!.put("agents", JSONObject().put("task_place", JSONObject()
-            .put("place", JSONObject().put("kind", "salix")).put("sandboxes", true).put("sandbox_runtimes", JSONArray().put("codex"))))
+            .put("place", JSONObject().put("kind", "salix")).put("sandboxes", true)))
+            .put("sandboxTaskRuns", JSONArray().put(JSONObject().put("runtime", "codex")))
         form.modelsChanged(TopicValue.Value<JSONObject?>(shown))
         form.stationsChanged(TopicValue.Value(JSONObject().put("workspace", "wsp_1").put("stations", JSONArray())))
         form.chooseEnvironment("plain_sandbox")

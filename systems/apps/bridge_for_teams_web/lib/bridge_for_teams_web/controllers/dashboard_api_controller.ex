@@ -1396,6 +1396,14 @@ defmodule BridgeForTeamsWeb.DashboardAPIController do
     member_write(conn, slug, &DashboardMembers.unbind_comma(&1, &2, &3, target))
   end
 
+  def resend_member_comma_invite(conn, %{"org" => slug, "user_id" => target}) do
+    member_write(conn, slug, &DashboardMembers.resend_comma_invite(&1, &2, &3, target))
+  end
+
+  def revoke_member_comma_invite(conn, %{"org" => slug, "user_id" => target}) do
+    member_write(conn, slug, &DashboardMembers.revoke_comma_invite(&1, &2, &3, target))
+  end
+
   def update_member_credit_cap(conn, %{"org" => slug, "user_id" => target} = params) do
     member_write(conn, slug, &DashboardMembers.update_credit_cap(&1, &2, &3, target, params))
   end

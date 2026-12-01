@@ -73,17 +73,23 @@ defmodule Comma.Stations do
     do: StationMembers.manager?(tenant_id, group_id, user_id)
 
   # Who may enroll a station: any member but a read-only one. The station is
-  # theirs (`enrolled_by`), with access Full until they change it.
+  # theirs (`enrolled_by`), with access Full until they change it. A Team
+  # Workspace runs only in the cloud: no one enrolls a computer there
+  # (`Comma.Workspaces.team_group?/1`).
   defp enroller(user, session, workspace_id) do
     with {:ok, workspace, role} <- member(user, session, workspace_id) do
-      if Comma.Stations.Members.read_only_role?(role),
+      if Comma.Stations.Members.read_only_role?(role) or workspace.kind == "team",
         do: {:error, :forbidden},
         else: {:ok, workspace, role}
     end
   end
 
+  # Also what a redeemed token, a device-install enrollment and a device's
+  # own station mesh are admitted by, so none reaches a Team Workspace.
   defp enroller?(tenant_id, group_id, user_id),
-    do: StationMembers.enroller?(tenant_id, group_id, user_id)
+    do:
+      StationMembers.enroller?(tenant_id, group_id, user_id) and
+        not Comma.Workspaces.team_group?(group_id)
 
   defp unrestricted(%{"restricted" => true}), do: {:error, :forbidden}
   defp unrestricted(%{"id" => id}) when is_binary(id), do: :ok
@@ -175,6 +181,7 @@ defmodule Comma.Stations do
                Signature.enroll_message(origin, token, station)
              ) || {:error, :invalid_signature},
            {:ok, group, user_id, id, secret} <- parse_token(token),
+           :ok <- local_computers_allowed(group),
            :ok <- admissible(group, user_id, station),
            {:ok, grant} <- consume_enrollment(group, user_id, id, secret),
            {:ok, row, moved_from} <- admit(group, grant, station, input["version"]) do
@@ -204,6 +211,12 @@ defmodule Comma.Stations do
       _ ->
         {:error, :token_expired_or_used}
     end
+  end
+
+  # A token issued for a Team Workspace's Group is refused before it is
+  # consumed: a Team Workspace never takes a computer.
+  defp local_computers_allowed({_tenant_id, group_id}) do
+    if Comma.Workspaces.team_group?(group_id), do: {:error, :forbidden}, else: :ok
   end
 
   # Admission as the token's enroller, read without consuming the token.

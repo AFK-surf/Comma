@@ -101,7 +101,7 @@ export function createChatApi(
   ctx: Ctx,
   account: Account,
   env: ChatEnv,
-  clientLocation: () => ClientLocation | undefined = () => undefined
+  clientLocation: (groupId: string) => ClientLocation | undefined = () => undefined
 ): ChatApi {
   // A Task the account joined as a member is read and written through its member route.
   const conversationPath = (group: string, conversation: string) =>
@@ -503,7 +503,7 @@ export function createChatApi(
           ...(attrs.messageType ? { message_type: attrs.messageType } : {}),
           ...(attrs.clientEntry ? { client_entry: attrs.clientEntry } : {}),
           ...clientTimezone(),
-          ...withClientLocation(clientLocation()),
+          ...withClientLocation(clientLocation(groupId)),
           ...(attrs.skills?.length ? { skills: attrs.skills } : {}),
         }
       );

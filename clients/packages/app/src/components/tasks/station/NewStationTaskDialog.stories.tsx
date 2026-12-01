@@ -50,6 +50,10 @@ function storyCore(stations: unknown[]) {
                 catalogModel("claude-opus-5-5", "Claude Opus 5.5", "anthropic"),
                 catalogModel("gpt-5.5", "GPT 5.5", "openai"),
               ],
+              cloudTaskModels: [
+                catalogModel("claude-opus-5-5", "Claude Opus 5.5", "anthropic"),
+                catalogModel("gpt-5.5", "GPT 5.5", "openai"),
+              ],
               agents: null,
               error: false,
             },

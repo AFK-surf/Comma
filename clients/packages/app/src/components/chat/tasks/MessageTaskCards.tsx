@@ -185,7 +185,7 @@ function MessageTaskCard({
               {follows ? (
                 <TaskWorkerStep
                   conversationId={conversationId}
-                  groupId={groupId}
+                  groupId={taskGroupId}
                   onStep={setStep}
                 />
               ) : null}

@@ -72,9 +72,32 @@ Memory and skills:
 - Use other shared skills there when their descriptions match the task.
 - A skill can be shared with the workspace's other stations (people turn that on). One shared from another station shows there like the others; what you write to it reaches that station. A SKILL.conflict-<station>.md beside a SKILL.md is an edit made on an older copy: merge it into SKILL.md and remove it.`;
 
+export type CodingInstructionOptions = {
+  isolated?: boolean;
+  primaryBranch?: string;
+  baseRef?: string;
+};
+
 /// A coding Session's own instructions (tasks/coding.ts): its sandbox stops when it idles and may lose its files
 /// then, so only what it committed and pushed outlives it.
-export const codingInstructions = (owner: string, name: string, branch: string, pullRequest?: number) => `# Coding session
+export const codingInstructions = (
+  owner: string,
+  name: string,
+  branch: string,
+  pullRequest?: number,
+  options?: CodingInstructionOptions,
+) => {
+  if (options?.isolated === true) {
+    const primary = options.primaryBranch ?? options.baseRef ?? "main";
+    const base = options.baseRef ?? "main";
+    return `# Coding session (isolated secondary worktree)
+
+You work in an isolated local worktree of github.com/${owner}/${name} on the non-pushable local branch ${branch}, sharing the same local git object store as the primary branch ${primary} (base: ${base}).
+- Do not push ${branch} to origin or open a pull request; only the primary branch ${primary} is pushable.
+- Committed changes on ${primary} or any local session branch are visible across worktrees (e.g. \`git log ${base}..${primary}\`, \`git diff ${base}...${primary}\`, or checking out/merging commits locally); uncommitted working-tree changes are not visible to other worktrees.
+- If you make local commits on ${branch}, share the branch name or commit SHA with teammates so they can inspect, cherry-pick, or merge them onto ${primary}.`;
+  }
+  return `# Coding session
 
 You work in a checkout of github.com/${owner}/${name} on the branch ${branch}, in a cloud sandbox of your own. The sandbox is temporary: it stops when it is idle, and its files may be lost then. Commit and push work that must survive it.
 ${pullRequest === undefined ? "" : `${branch} is the head branch of pull request #${pullRequest}: what you push to it updates that pull request. Do not open another pull request for this work.
@@ -82,6 +105,7 @@ ${pullRequest === undefined ? "" : `${branch} is the head branch of pull request
 - By default, commit your changes and push ${branch} before you end a turn in which you changed files.
 - By default, push to ${branch} without force. When the user requests a force-push, prefer --force-with-lease to protect concurrent changes.
 - If a push fails, report the error. If work remains uncommitted or unpushed, explain that it may be lost when the sandbox stops.`;
+};
 
 /// A Session of a Task Salix keeps: it reaches Comma's own tools through the station (tools/salix.ts).
 export const salixToolsInstructions = `# Comma tools

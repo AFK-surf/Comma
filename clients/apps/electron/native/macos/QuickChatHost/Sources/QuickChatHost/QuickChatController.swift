@@ -64,6 +64,8 @@ final class QuickChatController {
     private var sends = QuickChatSends()
     /// The send the overlay shows leaving, until another Quick Chat starts.
     private var leavingSend: String?
+    /// Where this Quick Chat's sends go, while the account has several workspaces.
+    private var targets = QuickChatTargets()
 
     init(
         takesKeyboard: Bool = true,
@@ -85,6 +87,7 @@ final class QuickChatController {
         keyPanel.contentView!.addSubview(editor.view)
         controls.onClose = { [weak self] in self?.close() }
         controls.onSend = { [weak self] in self?.send() }
+        controls.onTarget = { [weak self] in self?.nextTarget() }
         keyPanel.onKeyDown = { [weak self] event in self?.key(event) }
         keyPanel.onCancel = { [weak self] in self?.close() }
         keyPanel.onClick = { [weak self] event, point in self?.edit(with: event, at: point) }
@@ -107,6 +110,7 @@ final class QuickChatController {
             switch command {
             case .send: self?.send()
             case .cancel: self?.close()
+            case .nextTarget: self?.nextTarget()
             }
         }
         editor.onChange = { [weak self] in
@@ -138,7 +142,17 @@ final class QuickChatController {
             tickets.receive(requestId: requestId, ticket: ticket)
         case .listen:
             summon()
+        case let .workspaces(items, target, lost):
+            targets.update(items, target: target, lost: lost)
+            controls.setTarget(targets.label)
         }
+    }
+
+    /// A click on the target or Tab: the next workspace, for this Quick Chat's sends only.
+    private func nextTarget() {
+        guard phase == .listening || phase == .editing else { return }
+        targets.next()
+        controls.setTarget(targets.label)
     }
 
     /// A double tap, the global shortcut or the menu-bar menu's Quick Chat row: Quick Chat opens, or
@@ -166,6 +180,9 @@ final class QuickChatController {
         effectPanel.orderFrontRegardless()
         if takesKeyboard { keyPanel.makeKeyAndOrderFront(nil) }
         effect.present()
+        // Each Quick Chat starts at the workspace the app works in.
+        targets.reset()
+        controls.setTarget(targets.label)
         controls.show(
             at: CGPoint(x: screen.frame.minX + geometry.controls.x, y: screen.frame.minY + geometry.controls.y),
             canSend: false
@@ -237,8 +254,8 @@ final class QuickChatController {
         case 53:
             close()
         case 48:
-            // Tab types nothing here.
-            break
+            // Tab types nothing here: it chooses the next workspace to send to.
+            if modifiers.isEmpty { nextTarget() }
         default:
             if modifiers.isDisjoint(with: [.command, .control]) { edit(with: event, at: .zero) }
         }
@@ -380,12 +397,18 @@ final class QuickChatController {
 
     /// Return shows the pending send at once. Its remaining clips finish before Message submission.
     func send() {
+        // The team workspace the app worked in is gone and no other is chosen: the words stay, nothing is sent.
+        if targets.blocksSend, phase == .listening || phase == .editing {
+            if let message = targets.lost?.message { showTip(message) }
+            return
+        }
         let request = UUID().uuidString.lowercased()
+        let workspace = targets.selected
         let submit: () -> Void
         switch phase {
         case .listening:
             guard let source, !source.text.isEmpty else { return }
-            submit = { self.submissions.send(requestId: request, source: source) }
+            submit = { self.submissions.send(requestId: request, source: source, workspace: workspace) }
         case .editing:
             // The send button while the words finish: send what the editor opens with.
             guard finishing == nil else {
@@ -397,7 +420,9 @@ final class QuickChatController {
             // The edited words leave as the drawn ones do, from where the editor was scrolled.
             transcript.setText(text)
             transcript.scroll(back: editor.scrolledBack)
-            submit = { self.emit(.submit(requestId: request, text: text, draft: "", audio: nil)) }
+            submit = {
+                self.emit(.submit(requestId: request, text: text, draft: "", audio: nil, workspace: workspace))
+            }
         default:
             return
         }

@@ -2015,6 +2015,69 @@ defmodule CommaWeb.RouterTest do
     assert {:ok, []} = SalixEnv.StillfailDevices.list(group_id)
   end
 
+  # Owner decisions, 2026-12-01: a Team Workspace runs only in the cloud, never
+  # on a member's own computer, and has no Voice Call. Its settings reads still
+  # answer (empty) so apps from before render them; removing a device stays open.
+  test "a Team Workspace lists, reads and probes no computer and answers no voice route" do
+    session = email_login!("team-cloud-only@example.com")
+    workspace = create_ready_workspace!(session["user"]["id"], "Cloud only")
+    :ok = CommaWeb.TestConvergence.workspace!(workspace["id"])
+    base = "/v1/comma/workspaces/#{workspace["id"]}"
+
+    request = fn method, path ->
+      method |> conn(base <> path) |> user_auth(session["token"]) |> call()
+    end
+
+    {:ok, %{"device_id" => computer}} =
+      SalixEnv.ConnectorTokens.create_group_connector_token(
+        workspace["default_group_id"],
+        workspace["salix_tenant_id"],
+        %{"meta" => %{"owner_user_id" => session["user"]["id"], "surface" => "comma"}}
+      )
+
+    # Personal: the computer is read and the voice routes answer.
+    assert %{"device_id" => ^computer} =
+             request.(:get, "/devices/#{computer}") |> expect_json(200)
+
+    assert is_list(request.(:get, "/voice-api-keys") |> expect_json(200))
+    assert %{"numbers" => _} = request.(:get, "/integrations/voice") |> expect_json(200)
+
+    {1, _} =
+      from(w in Comma.Data.Workspace, where: w.id == ^workspace["id"])
+      |> Repo.update_all(
+        set: [
+          kind: "team",
+          org_id: "org_cloud_only",
+          org_name: "Cloud Corp",
+          org_salix_tenant_id: "tnt_org_cloud_only",
+          bft_user_id: "bft_cloud_only",
+          binding_id: "bnd_cloud_only",
+          binding_version: 1
+        ]
+      )
+
+    assert %{"devices" => [], "next_cursor" => nil} =
+             request.(:get, "/devices") |> expect_json(200)
+
+    for path <- ["/devices/#{computer}", "/voice-api-keys", "/integrations/voice"] do
+      assert request.(:get, path) |> expect_json(403) == %{"error" => "forbidden"}
+    end
+
+    assert :post
+           |> json_conn(base <> "/devices/#{computer}/probe", %{})
+           |> user_auth(session["token"])
+           |> call()
+           |> expect_json(403) == %{"error" => "forbidden"}
+
+    assert :post
+           |> json_conn(base <> "/voice-api-keys", %{"name" => "phone"})
+           |> user_auth(session["token"])
+           |> call()
+           |> expect_json(403) == %{"error" => "forbidden"}
+
+    assert %{"removed" => true} = request.(:delete, "/devices/#{computer}") |> expect_json(200)
+  end
+
   test "device names survive reconnect and deletion removes only the selected workspace device" do
     {:ok, user} = Comma.Accounts.create_user(%{"email" => "device-manage@example.com"})
     workspace = create_ready_workspace!(user["id"], "Device management")
@@ -2329,6 +2392,18 @@ defmodule CommaWeb.RouterTest do
     :post
     |> json_conn("/v1/comma/workspaces/#{workspace["id"]}/subscription-accounts", %{
       "credential_kind" => "provider_api_key",
+      "source" => "openai",
+      "api_key" => "sk-openai-example-0123456789"
+    })
+    |> user_auth(session["token"])
+    |> call()
+    |> expect_json(200)
+
+    assert agent_models.()["task_place"]["sandbox_runtimes"] == []
+
+    :post
+    |> json_conn("/v1/comma/workspaces/#{workspace["id"]}/subscription-accounts", %{
+      "credential_kind" => "provider_api_key",
       "source" => "anthropic",
       "api_key" => "sk-ant-secret-0123456789"
     })
@@ -2336,7 +2411,19 @@ defmodule CommaWeb.RouterTest do
     |> call()
     |> expect_json(200)
 
-    assert agent_models.()["task_place"]["sandbox_runtimes"] == ["claude"]
+    assert ["claude"] = runtimes = agent_models.()["task_place"]["sandbox_runtimes"]
+
+    scope = %{tenant_id: tenant_id, group_id: group_id}
+    sandbox = %{"kind" => "sandbox"}
+    claude = %{"kind" => "runtime", "provider" => "claude"}
+    codex = %{"kind" => "runtime", "provider" => "codex"}
+
+    assert {:ok, ^claude} =
+             SalixIM.TaskPlacement.resolve_session_model(scope, nil, claude, sandbox)
+
+    assert {:error, {:model, {:not_in_sandbox, ^runtimes}}} =
+             SalixIM.TaskPlacement.resolve_session_model(scope, nil, codex, sandbox)
+
     assert read.(%{"limit" => 3})["cloud_vm"]["device_id"] == cloud
 
     # Retired, the Cloud VM stays listed while the workspace still has one

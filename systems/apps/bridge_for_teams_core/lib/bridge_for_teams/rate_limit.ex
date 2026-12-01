@@ -1,6 +1,7 @@
 defmodule BridgeForTeams.RateLimit do
   @moduledoc """
-  Redis-owned token buckets for magic-link abuse limits.
+  Redis-owned token buckets for abuse limits (magic links, Team Workspace
+  invitations). `:policy` (a fixed atom) labels the decision telemetry.
 
   Keys are hashed before leaving the process, so requester IPs and email
   addresses do not appear in Redis. Redis unavailability fails closed and is
@@ -34,6 +35,7 @@ defmodule BridgeForTeams.RateLimit do
   def hit(key, cost \\ 1, opts \\ []) do
     burst = Keyword.get(opts, :burst, @default_burst)
     rate = Keyword.get(opts, :rate, @default_rate)
+    policy = Keyword.get(opts, :policy, :magic_link)
 
     with :ok <- validate(burst, rate, cost) do
       {refill_rate, scale} = scaled_rate(rate)
@@ -51,21 +53,21 @@ defmodule BridgeForTeams.RateLimit do
 
       case result do
         {:allow, remaining} ->
-          emit(:allow)
+          emit(policy, :allow)
           {:ok, div(remaining, scale)}
 
         {:deny, _retry_after} ->
-          emit(:deny)
+          emit(policy, :deny)
           {:error, :rate_limited}
       end
     end
   rescue
     _error ->
-      emit(:unavailable)
+      emit(Keyword.get(opts, :policy, :magic_link), :unavailable)
       {:error, :rate_limiter_unavailable}
   catch
     :exit, _reason ->
-      emit(:unavailable)
+      emit(Keyword.get(opts, :policy, :magic_link), :unavailable)
       {:error, :rate_limiter_unavailable}
   end
 
@@ -90,11 +92,11 @@ defmodule BridgeForTeams.RateLimit do
     |> Base.encode16(case: :lower)
   end
 
-  defp emit(outcome) do
+  defp emit(policy, outcome) do
     SystemsRuntime.Telemetry.execute(
       [:bridge_for_teams, :rate_limit, :decision],
       %{count: 1},
-      %{policy: :magic_link, outcome: outcome}
+      %{policy: policy, outcome: outcome}
     )
   end
 

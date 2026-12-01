@@ -27,6 +27,12 @@ defmodule CommaWeb.Application do
 
     SystemsRuntime.put_env(:salix_agent, :task_request_adapter_mod, CommaWeb.TaskRequestTools)
 
+    SystemsRuntime.put_env(
+      :salix_web,
+      :team_organization_drive_access,
+      CommaWeb.TeamOrganizationDriveAccess
+    )
+
     unless SystemsRuntime.get_env(:comma_core, :cft_bridge_mod) do
       SystemsRuntime.put_env(:comma_core, :cft_bridge_mod, Comma.Ports.CftBridge.Erpc)
     end
@@ -38,6 +44,18 @@ defmodule CommaWeb.Application do
     unless SystemsRuntime.get_env(:salix_voice, :metering_retry_mod) do
       SystemsRuntime.put_env(:salix_voice, :metering_retry_mod, Comma.Workers.VoiceMeteringRetry)
     end
+
+    SystemsRuntime.put_env(
+      :salix_agent,
+      :team_workspace_admin_adapter_mod,
+      CommaWeb.TeamWorkspaceAdminTools
+    )
+
+    SystemsRuntime.put_env(
+      :salix_agent,
+      :tenant_config_writes_adapter_mod,
+      CommaWeb.TenantConfigWrites
+    )
 
     SystemsRuntime.put_env(:salix_agent, :channel_link_adapter_mod, CommaWeb.ChannelLinkTools)
     SystemsRuntime.put_env(:salix_agent, :plugin_install_adapter_mod, CommaWeb.PluginInstallTools)

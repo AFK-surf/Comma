@@ -1,4 +1,10 @@
-import type { TaskRequestContact, TaskRequestSent } from "@comma/core-client";
+import type {
+  Collaboration,
+  ProductInboxItem,
+  TaskRequestContact,
+  TaskRequestIncoming,
+  TaskRequestSent,
+} from "@comma/core-client";
 import { flush } from "@comma/test-utils/fake-clock";
 import { fireEvent, render, screen } from "@comma/test-utils/render";
 import { createScriptedCore } from "@comma/test-utils/scripted-core";
@@ -8,11 +14,14 @@ import {
   createRootRoute,
   createRoute,
   createRouter,
+  Outlet,
   RouterProvider,
+  useParams,
 } from "@tanstack/react-router";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { CommaAuthContext, type CommaAuthContextValue } from "../../auth-context";
+import { TaskSequenceNavigator } from "../../tasks/TaskSequenceNavigator";
 import { PersonTasks } from "../PersonTasks";
 
 const user = () => userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
@@ -57,7 +66,67 @@ const authValue = {
   signOut: vi.fn(),
 } as unknown as CommaAuthContextValue;
 
-function renderPersonTasks(sentRequests: TaskRequestSent[]) {
+function TaskDetailPage() {
+  const { conversationId } = useParams({ strict: false }) as { conversationId: string };
+  return (
+    <div data-testid="task-detail-page">
+      <span data-testid="opened-task-id">{conversationId}</span>
+      <TaskSequenceNavigator conversationId={conversationId} />
+    </div>
+  );
+}
+
+const hostedTask = (
+  extra: Partial<ProductInboxItem> & Pick<ProductInboxItem, "conversationId" | "title">
+): ProductInboxItem =>
+  ({
+    id: `g_me:${extra.conversationId}`,
+    source: "salix.conversation",
+    kind: "agent_task",
+    groupId: "g_me",
+    workspaceId: "w_me",
+    workspaceName: "Mine",
+    status: "active",
+    updatedAt: 1_790_000_000_000,
+    together: ["u_cat"],
+    ...extra,
+  }) as ProductInboxItem;
+
+const receivedRequest = (
+  extra: Partial<TaskRequestIncoming> = {}
+): TaskRequestIncoming => ({
+  id: "trq_in_1",
+  sender: { id: "u_cat", name: "CatsJuice", email: "cat@example.com" },
+  title: "Accepted request task",
+  content: "Please check this",
+  status: "accepted",
+  decline_reason: null,
+  task: { id: "cnv_req", group_id: "g_me" },
+  created_at: 1_790_000_010,
+  expires_at: null,
+  ...extra,
+});
+
+const memberCollab = (
+  extra: Partial<Collaboration> & Pick<Collaboration, "id" | "title">
+): Collaboration =>
+  ({
+    status: "active",
+    invited_at: 1_790_000_050,
+    host: { id: "u_cat", name: "CatsJuice", email: "cat@example.com", avatar_id: null },
+    members: [],
+    task: { id: `task_${extra.id}`, group_id: "g_cat", workspace_id: "w_cat" },
+    ...extra,
+  }) as Collaboration;
+
+function renderPersonTasks(
+  sentRequests: TaskRequestSent[],
+  options: {
+    received?: TaskRequestIncoming[];
+    tasks?: ProductInboxItem[];
+    collaborations?: Collaboration[];
+  } = {}
+) {
   const core = createScriptedCore({
     values: (topic) => {
       if (topic.topic === "workspace")
@@ -67,12 +136,14 @@ function renderPersonTasks(sentRequests: TaskRequestSent[]) {
           selected: true,
         };
       if (topic.topic === "tasks")
-        return { items: [], source: "live-sync", hasMore: false };
-      if (topic.topic === "collaborations") return { items: [] };
+        return { items: options.tasks ?? [], source: "live-sync", hasMore: false };
+      if (topic.topic === "collaborations")
+        return { items: options.collaborations ?? [] };
       if (topic.topic === "taskRequests") {
         return {
           workspace: "w_me",
           incoming: [],
+          received: options.received ?? [],
           grants: [],
           targets: [],
           sent: sentRequests,
@@ -92,7 +163,7 @@ function renderPersonTasks(sentRequests: TaskRequestSent[]) {
       <CommaAuthContext.Provider value={authValue}>
         {core.wrap(
           <>
-            <PersonTasks person={person} />
+            <Outlet />
             <Toaster />
           </>
         )}
@@ -101,18 +172,32 @@ function renderPersonTasks(sentRequests: TaskRequestSent[]) {
   });
   const router = createRouter({
     routeTree: root.addChildren([
-      createRoute({ getParentRoute: () => root, path: "/", component: () => null }),
+      createRoute({
+        getParentRoute: () => root,
+        path: "/",
+        component: () => <PersonTasks person={person} />,
+      }),
+      createRoute({
+        getParentRoute: () => root,
+        path: "/inbox",
+        component: () => <div data-testid="inbox-page" />,
+      }),
       createRoute({
         getParentRoute: () => root,
         path: "/inbox/request/$requestId",
-        component: () => null,
+        component: () => <div data-testid="request-page" />,
+      }),
+      createRoute({
+        getParentRoute: () => root,
+        path: "/tasks/$workspaceId/$groupId/$conversationId",
+        component: TaskDetailPage,
       }),
     ]),
     history: createMemoryHistory({ initialEntries: ["/"] }),
   });
 
   render(<RouterProvider router={router} />);
-  return { core };
+  return { core, router };
 }
 
 describe("PersonTasks", () => {
@@ -153,5 +238,145 @@ describe("PersonTasks", () => {
       "taskRequests.withdraw",
       { request: "trq_wait", workspace: "w_me" },
     ]);
+  });
+
+  it("passes the person's visible task sequence and lets TaskSequenceNavigator step through them", async () => {
+    renderPersonTasks(
+      [
+        // Sent request opens /inbox/request/$requestId, not a Task conversation: excluded from sequence.
+        sent({
+          id: "trq_sent",
+          title: "Sent request",
+          status: "pending",
+          task_status: null,
+          decided_at: null,
+          task_updated_at: null,
+        }),
+      ],
+      {
+        received: [
+          receivedRequest({
+            id: "trq_open",
+            title: "Accepted request task",
+            status: "accepted",
+            task: { id: "cnv_req", group_id: "g_me" },
+            created_at: 1_790_000_010,
+          }),
+          // Pending received request without a task conversation should not enter taskSequence.
+          receivedRequest({
+            id: "trq_pending",
+            title: "Waiting request",
+            status: "pending",
+            task: null,
+            created_at: 1_790_000_080,
+          }),
+        ],
+        tasks: [
+          hostedTask({
+            conversationId: "cnv_host_new",
+            title: "Hosted newer task",
+            status: "active",
+            updatedAt: 1_790_000_100_000,
+          }),
+          hostedTask({
+            conversationId: "cnv_done",
+            title: "Finished hosted task",
+            status: "completed",
+            updatedAt: 1_790_000_005_000,
+          }),
+        ],
+        collaborations: [
+          memberCollab({
+            id: "col_active",
+            title: "Member collaboration task",
+            status: "active",
+            invited_at: 1_790_000_050,
+            task: { id: "cnv_member", group_id: "g_cat", workspace_id: "w_cat" },
+          }),
+          // Invited collaboration opens /inbox, not a Task conversation: excluded from sequence.
+          memberCollab({
+            id: "col_invited",
+            title: "Pending invite",
+            status: "invited",
+            invited_at: 1_790_000_200,
+            task: { id: "cnv_invited", group_id: "g_cat", workspace_id: "w_cat" },
+          }),
+        ],
+      }
+    );
+    await flush();
+
+    // Open the second openable task in display order:
+    // in_progress: cnv_host_new (100), cnv_member (50), cnv_req (10); done: cnv_done (5)
+    await user().click(screen.getByText("Member collaboration task"));
+    await flush();
+
+    expect(screen.getByTestId("opened-task-id")).toHaveTextContent("cnv_member");
+    expect(screen.getByTestId("task-sequence-position")).toHaveTextContent("2 / 4");
+
+    // Step forward (next) and backward (previous) across the person's tasks.
+    await user().click(screen.getByTestId("task-sequence-next"));
+    await flush();
+    expect(screen.getByTestId("opened-task-id")).toHaveTextContent("cnv_req");
+    expect(screen.getByTestId("task-sequence-position")).toHaveTextContent("3 / 4");
+
+    await user().click(screen.getByTestId("task-sequence-next"));
+    await flush();
+    expect(screen.getByTestId("opened-task-id")).toHaveTextContent("cnv_done");
+    expect(screen.getByTestId("task-sequence-position")).toHaveTextContent("4 / 4");
+    expect(screen.getByTestId("task-sequence-next")).toBeDisabled();
+
+    await user().click(screen.getByTestId("task-sequence-previous"));
+    await flush();
+    expect(screen.getByTestId("opened-task-id")).toHaveTextContent("cnv_req");
+    expect(screen.getByTestId("task-sequence-position")).toHaveTextContent("3 / 4");
+  });
+
+  it("scopes taskSequence to the active filter and open groups", async () => {
+    renderPersonTasks([], {
+      received: [
+        receivedRequest({
+          id: "trq_req",
+          title: "Request task",
+          status: "accepted",
+          task: { id: "cnv_req", group_id: "g_me" },
+          created_at: 1_790_000_020,
+        }),
+      ],
+      tasks: [
+        hostedTask({
+          conversationId: "cnv_t1",
+          title: "Together one",
+          status: "active",
+          updatedAt: 1_790_000_200_000,
+        }),
+        hostedTask({
+          conversationId: "cnv_t2",
+          title: "Together two",
+          status: "active",
+          updatedAt: 1_790_000_100_000,
+        }),
+        // 6 done tasks exceed FOLDED_DONE (5), so the Done group starts folded.
+        ...Array.from({ length: 6 }, (_, i) =>
+          hostedTask({
+            conversationId: `cnv_done_${i}`,
+            title: `Done task ${i}`,
+            status: "completed",
+            updatedAt: 1_790_000_000_000 + i * 1000,
+          })
+        ),
+      ],
+    });
+    await flush();
+
+    // Filter to Together only (2 open tasks; 6 done tasks stay folded).
+    await user().click(screen.getByRole("button", { name: "Collaborate" }));
+    await flush();
+
+    await user().click(screen.getByText("Together one"));
+    await flush();
+
+    expect(screen.getByTestId("opened-task-id")).toHaveTextContent("cnv_t1");
+    expect(screen.getByTestId("task-sequence-position")).toHaveTextContent("1 / 2");
   });
 });

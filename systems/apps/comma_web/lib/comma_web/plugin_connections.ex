@@ -1013,9 +1013,10 @@ defmodule CommaWeb.PluginConnections do
   # connector credential) whose agents take Tasks. Each install makes one and
   # answers the line its station connects with, `comma <server> <token>`,
   # which the member pastes into the station's connects; the token is shown
-  # this once and is never kept here.
+  # this once and is never kept here. A Team Workspace runs only in the cloud
+  # and never connects a member's own computer: 403 there.
   defp install_stillfail(user, session, workspace_id, plugin_id) do
-    with {:ok, workspace} <- Workspaces.authorize(user, session, workspace_id),
+    with {:ok, workspace} <- Workspaces.authorize_standard(user, session, workspace_id),
          {:ok, definition} <- plugin_definition(workspace, plugin_id),
          {:ok, line} <-
            SalixEnv.StillfailDevices.connect_line(
@@ -2026,8 +2027,11 @@ defmodule CommaWeb.PluginConnections do
     end
   end
 
+  # A Team Workspace runs only in the cloud and never connects a member's own
+  # computer: 403 there. Removing such a plugin stays open.
   defp install_on_device(user, session, workspace_id, plugin_id, device_id) do
-    with {:ok, workspace} <- Workspaces.authorize(user, session, workspace_id),
+    with {:ok, workspace} <-
+           Workspaces.authorize_capability(user, session, workspace_id, :local_computers),
          {:ok, definition} <- plugin_definition(workspace, plugin_id),
          {:ok, runtime_id} <- owned_device_runtime(workspace, device_id, user["id"]),
          {:ok, %{"bindings" => bindings}} <-

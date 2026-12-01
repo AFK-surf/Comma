@@ -1,4 +1,9 @@
 import { useCall, useTopic } from "@comma/core-client";
+import {
+  getWorkspaceCapabilities,
+  workspaceFundedLabel,
+  type WorkspacesValue,
+} from "@comma/core/contract";
 import { useCommaMessages } from "@comma/i18n/react";
 import { getNativeBridge } from "@comma/native-bridge";
 import { uiClock } from "@comma/ui/clock";
@@ -9,6 +14,7 @@ import {
   MicrophoneOffFilledIcon,
 } from "@comma/ui/components/icons";
 import { toast } from "@comma/ui/components/toast";
+import { Tooltip } from "@comma/ui/components/tooltip";
 import { cx } from "@comma/ui/components/utils";
 import {
   useEffect,
@@ -20,6 +26,7 @@ import {
 import { createPortal } from "react-dom";
 import { Button as AriaButton } from "react-aria-components";
 import { CommaProductMark } from "../CommaProductMark";
+import { useWorkspaces } from "../activeWorkspace";
 import { useOptionalCommaClientSettings } from "../commaClientSettings";
 import { openUsageBillingSettings } from "../billing/outOfCredits";
 import { useRouterDisplayName } from "../router-identity/RouterIdentityProvider";
@@ -45,39 +52,100 @@ export function useDesktopCall() {
   return value && value.phase !== "idle" ? value : null;
 }
 
-/** The phone button and the call card, for Home's chat of `workspaceId`. */
+/**
+ * The phone button and the call card, for Home's chat of `workspaceId`. A team workspace has no calls (product
+ * decision, zanwei.guo, 2026-12-01): its Home shows no button; a call started elsewhere keeps its card.
+ */
 export function HomeCallControl({ workspaceId }: { workspaceId: string | undefined }) {
   const m = useCommaMessages();
   const enabled = useDesktopCallEnabled();
   const call = useCall();
   const { value: voiceCall } = useTopic(enabled ? { topic: "voiceCall" } : null);
+  const callable = workspaceTakesCalls(useWorkspaces(enabled), workspaceId);
   const { value: voice } = useTopic(
-    enabled && workspaceId ? { topic: "voice", prefer: workspaceId } : null
+    enabled && workspaceId && callable ? { topic: "voice", prefer: workspaceId } : null
   );
   // The call goes over the voice API, not a phone line: an older server without its own readiness has only the line's.
   const integration = voice?.integration;
   const ready = (integration?.call_readiness ?? integration?.readiness)?.ready === true;
+  // With several workspaces the button says where the call goes and who pays, before it starts.
+  const where = useCallWorkspaceLabel(workspaceId);
   if (!enabled || !voiceCall?.available) return null;
   if (voiceCall.phase !== "idle") return <CallCardAt />;
-  if (!workspaceId || !ready) return null;
+  if (!workspaceId || !callable || !ready) return null;
+  const label = where
+    ? m.workspace_labeled({ text: m.voice_call_start(), workspace: where })
+    : m.voice_call_start();
+  const button = (
+    <Button
+      aria-label={label}
+      hierarchy="tertiary-gray"
+      size="xs"
+      iconOnly
+      iconLeading={<CallIcon aria-hidden />}
+      data-testid="voice-call-start"
+      onPress={() => {
+        void call("voiceCall.start", { workspace: workspaceId }).catch(() =>
+          toast.error(m.voice_call_failed())
+        );
+      }}
+    />
+  );
   return (
     <div className="comma-call-anchor">
       {/* The header row's own action size, beside the browser's: room above and below in the row. */}
-      <Button
-        aria-label={m.voice_call_start()}
-        hierarchy="tertiary-gray"
-        size="xs"
-        iconOnly
-        iconLeading={<CallIcon aria-hidden />}
-        data-testid="voice-call-start"
-        onPress={() => {
-          void call("voiceCall.start", { workspace: workspaceId }).catch(() =>
-            toast.error(m.voice_call_failed())
-          );
-        }}
-      />
+      {where ? (
+        <Tooltip content={label} placement="bottom">
+          {button}
+        </Tooltip>
+      ) : (
+        button
+      )}
     </div>
   );
+}
+
+/** Whether calls can start in `workspace`: the account has it and it is not a team workspace. */
+export function workspaceTakesCalls(
+  value: WorkspacesValue | undefined,
+  workspace: string | undefined
+): boolean {
+  if (!workspace || value?.status !== "ready") return false;
+  const found = value.workspaces.find((w) => w.id === workspace);
+  return getWorkspaceCapabilities(found).has("voice");
+}
+
+/**
+ * The name and payer of `workspace` (`Acme · Company funded`, `Personal`) while the account has several workspaces;
+ * undefined with one.
+ */
+function useCallWorkspaceLabel(
+  workspace: string | null | undefined
+): string | undefined {
+  const m = useCommaMessages();
+  const workspaces = useWorkspaces();
+  return callWorkspaceLabel(
+    workspaces,
+    workspace,
+    m.workspace_personal_label(),
+    m.workspace_company_funded()
+  );
+}
+
+export function callWorkspaceLabel(
+  value: WorkspacesValue | undefined,
+  workspace: string | null | undefined,
+  personal: string,
+  funded: string
+): string | undefined {
+  if (
+    !workspace ||
+    value?.status !== "ready" ||
+    value.workspaces.length + (value.lost ? 1 : 0) < 2
+  )
+    return undefined;
+  const found = value.workspaces.find((w) => w.id === workspace);
+  return found ? workspaceFundedLabel(found, personal, funded) : undefined;
 }
 
 /**
@@ -120,8 +188,15 @@ function CallCard() {
   const voiceCall = useDesktopCall();
   const elapsed = useElapsed(voiceCall?.connectedAt ?? null);
   const drag = useCardDrag();
+  // With several workspaces the card names the call's own (`voiceCall.workspace`) and who pays, not the one the app
+  // switches to.
+  const callWorkspace = useCallWorkspaceLabel(voiceCall?.workspace);
   if (!voiceCall) return null;
   const muted = voiceCall.muted;
+  const status =
+    voiceCall.phase === "connected" && elapsed !== null
+      ? formatElapsed(elapsed)
+      : m.voice_call_calling();
   return (
     <div
       className="comma-call-card"
@@ -135,10 +210,16 @@ function CallCard() {
         </span>
         <div className="min-w-0">
           <div className="comma-call-card-name">{routerName}</div>
+          {callWorkspace ? (
+            <div
+              className="comma-call-card-workspace"
+              data-testid="voice-call-workspace"
+            >
+              {callWorkspace}
+            </div>
+          ) : null}
           <div className="comma-call-card-status" data-testid="voice-call-status">
-            {voiceCall.phase === "connected" && elapsed !== null
-              ? formatElapsed(elapsed)
-              : m.voice_call_calling()}
+            {status}
           </div>
         </div>
       </div>

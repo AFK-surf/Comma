@@ -85,22 +85,62 @@ defmodule SalixAgent.ToolPolicyTest do
     assert worker_content =~ "base"
   end
 
-  test "a concise reply style adds its section to the Router and Worker prompts" do
+  test "default and concise reply styles add their sections to Router and Worker prompts" do
     concise = %{"reply_style" => "concise"}
+    default = %{"reply_style" => "default"}
 
-    refute session_prompt("router", %{}) =~ "## Reply style: concise"
-    refute session_prompt("router", %{"reply_style" => "default"}) =~ "## Reply style: concise"
-    assert session_prompt("router", concise) =~ "## Reply style: concise"
-    assert session_prompt("worker", concise) =~ "## Reply style: concise"
-    refute session_prompt("worker", %{}) =~ "## Reply style: concise"
+    for role <- ["router", "worker"] do
+      unset_prompt = session_prompt(role, %{})
+      default_prompt = session_prompt(role, default)
+      concise_prompt = session_prompt(role, concise)
 
-    # The owner's own instructions follow the preset, so theirs decide.
-    prompt =
-      session_prompt("router", Map.put(concise, "router_system_prompt", "Answer in detail."))
+      assert unset_prompt =~ "## Reply style: default"
+      assert unset_prompt =~ "80 words (80 characters"
+      assert unset_prompt =~ "200 words (200 characters)"
+      assert unset_prompt =~ "500 words (500 characters)"
+      refute unset_prompt =~ "## Reply style: concise"
 
-    {style_at, _} = :binary.match(prompt, "## Reply style: concise")
-    {own_at, _} = :binary.match(prompt, "Answer in detail.")
-    assert style_at < own_at
+      assert default_prompt =~ "## Reply style: default"
+      refute default_prompt =~ "## Reply style: concise"
+
+      assert concise_prompt =~ "## Reply style: concise"
+      assert concise_prompt =~ "30 words (30 characters"
+      assert concise_prompt =~ "100 words (100 characters)"
+      assert concise_prompt =~ "200 words (200 characters)"
+      refute concise_prompt =~ "## Reply style: default"
+    end
+
+    # Custom instructions follow the preset style, so they decide where the two disagree.
+    for {prompts, heading} <- [
+          {default, "## Reply style: default"},
+          {concise, "## Reply style: concise"}
+        ] do
+      prompt =
+        session_prompt("router", Map.put(prompts, "router_system_prompt", "Answer in detail."))
+
+      {style_at, _} = :binary.match(prompt, heading)
+      {own_at, _} = :binary.match(prompt, "Answer in detail.")
+      assert style_at < own_at
+    end
+
+    # Collaborative isolated Workers do not inherit the workspace reply style.
+    for policy <- ["restricted", "sandbox_restricted"] do
+      ctx =
+        SalixAgent.TestSupport.with_plugin_projection(%{
+          agent_id: "collab-style-worker",
+          collaboration_policy: String.to_atom(policy)
+        })
+
+      disclosure =
+        "worker"
+        |> ToolDisclosure.materialize(:internal, ctx)
+        |> Map.put("collaboration_policy", policy)
+
+      for prompts <- [%{}, default, concise] do
+        collab_prompt = ToolPolicy.session_prompt("worker", prompts, nil, :internal, disclosure)
+        refute collab_prompt =~ "## Reply style:"
+      end
+    end
   end
 
   # Text the Router reads calls the person it serves "the user": "the owner"
@@ -183,6 +223,7 @@ defmodule SalixAgent.ToolPolicyTest do
     assert prompt =~ "Summarize the meeting."
     refute prompt =~ "## Tool Disclosure"
     refute prompt =~ "## Turn rules"
+    refute prompt =~ "## Reply style:"
     refute prompt =~ "## Compatibility and purchase checks"
     refute prompt =~ "## Sites that refuse cloud machines"
     refute prompt =~ "Available skills:"
@@ -254,9 +295,24 @@ defmodule SalixAgent.ToolPolicyTest do
     refute prompt =~ "## Evidence and investigation"
     refute prompt =~ "## Multi-agent collaboration"
     refute prompt =~ "## Answers for people"
+    refute prompt =~ "## Reply style:"
     refute prompt =~ "## Compatibility and purchase checks"
     refute prompt =~ "## Sites that refuse cloud machines"
     refute prompt =~ "Available skills:"
+
+    concise_prompt =
+      ToolPolicy.compose_session_prompt(
+        "worker",
+        %{"reply_style" => "concise"},
+        "triage-worker",
+        :internal,
+        disclosure,
+        nil
+      )
+
+    assert concise_prompt =~ "## Public voice for Triage replies"
+    assert concise_prompt =~ "## Reply style: concise"
+    refute concise_prompt =~ "## Reply style: default"
   end
 
   test "router prompt starts read-only lookup tasks immediately and tries before reporting blocked sites" do

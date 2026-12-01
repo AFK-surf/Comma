@@ -7,6 +7,16 @@ defmodule SalixIM.Ports.TaskCreate do
   Schedule-aware canonical Conversation owner.
   """
 
+  @doc """
+  Reserve and create a durable Task conversation (and optional Schedule).
+
+  For collaborative Tasks started from Home with uploaded workspace files,
+  `attrs` may include string key `"carry_uploads_from_agent_id"` naming the
+  Router agent whose `/uploads/...` paths referenced in `"content"` are
+  resolved via `SalixIM.Ports.AgentWorkspace.file_ref/2` and copied by ref
+  into `/task/<conversation_id>/uploads/` before the initial message is
+  committed. Caller-supplied blob refs are never accepted across this port.
+  """
   @callback create_task_conversation(
               group_id :: String.t(),
               delegator_agent_id :: String.t(),

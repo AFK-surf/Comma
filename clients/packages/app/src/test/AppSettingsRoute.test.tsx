@@ -641,6 +641,8 @@ describe("AppSettingsRoute", () => {
     await user.click(
       setting("account.delete").getByRole("button", { name: "Delete account" })
     );
+    // An account with no team workspace is told nothing about organizations.
+    expect(screen.queryByText(/company workspaces/)).toBeNull();
     await user.click(screen.getByRole("button", { name: "Continue" }));
     // The code goes only once the account email is typed.
     const typed = await screen.findByRole("textbox", { name: "Account email" });
@@ -685,6 +687,100 @@ describe("AppSettingsRoute", () => {
     await waitFor(() =>
       expect(screen.queryByRole("dialog", { name: "Delete account" })).toBeNull()
     );
+  });
+
+  it("says team workspaces stay with their organizations, and stops a sole owner from deleting the account", async () => {
+    const profile: ProfileValue = {
+      status: "ready",
+      profile: { email: "ada@example.com", id: "usr_ada", name: "Ada" },
+    };
+    let joinedGlobex = false;
+    const core = createScriptedCore({
+      values: (topic) => {
+        if (topic.topic === "profile") return profile;
+        if (topic.topic === "workspaces")
+          return {
+            status: "ready",
+            workspaces: [
+              {
+                id: "ws_personal",
+                groupId: "grp_personal",
+                name: "Personal",
+                kind: "standard",
+              },
+              { id: "ws_acme", groupId: "grp_acme", name: "Acme", kind: "team" },
+              ...(joinedGlobex
+                ? [
+                    {
+                      id: "ws_globex",
+                      groupId: "grp_globex",
+                      name: "Globex",
+                      kind: "team",
+                    },
+                  ]
+                : []),
+            ],
+          };
+        return undefined;
+      },
+      calls: (name) => {
+        if (name === "accountDeletion.requestCode")
+          throw Object.assign(new Error("sole_owner_must_transfer"), {
+            code: "sole_owner_must_transfer",
+            detail: { orgs: ["Acme"] },
+          });
+        return null;
+      },
+    });
+    renderProfileSettings(defaultAuth(), core);
+    await user.click(screen.getByRole("button", { name: "Profile" }));
+    await flush();
+
+    await user.click(
+      setting("account.delete").getByRole("button", { name: "Delete account" })
+    );
+    const confirm = within(screen.getByRole("dialog", { name: "Delete account" }));
+    expect(
+      confirm.getByText(
+        "Deleting your account deletes only your personal workspaces. The company workspace Acme belongs to its organization: its history and files stay there, and your access to it ends."
+      )
+    ).toBeInTheDocument();
+
+    joinedGlobex = true;
+    act(() => core.changed("workspaces"));
+    await flush();
+    expect(
+      confirm.getByText(
+        "Deleting your account deletes only your personal workspaces. The company workspaces Acme and Globex belong to their organizations: their history and files stay there, and your access to them ends."
+      )
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Continue" }));
+    await user.type(
+      await screen.findByRole("textbox", { name: "Account email" }),
+      "ada@example.com"
+    );
+    await user.click(screen.getByRole("button", { name: "Send code" }));
+    await flush();
+    // The only owner of an organization is told to transfer it first, and cannot go on to the code.
+    const blocked = within(
+      screen.getByRole("dialog", { name: "Transfer ownership first" })
+    );
+    expect(
+      blocked.getByText(
+        "You are the only owner of Acme. Transfer ownership of the organization to another member, then delete your account."
+      )
+    ).toBeInTheDocument();
+    expect(blocked.queryByRole("textbox")).toBeNull();
+    expect(blocked.queryByRole("button", { name: "Send code" })).toBeNull();
+    await user.click(blocked.getByRole("button", { name: "Close" }));
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("dialog", { name: "Transfer ownership first" })
+      ).toBeNull()
+    );
+    expect(core.sentTo("accountDeletion.requestCode")).toHaveLength(1);
+    expect(core.sentTo("accountDeletion.delete")).toEqual([]);
   });
 
   it("changes the email with a code from the current and the new mailbox", async () => {
@@ -2782,5 +2878,109 @@ describe("AppSettingsRoute", () => {
     } finally {
       spy.mockRestore();
     }
+  });
+
+  it("adapts Settings for a Team workspace: groups sidebar by scope, keeps Linear in Channels, hides Routines, Shared tasks and Voice, and marks workspace-scoped items", async () => {
+    stubProperty(navigator, "geolocation", {
+      value: {
+        getCurrentPosition: vi.fn(),
+        watchPosition: vi.fn(),
+        clearWatch: vi.fn(),
+      },
+    });
+    const subscribedTopics: string[] = [];
+    const core = createScriptedCore({
+      values: (topic) => {
+        if (typeof topic.topic === "string") subscribedTopics.push(topic.topic);
+        if (topic.topic === "workspace") {
+          return {
+            status: "ready",
+            selected: true,
+            workspace: {
+              id: "ws_team",
+              groupId: "grp_team",
+              name: "Acme Corp",
+              kind: "team",
+              orgId: "org_acme",
+              orgName: "Acme Corp",
+            },
+          };
+        }
+        if (topic.topic === "workspaces") {
+          return {
+            status: "ready",
+            workspaces: [
+              {
+                id: "ws_personal",
+                groupId: "grp_personal",
+                name: "Personal",
+                kind: "standard",
+              },
+              {
+                id: "ws_team",
+                groupId: "grp_team",
+                name: "Acme Corp",
+                kind: "team",
+                orgId: "org_acme",
+                orgName: "Acme Corp",
+              },
+            ],
+          };
+        }
+        if (topic.topic === "locationSharing") return { enabled: false };
+        if (topic.topic === "linear") {
+          return {
+            workspace: "ws_team",
+            integration: null,
+            busy: false,
+            error: false,
+          };
+        }
+        return undefined;
+      },
+      calls: (name) =>
+        name === "systemFiles.instructions" ? { content: "", hash: "h0" } : null,
+    });
+
+    renderSettings(defaultAuth(), undefined, core);
+    await flush();
+
+    // Sidebar explicitly distinguishes Account & General vs Current workspace (Acme Corp).
+    const sidebar = screen.getByRole("complementary", { name: "Settings sections" });
+    expect(within(sidebar).getByText("Account & General")).toBeVisible();
+    expect(within(sidebar).getByText("Current workspace (Acme Corp)")).toBeVisible();
+
+    // Routines and public Shared tasks are hidden in Team; Task requests, Apps, and Channels stay.
+    expect(within(sidebar).queryByRole("button", { name: "Routines" })).toBeNull();
+    expect(within(sidebar).queryByRole("button", { name: "Shared tasks" })).toBeNull();
+    // A team workspace has no calls: no Voice settings (phone line, voice keys, call preferences).
+    expect(within(sidebar).queryByRole("button", { name: "Voice" })).toBeNull();
+    expect(within(sidebar).getByRole("button", { name: "Requests" })).toBeVisible();
+    expect(within(sidebar).getByRole("button", { name: "Apps" })).toBeVisible();
+    expect(within(sidebar).getByRole("button", { name: "Channels" })).toBeVisible();
+
+    // Router style & custom instructions in General explain they apply only to Acme Corp.
+    expect(
+      setting("replies.style").getByText(/Applies only to Acme Corp\./)
+    ).toBeVisible();
+    expect(
+      setting("router.instructions").getByText(/Applies only to Acme Corp\./)
+    ).toBeVisible();
+
+    // Location sharing in Privacy explains it applies only to Acme Corp.
+    await user.click(within(sidebar).getByRole("button", { name: "Privacy" }));
+    await flush();
+    expect(
+      setting("location.share").getByText(/Applies only to Acme Corp\./)
+    ).toBeVisible();
+
+    // Channels in Team keeps Linear and hides personal IM channels without subscribing to Telegram.
+    await user.click(within(sidebar).getByRole("button", { name: "Channels" }));
+    await flush();
+    expect(screen.getByText("Linear")).toBeVisible();
+    expect(screen.queryByText("Telegram")).toBeNull();
+    expect(screen.queryByText("WeChat")).toBeNull();
+    expect(screen.queryByText("Signal")).toBeNull();
+    expect(subscribedTopics).not.toContain("telegram");
   });
 });

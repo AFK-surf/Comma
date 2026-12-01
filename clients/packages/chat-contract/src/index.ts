@@ -667,6 +667,7 @@ export const chatMessageSchema = lazySchema(() =>
         .array(
           z.object({
             conversationId: z.string(),
+            groupId: z.string().optional(),
             title: z.string().optional(),
             updatedAt: z.number().optional(),
           })

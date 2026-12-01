@@ -1,3 +1,4 @@
+import { getWorkspaceCapabilities } from "./workspace-capabilities.ts";
 // Settings › Task requests: another person asks a workspace for a Task (`Comma.TaskRequests` on the server).
 //
 // One page shows both sides. As a workspace owner: the requests waiting for a decision, and who may send (open invites
@@ -183,11 +184,21 @@ const runtime = (provider: string, model?: string) => ({
 });
 
 /** The server's place and model for a chosen run, as a Task create takes them (`SalixIM.TaskPlacement`). */
-function placement(run: TaskRequestRun): Record<string, unknown> {
+function placement(
+  run: TaskRequestRun,
+  personalBilling: boolean
+): Record<string, unknown> {
   switch (run.kind) {
     case "cloud":
+      if (run.model === null) return { model: { kind: "platform", tier: "worker" } };
       return run.model
-        ? { model: { kind: "catalog", model: run.model, allow_paid: true } }
+        ? {
+            model: {
+              kind: "catalog",
+              model: run.model,
+              ...(personalBilling ? { allow_paid: true } : {}),
+            },
+          }
         : { runs_on: { kind: "salix" } };
     case "sandbox":
       return {
@@ -481,6 +492,9 @@ export class TaskRequests {
           const title = params.optional(p, "title", 200);
           const content = params.optional(p, "content", 16_000);
           const run = (p as { run?: TaskRequestRun } | null)?.run;
+          const personalBilling = getWorkspaceCapabilities(
+            this.#workspaces.resolve(workspace).workspace ?? {}
+          ).has("personalBilling");
           return change(
             "POST",
             ownerPath(workspace, route`/task-requests/${request}/accept`),
@@ -489,7 +503,7 @@ export class TaskRequests {
               to: "task",
               ...(title === undefined ? {} : { title }),
               ...(content === undefined ? {} : { content }),
-              ...(run ? placement(run) : {}),
+              ...(run ? placement(run, personalBilling) : {}),
             }
           ).pipe(Effect.map((accepted) => ({ task: accepted.task })));
         },

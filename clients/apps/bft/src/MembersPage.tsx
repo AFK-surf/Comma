@@ -29,6 +29,7 @@ const UNBINDABLE_STATUSES = new Set([
   "pending_acceptance",
   "provisioning",
 ]);
+const PENDING_INVITE_STATUSES = new Set(["pending_signup", "pending_acceptance"]);
 
 export interface MemberWrites {
   invite: (invite: { email: string; role: BftOrgRole }) => Promise<BftMembers>;
@@ -36,11 +37,15 @@ export interface MemberWrites {
   remove: (userId: string) => Promise<BftMembers>;
   bindComma?: (userId: string, commaEmail: string) => Promise<BftMembers>;
   unbindComma?: (userId: string) => Promise<BftMembers>;
+  resendCommaInvite?: (userId: string) => Promise<BftMembers>;
+  revokeCommaInvite?: (userId: string) => Promise<BftMembers>;
   adjustCreditCap?: (
     userId: string,
     input: { cap_credits?: number; reset_to_default?: boolean }
   ) => Promise<BftMembers>;
 }
+
+type InviteAction = (member: BftMember, kind: "resendInvite" | "revokeInvite") => void;
 
 type Pending =
   | { kind: "invite" }
@@ -48,6 +53,8 @@ type Pending =
   | { kind: "remove"; member: BftMember }
   | { kind: "bind"; member: BftMember }
   | { kind: "unbind"; member: BftMember }
+  | { kind: "resendInvite"; member: BftMember }
+  | { kind: "revokeInvite"; member: BftMember }
   | { kind: "cap"; member: BftMember };
 
 export const memberName = (member: BftMember) =>
@@ -201,6 +208,11 @@ export function MembersPage({
           onBind={(member) => open({ kind: "bind", member })}
           onChangeRole={(member, role) => open({ kind: "role", member, role })}
           onRemove={(member) => open({ kind: "remove", member })}
+          onInvite={
+            writes.resendCommaInvite && writes.revokeCommaInvite
+              ? (member, kind) => open({ kind, member })
+              : undefined
+          }
           onUnbind={(member) => open({ kind: "unbind", member })}
           showTeamWorkspace={showTeamWorkspaceColumns}
         />
@@ -278,6 +290,34 @@ export function MembersPage({
           onClose={close}
           onConfirm={() => run(() => writes.unbindComma!(pending.member.user_id))}
           title={t.unbindTitle}
+        />
+      ) : null}
+      {pending?.kind === "resendInvite" && writes.resendCommaInvite ? (
+        <ConfirmDialog
+          busy={busy}
+          confirmLabel={t.resendInviteConfirm}
+          description={t.resendInviteBody(
+            memberName(pending.member),
+            pending.member.team_workspace?.comma_email ?? ""
+          )}
+          error={error}
+          onClose={close}
+          onConfirm={() => run(() => writes.resendCommaInvite!(pending.member.user_id))}
+          title={t.resendInviteTitle}
+        >
+          <p className="bft-dialog-note">{t.inviteBoundaryNote}</p>
+        </ConfirmDialog>
+      ) : null}
+      {pending?.kind === "revokeInvite" && writes.revokeCommaInvite ? (
+        <ConfirmDialog
+          busy={busy}
+          confirmLabel={t.revokeInviteConfirm}
+          description={t.revokeInviteBody(memberName(pending.member))}
+          destructive
+          error={error}
+          onClose={close}
+          onConfirm={() => run(() => writes.revokeCommaInvite!(pending.member.user_id))}
+          title={t.revokeInviteTitle}
         />
       ) : null}
       {pending?.kind === "cap" && writes.adjustCreditCap ? (
@@ -391,6 +431,7 @@ function MembersTable({
   onRemove,
   onBind,
   onUnbind,
+  onInvite,
   onAdjustCap,
 }: {
   data: BftMembers | undefined;
@@ -402,6 +443,7 @@ function MembersTable({
   onRemove: (member: BftMember) => void;
   onBind: (member: BftMember) => void;
   onUnbind: (member: BftMember) => void;
+  onInvite: InviteAction | undefined;
   onAdjustCap: (member: BftMember) => void;
 }) {
   const manage = data?.viewer.can_manage ?? false;
@@ -475,6 +517,7 @@ function MembersTable({
                   onBind={onBind}
                   onChangeRole={onChangeRole}
                   onRemove={onRemove}
+                  onInvite={onInvite}
                   onUnbind={onUnbind}
                   showTeamWorkspace={showTeamWorkspace}
                 />
@@ -499,6 +542,7 @@ function MemberRow({
   onRemove,
   onBind,
   onUnbind,
+  onInvite,
   onAdjustCap,
 }: {
   data: BftMembers;
@@ -512,6 +556,7 @@ function MemberRow({
   onRemove: (member: BftMember) => void;
   onBind: (member: BftMember) => void;
   onUnbind: (member: BftMember) => void;
+  onInvite: InviteAction | undefined;
   onAdjustCap: (member: BftMember) => void;
 }) {
   const name = memberName(member);
@@ -528,7 +573,11 @@ function MemberRow({
   const statusLabel = t.bindingStatuses[status] ?? status;
   const isBound = status !== "unbound";
   const isActive = status === "active";
-  const canShowUnbind = UNBINDABLE_STATUSES.has(status) && canUnbind;
+  const invitePending = PENDING_INVITE_STATUSES.has(status);
+  // A pending invitation is withdrawn, not unbound, when the page can do that.
+  const canShowUnbind =
+    UNBINDABLE_STATUSES.has(status) && canUnbind && !(invitePending && onInvite);
+  const inviter = ws?.invited_by_name ?? ws?.invited_by_email;
   const hasCredits = typeof ws?.cap_credits === "number";
   const capCredits = ws?.cap_credits ?? 0;
   const usedCredits = ws?.used_credits ?? 0;
@@ -602,6 +651,14 @@ function MemberRow({
                     {ws.comma_email}
                   </span>
                 ) : null}
+                {invitePending && inviter ? (
+                  <span
+                    className="bft-member-ws-email bft-truncate"
+                    title={ws?.invited_by_email ?? undefined}
+                  >
+                    {t.invitedBy(inviter)}
+                  </span>
+                ) : null}
                 {manage && canBind ? (
                   <span className="bft-member-inline-actions">
                     <button
@@ -622,6 +679,30 @@ function MemberRow({
                           type="button"
                         >
                           {t.unbindAction}
+                        </button>
+                      </>
+                    ) : null}
+                    {invitePending && onInvite ? (
+                      <>
+                        <span aria-hidden="true" className="bft-pool-strip-sep">
+                          ·
+                        </span>
+                        <button
+                          className="bft-link"
+                          onClick={() => onInvite(member, "resendInvite")}
+                          type="button"
+                        >
+                          {t.resendInviteAction}
+                        </button>
+                        <span aria-hidden="true" className="bft-pool-strip-sep">
+                          ·
+                        </span>
+                        <button
+                          className="bft-link"
+                          onClick={() => onInvite(member, "revokeInvite")}
+                          type="button"
+                        >
+                          {t.revokeInviteAction}
                         </button>
                       </>
                     ) : null}

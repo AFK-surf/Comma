@@ -1,5 +1,8 @@
 defmodule SalixAgent.ModelCatalog do
-  @moduledoc "Source-specific presentation of model catalog entries."
+  @moduledoc "Model capabilities and source-specific catalog entries."
+
+  @implicit_keepalive_prefixes ["gemini-4-"]
+  @keepalive_excluded_protocols ["anthropic"]
 
   @tokendance_vendors %{
     "openai" => "openai",
@@ -21,6 +24,52 @@ defmodule SalixAgent.ModelCatalog do
     "openai:chat-completions" => "chat_completions",
     "anthropic:messages" => "anthropic"
   }
+
+  @doc "Set a route's strict JSON schema option using the configured wire protocol."
+  @spec put_strict_json_schema(map(), String.t(), map()) :: map()
+  def put_strict_json_schema(%{"protocol" => "anthropic"} = opts, _name, _schema), do: opts
+
+  def put_strict_json_schema(%{"protocol" => "responses"} = opts, name, schema) do
+    Map.put(opts, "response_format", %{
+      "type" => "json_schema",
+      "name" => name,
+      "strict" => true,
+      "schema" => schema
+    })
+  end
+
+  def put_strict_json_schema(opts, name, schema) do
+    # Direct DeepSeek Chat uses the in-prompt schema. A proxy can accept a wire schema.
+    if opts["protocol"] in [nil, "", "chat_completions"] and
+         URI.parse(opts["base_url"] || "").host == "api.deepseek.com" and
+         String.starts_with?(opts["model"] || "", "deepseek") do
+      Map.delete(opts, "response_format")
+    else
+      Map.put(opts, "response_format", %{
+        "type" => "json_schema",
+        "json_schema" => %{"name" => name, "strict" => true, "schema" => schema}
+      })
+    end
+  end
+
+  @doc "Whether the model has a short-lived implicit cache that idle requests can keep warm."
+  @spec implicit_prompt_cache_keepalive?(term(), term()) :: boolean()
+  def implicit_prompt_cache_keepalive?(model, prefix_override) when is_binary(model) do
+    name = model |> String.trim() |> String.downcase() |> String.split("/") |> List.last()
+
+    prefixes =
+      if is_list(prefix_override), do: prefix_override, else: @implicit_keepalive_prefixes
+
+    name != "" and
+      Enum.any?(prefixes, fn prefix ->
+        is_binary(prefix) and prefix != "" and String.starts_with?(name, String.downcase(prefix))
+      end)
+  end
+
+  def implicit_prompt_cache_keepalive?(_model, _prefix_override), do: false
+
+  @doc "Protocols with explicit cache markers that idle requests must not rewrite."
+  def prompt_cache_keepalive_excluded_protocols, do: @keepalive_excluded_protocols
 
   def normalize(base_url, model) do
     case source(base_url) do

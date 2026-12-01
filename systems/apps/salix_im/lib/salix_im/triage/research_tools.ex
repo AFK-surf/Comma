@@ -8,31 +8,7 @@ defmodule SalixIM.Triage.ResearchTools do
   The Worker's own tool disclosure still decides which tools it has.
   """
 
-  # Metadata provider operations that carry no content.
-  @contentless MapSet.new(~w(
-    slack.add_reaction slack.pin_message slack.unpin_message slack.delete_message
-    slack.join_channel slack.leave_thread slack.create_channel slack.invite_users slack.list_emoji
-    slack.set_canvas_access slack.delete_canvas_access slack.delete_canvas
-    feishu.add_reaction feishu.remove_reaction feishu.pin_message
-    feishu.unpin_message feishu.delete_message
-    feishu.resolve_doc_comment feishu.remove_doc_member feishu.delete_doc
-    feishu.request_minute_access feishu.join_chat
-    signal.react signal.delete_message signal.join_group signal.add_members
-    signal.remove_members signal.leave_group
-    qq.delete_message
-    lark.add_reaction lark.remove_reaction lark.pin_message lark.unpin_message
-    lark.delete_message
-    lark.resolve_doc_comment lark.remove_doc_member lark.delete_doc
-    lark.request_minute_access lark.join_chat
-  ))
-
-  @read_prefixes ~w(
-    slack.get_ slack.list_ slack.search slack.message_search slack.semantic_search
-    slack.fetch_ feishu.get_ feishu.list_ feishu.search_ feishu.fetch_ feishu.lookup_ feishu.read_
-    internal.read_ internal.search_ internal.list_ internal.get_
-    telegram.get_ wechat.get_ signal.list_ qq.list_ qq.search_ qq.fetch_ qq.get_ line.list_
-    lark.get_ lark.list_ lark.search_ lark.fetch_ lark.lookup_ lark.read_
-  )
+  alias SalixIM.Provider.OperationRegistry
 
   @document_reshape ~w(block_delete block_move_after block_copy_insert_after)
 
@@ -106,16 +82,6 @@ defmodule SalixIM.Triage.ResearchTools do
     api = String.replace(operation, "/", ".")
 
     cond do
-      MapSet.member?(@contentless, api) ->
-        true
-
-      Enum.any?(@read_prefixes, &String.starts_with?(api, &1)) ->
-        true
-
-      api in ~w(internal.triage.read_source internal.triage.read_memory internal.triage.read_context
-                internal.station_task.list internal.task.list internal.usage.query internal.label.list) ->
-        true
-
       api in ~w(feishu.update_doc lark.update_doc) ->
         arg(args, "command") in @document_reshape
 
@@ -127,9 +93,8 @@ defmodule SalixIM.Triage.ResearchTools do
         arg(args, "parent") == "" and arg(args, "share_chat_id") == "" and
           arg(args, "share_user_id") == ""
 
-
       true ->
-        false
+        OperationRegistry.research_access(api) in [:read_only, :contentless, :unlisted_read_name]
     end
   end
 

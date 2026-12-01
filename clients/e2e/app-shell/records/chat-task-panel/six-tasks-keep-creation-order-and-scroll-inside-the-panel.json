@@ -4105,10 +4105,43 @@
    "dir": "due"
   },
   {
-   "at": 768,
+   "at": 480,
    "dir": "out",
    "data": {
     "id": 55,
+    "call": "notifications.readRouter",
+    "params": {
+     "group": "grp-smoke",
+     "messageId": "msg-assistant-extra-task-7"
+    }
+   }
+  },
+  {
+   "at": 480,
+   "dir": "rest"
+  },
+  {
+   "at": 480,
+   "dir": "in",
+   "data": {
+    "id": 55,
+    "ok": {
+     "conversationId": "cnv_public_chat_smoke",
+     "unreadCount": 0,
+     "latestMessageId": "msg-assistant-extra-task-7",
+     "latestSeq": 0
+    }
+   }
+  },
+  {
+   "at": 480,
+   "dir": "rest"
+  },
+  {
+   "at": 768,
+   "dir": "out",
+   "data": {
+    "id": 56,
     "call": "marks.mark",
     "params": {
      "kind": "chatTaskDismissed",
@@ -4129,7 +4162,7 @@
    "at": 768,
    "dir": "in",
    "data": {
-    "id": 55,
+    "id": 56,
     "ok": null
    }
   },
@@ -4165,7 +4198,7 @@
    "at": 928,
    "dir": "out",
    "data": {
-    "id": 56,
+    "id": 57,
     "call": "marks.mark",
     "params": {
      "kind": "chatTaskDismissed",
@@ -4186,7 +4219,7 @@
    "at": 928,
    "dir": "in",
    "data": {
-    "id": 56,
+    "id": 57,
     "ok": null
    }
   },

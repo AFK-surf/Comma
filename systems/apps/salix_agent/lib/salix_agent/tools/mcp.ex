@@ -125,8 +125,11 @@ defmodule SalixAgent.Tools.MCP do
     args = stringify(args)
 
     case builtin_plugin_for(args, ctx) do
+      # A definition is the Tenant's: every Group of it lists and binds it.
       nil ->
-        call_provider!(ctx, :create_definition, [args], "definition")
+        SalixAgent.TenantConfigWrites.guard(ctx, "mcp_definition_create", fn ->
+          call_provider!(ctx, :create_definition, [args], "definition")
+        end)
 
       plugin ->
         role = ctx[:role] || ctx["role"]

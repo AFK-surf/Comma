@@ -41,7 +41,8 @@ defmodule Comma.WeChatLinks do
         case Repo.query!("SELECT pg_try_advisory_lock(hashtextextended($1, 0))", [key]).rows do
           [[true]] ->
             try do
-              with {:ok, workspace} <- Workspaces.authorize_standard(user, session, workspace_id),
+              with {:ok, workspace} <-
+                     Workspaces.authorize_capability(user, session, workspace_id, :personal_im),
                    {:ok, refs} <- references(workspace_id),
                    do: fun.(workspace, refs)
             after

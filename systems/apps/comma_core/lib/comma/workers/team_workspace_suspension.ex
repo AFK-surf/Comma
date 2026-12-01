@@ -10,8 +10,9 @@ defmodule Comma.Workers.TeamWorkspaceSuspension do
     2. Group-scoped station credential revocation (`Comma.Stations.Revocations.revoke_group_member/2`)
        independently of IM/VM convergence so transient failures never delay revocation.
     3. Re-checks workspace state right before calling Salix so a newly reactivated
-       higher-version binding is never torn down, then stops IM connections and
-       requests non-destructive Cloud VM stop via Salix.
+       higher-version binding is never torn down, then deletes the Group API keys
+       (`inbound` Router and `voice`), stops IM connections and requests
+       non-destructive Cloud VM stop via Salix.
     4. Revokes any Comma-minted Synchronicity Drive API key for the workspace.
   """
 

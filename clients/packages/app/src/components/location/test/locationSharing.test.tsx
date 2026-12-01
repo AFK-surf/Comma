@@ -244,3 +244,79 @@ it("sends nothing when sharing is turned off while the position is read", async 
   await flush();
   expect(core.sentTo("agentRequests.shareLocation")).toEqual([]);
 });
+
+it("does not auto-answer Team workspace location requests while Personal sharing is on", async () => {
+  stubProperty(navigator, "permissions", {
+    value: { query: async () => ({ state: "granted" }) },
+  });
+  stubProperty(navigator, "geolocation", {
+    value: {
+      watchPosition: () => 1,
+      clearWatch: () => undefined,
+      getCurrentPosition: (ok: PositionCallback) =>
+        ok({
+          coords: { latitude: 31.23, longitude: 121.47, accuracy: 30 },
+          timestamp: 1_794_000_000_000,
+        } as GeolocationPosition),
+    },
+  });
+  const core = createScriptedCore({
+    values: (topic) => {
+      if (topic.topic === "locationSharing") return { enabled: true };
+      if (topic.topic === "workspace") {
+        return {
+          status: "ready",
+          selected: true,
+          workspace: {
+            id: "ws-personal",
+            groupId: "grp-personal",
+            name: "Personal",
+            kind: "standard",
+          },
+        };
+      }
+      if (topic.topic === "workspaces") {
+        return {
+          status: "ready",
+          workspaces: [
+            {
+              id: "ws-personal",
+              groupId: "grp-personal",
+              name: "Personal",
+              kind: "standard",
+            },
+            {
+              id: "ws-team",
+              groupId: "grp-team",
+              name: "Acme Corp",
+              kind: "team",
+              orgId: "org-acme",
+              orgName: "Acme Corp",
+            },
+          ],
+        };
+      }
+      if (topic.topic === "agentLocationRequests") {
+        return {
+          requests: [
+            { id: "cap-personal", group: "grp-personal", conversation: "cnv-p" },
+            { id: "cap-team", group: "grp-team", conversation: "cnv-t" },
+          ],
+        };
+      }
+      return undefined;
+    },
+  });
+  render(core.wrap(<Follower />));
+  await flush();
+  expect(core.sentTo("agentRequests.shareLocation")).toEqual([
+    {
+      group: "grp-personal",
+      conversation: "cnv-p",
+      request: "cap-personal",
+      latitude: 31.23,
+      longitude: 121.47,
+      accuracy: 30,
+    },
+  ]);
+});

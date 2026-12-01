@@ -251,24 +251,16 @@ struct PhoneTaskEnvironment: Identifiable {
                 return models.map { .init(runtime: runtime, profile: id, model: $0, label: name + " · " + $0) }
             }
         }
-        // A runtime with no subscription of its own runs on the accounts Salix lends a sandbox: offered only where they
-        // run it. A server that does not list them limits none.
-        let place = models.value.object?.object("agents")?.object("task_place")
-        let lent = place?.array("sandbox_runtimes") == nil ? nil : place?.strings("sandbox_runtimes")
-        return ["codex", "claude"].flatMap { runtime -> [PhoneCodingRun] in
-            let profiles = models.profiles.filter { $0.bool("subscription") && $0.bool("usable") && $0.string("source") == runtime }
-            if profiles.isEmpty {
-                if let lent, !lent.contains(runtime) { return [] }
-                return [.init(runtime: runtime, profile: nil, model: nil, label: runtime == "codex" ? "Codex" : "Claude Code")]
-            }
-            return profiles.flatMap { profile -> [PhoneCodingRun] in
-                guard let id = profile.string("id") else { return [] }
-                let account = profile.string("name") ?? profile.string("email") ?? runtime
-                return [.init(runtime: runtime, profile: id, model: nil, label: account + " · " + String(localized: "Default"))] +
-                    models.models.filter { $0.serving.contains(id) }.map {
-                        .init(runtime: runtime, profile: id, model: $0.id, label: account + " · " + $0.name)
-                    }
-            }
+        guard let shown = models.value.object, shown.array("sandboxTaskRuns") != nil else {
+            return [.init(runtime: "codex", profile: nil, model: nil, label: "Codex"),
+                    .init(runtime: "claude", profile: nil, model: nil, label: "Claude Code")]
+        }
+        return shown.objects("sandboxTaskRuns").compactMap { run in
+            guard let runtime = run.string("runtime") else { return nil }
+            let account = run.string("accountName")
+            let label = account.map { $0 + " · " + (run.string("modelName") ?? String(localized: "Default")) }
+                ?? (runtime == "codex" ? "Codex" : "Claude Code")
+            return .init(runtime: runtime, profile: run.string("accountId"), model: run.string("model"), label: label)
         }
     }
     var run: PhoneCodingRun? { runs.first { $0.id == runID } ?? runs.first }

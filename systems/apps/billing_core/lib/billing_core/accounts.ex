@@ -12,6 +12,44 @@ defmodule BillingCore.Accounts do
     end
   end
 
+  @doc """
+  Provision an Organization's self-serve Teams Billing account and mark its tier.
+
+  A self-serve account has no platform default entitlement and no paid seats, so it
+  starts with a zero balance. It cannot be a managed (`teams_subscription_required`)
+  account at the same time. Unlike `ensure_account/1`, this fails closed when the
+  Billing repo is not running.
+  """
+  def ensure_teams_self_serve_account(attrs) when is_map(attrs) do
+    repo = attrs[:repo] || SystemsRuntime.get_env(:billing_core, :repo, BillingCore.Repo)
+    sql = attrs[:sql_runner] || Ecto.Adapters.SQL
+
+    if repo_started?(repo) or attrs[:repo] do
+      attrs =
+        attrs
+        |> Map.merge(%{repo: repo, sql_runner: sql, enforce_product_owner_identity: true})
+        |> Map.put_new(:required_surface, attrs[:surface])
+
+      with :ok <- ensure_account(repo, sql, attrs) do
+        case sql.query!(
+               repo,
+               """
+               UPDATE billing_accounts
+               SET teams_self_serve = true, updated_at = now()
+               WHERE id = $1 AND teams_subscription_required = false
+               RETURNING id
+               """,
+               [attrs[:billing_account_id]]
+             ) do
+          %{num_rows: 1} -> :ok
+          _ -> {:error, :teams_billing_tier_conflict}
+        end
+      end
+    else
+      {:error, :billing_repo_not_started}
+    end
+  end
+
   @doc "Verify that an existing Billing account still belongs to the expected product owner."
   def verify_account(attrs) when is_map(attrs) do
     repo = attrs[:repo] || SystemsRuntime.get_env(:billing_core, :repo, BillingCore.Repo)

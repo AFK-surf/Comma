@@ -31,6 +31,7 @@ mod live;
 mod motion;
 mod record;
 mod spoken;
+mod targets;
 mod text;
 mod transcript;
 mod transcript_fit;
@@ -216,6 +217,14 @@ enum Command {
         ticket: Option<String>,
     },
     Listen,
+    /// The workspaces a send can go to, by name, and the one it goes to unless the person chooses another (null: none
+    /// can take it now).
+    Workspaces {
+        items: Vec<targets::Target>,
+        target: Option<String>,
+        #[serde(default)]
+        lost: Option<targets::Lost>,
+    },
     /// Tests: the next frame drawn is saved as a BMP at `path`, as the overlay shows it (screen captures leave it out).
     DebugFrame {
         path: String,
@@ -282,6 +291,8 @@ struct Sending {
     source: Listening,
     /// What Main was told it is preparing (empty when nothing).
     text: String,
+    /// The workspace chosen in Quick Chat, where the send goes.
+    workspace: Option<String>,
 }
 
 struct Surface {
@@ -319,6 +330,8 @@ struct App {
     editor: Editor,
     editor_open: bool,
     controls: Controls,
+    /// Where this Quick Chat's sends go, while the account has several workspaces.
+    targets: targets::Targets,
     tip: Tip,
     phase: Phase,
     /// Shown off every display, drawing, until the screen's first frame is on: then it moves onto its display.
@@ -402,6 +415,7 @@ fn main() -> Result<()> {
             editor: Editor::new(),
             editor_open: false,
             controls: Controls::new(),
+            targets: targets::Targets::default(),
             tip: Tip::new(),
             phase: Phase::Idle,
             revealing: None,
@@ -683,6 +697,15 @@ impl App {
 
     // MARK: Opening
 
+    /// A click on the target or Tab: the next workspace, for this Quick Chat's sends only.
+    fn next_target(&mut self) {
+        if !matches!(self.phase, Phase::Listening | Phase::Editing) {
+            return;
+        }
+        self.targets.next();
+        self.controls.set_target(self.targets.label());
+    }
+
     /// A double tap of Ctrl, or Main's `listen`: Quick Chat opens, or listens again after edited words.
     fn summon(&mut self) {
         match self.phase {
@@ -728,6 +751,9 @@ impl App {
         }
         self.effect.present(t);
         self.controls.shown = true;
+        // Each Quick Chat starts at the workspace the app works in.
+        self.targets.reset();
+        self.controls.set_target(self.targets.label());
         let draft = std::mem::take(&mut self.draft);
         self.listen(draft);
     }
@@ -962,7 +988,16 @@ impl App {
     /// Return or the send button.
     fn send(&mut self) {
         let t = now();
+        // The team workspace the app worked in is gone and no other is chosen: the words stay, nothing is sent.
+        if let Some(message) = self.targets.blocked() {
+            if matches!(self.phase, Phase::Listening | Phase::Editing) {
+                let message = message.to_string();
+                self.tip.show(&message, t);
+            }
+            return;
+        }
         let request_id = random_id();
+        let workspace = self.targets.selected().map(str::to_string);
         match self.phase {
             Phase::Listening => {
                 let Some(source) = self.listening.as_ref() else { return };
@@ -976,11 +1011,15 @@ impl App {
                 self.leaving_send = Some(request_id.clone());
                 // Main shows the send at once; its words are final once the last are in.
                 if !text.is_empty() {
-                    write(&serde_json::json!({ "type": "preparing", "requestId": request_id, "text": text }));
+                    let mut preparing = serde_json::json!({ "type": "preparing", "requestId": request_id, "text": text });
+                    if let Some(workspace) = &workspace {
+                        preparing["workspace"] = workspace.clone().into();
+                    }
+                    write(&preparing);
                 }
                 source.finish(true, t);
                 source.retry_for_send(t);
-                self.sendings.push(Sending { request_id, source, text });
+                self.sendings.push(Sending { request_id, source, text, workspace });
             }
             Phase::Editing => {
                 // The send button while the words finish: send what the editor opens with.
@@ -995,7 +1034,11 @@ impl App {
                 self.leave(&text);
                 self.sends.insert(request_id.clone(), text.clone());
                 self.leaving_send = Some(request_id.clone());
-                write(&serde_json::json!({ "type": "submit", "requestId": request_id, "text": text, "draft": "" }));
+                let mut submit = serde_json::json!({ "type": "submit", "requestId": request_id, "text": text, "draft": "" });
+                if let Some(workspace) = workspace {
+                    submit["workspace"] = workspace.into();
+                }
+                write(&submit);
             }
             _ => {}
         }
@@ -1024,6 +1067,9 @@ impl App {
             });
             if !sending.text.is_empty() {
                 submit["prepared"] = serde_json::Value::Bool(true);
+            }
+            if let Some(workspace) = sending.workspace.take() {
+                submit["workspace"] = workspace.into();
             }
             write(&submit);
         }
@@ -1286,6 +1332,7 @@ impl App {
             match pressed {
                 Some(Button::Close) => self.close(),
                 Some(Button::Send) if self.controls.send_enabled => self.send(),
+                Some(Button::Target) => self.next_target(),
                 _ => {}
             }
         }
@@ -1311,6 +1358,10 @@ impl App {
                 } else if key == VK_ESCAPE {
                     self.close();
                 } else if key == VK_TAB {
+                    // Tab types nothing here: it chooses the next workspace to send to.
+                    if !ctrl && !alt && !shift {
+                        self.next_target();
+                    }
                 } else if !ctrl && !alt && (editing_key || key == VK_PROCESSKEY) {
                     // Typing while listening edits the words: the editor takes the key, or the input method's
                     // composition, after them. Characters come as WM_CHAR, which opens it too.
@@ -1337,6 +1388,9 @@ impl App {
                 } else if key == VK_ESCAPE {
                     self.close();
                 } else if key == VK_TAB {
+                    if !ctrl && !alt && !shift {
+                        self.next_target();
+                    }
                 } else if ctrl && !alt && matches!(key.0, 0x41 | 0x43 | 0x58 | 0x56 | 0x59 | 0x5A) {
                     match key.0 {
                         0x41 => self.editor.select_all(t),
@@ -1586,6 +1640,10 @@ impl App {
                 }
             }
             Command::Listen => self.summon(),
+            Command::Workspaces { items, target, lost } => {
+                self.targets.update(items, target, lost);
+                self.controls.set_target(self.targets.label());
+            }
             Command::DictationTicket { request_id, url, ticket } => self.on_ticket(request_id, url, ticket),
             Command::Transcript { clip_id, text } => {
                 let t = now();

@@ -259,6 +259,7 @@ defmodule BridgeForTeamsWeb.DashboardAPIModelAccountsTest do
 
       assert id == account["id"]
       assert_receive :reset_called
+      {:ok, _} = Memberships.put_org_member(ctx.org.id, user_fixture().id, "owner")
       {:ok, _} = Memberships.put_org_member(ctx.org.id, ctx.user.id, "member")
 
       assert %{"error" => %{"code" => "forbidden"}} =
@@ -561,6 +562,7 @@ defmodule BridgeForTeamsWeb.DashboardAPIModelAccountsTest do
     assert [%{result: "denied"}] =
              Observability.list_audit_logs(ctx.org.id, action: "model_account.created")
 
+    {:ok, _} = Memberships.put_org_member(ctx.org.id, user_fixture().id, "owner")
     {:ok, _} = Memberships.put_org_member(ctx.org.id, ctx.user.id, "member")
 
     assert %{"error" => %{"code" => "forbidden"}} =

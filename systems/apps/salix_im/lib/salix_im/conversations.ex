@@ -71,6 +71,57 @@ defmodule SalixIM.Conversations do
     end
   end
 
+  @doc """
+  Lists Conversations across multiple Groups in a single keyset-paginated query,
+  ordered by `(list_timestamp DESC, conversation_id ASC)` to match
+  `list_group_conversations/2`. Each projected item includes `"group_id"`.
+  """
+  @spec list_groups_conversations([String.t()], keyword()) :: {:ok, map()} | {:error, term()}
+  def list_groups_conversations(group_ids, opts \\ []) when is_list(group_ids) do
+    valid_group_ids =
+      group_ids
+      |> Enum.filter(&Ids.valid_group_id?/1)
+      |> Enum.uniq()
+
+    if valid_group_ids == [] do
+      {:ok, %{"data" => [], "has_more" => false}}
+    else
+      with {:ok, cursor} <- decode_conversation_cursor(opts[:cursor]),
+           {:ok, limit} <- strict_limit(opts[:limit]),
+           {:ok, kind} <- strict_conversation_kind(opts[:kind]),
+           {:ok, archive} <- strict_archive_filter(opts[:archive]),
+           {:ok, statuses} <- strict_status_filters(opts[:status], opts[:statuses]),
+           {:ok, records} <-
+             list_multi_group_conversation_records(
+               valid_group_ids,
+               cursor,
+               limit + 1,
+               kind,
+               opts[:active_since],
+               archive,
+               statuses,
+               opts[:conversation_ids]
+             ) do
+        {data, rest} = Enum.split(records, limit)
+
+        {:ok,
+         %{
+           "data" =>
+             Enum.map(data, fn conv ->
+               conv
+               |> project_conversation()
+               |> Map.put("group_id", conv["agent_group_id"])
+             end),
+           "has_more" => rest != []
+         }
+         |> put_optional(
+           "next_cursor",
+           if(rest != [], do: encode_conversation_cursor(List.last(data)))
+         )}
+      end
+    end
+  end
+
   def list_group_activity_tasks(group_id) do
     with {:ok, _group} <- GroupDirectory.get_group(group_id),
          {:ok, %{"data" => data}} <- SalixIM.TaskActivityProjection.list(group_id) do
@@ -808,6 +859,78 @@ defmodule SalixIM.Conversations do
          ) do
       {:ok, %{rows: rows}} -> {:ok, Enum.map(rows, &decode_conversation_row(group_id, &1))}
       _ -> {:error, :unavailable}
+    end
+  end
+
+  defp list_multi_group_conversation_records(
+         group_ids,
+         cursor,
+         limit,
+         kind,
+         active_since,
+         archive,
+         statuses,
+         conversation_ids
+       ) do
+    {timestamp, id} = cursor || {nil, ""}
+
+    archive_sql =
+      case archive do
+        "exclude" -> " AND status IS DISTINCT FROM 'archived'"
+        "only" -> " AND status = 'archived'"
+        "include" -> ""
+      end
+
+    valid_conv_ids =
+      if is_list(conversation_ids) do
+        conversation_ids |> Enum.filter(&Ids.valid_conversation_id?/1) |> Enum.uniq()
+      else
+        nil
+      end
+
+    if valid_conv_ids == [] do
+      {:ok, []}
+    else
+      filters =
+        [
+          {"kind=", kind, ""},
+          {"COALESCE(list_timestamp,0)>=", active_since, ""},
+          {"status = ANY(", statuses, "::text[])"},
+          {"conversation_id = ANY(", valid_conv_ids, "::text[])"}
+        ]
+        |> Enum.reject(fn {_prefix, value, _suffix} -> is_nil(value) end)
+
+      condition =
+        filters
+        |> Enum.with_index(5)
+        |> Enum.map_join(fn {{prefix, _value, suffix}, index} ->
+          " AND #{prefix}$#{index}#{suffix}"
+        end)
+
+      params = [group_ids, timestamp, id, limit] ++ Enum.map(filters, &elem(&1, 1))
+
+      case SalixStore.Repo.query(
+             """
+             SELECT group_id,conversation_id,metadata,kind,status,updated_at,message_tail_seq,
+                    message_head_seq,log_start_seq,provider_status_version,membership_revision,
+                    deleted_at,list_timestamp
+             FROM salix_conversations WHERE group_id = ANY($1::text[]) AND revision>0 AND deleted_at IS NULL
+               AND ($2::bigint IS NULL OR COALESCE(list_timestamp,0)<$2 OR
+                    (COALESCE(list_timestamp,0)=$2 AND conversation_id COLLATE "C">$3))
+               #{archive_sql}#{condition}
+             ORDER BY COALESCE(list_timestamp,0) DESC,conversation_id COLLATE "C" ASC LIMIT $4
+             """,
+             params
+           ) do
+        {:ok, %{rows: rows}} ->
+          {:ok,
+           Enum.map(rows, fn [row_group_id | rest] ->
+             decode_conversation_row(row_group_id, rest)
+           end)}
+
+        _ ->
+          {:error, :unavailable}
+      end
     end
   end
 

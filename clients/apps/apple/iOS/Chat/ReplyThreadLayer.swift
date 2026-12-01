@@ -37,7 +37,21 @@ extension ChatTranscriptView {
     /// Turns `row`'s bubbles into selectable text until a tap outside them.
     func selectText(_ row: ChatRow) {
         let selecting = $selectingText
-        selectingText = MessageSelectionController(rowID: row.id) { selecting.wrappedValue = nil }
+        selectingText = MessageSelectionController(rowID: row.id, share: shareAsImage) { selecting.wrappedValue = nil }
+    }
+
+    /// Opens the system share sheet with a selection's share card; one too long for a card is refused with a toast and stays selected.
+    func shareAsImage(_ selection: SelectionShare) -> Bool {
+        guard !ShareCardText.exceedsLimit(selection.selectedText) else {
+            let message = String(localized: "Selection is too long to share as an image (max \(ShareCardText.maxChars) characters)")
+            store.toasts.show(Toast(id: "share-image-too-long", intent: .warning, message: message, answersMember: true))
+            return false
+        }
+        // Only a Task names its card; the router chat's has no title.
+        let title = pane.isTask ? pane.summary?.title ?? pane.conversation?.title ?? "" : ""
+        guard let request = ShareImageRequest(selection, title: title) else { return false }
+        sharingImage = request
+        return true
     }
 
     /// The long-press menu on a bubble; none while its text is selected in, whose long press picks a word.

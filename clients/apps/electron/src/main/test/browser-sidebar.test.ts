@@ -16,9 +16,15 @@ import {
   CLIENT_CDP_TIMEOUT_MS,
   NativeBrowserSidebarService,
   browserFacingUserAgent,
+  browserSidebarPartition,
+  browserSidebarWebPreferences,
   installBrowserSidebarSecurity,
   type BrowserSidebarViewLike,
 } from "../modules/browser-sidebar";
+import { TeamBrowserPartitionStore } from "../modules/browser-sidebar/partition-store";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   browserSidebarStateSchema,
   maxBrowserSidebarFaviconBytes,
@@ -2872,9 +2878,112 @@ describe("installBrowserSidebarSecurity window-open policy", () => {
         "(KHTML, like Gecko) Comma/0.0.1 Chrome/148.0.7778.265 Safari/537.36"
     );
   });
+
+  it("propagates a Team workspace partition into popup overrideBrowserWindowOptions", () => {
+    const teamPartition = browserSidebarPartition({ id: "ws_acme", kind: "team" });
+    expect(teamPartition).toBe("persist:comma-browser-sidebar-ws-ws_acme");
+    expect(browserSidebarPartition({ id: "ws_p", kind: "standard" })).toBe(
+      BROWSER_SIDEBAR_PARTITION
+    );
+    expect(browserSidebarPartition(null)).toBe(BROWSER_SIDEBAR_PARTITION);
+
+    const page = createSecurityTarget(undefined, teamPartition);
+    page.input({ type: "mouseDown" });
+    expect(page.requestWindow("https://sso.acme.test/authorize")).toEqual({
+      action: "allow",
+      overrideBrowserWindowOptions: {
+        webPreferences: browserSidebarWebPreferences(teamPartition),
+      },
+    });
+  });
+
+  it("isolates views per workspace partition, closes stale partitions on switch, and purges removed Team workspaces", async () => {
+    const owner = createOwnerWindow();
+    const surfaces = new NativeSurfaceService({
+      getNativeInfo: () => ({ appVersion: "0.0.0", os: "macos", platform: "electron" }),
+      getNotchStatus: () => ({ available: false, visible: false }),
+    });
+    await surfaces.registerWindow({
+      id: "win_main",
+      role: "main-window",
+      window: owner,
+    } as unknown as Parameters<NativeSurfaceService["registerWindow"]>[0]);
+
+    let activePartition = BROWSER_SIDEBAR_PARTITION;
+    const ensurePartitionReady = vi.fn();
+    const clearPartitionStorage = vi.fn(async () => undefined);
+    const createdPartitions: string[] = [];
+    const views: TestBrowserSidebarView[] = [];
+    const service = new NativeBrowserSidebarService({
+      clearPartitionStorage,
+      createView: (_ownerWindowId, partition) => {
+        createdPartitions.push(partition);
+        const view = createTestView();
+        views.push(view);
+        return view;
+      },
+      ensurePartitionReady,
+      getCallerWindowId: () => "win_main",
+      resolveOwnerWindow: (windowId) => (windowId === "win_main" ? owner : undefined),
+      resolvePartition: () => activePartition,
+      surfaces,
+    });
+
+    // Open in Personal partition.
+    const personalState = await service.open({
+      sessionId: "tab-1",
+      bounds: { height: 600, width: 400, x: 0, y: 0 },
+      url: "https://personal.example/",
+    });
+    expect(personalState.surface?.partition).toBe(BROWSER_SIDEBAR_PARTITION);
+    expect(createdPartitions).toEqual([BROWSER_SIDEBAR_PARTITION]);
+
+    // Switch to Team workspace and close views from previous partitions.
+    const teamPartition = browserSidebarPartition({ id: "ws_acme", kind: "team" });
+    activePartition = teamPartition;
+    await service.closeOtherPartitions(teamPartition);
+    expect(views[0]?.webContents.close).toHaveBeenCalledOnce();
+
+    // Open in Team partition.
+    const teamState = await service.open({
+      sessionId: "tab-1",
+      bounds: { height: 600, width: 400, x: 0, y: 0 },
+      url: "https://intranet.acme.test/",
+    });
+    expect(teamState.surface?.partition).toBe(teamPartition);
+    expect(createdPartitions).toEqual([BROWSER_SIDEBAR_PARTITION, teamPartition]);
+    expect(ensurePartitionReady).toHaveBeenCalledWith(teamPartition);
+
+    // Unbind / offboard Team workspace: view closes and Team partition storage is purged.
+    await service.purgeWorkspacePartition("ws_acme");
+    expect(views[1]?.webContents.close).toHaveBeenCalledOnce();
+    expect(clearPartitionStorage).toHaveBeenCalledWith(teamPartition);
+  });
+
+  it("tracks Team workspace browser partitions on disk and reports removed workspaces on reconcile", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "comma-browser-partitions-"));
+    try {
+      const filePath = join(dir, "team-browser-partitions.json");
+      const store = new TeamBrowserPartitionStore(filePath);
+      await store.record("u_1", "ws_acme");
+      await store.record("u_1", "ws_beta");
+
+      // Reload from disk (simulating app restart after offboarding while offline).
+      const reloaded = new TeamBrowserPartitionStore(filePath);
+      expect(await reloaded.listAllWorkspaceIds()).toEqual(["ws_acme", "ws_beta"]);
+      const removed = await reloaded.reconcile("u_1", ["ws_beta"]);
+      expect(removed).toEqual(["ws_acme"]);
+      expect(await reloaded.listAllWorkspaceIds()).toEqual(["ws_beta"]);
+    } finally {
+      await rm(dir, { force: true, recursive: true });
+    }
+  });
 });
 
-function createSecurityTarget(handleAppLink?: (url: string) => boolean) {
+function createSecurityTarget(
+  handleAppLink?: (url: string) => boolean,
+  partition?: string
+) {
   let clock = 1_000;
   const listeners = new Map<string, Array<(...args: unknown[]) => void>>();
   const target = {
@@ -2929,7 +3038,7 @@ function createSecurityTarget(handleAppLink?: (url: string) => boolean) {
   };
   installBrowserSidebarSecurity(
     target as unknown as Parameters<typeof installBrowserSidebarSecurity>[0],
-    { clock: { ...realMainClock, now: () => clock }, handleAppLink }
+    { clock: { ...realMainClock, now: () => clock }, handleAppLink, partition }
   );
   return handle;
 }

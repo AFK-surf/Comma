@@ -10,6 +10,7 @@ defmodule CommaWeb.BlenderPluginTest do
 
   use Comma.DataCase, async: false
 
+  import Ecto.Query, only: [where: 3]
   import Plug.Conn
   import Plug.Test
 
@@ -149,6 +150,43 @@ defmodule CommaWeb.BlenderPluginTest do
 
     assert "blender" in listed.([{"x-comma-client", "electron/macos/1.0.8"}, capable])
     assert "blender" in listed.([{"x-comma-client", "electron/windows/1.0.8"}, capable])
+  end
+
+  # Owner decision, 2026-12-01: a Team Workspace runs only in the cloud. A
+  # plugin that runs on a member's own computer is not installed there.
+  test "a Team Workspace installs no Blender or Mac apps on a member's computer", %{
+    user: user,
+    workspace: w
+  } do
+    device_id = connect_desktop!(w, user["id"], waits_before_done: 0)
+
+    {1, _} =
+      Comma.Data.Workspace
+      |> where([workspace], workspace.id == ^w["id"])
+      |> Comma.Repo.update_all(
+        set: [
+          kind: "team",
+          org_id: "org_blender_team",
+          org_name: "Render Corp",
+          org_salix_tenant_id: "tnt_org_blender_team",
+          bft_user_id: "bft_blender_team",
+          binding_id: "bnd_blender_team",
+          binding_version: 1
+        ]
+      )
+
+    for plugin <- ["blender", "mac-apps"] do
+      assert {:error, :not_found} =
+               PluginConnections.install(user, %{}, w["id"], plugin, %{"device_id" => device_id})
+
+      assert {:error, :not_found} = Comma.Plugins.offered(user, %{}, w["id"], plugin, nil)
+    end
+
+    assert {:ok, catalog} = Comma.Plugins.list(user, %{}, w["id"])
+    assert Enum.all?(catalog, &(&1["id"] not in ["blender", "mac-apps"]))
+
+    assert SalixMCP.Store.list_group_bindings(w["salix_tenant_id"], w["default_group_id"]) == []
+    refute_received {:client_mcp, _, _}
   end
 
   defp install!(user, w, behavior) do

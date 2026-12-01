@@ -221,6 +221,7 @@ class TaskDock(private val shell: Shell, private val onState: (open: Boolean, ra
             ViewCompat.requestApplyInsets(screen.root)
             screen.setTopChrome(activity.dp(BAR_DP))
             screen.onOpenTaskCard = { taskId, _ -> store.openTask(taskId) }
+            screen.shareTitle = { task()?.title.orEmpty() }
             screen.bind()
             life.lifecycleScope.launch {
                 opened.view.state.collect {

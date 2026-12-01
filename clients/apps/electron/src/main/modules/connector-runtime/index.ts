@@ -20,6 +20,7 @@ const CONNECTOR_TOKEN_TTL_SECONDS = 2 * 60 * 60;
 const RENEW_AT_LIFE_FRACTION = 0.75;
 const CONNECTOR_REVOKE_TIMEOUT_MS = 5_000;
 const MINT_RETRY_MS = [500, 2_000, 8_000, 30_000] as const;
+const TEAM_WORKSPACE_REFUSAL = "A Team Workspace does not connect to this computer.";
 const CREDENTIAL_WATCH_MS = 2_000;
 /** Chromium's proxy answer is waited for this long: a proxy script that does not load must not hold the connection. */
 export const SYSTEM_PROXY_TIMEOUT_MS = 3_000;
@@ -132,6 +133,12 @@ export interface WorkspaceConnectorRuntimeOptions {
   synchDataDir?: string | undefined;
   /** Main's own channel to the client core, which makes the Connector's credential requests. */
   core: () => CoreClient | undefined;
+  /**
+   * Whether a workspace is a Team Workspace. A Team Workspace runs only in its cloud runtime and never connects to
+   * this computer: the server refuses its connector credential, so the runtime keeps no connection for it and asks
+   * for none (no mint, no retry).
+   */
+  teamWorkspace?: ((workspaceId: string) => boolean) | undefined;
   /** Must be the exact index root the local-file snapshot store writes. */
   localFileIndexRoot: string;
   log?: {
@@ -515,6 +522,8 @@ export class WorkspaceConnectorRuntimeService implements WorkspaceConnectorRunti
     if (!normalized || normalized.length > 160) {
       throw new Error("A concrete workspace is required.");
     }
+    if (this.#options.teamWorkspace?.(normalized))
+      throw new Error(TEAM_WORKSPACE_REFUSAL);
     const existing = this.#entries.get(normalized);
     if (existing && !existing.stopped && !existing.credential.signal.aborted) {
       existing.lastUsedAtMs = this.#clock.now();
@@ -599,6 +608,14 @@ export class WorkspaceConnectorRuntimeService implements WorkspaceConnectorRunti
 
   async #connectNow(entry: WorkspaceConnectorEntry, attempt: number): Promise<void> {
     if (entry.stopped || this.#closed) return;
+    // Known as a Team Workspace only after its entry was made: it gets no credential, and no retry asks again.
+    if (this.#options.teamWorkspace?.(entry.workspaceId)) {
+      entry.renewal?.();
+      entry.renewal = undefined;
+      entry.lastError = TEAM_WORKSPACE_REFUSAL;
+      notifyEntry(entry);
+      return;
+    }
     entry.renewal?.();
     entry.renewal = undefined;
     try {

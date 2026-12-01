@@ -7,6 +7,8 @@ defmodule SalixWeb.TaskStations do
   Cloudflare Cloud VM.
   """
 
+  import SalixStore.StationRuntime, only: [is_supported: 1]
+
   alias SalixStore.{Compute, StationMembers, StationDeviceLookup}
   alias SalixEnv.Registry
 
@@ -14,7 +16,17 @@ defmodule SalixWeb.TaskStations do
   @cloud_start_budget_ms 15_000
 
   def resolve(scope, %{"kind" => "runtime", "provider" => provider} = model)
-      when provider in ~w(codex claude) do
+      when is_supported(provider) do
+    # A Team Workspace runs only in the cloud: its Task takes a sandbox of its
+    # own, never a Host, a member's computer or the Cloud VM.
+    if SalixAgent.TeamWorkspace.cloud_only?(scope.group_id),
+      do: sandbox(scope),
+      else: resolve_machine(scope, model)
+  end
+
+  def resolve(_, _), do: {:error, :invalid_runtime_model}
+
+  defp resolve_machine(scope, model) do
     case vmm(scope, model) do
       {:ok, _} = selected ->
         selected
@@ -38,8 +50,6 @@ defmodule SalixWeb.TaskStations do
         end
     end
   end
-
-  def resolve(_, _), do: {:error, :invalid_runtime_model}
 
   # A sandbox of the Task's own: the Group under its limit of them, and its
   # start authorized against its credits (`Salix.Bindings.AgentConversations`).
@@ -96,6 +106,12 @@ defmodule SalixWeb.TaskStations do
   """
   @spec personal_computers(map()) :: {:ok, [map()]} | {:error, term()}
   def personal_computers(scope) do
+    if SalixAgent.TeamWorkspace.cloud_only?(scope.group_id),
+      do: {:ok, []},
+      else: member_computers(scope)
+  end
+
+  defp member_computers(scope) do
     with {:ok, member} <- requester(scope),
          true <-
            StationMembers.enroller?(scope.tenant_id, scope.group_id, member) ||
@@ -215,8 +231,8 @@ defmodule SalixWeb.TaskStations do
   def runs_runtime?(_models, _provider, _stillfail?), do: false
 
   defp cloud_accounts(scope, %{"provider" => provider}) do
-    case {provider, SalixWeb.StationLLM.tier()} do
-      {"codex", {:ok, _}} ->
+    case SalixWeb.StationLLM.tier() do
+      {:ok, %{"station_runtime" => ^provider}} ->
         :ok
 
       _ ->

@@ -228,6 +228,119 @@ defmodule SalixWeb.StationToolCallsTest do
 
   defp params(more), do: Map.merge(%{"task" => "cnv_tools", "session" => "ember:c-1"}, more)
 
+  test "a Team Workspace sandbox reaches its Organization Drive as the Task owner",
+       %{r: r, view: view} do
+    alias BridgeForTeams.Schema.{Organization, OrgMemberCommaBinding, OrgMembership, Project}
+    alias Ecto.Adapters.SQL.Sandbox
+    alias SalixStore.Ids
+
+    bft_owner = Sandbox.start_owner!(BridgeForTeams.Repo, shared: true)
+    comma_owner = Sandbox.start_owner!(Comma.Repo, shared: true)
+
+    on_exit(fn ->
+      Sandbox.stop_owner(bft_owner)
+      Sandbox.mode(BridgeForTeams.Repo, :auto)
+      Sandbox.stop_owner(comma_owner)
+      Sandbox.mode(Comma.Repo, :auto)
+    end)
+
+    org_tenant = Ids.new_tenant_id()
+
+    org =
+      %Organization{}
+      |> Organization.changeset(%{
+        name: "Acme",
+        slug: "acme-sandbox",
+        billing_account_id: "ba_org_sandbox",
+        salix_tenant_id: org_tenant
+      })
+      |> BridgeForTeams.Repo.insert!()
+
+    {:ok, person} = Comma.Accounts.create_user(%{"email" => "sandbox-owner@example.com"})
+    {:ok, member} = BridgeForTeams.Accounts.create_user(%{email: person["email"], name: "Member"})
+
+    %OrgMembership{}
+    |> OrgMembership.changeset(%{org_id: org.id, user_id: member.id, role: "member"})
+    |> BridgeForTeams.Repo.insert!()
+
+    binding =
+      %OrgMemberCommaBinding{}
+      |> OrgMemberCommaBinding.changeset(%{
+        org_id: org.id,
+        user_id: member.id,
+        comma_email: person["email"],
+        comma_user_id: person["id"],
+        status: "provisioning"
+      })
+      |> BridgeForTeams.Repo.insert!()
+
+    workspace =
+      Comma.Repo.insert!(%Comma.Data.Workspace{
+        id: "wsp_sandbox_org_drive",
+        name: "Acme",
+        kind: "team",
+        status: "active",
+        owner_user_id: person["id"],
+        billing_owner_id: "ba_team_ws_sandbox_org_drive",
+        salix_tenant_id: r.tenant_id,
+        salix_group_id: r.group_id,
+        group_generation: "test-generation",
+        salix_router_agent_id: r.agent_id,
+        org_id: org.id,
+        org_salix_tenant_id: org_tenant,
+        bft_user_id: member.id,
+        binding_id: binding.id,
+        binding_version: 1
+      })
+
+    binding =
+      binding
+      |> Ecto.Changeset.change(team_workspace_id: workspace.id, status: "active")
+      |> BridgeForTeams.Repo.update!()
+
+    SystemsRuntime.Agent.update(Task, &Map.put(&1, :owner, person["id"]))
+
+    path = "/org/sandbox.md"
+
+    assert {:ok, %{"error" => false}} =
+             StationTasks.tool_call(
+               view,
+               params(%{
+                 "tool" => "fs.write_file",
+                 "args" => %{"path" => path, "content" => "from the sandbox"}
+               })
+             )
+
+    swarm_group = Ids.new_group_id(org_tenant)
+
+    %Project{}
+    |> Project.changeset(%{
+      name: "Operations",
+      slug: "ops",
+      org_id: org.id,
+      salix_group_id: swarm_group
+    })
+    |> BridgeForTeams.Repo.insert!()
+
+    swarm = %{agent_id: Ids.new_agent_id(swarm_group)}
+    assert {:ok, "from the sandbox", false} = SalixAgent.FileBackend.read(swarm, path)
+
+    binding
+    |> Ecto.Changeset.change(status: "suspended")
+    |> BridgeForTeams.Repo.update!()
+
+    assert {:ok, %{"error" => true, "content" => content}} =
+             StationTasks.tool_call(
+               view,
+               params(%{
+                 "tool" => "fs.read_file",
+                 "args" => %{"path" => path}
+               })
+             )
+
+    assert content =~ "forbidden"
+  end
+
   test "the current sandbox lists the Worker's tools, and calls one with an effect in the Worker's VFS",
        %{view: view} do
     assert {:ok, %{"tools" => tools}} = StationTasks.tools(view, params(%{}))

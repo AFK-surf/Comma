@@ -18614,6 +18614,50 @@
         }
       }
     },
+    "%@ declined your request" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ 拒绝了你的请求"
+          }
+        }
+      }
+    },
+    "No task was created." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "未创建任务。"
+          }
+        }
+      }
+    },
+    "Someone declined your request" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "对方拒绝了你的请求"
+          }
+        }
+      }
+    },
+    "You declined this request" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "你已拒绝此请求"
+          }
+        }
+      }
+    },
     "Declined" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -22057,6 +22101,40 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "每 5 秒把 CPU、各线程占用、功耗、发热等级和核心活动记在本机 %1$@（现有 %2$@），不会上传。"
+          }
+        }
+      }
+    },
+    "Share as Image" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Share as Image"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "分享为图片"
+          }
+        }
+      }
+    },
+    "Selection is too long to share as an image (max %lld characters)" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Selection is too long to share as an image (max %lld characters)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "选中内容过长，单张分享图最多支持 %lld 字"
           }
         }
       }

@@ -269,7 +269,15 @@ defmodule SalixAgent.Tools.OAuth do
   end
 
   @doc false
+  # `custom.<key>` is the Tenant's provider: every Group of it authorizes
+  # through these endpoints, so redefining it is a Tenant-level write.
   def define_provider(args, ctx) do
+    SalixAgent.TenantConfigWrites.guard(ctx, "oauth_custom_provider_define", fn ->
+      do_define_provider(args, ctx)
+    end)
+  end
+
+  defp do_define_provider(args, ctx) do
     key = args |> required_arg("key") |> String.downcase()
     provider = "custom." <> key
     {tenant, _group_id} = oauth_context!(ctx.agent_id)

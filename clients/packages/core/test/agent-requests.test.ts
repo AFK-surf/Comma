@@ -236,12 +236,17 @@ describe("An Agent's requests in a conversation", () => {
     });
   });
 
-  it("follows the person's own location requests while the app is open, in every Group", async () => {
+  it("follows the person's own location requests while the app is open, only while location sharing is enabled", async () => {
     const t = setup();
     const own = t.watch({ topic: "agentLocationRequests" });
     await t.time.pass(100);
     const stream = t.host.api.open("/v1/comma/location-requests/events")!;
     stream.named("snapshot", { data: [ownAsked("cap-1", "pending")] });
+    await t.time.pass(100);
+    // Fail-closed while location sharing is off so devices never auto-answer without consent.
+    expect(own()?.requests).toEqual([]);
+
+    await t.client.call("locationSharing.set", { enabled: true });
     await t.time.pass(100);
     expect(own()?.requests).toEqual([
       { id: "cap-1", group: "group-2", conversation: "conversation-2" },

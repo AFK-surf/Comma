@@ -145,6 +145,23 @@ defmodule Salix.Control.GroupApiKeys do
   def delete(_group_id, _tenant_id, _key_id, _kind),
     do: {:error, {:bad_request, "invalid key_id"}}
 
+  @doc """
+  Removes every key of a group, `inbound` and `voice`, and ends the live
+  calls on its voice keys. The caller owns the decision that the group's
+  keys must go (Team Workspace suspension holds the workspace lifecycle lock
+  and has re-checked the binding version). It does not require the group to
+  exist, so it also clears the keys of a retired group. Idempotent.
+  """
+  @spec revoke_group(String.t(), String.t()) :: :ok | {:error, :unavailable}
+  def revoke_group(group_id, tenant_id) when is_binary(group_id) and is_binary(tenant_id) do
+    for %{"kind" => "voice", "key_id" => key_id} <- KeyStore.delete_by_group(group_id, tenant_id),
+        do: revoke_voice_key(key_id)
+
+    :ok
+  rescue
+    _exception -> {:error, :unavailable}
+  end
+
   # Revocation and expiry changes reach live calls through `:pg`; there is no
   # polling. A node without the voice application has no calls to notify. A
   # deleted Group ends its calls through `SalixVoice.revoke_group/1`; its key

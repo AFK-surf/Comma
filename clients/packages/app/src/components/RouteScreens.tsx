@@ -48,7 +48,7 @@ import {
   type ConversationViewState,
 } from "./chat/composer/conversationDraft";
 import { isStaleChatSessionError, useChatRegistry } from "./chat/ChatProvider";
-import { useActiveWorkspace } from "./activeWorkspace";
+import { useActiveWorkspace, useWorkspaceCapabilityInScope } from "./activeWorkspace";
 import {
   resolveWorkspaceChat,
   useWorkspaceChat,
@@ -717,10 +717,13 @@ function HomeConversation({
       workspaceSubmitBlocked,
     ]
   );
-  const recommendationsActive = surfaceActive && !onboardingAhead;
+  const personalRecommendations =
+    useWorkspaceCapabilityInScope("personalRecommendations", { workspaceId }) !== false;
+  const recommendationsActive =
+    surfaceActive && !onboardingAhead && personalRecommendations;
   const recommendationsContent = useMemo(
     () =>
-      workspaceId && conversationId && !guest ? (
+      workspaceId && conversationId && !guest && personalRecommendations ? (
         <RecommendationRail
           active={recommendationsActive}
           greetingName={greetingName}
@@ -738,6 +741,7 @@ function HomeConversation({
       handleOpenInCommaBrowser,
       handleOpenRecommendationTask,
       handleUseRecommendationPrompt,
+      personalRecommendations,
       onConnectApps,
       recommendationsActive,
       workspaceId,
@@ -785,6 +789,7 @@ function HomeConversation({
       // A guest has no Tasks or in-app browser; links open normally.
       onOpenConversationRef={guest ? undefined : handleOpenConversationRef}
       onOpenInCommaBrowser={guest ? undefined : handleOpenInCommaBrowser}
+      hideRecommendationsRail={!personalRecommendations}
       recommendationsContent={recommendationsContent}
       skills={isBound ? skills : noSkills}
       state={state}
@@ -802,6 +807,7 @@ function HomeConversationSurface({
   composerPresentation,
   draftSource,
   groupId,
+  hideRecommendationsRail = false,
   onOpenConversationRef,
   onOpenInCommaBrowser,
   recommendationsContent,
@@ -815,6 +821,7 @@ function HomeConversationSurface({
   composerPresentation?: ConversationComposerPresentation | undefined;
   draftSource: ComposerDraftSource;
   groupId?: string | undefined;
+  hideRecommendationsRail?: boolean | undefined;
   onOpenConversationRef?: ((conversationRef: ChatConversationRef) => void) | undefined;
   onOpenInCommaBrowser?: ((url: string) => void) | undefined;
   recommendationsContent?: ReactNode;
@@ -828,19 +835,20 @@ function HomeConversationSurface({
   const greetLabel = messages.home_greet_panel();
   const tasksLabel = messages.tasks_title();
   const leadingPanel = useMemo(
-    () => (
-      <>
-        <HomeRail id="comma-home-greet-panel" label={greetLabel} name="greet">
-          {recommendationsContent}
-        </HomeRail>
-        <HomeRailCollapseHandle
-          controls="comma-home-greet-panel"
-          label={greetLabel}
-          name="greet"
-        />
-      </>
-    ),
-    [greetLabel, recommendationsContent]
+    () =>
+      hideRecommendationsRail ? undefined : (
+        <>
+          <HomeRail id="comma-home-greet-panel" label={greetLabel} name="greet">
+            {recommendationsContent}
+          </HomeRail>
+          <HomeRailCollapseHandle
+            controls="comma-home-greet-panel"
+            label={greetLabel}
+            name="greet"
+          />
+        </>
+      ),
+    [greetLabel, hideRecommendationsRail, recommendationsContent]
   );
   const trailingPanel = useMemo(
     () => (

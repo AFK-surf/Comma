@@ -233,10 +233,15 @@ export class TaskOrder {
       | ProductInboxListResult
       | null
       | undefined;
+    const workspaceId = list?.workspaces?.find((w) => w.group_id === group)?.id;
     const byBucket: Record<string, string[]> = {};
     for (const item of list?.items ?? []) {
-      if (item.groupId !== group || item.kind !== "agent_task" || !item.statusBucket)
-        continue;
+      const inWorkspace =
+        item.groupId === group ||
+        (Boolean(item.together?.length) &&
+          workspaceId !== undefined &&
+          item.workspaceId === workspaceId);
+      if (!inWorkspace || item.kind !== "agent_task" || !item.statusBucket) continue;
       (byBucket[item.statusBucket] ??= []).push(item.conversationId);
     }
     // Ids only, made again from the list each time: the sections that did not change stay as they were.

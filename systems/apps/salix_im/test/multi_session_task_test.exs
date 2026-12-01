@@ -537,13 +537,13 @@ defmodule SalixIM.MultiSessionTaskTest do
           "user_id" => f.owner_user
         })
 
-      # 1. Human unmentioned message under default primary_only
+      # 1. Leading @lead targets only lead; reviewer can see it but gets scan_only (unwoken).
       {:ok, h1} =
         ConversationServer.append_group_conversation_message(f.group, conv_id, %{
           "actor_type" => "user",
           "user_id" => f.owner_user,
           "participant_id" => user_part["participant_id"],
-          "content" => "Please add unit tests."
+          "content" => "@lead Please add unit tests."
         })
 
       {:ok, m1} = Conversations.get_group_conversation_message(f.group, conv_id, h1["message_id"])
@@ -561,13 +561,7 @@ defmodule SalixIM.MultiSessionTaskTest do
 
       assert {:ok, %{conversation_scan_only: true}} = ConversationSource.entry(binding, m1)
 
-      # 2. Switch human_wakeup_policy to all_sessions via task.update
-      assert {:ok, %{"updated" => true, "human_wakeup_policy" => "all_sessions"}} =
-               call_router(f, "internal.task.update", %{
-                 "conversation_id" => conv_id,
-                 "human_wakeup_policy" => "all_sessions"
-               })
-
+      # 2. Unaddressed message wakes everyone in the group chat (lead, reviewer, router).
       {:ok, h2} =
         ConversationServer.append_group_conversation_message(f.group, conv_id, %{
           "actor_type" => "user",
@@ -577,20 +571,11 @@ defmodule SalixIM.MultiSessionTaskTest do
         })
 
       {:ok, m2} = Conversations.get_group_conversation_message(f.group, conv_id, h2["message_id"])
-      assert get_in(m2, ["metadata", "wake_reason"]) == "all_sessions"
       assert ConversationMessage.targets_participant?(parts.primary, m2)
       assert ConversationMessage.targets_participant?(reviewer, m2)
+      assert ConversationMessage.targets_participant?(parts.router, m2)
 
-      # 3. Toggle back to primary_only: m2 remains frozen and still targets reviewer on replay!
-      assert {:ok, %{"updated" => true, "human_wakeup_policy" => "primary_only"}} =
-               call_router(f, "internal.task.update", %{
-                 "conversation_id" => conv_id,
-                 "human_wakeup_policy" => "primary_only"
-               })
-
-      assert ConversationMessage.targets_participant?(reviewer, m2)
-
-      # 4. Explicit mentions (only primary) restricts visible_to? and read_conversation for reviewer!
+      # 3. Explicit mentions (only primary) restricts visible_to? and read_conversation for reviewer!
       {:ok, h3} =
         ConversationServer.append_group_conversation_message(f.group, conv_id, %{
           "actor_type" => "user",
@@ -617,7 +602,7 @@ defmodule SalixIM.MultiSessionTaskTest do
       refute h3["message_id"] in read_ids
     end
 
-    test "enforces leading-only @slot parser, secondary->lead routing, card/continuation guards, and 8-hop cap",
+    test "enforces leading-only @slot parser, symmetric group-chat routing, @all for workers, and unlimited multi-round exchanges",
          f do
       assert {:ok, created} = create_multi_session_task(f)
       conv_id = created["conversation_id"]
@@ -633,7 +618,7 @@ defmodule SalixIM.MultiSessionTaskTest do
       assert TaskSessionSlots.parse_leading_mentions("Please ask @reviewer") == []
       assert TaskSessionSlots.parse_leading_mentions("```\n@reviewer\n```") == []
 
-      # Secondary without leading @ routes to Lead only, sets peer_handoff, does not pollute TaskCardProjection
+      # Unaddressed message from any worker wakes everyone else (lead AND router) and is card-projectable
       {:ok, sec_res} =
         ConversationServer.append_group_conversation_message(f.group, conv_id, %{
           "actor_type" => "agent",
@@ -645,16 +630,54 @@ defmodule SalixIM.MultiSessionTaskTest do
       {:ok, sec_msg} =
         Conversations.get_group_conversation_message(f.group, conv_id, sec_res["message_id"])
 
-      assert get_in(sec_msg, ["metadata", "wake_targets"]) == [parts.primary["participant_id"]]
-      assert get_in(sec_msg, ["metadata", "peer_handoff"]) == true
-      refute ConversationMessage.targets_participant?(parts.router, sec_msg)
+      assert MapSet.new(get_in(sec_msg, ["metadata", "wake_targets"])) ==
+               MapSet.new([parts.primary["participant_id"], parts.router["participant_id"]])
 
-      refute TaskCardProjection.projectable_card_message?(
+      assert ConversationMessage.targets_participant?(parts.router, sec_msg)
+      assert ConversationMessage.targets_participant?(parts.primary, sec_msg)
+
+      assert TaskCardProjection.projectable_card_message?(
                sec_msg,
                parts.primary["participant_id"]
              )
 
-      # Secondary with leading @router sets explicit_router_mention and IS projectable on card
+      # Leading @lead from reviewer wakes ONLY lead (sets peer_handoff, not card-projectable)
+      {:ok, direct_res} =
+        ConversationServer.append_group_conversation_message(f.group, conv_id, %{
+          "actor_type" => "agent",
+          "agent_id" => f.worker,
+          "participant_id" => reviewer["participant_id"],
+          "content" => "@lead Please tighten this boundary check."
+        })
+
+      {:ok, direct_msg} =
+        Conversations.get_group_conversation_message(f.group, conv_id, direct_res["message_id"])
+
+      assert get_in(direct_msg, ["metadata", "wake_targets"]) == [parts.primary["participant_id"]]
+      assert get_in(direct_msg, ["metadata", "peer_handoff"]) == true
+      refute ConversationMessage.targets_participant?(parts.router, direct_msg)
+
+      refute TaskCardProjection.projectable_card_message?(
+               direct_msg,
+               parts.primary["participant_id"]
+             )
+
+      # Leading @all from any worker wakes everyone else in the group chat
+      {:ok, all_res} =
+        ConversationServer.append_group_conversation_message(f.group, conv_id, %{
+          "actor_type" => "agent",
+          "agent_id" => f.worker,
+          "participant_id" => reviewer["participant_id"],
+          "content" => "@all Sync check across everyone."
+        })
+
+      {:ok, all_msg} =
+        Conversations.get_group_conversation_message(f.group, conv_id, all_res["message_id"])
+
+      assert MapSet.new(get_in(all_msg, ["metadata", "wake_targets"])) ==
+               MapSet.new([parts.primary["participant_id"], parts.router["participant_id"]])
+
+      # Leading @router sets explicit_router_mention and IS projectable on card
       {:ok, sec_r_res} =
         ConversationServer.append_group_conversation_message(f.group, conv_id, %{
           "actor_type" => "agent",
@@ -667,19 +690,22 @@ defmodule SalixIM.MultiSessionTaskTest do
         Conversations.get_group_conversation_message(f.group, conv_id, sec_r_res["message_id"])
 
       assert get_in(sec_r_msg, ["metadata", "explicit_router_mention"]) == true
-      assert ConversationMessage.targets_participant?(parts.router, sec_r_msg)
+      assert get_in(sec_r_msg, ["metadata", "wake_targets"]) == [parts.router["participant_id"]]
 
       assert TaskCardProjection.projectable_card_message?(
                sec_r_msg,
                parts.primary["participant_id"]
              )
 
-      # 8-hop cap: sec_res was hop 1; send 7 more alternating hops (hops 2..8), then 9th hop
-      for i <- 2..8 do
-        {sender_pid, text} =
-          if rem(i, 2) == 0,
-            do: {parts.primary["participant_id"], "@reviewer handoff #{i}"},
-            else: {reviewer["participant_id"], "@lead handoff #{i}"}
+      # No 8-hop cap: 12 consecutive @lead <-> @reviewer rounds all route cleanly without freezing
+      for i <- 1..12 do
+        {sender_pid, expected_pid, text} =
+          if rem(i, 2) == 1,
+            do:
+              {parts.primary["participant_id"], reviewer["participant_id"],
+               "@reviewer round #{i}"},
+            else:
+              {reviewer["participant_id"], parts.primary["participant_id"], "@lead round #{i}"}
 
         {:ok, r} =
           ConversationServer.append_group_conversation_message(f.group, conv_id, %{
@@ -690,57 +716,9 @@ defmodule SalixIM.MultiSessionTaskTest do
           })
 
         {:ok, m} = Conversations.get_group_conversation_message(f.group, conv_id, r["message_id"])
-        assert length(get_in(m, ["metadata", "wake_targets"])) == 1
+        assert get_in(m, ["metadata", "wake_targets"]) == [expected_pid]
+        refute get_in(m, ["metadata", "handoff_cap_reached"]) == true
       end
-
-      # 9th consecutive worker->worker hop: commits message with wake_targets: [] and appends Router notice
-      {:ok, hop9_res} =
-        ConversationServer.append_group_conversation_message(f.group, conv_id, %{
-          "actor_type" => "agent",
-          "agent_id" => f.worker,
-          "participant_id" => reviewer["participant_id"],
-          "content" => "@lead one more hop"
-        })
-
-      {:ok, hop9_msg} =
-        Conversations.get_group_conversation_message(f.group, conv_id, hop9_res["message_id"])
-
-      assert get_in(hop9_msg, ["metadata", "wake_targets"]) == []
-      refute ConversationMessage.targets_participant?(parts.primary, hop9_msg)
-      refute ConversationMessage.targets_participant?(reviewer, hop9_msg)
-
-      {:ok, all_msgs} =
-        Conversations.list_group_conversation_messages(f.group, conv_id, limit: 50)
-
-      cap_notice =
-        Enum.find(all_msgs, &(get_in(&1, ["metadata", "message_type"]) == "worker_handoff_cap"))
-
-      assert is_map(cap_notice)
-      assert get_in(cap_notice, ["metadata", "wake_targets"]) == [parts.router["participant_id"]]
-      assert ConversationMessage.targets_participant?(parts.router, cap_notice)
-      refute ConversationMessage.targets_participant?(parts.primary, cap_notice)
-
-      # Router message resets worker_handoff_count to 0 so worker->worker handoff works again
-      {:ok, _} =
-        ConversationServer.append_group_conversation_message(f.group, conv_id, %{
-          "actor_type" => "agent",
-          "agent_id" => f.router,
-          "participant_id" => parts.router["participant_id"],
-          "content" => "Continue with @lead"
-        })
-
-      {:ok, after_reset} =
-        ConversationServer.append_group_conversation_message(f.group, conv_id, %{
-          "actor_type" => "agent",
-          "agent_id" => f.worker,
-          "participant_id" => parts.primary["participant_id"],
-          "content" => "@reviewer fresh handoff after reset"
-        })
-
-      {:ok, after_reset_msg} =
-        Conversations.get_group_conversation_message(f.group, conv_id, after_reset["message_id"])
-
-      assert get_in(after_reset_msg, ["metadata", "wake_targets"]) == [reviewer["participant_id"]]
     end
   end
 
@@ -757,13 +735,13 @@ defmodule SalixIM.MultiSessionTaskTest do
           "user_id" => f.owner_user
         })
 
-      # Public message (visible to reviewer, unwoken under primary_only)
+      # Public message addressed to @lead (visible to reviewer, unwoken for reviewer)
       {:ok, _} =
         ConversationServer.append_group_conversation_message(f.group, conv_id, %{
           "actor_type" => "user",
           "user_id" => f.owner_user,
           "participant_id" => user_part["participant_id"],
-          "content" => "Public context message for lead"
+          "content" => "@lead Public context message for lead"
         })
 
       # Private message (mentions primary only -> NOT visible to reviewer)
@@ -1675,14 +1653,13 @@ defmodule SalixIM.MultiSessionTaskTest do
       assert status_err =~ "completed"
     end
 
-    test "item 5: 9th-hop PG :exists replay recovers handoff_cap_reached and frozen router targets idempotently",
+    test "item 5: 9th+ hop continues routing without cap and PG :exists replay stays idempotent",
          f do
       assert {:ok, created} = create_multi_session_task(f)
       conv_id = created["conversation_id"]
       parts = participants_by_role(f, conv_id)
       [reviewer] = parts.secondaries
 
-      # Execute 8 consecutive worker->worker hops
       for i <- 1..8 do
         {sender_pid, text} =
           if rem(i, 2) == 1,
@@ -1698,7 +1675,6 @@ defmodule SalixIM.MultiSessionTaskTest do
                  })
       end
 
-      # 9th hop with stable client_request_id
       hop9_attrs = %{
         "actor_type" => "agent",
         "agent_id" => f.worker,
@@ -1713,25 +1689,19 @@ defmodule SalixIM.MultiSessionTaskTest do
       {:ok, hop9_msg} =
         Conversations.get_group_conversation_message(f.group, conv_id, hop9_first["message_id"])
 
-      assert get_in(hop9_msg, ["metadata", "handoff_cap_reached"]) == true
+      assert get_in(hop9_msg, ["metadata", "wake_targets"]) == [reviewer["participant_id"]]
+      refute get_in(hop9_msg, ["metadata", "handoff_cap_reached"]) == true
 
-      assert get_in(hop9_msg, ["metadata", "handoff_cap_router_targets"]) == [
-               parts.router["participant_id"]
-             ]
-
-      # Replay the exact same 9th hop -> hits PG :exists path, recovers metadata, stays idempotent (still 1 cap notice)
+      # Replay hits PG :exists path idempotently with same message_id and frozen wake_targets
       assert {:ok, hop9_replay} =
                ConversationServer.append_group_conversation_message(f.group, conv_id, hop9_attrs)
 
       assert hop9_replay["message_id"] == hop9_first["message_id"]
 
-      {:ok, all_msgs} =
-        Conversations.list_group_conversation_messages(f.group, conv_id, limit: 50)
+      {:ok, hop9_replay_msg} =
+        Conversations.get_group_conversation_message(f.group, conv_id, hop9_replay["message_id"])
 
-      cap_notices =
-        Enum.filter(all_msgs, &(get_in(&1, ["metadata", "message_type"]) == "worker_handoff_cap"))
-
-      assert length(cap_notices) == 1
+      assert get_in(hop9_replay_msg, ["metadata", "wake_targets"]) == [reviewer["participant_id"]]
     end
 
     test "item 6: multi-session sandbox+repo unlocked in PR 2; single-session cloud_vm + model succeeds; top-level vs primary model conflict rejected",
@@ -2051,14 +2021,13 @@ defmodule SalixIM.MultiSessionTaskTest do
                })
     end
 
-    test "item 3 & 4: structured mentions on 9th hop still notifies Router ([R] ∩ base) and PG :exists replay preserves frozen wake_targets",
+    test "item 3 & 4: structured mentions on 9th+ hop still wake mentioned target and PG :exists replay preserves frozen wake_targets",
          f do
       assert {:ok, created} = create_multi_session_task(f)
       conv_id = created["conversation_id"]
       parts = participants_by_role(f, conv_id)
       [reviewer] = parts.secondaries
 
-      # First test ordinary multi-session message PG :exists replay preserves frozen wake_targets
       sec_only_attrs = %{
         "actor_type" => "agent",
         "agent_id" => f.worker,
@@ -2088,7 +2057,6 @@ defmodule SalixIM.MultiSessionTaskTest do
 
       assert get_in(replayed_msg, ["metadata", "wake_targets"]) == [reviewer["participant_id"]]
 
-      # 7 more hops (total 8 hops; sec_only_attrs was hop 1)
       for i <- 2..8 do
         {sender_pid, text} =
           if rem(i, 2) == 0,
@@ -2104,7 +2072,6 @@ defmodule SalixIM.MultiSessionTaskTest do
                  })
       end
 
-      # 9th hop with explicit structured mentions targeting ONLY reviewer (excluding router in mentions!)
       hop9_attrs = %{
         "actor_type" => "agent",
         "agent_id" => f.worker,
@@ -2117,38 +2084,20 @@ defmodule SalixIM.MultiSessionTaskTest do
       assert {:ok, hop9_first} =
                ConversationServer.append_group_conversation_message(f.group, conv_id, hop9_attrs)
 
-      assert is_nil(hop9_first["wakeup_participant_ids"]) or
-               hop9_first["wakeup_participant_ids"] == []
-
       {:ok, hop9_msg} =
         Conversations.get_group_conversation_message(f.group, conv_id, hop9_first["message_id"])
 
-      assert get_in(hop9_msg, ["metadata", "wake_targets"]) == []
+      assert get_in(hop9_msg, ["metadata", "wake_targets"]) == [reviewer["participant_id"]]
 
-      assert get_in(hop9_msg, ["metadata", "handoff_cap_router_targets"]) == [
-               parts.router["participant_id"]
-             ]
-
-      # PG :exists replay of 9th hop preserves empty wakeup_participant_ids
       assert {:ok, hop9_replay} =
                ConversationServer.append_group_conversation_message(f.group, conv_id, hop9_attrs)
 
       assert hop9_replay["message_id"] == hop9_first["message_id"]
 
-      assert is_nil(hop9_replay["wakeup_participant_ids"]) or
-               hop9_replay["wakeup_participant_ids"] == []
+      {:ok, hop9_replay_msg} =
+        Conversations.get_group_conversation_message(f.group, conv_id, hop9_replay["message_id"])
 
-      {:ok, all_msgs} =
-        Conversations.list_group_conversation_messages(f.group, conv_id, limit: 50)
-
-      cap_notices =
-        Enum.filter(all_msgs, &(get_in(&1, ["metadata", "message_type"]) == "worker_handoff_cap"))
-
-      assert length(cap_notices) == 1
-
-      assert get_in(hd(cap_notices), ["metadata", "wake_targets"]) == [
-               parts.router["participant_id"]
-             ]
+      assert get_in(hop9_replay_msg, ["metadata", "wake_targets"]) == [reviewer["participant_id"]]
     end
 
     test "item 5: multi-session task.create with runs_on kind=default succeeds when group default is Salix",
@@ -2978,6 +2927,318 @@ defmodule SalixIM.MultiSessionTaskTest do
 
       {:ok, after_repeat} = Conversations.get_group_conversation(f.group, conv_id)
       assert after_repeat["membership_revision"] == rev_after_deact
+    end
+  end
+
+  describe "router manual exposure and tool dispatch" do
+    test "Router can dispatch task.create(sessions) and task.add_session through SalixAgent.Tools",
+         f do
+      assert {:ok, source_conv} =
+               ConversationServer.create_group_conversation(f.group, %{
+                 "kind" => "user_chat",
+                 "title" => "Source chat"
+               })
+
+      assert {:ok, _} =
+               ConversationServer.ensure_group_conversation_user_participant(
+                 f.group,
+                 source_conv["conversation_id"],
+                 %{
+                   "actor_type" => "user",
+                   "user_id" => f.owner_user,
+                   "role_label" => "member"
+                 }
+               )
+
+      assert {:ok, source_msg} =
+               ConversationServer.append_group_conversation_message(
+                 f.group,
+                 source_conv["conversation_id"],
+                 %{
+                   "actor_type" => "user",
+                   "user_id" => f.owner_user,
+                   "content" => "Please build this with a reviewer."
+                 }
+               )
+
+      router_base_ctx =
+        %{
+          agent_id: f.router,
+          tenant_id: f.tenant,
+          group_id: f.group,
+          session_id: f.router_session,
+          role: "router",
+          runtime_kind: :internal,
+          trusted_origin: %{
+            "kind" => "human",
+            "provider" => "internal",
+            "conversation_id" => source_conv["conversation_id"],
+            "source_message_id" => source_msg["message_id"],
+            "sender_id" => f.owner_user,
+            "user_id" => f.owner_user
+          }
+        }
+        |> SalixAgent.TestSupport.with_plugin_projection()
+
+      router_disclosure =
+        SalixAgent.ToolDisclosure.materialize("router", :internal, router_base_ctx)
+
+      router_ctx = Map.put(router_base_ctx, :tool_disclosure, router_disclosure)
+
+      assert Enum.any?(
+               router_disclosure["tools"],
+               &(&1["name"] == "im_api.internal.task.add_session" and &1["callable"] == true)
+             )
+
+      [create_res] =
+        SalixAgent.Tools.execute(
+          [
+            %{
+              "id" => "tc_multi_create",
+              "name" => "im_api.internal.task.create",
+              "args" => %{
+                "connect_id" => "internal",
+                "agent_id" => f.worker,
+                "runs_on" => %{"kind" => "salix"},
+                "title" => "Reviewed build",
+                "content" => "Implement the feature and have @reviewer audit it.",
+                "sessions" => [
+                  %{
+                    "slot" => "lead",
+                    "label" => "Lead",
+                    "primary" => true,
+                    "role" => "Implement the change and respond to @reviewer."
+                  },
+                  %{
+                    "slot" => "reviewer",
+                    "label" => "Reviewer",
+                    "role" => "Independently review @lead's work."
+                  }
+                ],
+                "initial_wake" => "primary"
+              }
+            }
+          ],
+          router_ctx
+        )
+
+      assert create_res.error == false, inspect(create_res)
+      created = Jason.decode!(create_res.content)
+      conv_id = created["conversation_id"]
+      assert is_binary(conv_id)
+
+      {:ok, conv} = Conversations.get_group_conversation(f.group, conv_id)
+      assert conv["multi_session"] == true
+
+      [add_res] =
+        SalixAgent.Tools.execute(
+          [
+            %{
+              "id" => "tc_multi_add",
+              "name" => "im_api.internal.task.add_session",
+              "args" => %{
+                "connect_id" => "internal",
+                "conversation_id" => conv_id,
+                "slot" => "security",
+                "label" => "Security",
+                "role" => "Audit security boundaries."
+              }
+            }
+          ],
+          router_ctx
+        )
+
+      assert add_res.error == false, inspect(add_res)
+      added = Jason.decode!(add_res.content)
+      assert added["added"] == true
+      assert added["slot"] == "security"
+
+      # Workers cannot discover or invoke im_api.internal.task.add_session.
+      worker_base_ctx =
+        %{
+          agent_id: f.worker,
+          tenant_id: f.tenant,
+          group_id: f.group,
+          session_id: "sess_worker_1",
+          role: "worker",
+          runtime_kind: :internal
+        }
+        |> SalixAgent.TestSupport.with_plugin_projection()
+
+      worker_disclosure =
+        SalixAgent.ToolDisclosure.materialize("worker", :internal, worker_base_ctx)
+
+      worker_ctx = Map.put(worker_base_ctx, :tool_disclosure, worker_disclosure)
+
+      refute Enum.any?(
+               worker_disclosure["tools"],
+               &(&1["name"] == "im_api.internal.task.add_session" and &1["callable"] == true)
+             )
+
+      [denied_res] =
+        SalixAgent.Tools.execute(
+          [
+            %{
+              "id" => "tc_worker_add",
+              "name" => "im_api.internal.task.add_session",
+              "args" => %{
+                "connect_id" => "internal",
+                "conversation_id" => conv_id,
+                "slot" => "helper"
+              }
+            }
+          ],
+          worker_ctx
+        )
+
+      assert denied_res.status == "guidance"
+      assert Jason.decode!(denied_res.content)["error"] == "tool is not callable in this session"
+    end
+
+    test "end-to-end group-chat loop: symmetric routing, all_done does not override @slot, unaddressed wakes everyone",
+         f do
+      router_base_ctx =
+        %{
+          agent_id: f.router,
+          tenant_id: f.tenant,
+          group_id: f.group,
+          session_id: "sess_router_e2e_loop",
+          role: "router",
+          runtime_kind: :internal
+        }
+        |> SalixAgent.TestSupport.with_plugin_projection()
+
+      router_disclosure =
+        SalixAgent.ToolDisclosure.materialize("router", :internal, router_base_ctx)
+
+      router_ctx = Map.put(router_base_ctx, :tool_disclosure, router_disclosure)
+
+      [create_res] =
+        SalixAgent.Tools.execute(
+          [
+            %{
+              "id" => "tc_e2e_create",
+              "name" => "im_api.internal.task.create",
+              "args" => %{
+                "connect_id" => "internal",
+                "agent_id" => f.worker,
+                "title" => "Group chat E2E loop",
+                "content" => "Implement and verify the change.",
+                "runs_on" => %{"kind" => "salix"},
+                "initial_wake" => "primary",
+                "sessions" => [
+                  %{"slot" => "lead", "primary" => true, "role" => "Implement change."},
+                  %{"slot" => "reviewer", "role" => "Review change."}
+                ]
+              }
+            }
+          ],
+          router_ctx
+        )
+
+      assert create_res.error == false, inspect(create_res)
+      conv_id = Jason.decode!(create_res.content)["conversation_id"]
+      assert is_binary(conv_id)
+
+      parts = participants_by_role(f, conv_id)
+      lead = parts.primary
+      [reviewer] = parts.secondaries
+      router_part = parts.router
+      assert is_map(lead) and is_map(reviewer) and is_map(router_part)
+
+      # Initial delegation wakes ONLY @lead when initial_wake: "primary" is explicitly requested.
+      {:ok, initial_msgs} = Conversations.list_group_conversation_messages(f.group, conv_id)
+      delegation = List.first(initial_msgs)
+      assert get_in(delegation, ["metadata", "wake_targets"]) == [lead["participant_id"]]
+
+      # 1. @lead posts "@reviewer ..." with declared="all_done" -> wakes ONLY @reviewer.
+      {:ok, lead_handoff} =
+        SalixIM.ConversationServer.append_group_conversation_agent_message(
+          f.group,
+          conv_id,
+          lead["agent_id"],
+          %{
+            "kind" => "message",
+            "actor_type" => "agent",
+            "agent_id" => lead["agent_id"],
+            "participant_id" => lead["participant_id"],
+            "content" => "@reviewer Ready for your look.",
+            "client_request_id" => "e2e_hop_1",
+            "metadata" => %{"declared" => "all_done"}
+          }
+        )
+
+      {:ok, msgs_1} = Conversations.list_group_conversation_messages(f.group, conv_id)
+      hop1 = Enum.find(msgs_1, &(&1["seq"] == lead_handoff["seq"]))
+      assert get_in(hop1, ["metadata", "wake_targets"]) == [reviewer["participant_id"]]
+      refute router_part["participant_id"] in get_in(hop1, ["metadata", "wake_targets"])
+
+      # 2. @reviewer replies "@lead ..." with declared="all_done" -> wakes ONLY @lead.
+      {:ok, rev_reply} =
+        SalixIM.ConversationServer.append_group_conversation_agent_message(
+          f.group,
+          conv_id,
+          reviewer["agent_id"],
+          %{
+            "kind" => "message",
+            "actor_type" => "agent",
+            "agent_id" => reviewer["agent_id"],
+            "participant_id" => reviewer["participant_id"],
+            "content" => "@lead Found one edge case to tighten.",
+            "client_request_id" => "e2e_hop_2",
+            "metadata" => %{"declared" => "all_done"}
+          }
+        )
+
+      {:ok, msgs_2} = Conversations.list_group_conversation_messages(f.group, conv_id)
+      hop2 = Enum.find(msgs_2, &(&1["seq"] == rev_reply["seq"]))
+      assert get_in(hop2, ["metadata", "wake_targets"]) == [lead["participant_id"]]
+
+      # 3. @reviewer posts unaddressed message -> wakes EVERYONE else (@lead + Router).
+      {:ok, rev_broad} =
+        SalixIM.ConversationServer.append_group_conversation_agent_message(
+          f.group,
+          conv_id,
+          reviewer["agent_id"],
+          %{
+            "kind" => "message",
+            "actor_type" => "agent",
+            "agent_id" => reviewer["agent_id"],
+            "participant_id" => reviewer["participant_id"],
+            "content" => "LGTM from my side.",
+            "client_request_id" => "e2e_hop_3",
+            "metadata" => %{"declared" => "all_done"}
+          }
+        )
+
+      {:ok, msgs_3} = Conversations.list_group_conversation_messages(f.group, conv_id)
+      hop3 = Enum.find(msgs_3, &(&1["seq"] == rev_broad["seq"]))
+
+      assert MapSet.new(get_in(hop3, ["metadata", "wake_targets"])) ==
+               MapSet.new([lead["participant_id"], router_part["participant_id"]])
+
+      # 4. @lead posts unaddressed final update with declared="all_done" -> wakes EVERYONE else (@reviewer + Router).
+      {:ok, lead_final} =
+        SalixIM.ConversationServer.append_group_conversation_agent_message(
+          f.group,
+          conv_id,
+          lead["agent_id"],
+          %{
+            "kind" => "message",
+            "actor_type" => "agent",
+            "agent_id" => lead["agent_id"],
+            "participant_id" => lead["participant_id"],
+            "content" => "All checks passed and ready to wrap up.",
+            "client_request_id" => "e2e_hop_4",
+            "metadata" => %{"declared" => "all_done"}
+          }
+        )
+
+      {:ok, msgs_4} = Conversations.list_group_conversation_messages(f.group, conv_id)
+      hop4 = Enum.find(msgs_4, &(&1["seq"] == lead_final["seq"]))
+
+      assert MapSet.new(get_in(hop4, ["metadata", "wake_targets"])) ==
+               MapSet.new([reviewer["participant_id"], router_part["participant_id"]])
     end
   end
 

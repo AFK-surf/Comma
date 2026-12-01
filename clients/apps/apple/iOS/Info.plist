@@ -51,6 +51,8 @@
 	<string>Lets an Agent read your location while you use Comma, when it needs to know where you are, and with each message you send while Share location is on.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Talk with Comma in a voice call, or dictate a message.</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>Save the share images you make from your chats to your Photos.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>Show your recent photos so you can send them in your chat.</string>
 	<key>NSSupportsLiveActivities</key>

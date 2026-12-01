@@ -234,6 +234,22 @@ export const TOPICS = {
   teamWorkspaceInvitations: {},
   /** Same-org colleagues for a team workspace (`workspace`: team workspace id, or active). */
   teamColleagues: { workspace: ["string", "def"] },
+  /**
+   * Settings › Team Workspace: the org overview of a Team Workspace the account works in (`GET …/team-admin/overview`).
+   * Read when first shown, on `teamAdmin.refresh`, and after each `teamAdmin.*` write.
+   */
+  teamAdmin: { workspace: ["string", "req"] },
+  /**
+   * Settings › Team Workspace › Members: one page of the org member directory (`GET …/team-admin/members`), at most
+   * `limit` (1–100, default 50) rows from `offset`, matching `query` (email or name). Read when first shown, on
+   * `teamAdmin.refresh`, and after each member write.
+   */
+  teamAdminMembers: {
+    workspace: ["string", "req"],
+    query: ["string", "def"],
+    offset: ["string", "def"],
+    limit: ["string", "def"],
+  },
   /** The signed-in account's profile (kept on the device; read again whenever a surface first shows it). */
   profile: {},
   /** The account's open sessions, this one first (read whenever a surface first shows it). */
@@ -796,8 +812,19 @@ export interface McpServer {
 export interface McpServersValue {
   /** Null until the first read. */
   servers: McpServer[] | null;
+  /** Omitted outside Team Workspaces and by servers that do not return the organization catalog. */
+  organizationServers?: OrganizationMcpServer[];
   /** The last read failed. */
   error: "load_failed" | null;
+}
+
+export interface OrganizationMcpServer {
+  id: string;
+  name: string;
+  url: string | null;
+  transport: string | null;
+  bound: boolean;
+  bound_groups_count: number;
 }
 
 /** Why an install or reconnect failed, as the UI words it. */
@@ -1571,10 +1598,10 @@ export type TaskRequestStatus =
 /**
  * Where an accepted request's Task runs, as the New task window chooses it: Comma's cloud (on a catalog model, or the
  * workspace's Task model without one), a coding sandbox with a GitHub repository, or one of the workspace's stations
- * on one of its runtimes.
+ * on one of its runtimes. A null cloud model chooses the built-in model explicitly.
  */
 export type TaskRequestRun =
-  | { kind: "cloud"; model?: string }
+  | { kind: "cloud"; model?: string | null }
   | {
       kind: "sandbox";
       repo: { owner: string; name: string; baseRef?: string };
@@ -2751,7 +2778,9 @@ export type FileSource =
       revision: string;
     }
   /** The avatar of a person on a link preview, by the reference the preview carries (`avatarRef`). */
-  | { source: "link-preview-avatar"; ref: string };
+  | { source: "link-preview-avatar"; ref: string }
+  /** A Team Workspace's org icon, at the `icon_hash` its overview names (`revision`). */
+  | { source: "team-icon"; workspace: string; revision: string };
 
 /** A chat file's bytes, and the type the server gave them ("" when none). */
 export interface FileBytes {
@@ -3058,6 +3087,11 @@ export interface WorkspaceChatValue {
   provisioning?: { workspaceId: string; groupId: string; retryAfterSeconds: number };
 }
 
+export {
+  getWorkspaceCapabilities,
+  type WorkspaceCapability,
+} from "./workspace-capabilities.ts";
+
 export type WorkspaceKind = "standard" | "guest" | "team";
 
 export interface WorkspaceSummary {
@@ -3067,7 +3101,41 @@ export interface WorkspaceSummary {
   kind?: WorkspaceKind | undefined;
   orgId?: string | null | undefined;
   orgName?: string | null | undefined;
+  /** A Team Workspace's org: none on other kinds, and from a server before them. */
+  orgSlug?: string | undefined;
+  /** Its org icon, a `/v1` path versioned by `orgIconHash`. */
+  orgIconUrl?: string | undefined;
+  orgIconHash?: string | undefined;
+  /** For showing or hiding admin UI only: the server authorizes every org change itself. */
+  orgRole?: "owner" | "admin" | "member" | undefined;
+  orgStatus?: string | undefined;
   cftConnected?: boolean | undefined;
+}
+
+/**
+ * The name a workspace is shown by wherever several are told apart: a team workspace by its organization, a guest
+ * workspace by its own name, the person's own by `personal` (in the reader's language).
+ */
+export function workspaceLabel(
+  workspace: Pick<WorkspaceSummary, "kind" | "name" | "orgName">,
+  personal: string
+): string {
+  if (workspace.kind === "team") return workspace.orgName || workspace.name || personal;
+  if (workspace.kind === "guest") return workspace.name || personal;
+  return personal;
+}
+
+/**
+ * A workspace's name with who pays for what is done in it, where a send or a call starts: a team workspace says its
+ * organization pays (`Acme · Company funded`), the person's own needs no more than its name.
+ */
+export function workspaceFundedLabel(
+  workspace: Pick<WorkspaceSummary, "kind" | "name" | "orgName">,
+  personal: string,
+  companyFunded: string
+): string {
+  const label = workspaceLabel(workspace, personal);
+  return workspace.kind === "team" ? `${label} · ${companyFunded}` : label;
 }
 
 /** `workspace`: null when the account has none. */
@@ -3079,12 +3147,19 @@ export interface ResolvedWorkspace {
    * first one taken by default.
    */
   selected?: boolean;
+  /**
+   * The team workspace the app worked in left the account's list (the person left the organization or was removed).
+   * `workspace` is then null and nothing falls back to another workspace until one is selected (`workspace.select`).
+   */
+  lost?: WorkspaceSummary;
 }
 
 export interface WorkspacesValue {
   status: "loading" | "ready" | "error";
   activeWorkspaceId: string | null;
   workspaces: WorkspaceSummary[];
+  /** As `ResolvedWorkspace.lost`: `activeWorkspaceId` is then null. */
+  lost?: WorkspaceSummary;
 }
 
 export interface TeamWorkspaceInvitation {
@@ -3094,6 +3169,22 @@ export interface TeamWorkspaceInvitation {
   orgName: string;
   commaEmail: string;
   invitedAt: string | null;
+  /** The admin who sent the invitation; null when unknown. */
+  invitedByName: string | null;
+  invitedByEmail: string | null;
+}
+
+/** What `teamWorkspaces.checkSlug` answers: the slug as the server keeps it, and why it is not free. */
+export interface TeamWorkspaceSlugAvailability {
+  available: boolean;
+  normalizedSlug: string;
+  reason: "invalid_format" | "reserved" | "taken" | null;
+}
+
+/** A Team Workspace `teamWorkspaces.create` made, with its Organization. */
+export interface CreatedTeamWorkspace {
+  workspace: WorkspaceSummary;
+  organization: { id: string; name: string; slug: string };
 }
 
 export interface TeamWorkspaceInvitationsValue {
@@ -3116,6 +3207,274 @@ export interface TeamColleaguesValue {
   workspaceId: string | null;
   colleagues: TeamColleague[];
 }
+
+/** A person's role in a Comma for Teams organization. */
+export type TeamOrgRole = "owner" | "admin" | "member";
+
+/** A model the org allows or defaults to, as CFT labels it. `choice` is the stored choice, sent back as it is. */
+export interface TeamAdminModelOption {
+  key: string | null;
+  label: string | null;
+  choice: unknown;
+}
+
+/** The org profile of a Team Workspace's organization (`overview.general`). Every member sees it. */
+export interface TeamAdminGeneral {
+  org_id: string;
+  name: string;
+  slug: string;
+  status?: string | null | undefined;
+  default_locale: string | null;
+  has_icon: boolean;
+  /** Changes with the icon: the revision a surface reads the icon at (`team-icon` file source). */
+  icon_hash: string | null;
+  icon_etag?: string | null | undefined;
+  my_role: TeamOrgRole;
+  member_count: number;
+  owner_count: number;
+  admin_count: number;
+  billing_tier: "managed" | "self_serve" | "unmanaged" | null;
+  billing_available: boolean;
+  subscription_active: boolean | null;
+  seat_limit: number | null;
+  /** The CFT dashboard sign-in link for this org (its settings for an owner or admin); null when not configured. */
+  cft_dashboard_url: string | null;
+}
+
+/** Seat accounting: a seat is an org membership; a Team Workspace binding takes no further seat. */
+export interface TeamAdminSeats {
+  seat_consumption_rule: string;
+  /** Null for an unmanaged org or while billing is unknown; 0 for self-serve. */
+  purchased_seats: number | null;
+  directory_member_count: number;
+  occupied_seats: number;
+  /** Managed orgs only. */
+  remaining_seats: number | null;
+  over_purchased_seats: boolean;
+  active_bindings_count: number;
+  pending_bindings_count: number;
+}
+
+export interface TeamAdminCapabilities {
+  can_update_org: boolean;
+  can_manage_members: boolean;
+  can_manage_models: boolean;
+  /** False for the org's only owner, who must hand the role on first. */
+  can_leave_org: boolean;
+  is_sole_owner: boolean;
+}
+
+export interface TeamAdminModelPolicy {
+  /** Empty: every model is allowed. */
+  allowed_models: TeamAdminModelOption[];
+  default_router_model: TeamAdminModelOption | null;
+  default_task_model: TeamAdminModelOption | null;
+}
+
+/** The live role's capabilities; the model policy and counts for an owner or admin only (null for a member). */
+export interface TeamAdminPermissions {
+  my_role: TeamOrgRole;
+  capabilities: TeamAdminCapabilities;
+  model_policy: TeamAdminModelPolicy | null;
+  department_count: number | null;
+  search_grant_count: number | null;
+}
+
+/** Whether SSO is on; its connection summary for an owner or admin only. No secret is ever in it. */
+export interface TeamAdminSecurity {
+  sso_enabled: boolean;
+  provider?: string | null | undefined;
+  allowed_domains?: string[] | undefined;
+  default_role?: string | null | undefined;
+  client_secret_configured?: boolean | undefined;
+  last_verified_at?: string | null | undefined;
+  cft_security_url?: string | null | undefined;
+}
+
+export type TeamAdminPoolStatus =
+  | "not_provisioned"
+  | "no_active_window"
+  | "active"
+  | "exhausted";
+
+/** The org credit pool this period. Credits are millionths of a US dollar; the amounts for an owner or admin only. */
+export interface TeamAdminPool {
+  status: TeamAdminPoolStatus;
+  period_start: string | null;
+  period_end: string | null;
+  granted_credits?: number | undefined;
+  used_credits?: number | undefined;
+  remaining_credits?: number | undefined;
+  default_member_cap_credits?: number | undefined;
+}
+
+/** The viewer's own monthly cap and use in this Team Workspace. */
+export interface TeamAdminMemberUsage {
+  status?: string | null | undefined;
+  cap_credits: number | null;
+  cap_is_custom: boolean;
+  monthly_used_credits: number;
+  remaining_credits: number | null;
+  effective_remaining_credits?: number | null | undefined;
+}
+
+/** `team_pool_exhausted` wins over `member_cap_exhausted`: an empty pool refuses every member. */
+export type TeamAdminExhaustion =
+  | "none"
+  | "team_pool_exhausted"
+  | "member_cap_exhausted";
+
+export interface TeamAdminUsage {
+  billing_tier: "managed" | "self_serve" | "unmanaged" | null;
+  /** A self-serve org: the place to offer the upgrade to a managed plan. */
+  upgrade_placeholder: boolean;
+  payer_label_kind: string;
+  /** False while the usage snapshot cannot be read. */
+  available: boolean;
+  pool: TeamAdminPool | null;
+  me: TeamAdminMemberUsage | null;
+  exhaustion_state: TeamAdminExhaustion | null;
+}
+
+/** This Workspace's own plugins (Comma side); `available: false` when they could not be read. */
+export interface TeamAdminPlugins {
+  available: boolean;
+  catalog_count?: number | undefined;
+  installed_count?: number | undefined;
+  installed?:
+    | { id: string; name: string; category?: string | null | undefined }[]
+    | undefined;
+}
+
+export interface TeamAdminSkills {
+  available: boolean;
+  count?: number | undefined;
+}
+
+export interface TeamAdminMcp {
+  available: boolean;
+  count?: number | undefined;
+  by_status?:
+    | { connected: number; needs_authorization: number; failed: number }
+    | undefined;
+  servers?:
+    | { id: string; name: string; status: string; tools?: number | undefined }[]
+    | undefined;
+}
+
+/** `GET /v1/comma/workspaces/:ws/team-admin/overview`, shaped by the viewer's live role. */
+export interface TeamAdminOverview {
+  workspace_id: string;
+  general: TeamAdminGeneral;
+  seats: TeamAdminSeats;
+  permissions: TeamAdminPermissions;
+  security: TeamAdminSecurity;
+  usage: TeamAdminUsage;
+  plugins: TeamAdminPlugins;
+  skills: TeamAdminSkills;
+  mcp: TeamAdminMcp;
+}
+
+/**
+ * `teamAdmin`: `overview` is the last one read (kept through a failed read). `error`: the code of the last failed read
+ * (`forbidden`, `not_team_workspace`, `bft_subsystem_unavailable`…), null after a read succeeds.
+ */
+export interface TeamAdminValue {
+  status: "loading" | "ready" | "error";
+  workspace: string;
+  overview: TeamAdminOverview | null;
+  error: string | null;
+}
+
+export interface TeamAdminMemberBinding {
+  binding_id: string;
+  binding_status: string;
+  binding_version: number;
+  comma_email: string | null;
+  team_workspace_id: string | null;
+}
+
+/** One member row. The detail fields only on every row for an owner or admin, and on the viewer's own row. */
+export interface TeamAdminMember {
+  bft_user_id: string;
+  name: string | null;
+  email: string | null;
+  role: TeamOrgRole;
+  joined_at: string | null;
+  is_self: boolean;
+  user_status?: string | null | undefined;
+  sso_provider?: string | null | undefined;
+  binding?: TeamAdminMemberBinding | null | undefined;
+  usage?:
+    | {
+        cap_credits: number | null;
+        cap_is_custom: boolean;
+        monthly_used_credits: number;
+        remaining_credits: number | null;
+      }
+    | null
+    | undefined;
+}
+
+export interface TeamAdminMemberPage {
+  view: "admin" | "directory";
+  members: TeamAdminMember[];
+  total: number;
+  limit: number;
+  offset: number;
+  next_offset: number | null;
+  query: string | null;
+}
+
+/** `teamAdminMembers`: as `teamAdmin`, for one page of the member directory. */
+export interface TeamAdminMembersValue {
+  status: "loading" | "ready" | "error";
+  workspace: string;
+  page: TeamAdminMemberPage | null;
+  error: string | null;
+}
+
+/** `PATCH …/team-admin/general` answer: the org profile as saved. */
+export interface TeamAdminGeneralSaved {
+  org_id: string;
+  name: string;
+  slug: string;
+  default_locale: string | null;
+  has_icon: boolean;
+  icon_hash: string | null;
+  team_projection_version: number;
+}
+
+/** `PATCH …/team-admin/models` answer: the model policy as saved (stored choices). */
+export interface TeamAdminModelsSaved {
+  org_id: string;
+  allowed_models: unknown[];
+  default_router_model: unknown;
+  default_task_model: unknown;
+  team_projection_version: number;
+}
+
+/** Why a slug cannot be taken; null when it can. */
+export type TeamSlugUnavailable = "invalid_format" | "reserved" | "taken";
+
+export interface TeamSlugAvailability {
+  /** The slug as CFT normalized it. */
+  slug: string;
+  available: boolean;
+  reason: TeamSlugUnavailable | null;
+}
+
+/** `POST /v1/comma/workspaces/:ws/leave` answer: the account left the org; the Workspace is suspended. */
+export interface TeamWorkspaceLeft {
+  status: string;
+  org_id: string;
+  workspace_id: string;
+  binding_version: number | null;
+  sync: string | null;
+}
+
+/** A member write's answer as CFT gives it (`member`, `outcome`, `removed`, `sync`); read again after it. */
+export type TeamAdminMemberWrite = Record<string, unknown>;
 
 /** The signed-in account's profile. `locale`: the account's app language, null until a device reports one. */
 export interface Profile {
@@ -3456,6 +3815,8 @@ export interface AgentModels {
   agents: { router: SettingsAgent };
   /** The workspace's default Task model. */
   task_model: { selection: TaskModelSelection };
+  /** The catalog models a Team Workspace can run on the platform. Absent in other Workspaces. */
+  cloud_task_model_ids?: string[] | undefined;
   /**
    * The workspace's default place to run Tasks; Comma's cloud when a server does not say. `sandboxes` is true where
    * the deployment has Task sandboxes: a sandbox is then a place to offer, and the Cloud VM is retired.
@@ -3585,6 +3946,23 @@ export type ShownModel = CatalogModel & {
   serving: string[];
 };
 
+/** A cloud Task can choose a catalog model or the built-in model. */
+export type CloudTaskModel =
+  | Pick<CatalogModel, "id" | "name" | "vendor">
+  | { id: null; explicit?: true };
+
+/** The order of sandbox runtimes in the task picker, including with older servers. */
+export const SANDBOX_TASK_RUNTIMES = ["codex", "claude"] as const;
+
+/** A runtime default or a model on a selected subscription. */
+export interface SandboxTaskRun {
+  runtime: (typeof SANDBOX_TASK_RUNTIMES)[number];
+  accountId?: string;
+  accountName?: string;
+  model?: string;
+  modelName?: string;
+}
+
 /** One tile in the Add profile grid. A vendor whose plan can stand in for an API key carries both sources. */
 export interface ProviderPreset {
   id: string;
@@ -3617,6 +3995,8 @@ export interface ModelsValue {
   /** Another page of profiles is there (`models.moreProfiles`). */
   moreProfiles: boolean;
   models: ShownModel[];
+  cloudTaskModels: CloudTaskModel[];
+  sandboxTaskRuns: SandboxTaskRun[];
   agents: AgentModels | null;
   error: boolean;
 }
@@ -4061,6 +4441,8 @@ export interface TopicValues {
   workspaces: WorkspacesValue;
   teamWorkspaceInvitations: TeamWorkspaceInvitationsValue;
   teamColleagues: TeamColleaguesValue;
+  teamAdmin: TeamAdminValue;
+  teamAdminMembers: TeamAdminMembersValue;
   marks: MarksValue;
   /** None: 自动. */
   screenQuality: { quality: ScreenQuality | null };
@@ -4547,6 +4929,25 @@ export interface Calls {
     result: { authorizationUrl?: string };
   };
   "mcpServer.remove": { params: { workspace: string; server: string }; result: null };
+  "mcpServer.bind": {
+    params: { workspace: string; server: string };
+    result: { authorizationUrl?: string };
+  };
+  "mcpServer.editDefinition": {
+    params: {
+      workspace: string;
+      server: string;
+      name: string;
+      url: string;
+      transport: string;
+    };
+    result: null;
+  };
+  "mcpServer.removeDefinition": {
+    params: { workspace: string; server: string };
+    result: null;
+  };
+  "mcpServers.refresh": { params: { workspace: string }; result: null };
   /** Turns one tool group of an installed plugin on or off for the workspace (`pluginToolGroups`). */
   "plugin.toolGroup.set": {
     params: { workspace: string; plugin: string; group: string; enabled: boolean };
@@ -4874,6 +5275,95 @@ export interface Calls {
   "teamWorkspaceInvitations.decline": {
     params: { bindingId: string; bindingVersion: number };
     result: null;
+  };
+  /** Reads every shown `teamAdmin` and `teamAdminMembers` of `workspace` again. */
+  "teamAdmin.refresh": { params: { workspace: string }; result: null };
+  /**
+   * Saves the org profile (owner or admin): only the given fields change. `icon`: an inline PNG, JPEG, GIF or WebP data
+   * URL of at most 512,000 characters, or null to clear it. Fails with the server's code (`slug_taken`,
+   * `reserved_slug`, `invalid_slug`, `invalid_name`, `invalid_icon`, `invalid_locale`, `insufficient_role`…).
+   */
+  "teamAdmin.updateGeneral": {
+    params: {
+      workspace: string;
+      name?: string;
+      slug?: string;
+      icon?: string | null;
+      defaultLocale?: string | null;
+    };
+    result: TeamAdminGeneralSaved;
+  };
+  /** Saves the org model policy (owner or admin): `allowedModels` `[]` allows every model; a default null is the platform's. */
+  "teamAdmin.updateModels": {
+    params: {
+      workspace: string;
+      allowedModels?: unknown[];
+      defaultRouterModel?: unknown;
+      defaultTaskModel?: unknown;
+    };
+    result: TeamAdminModelsSaved;
+  };
+  /** Whether a new org slug can be taken (rate limited per account: fails with `rate_limited`). */
+  "teamAdmin.checkSlug": { params: { slug: string }; result: TeamSlugAvailability };
+  /**
+   * The account leaves the org of Team Workspace `workspace`, which suspends that Workspace (its data stays for a
+   * re-invite); the workspace list is read again. Fails with `sole_owner_must_transfer` for the org's only owner.
+   */
+  "teamAdmin.leave": { params: { workspace: string }; result: TeamWorkspaceLeft };
+  /** Invites a person to the org with a Team Workspace (owner or admin; `role` admin needs an owner). */
+  "teamAdmin.inviteMember": {
+    params: {
+      workspace: string;
+      email: string;
+      role?: TeamOrgRole;
+      commaEmail?: string;
+      capCredits?: number;
+    };
+    result: TeamAdminMemberWrite;
+  };
+  /** Changes a member's org role. Fails with `last_owner` for the only owner. */
+  "teamAdmin.updateMemberRole": {
+    params: { workspace: string; bftUserId: string; role: TeamOrgRole };
+    result: TeamAdminMemberWrite;
+  };
+  /** Sets a member's monthly credit cap, or resets it to the org default (`resetToDefault`). */
+  "teamAdmin.updateMemberCap": {
+    params: {
+      workspace: string;
+      bftUserId: string;
+      capCredits?: number;
+      resetToDefault?: boolean;
+    };
+    result: TeamAdminMemberWrite;
+  };
+  /** Suspends a member's Team Workspace and keeps the membership. */
+  "teamAdmin.unbindMember": {
+    params: { workspace: string; bftUserId: string };
+    result: TeamAdminMemberWrite;
+  };
+  /** Removes a member from the org. */
+  "teamAdmin.removeMember": {
+    params: { workspace: string; bftUserId: string };
+    result: TeamAdminMemberWrite;
+  };
+  /**
+   * Whether a new Team Workspace can take `slug` (`GET /v1/comma/me/team-workspaces/slug-availability`). A slug out of
+   * format is answered `invalid_format` without asking the server.
+   */
+  "teamWorkspaces.checkSlug": {
+    params: { slug: string };
+    result: TeamWorkspaceSlugAvailability;
+  };
+  /**
+   * Creates a self-serve Team Workspace and its Organization (`POST /v1/comma/me/team-workspaces`), then reads the
+   * workspace list again and makes the new workspace the one the app works in. A repeat with the same name and slug
+   * after a failure sends the same idempotency key, so it resumes the same Organization. Fails with the server's code:
+   * `invalid_name`, `invalid_slug`, `reserved_slug`, `slug_taken`, `idempotency_key_conflict`, `rate_limited`,
+   * `self_serve_org_limit_reached`, `forbidden`, or a 503 code.
+   */
+  "teamWorkspaces.create": {
+    params: { name: string; slug?: string };
+    result: CreatedTeamWorkspace;
   };
   /** Connects with a same-org colleague in a team workspace for People task requests. */
   "teamColleagues.connect": {
@@ -5295,7 +5785,8 @@ export interface Calls {
   "accountSessions.revokeOthers": { params: Record<string, never>; result: number };
   /**
    * Mails the account's email a code that confirms deleting the account. Refused (`subscription_active`) while a
-   * subscription still renews.
+   * subscription still renews, and (`sole_owner_must_transfer`, `detail: { orgs: string[] }` with the names the server
+   * gave, maybe none) while the account is the only owner of an organization.
    */
   "accountDeletion.requestCode": {
     params: Record<string, never>;
@@ -5304,7 +5795,7 @@ export interface Calls {
   /**
    * Confirms deletion with the mailed code; every session, this one too, then ends, and the server deletes the
    * account after seven days unless the person signs in again before then. Refused with
-   * `invalid_verification_code` (the session stays) or `subscription_active`.
+   * `invalid_verification_code` (the session stays), `subscription_active` or `sole_owner_must_transfer`.
    */
   "accountDeletion.delete": {
     params: { challengeId: string; code: string };
@@ -6070,8 +6561,11 @@ export interface Calls {
     };
     result: null;
   };
-  /** Turns sharing this device's position with each sent message on or off (`locationSharing`); off forgets it. */
-  "locationSharing.set": { params: { enabled: boolean }; result: null };
+  /** Turns sharing this device's position with each sent message on or off for a workspace (default: active workspace); off forgets it. */
+  "locationSharing.set": {
+    params: { enabled: boolean; workspace?: string };
+    result: null;
+  };
   /**
    * The phone's newest position (`readAt` epoch ms, `accuracy` metres) while sharing is on and the app is in front, or
    * null once it is not. Kept in memory only; ignored while sharing is off.
@@ -6766,7 +7260,8 @@ export interface Calls {
     params: {
       workspaceId: string;
       key: string;
-      model?: { id: string; name: string };
+      /** Null chooses the built-in model explicitly in a Team Workspace. */
+      model?: { id: string; name: string } | null;
       stillfail?: { deviceId: string; provider?: string; model?: string };
       text: string;
       uploads?: { name: string; path: string }[];
@@ -6976,6 +7471,11 @@ export interface Calls {
     };
     result: MeetingRecorderValue;
   };
+  /** Starts a recording on demand: records an offered meeting, or begins a manual session. */
+  "meetingRecorder.startManual": {
+    params: { generation: number };
+    result: MeetingRecorderValue;
+  };
   /** Records from another microphone (null: the system's default). */
   "meetingRecorder.selectMicrophone": {
     params: { deviceId: string | null; meetingKey: string; generation: number };
@@ -7135,6 +7635,9 @@ export const TOPIC_SPECS: Record<string, KeyedSpec> = {
     fields: { invitations: { key: ["bindingId", "bindingVersion"] } },
   },
   teamColleagues: { fields: { colleagues: { key: ["bftUserId"] } } },
+  teamAdminMembers: {
+    fields: { page: { fields: { members: { key: ["bft_user_id"] } } } },
+  },
   plugins: { fields: { plugins: byId, categories: byId } },
   onboardingApps: { fields: { rows: byId } },
   tasks: { fields: { items: byId, workspaces: byId } },
@@ -7160,7 +7663,7 @@ export const TOPIC_SPECS: Record<string, KeyedSpec> = {
   },
   pluginToolGroups: { fields: { groups: byId } },
   pluginStations: { fields: { stations: byId } },
-  mcpServers: { fields: { servers: byId } },
+  mcpServers: { fields: { servers: byId, organizationServers: byId } },
   taskSummaries: { fields: { summaries: byId } },
   stationTasks: { fields: { tasks: byId } },
   archivedTasks: { fields: { tasks: byId } },
@@ -7213,6 +7716,9 @@ export const TOPIC_SPECS: Record<string, KeyedSpec> = {
         },
       },
       models: byId,
+      cloudTaskModels: byId,
+      sandboxTaskRuns: byIndex,
+      agents: { fields: { cloud_task_model_ids: byIndex } },
     },
   },
   compute: {
@@ -7562,7 +8068,7 @@ export interface MeetingPresenceMeeting {
   bundleIdentifier: string;
   /** Stable for the lifetime of one call. */
   key: string;
-  kind: "native" | "browser";
+  kind: "native" | "browser" | "manual";
   name: string;
   processId: number;
   since: number;
@@ -7672,6 +8178,7 @@ export type ImGuestClaimRedeemResult =
       workspaceId: string | null;
       alreadyRedeemed: boolean;
       importStatus: string | null;
+      returnUrl: string | null;
     }
   | { status: "channel_already_linked"; provider: ImGuestProvider }
   | { status: "invalid" }

@@ -2,7 +2,7 @@ defmodule SalixAgent.TeamWorkspaceToolsAndMeteringTest do
   use ExUnit.Case, async: false
 
   alias SalixAgent.{BillingAvailability, LLMMetering, SessionActivity, ToolDisclosure, ToolPolicy}
-  alias SalixAgent.Tools.CftBridge
+  alias SalixAgent.Tools.{CftBridge, TeamWorkspaceAdmin}
 
   test "BillingAvailability.error/1 passes through exhaustion_scope, derives workspace_id from ba_team_ws_*, and builds funding" do
     err =
@@ -99,6 +99,96 @@ defmodule SalixAgent.TeamWorkspaceToolsAndMeteringTest do
 
     assert team_prompt =~ "cft.swarms"
     refute std_prompt =~ "cft.swarms"
+  end
+
+  test "team_workspace.* tools are listed only in an active Team Workspace and fail closed without an adapter" do
+    prev = SystemsRuntime.get_env(:salix_agent, :team_workspace_admin_adapter_mod)
+
+    on_exit(fn ->
+      if prev,
+        do: SystemsRuntime.put_env(:salix_agent, :team_workspace_admin_adapter_mod, prev),
+        else: SystemsRuntime.delete_env(:salix_agent, :team_workspace_admin_adapter_mod)
+    end)
+
+    names = fn ctx ->
+      disclosure =
+        ToolDisclosure.materialize_static("router", :internal, ctx)
+        |> Map.put("workspace_kind", ctx[:workspace_kind])
+
+      {disclosure["tools"]
+       |> Enum.map(& &1["name"])
+       |> Enum.filter(&(&1 =~ ~r/^team_workspace\./)),
+       ToolPolicy.session_prompt("router", %{}, nil, :internal, disclosure, %{})}
+    end
+
+    {active, active_prompt} =
+      names.(%{workspace_kind: "team", org_id: "org_1", workspace_status: "active"})
+
+    assert "team_workspace.overview" in active
+    assert "team_workspace.remove_member" in active
+    assert "team_workspace.update_models" in active
+    assert active_prompt =~ "team_workspace.list_members"
+
+    for ctx <- [
+          %{workspace_kind: "team", org_id: "org_1", workspace_status: "suspended"},
+          %{workspace_kind: "team", org_id: nil, workspace_status: "active"},
+          %{workspace_kind: "standard", workspace_status: "active"},
+          %{workspace_kind: "guest", workspace_status: "active"},
+          %{workspace_kind: "unknown", org_id: "org_1", workspace_status: "active"}
+        ] do
+      {listed, prompt} = names.(ctx)
+      assert listed == [], inspect(ctx)
+      refute prompt =~ "team_workspace."
+    end
+
+    SystemsRuntime.delete_env(:salix_agent, :team_workspace_admin_adapter_mod)
+
+    assert {:tool_failure, content, "bft_subsystem_unavailable", "user_reportable", _, []} =
+             TeamWorkspaceAdmin.remove_member(%{"bft_user_id" => "u_1"}, %{})
+
+    assert %{"code" => "bft_subsystem_unavailable"} = Jason.decode!(content)
+  end
+
+  # Owner decision, 2026-12-01: a Team Workspace runs only in the cloud. Its
+  # agents get no tool that installs, reaches or configures a member's own
+  # computer or its network; the sandbox's `env.*` tools stay.
+  test "a Team Workspace's agents get no tool that reaches a member's own computer" do
+    local =
+      ~w(device.create_station_install_command device.ask_local_account device.use_local_account
+         device.lan_discover device.lan_request device.lan_script device.lan_tcp_send
+         device.secret_save device.secret_list device.secret_delete)
+
+    for role <- ["router", "worker"] do
+      names = fn kind ->
+        role
+        |> ToolDisclosure.materialize_static(:internal, %{workspace_kind: kind, org_id: "org_1"})
+        |> Map.fetch!("tools")
+        |> Enum.map(& &1["name"])
+      end
+
+      team = names.("team")
+      standard = names.("standard")
+      guest = names.("guest")
+      standalone = names.(nil)
+      unknown = names.("unknown")
+
+      local_in_standard =
+        Enum.filter(standard, &(&1 in local or String.starts_with?(&1, "station.")))
+
+      assert local_in_standard != [], "#{role} has no local-computer tool to withhold"
+
+      for allowed <- [guest, standalone] do
+        assert Enum.filter(allowed, &(&1 in local or String.starts_with?(&1, "station."))) ==
+                 local_in_standard
+      end
+
+      for denied <- [team, unknown] do
+        assert Enum.filter(denied, &(&1 in local or String.starts_with?(&1, "station."))) == []
+      end
+
+      assert Enum.filter(standard, &String.starts_with?(&1, "env.")) ==
+               Enum.filter(team, &String.starts_with?(&1, "env."))
+    end
   end
 
   test "LLMMetering.platform_admit/1 and served_by/2 preserve authorized_at and binding_version on platform fallback" do

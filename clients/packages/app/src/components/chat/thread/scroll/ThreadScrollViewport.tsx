@@ -71,6 +71,8 @@ export function ThreadScrollViewport({
         edgeEffect="mask"
         edgeMask={edgeMask}
         freezeContentInlineSizeOnWindowResize={freezeContentInlineSizeOnWindowResize}
+        notifyContentResizeDuringWindowResize={!freezeContentInlineSizeOnWindowResize}
+        notifyViewportResizeDuringWindowResize={!freezeContentInlineSizeOnWindowResize}
         onContentResize={handleMeasuredContentResize}
         onMetricsChange={handleThreadMetrics}
         onPointerDownCapture={(event) => {

@@ -422,11 +422,13 @@ def loopRecord (state args : Term) : KernelM Term := do
     let providerMeta ← if terminal.truthy then
         settledCallMeta (← terminalProviderMeta providerMeta terminal terminalResult) terminal terminalResult
       else pure providerMeta
-    let assistant ← assistantEvent state spec facts aid (list []) providerMeta
+    let assistant := (← assistantEvent state spec facts aid (list []) providerMeta).put
+      (b "record_input_through") (i (first - 1))
     return .map [(b "record", .map [(b "leading", list leading), (b "assistant", assistant), (b "aid", aid),
       (b "base", i first)])]
   let recorded := orElse (RoundQuery.textKey spec "record_calls") calls
-  let assistant ← assistantEvent state spec facts aid recorded providerMeta
+  let assistant := (← assistantEvent state spec facts aid recorded providerMeta).put
+    (b "record_input_through") (i (first - 1))
   let activity := Term.map [(b "type", b "activity_status"), (b "session_id", ← field state "session_id"),
     (b "activity_status", ← activityPhase calls)]
   let scope ← roundScope state facts aid (i (wrap calls).length)

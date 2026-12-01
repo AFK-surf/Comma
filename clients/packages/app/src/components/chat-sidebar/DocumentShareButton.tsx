@@ -28,7 +28,7 @@ import {
   copyTextToClipboard,
   openUrlInExternalBrowser,
 } from "../chat/thread/inline/linkActions";
-import { useIsTeamScope } from "../activeWorkspace";
+import { useWorkspaceCapabilityInScope } from "../activeWorkspace";
 import { ShellIconButtonControl } from "../ShellIconButton";
 
 const SHARE_TOAST_ID = "document-share-feedback";
@@ -72,7 +72,7 @@ function DocumentShareDialog({
   };
   const { groupId, conversationId, fileName } = target;
   // A team workspace's document stays in its organization: it has no public link to read or make.
-  const team = useIsTeamScope({ groupId });
+  const publicShares = useWorkspaceCapabilityInScope("publicShares", { groupId });
   const read = useCallback(() => {
     let current = true;
     setShown({ status: "loading" });
@@ -92,7 +92,7 @@ function DocumentShareDialog({
       current = false;
     };
   }, [call, conversationId, fileName, groupId]);
-  useEffect(() => (team === false ? read() : undefined), [read, team]);
+  useEffect(() => (publicShares === true ? read() : undefined), [read, publicShares]);
 
   /** Makes a change of the link, and shows the link the server answered. */
   const run = async (change: () => Promise<DocumentShare | null>) => {
@@ -150,7 +150,7 @@ function DocumentShareDialog({
       title={messages.task_share_title({ title: fileName })}
     >
       <div className="flex w-full flex-col gap-xl" data-testid="document-share-dialog">
-        {team ? (
+        {publicShares === false ? (
           <p
             className="flex min-h-4xl items-center text-sm text-tertiary"
             data-testid="document-share-team-unavailable"

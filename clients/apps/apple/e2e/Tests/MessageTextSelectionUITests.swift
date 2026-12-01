@@ -1,7 +1,8 @@
 import XCTest
 
 /// Selecting text from a message's long-press menu opens the system edit menu bar automatically,
-/// without requiring an extra tap on the selected text.
+/// without requiring an extra tap on the selected text. The bar's Share as Image opens the system share sheet with
+/// the selection's share card, which Copy and Save Image take as a picture.
 @MainActor final class MessageTextSelectionUITests: XCTestCase {
     override func setUp() { continueAfterFailure = false }
 
@@ -20,8 +21,8 @@ import XCTest
         }
     }
 
-    func testSelectTextShowsSystemEditMenuAutomatically() throws {
-        let app = XCUIApplication.fixture(light: true, arguments: ["--launch-in-chat", "--hide-metrics"])
+    /// Selects message 28's text through its long-press menu.
+    private func selectText(_ app: XCUIApplication) -> XCUIElement {
         XCTAssertTrue(app.routerComposer.waitForExistence(timeout: 10))
 
         let message = bubble(app, 28)
@@ -38,6 +39,50 @@ import XCTest
 
         let selection = app.textViews["messageTextSelection"].firstMatch
         XCTAssertTrue(selection.waitForExistence(timeout: 5), "The bubble turns into selectable text")
+        return selection
+    }
+
+    /// Writes the screen to `$SHARE_SHOTS`, for looking at it; nothing when unset.
+    private func shot(_ name: String) {
+        guard let directory = ProcessInfo.processInfo.environment["SHARE_SHOTS"], !directory.isEmpty else { return }
+        try? FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
+        try? XCUIScreen.main.screenshot().pngRepresentation.write(to: URL(fileURLWithPath: directory).appendingPathComponent(name + ".png"))
+    }
+
+    func testShareAsImageOpensTheShareSheetWithCopyAndSaveImage() throws {
+        let app = XCUIApplication.fixture(light: true, arguments: ["--launch-in-chat", "--hide-metrics"])
+        let selection = selectText(app)
+        let share = app.menuItems["Share as Image"].firstMatch
+        XCTAssertTrue(share.waitForExistence(timeout: 3), "The edit menu offers the selection as an image")
+        shot("1-edit-menu")
+        share.tap()
+
+        // The system share sheet opens at once, with the picture's own actions.
+        func action(_ label: String) -> XCUIElement {
+            app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", label)).firstMatch
+        }
+        let copy = action("Copy")
+        let save = action("Save Image")
+        XCTAssertTrue(copy.waitForExistence(timeout: 10), "The share sheet offers Copy")
+        XCTAssertTrue(save.exists, "The share sheet offers Save Image")
+        XCTAssertTrue(selection.waitUntilGone(timeout: 3), "The selection ends as the share sheet opens")
+        RunLoop.current.run(until: Date().addingTimeInterval(0.8))
+        shot("2-share-sheet")
+
+        // Save Image asks for add-only Photos access through the system, then adds the picture.
+        save.tap()
+        let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+        let allow = springboard.alerts.buttons.matching(NSPredicate(format: "label IN %@", ["Allow", "OK", "Allow Full Access"])).firstMatch
+        XCTAssertTrue(allow.waitForExistence(timeout: 5), "Save Image asks for access to add to Photos")
+        shot("3-photos-access")
+        allow.tap()
+        XCTAssertTrue(save.waitUntilGone(timeout: 10), "The share sheet closes once the picture is saved")
+        shot("4-saved")
+    }
+
+    func testSelectTextShowsSystemEditMenuAutomatically() throws {
+        let app = XCUIApplication.fixture(light: true, arguments: ["--launch-in-chat", "--hide-metrics"])
+        let selection = selectText(app)
 
         let copyItem = app.menuItems["Copy"].firstMatch
         XCTAssertTrue(copyItem.waitForExistence(timeout: 2.0),

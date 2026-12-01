@@ -39,6 +39,14 @@ type AnchoredTurn = {
   target: number | undefined;
 };
 
+type ReadingAnchor = {
+  element: HTMLElement;
+  offset: number;
+};
+
+const READING_ANCHOR_BLOCK_SELECTOR =
+  "p, li, pre, h1, h2, h3, h4, h5, h6, blockquote, table, .comma-chat-user-bubble";
+
 export function useStickToBottom(
   dependencyKey: string,
   options: {
@@ -91,6 +99,14 @@ export function useStickToBottom(
   // from focus that came back on its own (see handleFocusChange).
   const pendingFocusRef = useRef<{ scrollTop: number; target: Element } | null>(null);
   const pendingFocusFrameRef = useRef<CancelUiTimer | null>(null);
+  // Visible element and its viewport-relative top offset while the reader has
+  // scrolled away from the tail, so a viewport width resize keeps what they
+  // are reading in place when earlier messages rewrap.
+  const awayAnchorRef = useRef<ReadingAnchor | null>(null);
+  const lastViewportWidthRef = useRef<number | null>(null);
+  const awayAnchorCaptureFrameRef = useRef<CancelUiTimer | null>(null);
+  const writingAwayAnchorRef = useRef(false);
+  const writingAwayAnchorFrameRef = useRef<CancelUiTimer | null>(null);
   const maxScrollTopRef = useRef(0);
   const stateRef = useRef<StickState>({
     deferredUnseen: 0,
@@ -122,6 +138,12 @@ export function useStickToBottom(
   const measure = useCallback((node: HTMLElement): ScrollGeometry => {
     const maxScrollTop = Math.max(0, node.scrollHeight - node.clientHeight);
     maxScrollTopRef.current = maxScrollTop;
+    if (
+      stateRef.current.followMode !== "away" ||
+      lastViewportWidthRef.current === null
+    ) {
+      lastViewportWidthRef.current = node.clientWidth;
+    }
     return {
       distanceFromBottom: Math.max(0, maxScrollTop - node.scrollTop),
       maxScrollTop,
@@ -183,6 +205,75 @@ export function useStickToBottom(
       pendingFocusFrameRef.current = null;
     }
   }, []);
+
+  const clearAwayAnchorCaptureFrame = useCallback(() => {
+    if (awayAnchorCaptureFrameRef.current !== null) {
+      awayAnchorCaptureFrameRef.current();
+      awayAnchorCaptureFrameRef.current = null;
+    }
+  }, []);
+
+  const clearWritingAwayAnchorFrame = useCallback(() => {
+    if (writingAwayAnchorFrameRef.current !== null) {
+      writingAwayAnchorFrameRef.current();
+      writingAwayAnchorFrameRef.current = null;
+    }
+  }, []);
+
+  const clearAwayAnchor = useCallback(() => {
+    awayAnchorRef.current = null;
+    clearAwayAnchorCaptureFrame();
+  }, [clearAwayAnchorCaptureFrame]);
+
+  const captureAwayAnchor = useCallback(() => {
+    clearAwayAnchorCaptureFrame();
+    if (stateRef.current.followMode !== "away" || writingAwayAnchorRef.current) {
+      return;
+    }
+    const node = viewport();
+    if (!node) return;
+    awayAnchorRef.current = findReadingAnchor(node);
+    lastViewportWidthRef.current = node.clientWidth;
+  }, [clearAwayAnchorCaptureFrame, viewport]);
+
+  const scheduleAwayAnchorCapture = useCallback(() => {
+    clearAwayAnchorCaptureFrame();
+    awayAnchorCaptureFrameRef.current = uiClock.frame(() => {
+      awayAnchorCaptureFrameRef.current = null;
+      captureAwayAnchor();
+    });
+  }, [captureAwayAnchor, clearAwayAnchorCaptureFrame]);
+
+  const reconcileAwayWidthResize = useCallback(() => {
+    const node = viewport();
+    if (!node) return;
+    const width = node.clientWidth;
+    const previousWidth = lastViewportWidthRef.current;
+    if (previousWidth === null) {
+      lastViewportWidthRef.current = width;
+      return;
+    }
+    if (previousWidth === width) return;
+    lastViewportWidthRef.current = width;
+
+    const anchor = awayAnchorRef.current;
+    if (!anchor || !anchor.element.isConnected || !node.contains(anchor.element)) {
+      return;
+    }
+    const currentOffset =
+      anchor.element.getBoundingClientRect().top - node.getBoundingClientRect().top;
+    const delta = currentOffset - anchor.offset;
+    if (Math.abs(delta) <= 0.5) return;
+
+    writingAwayAnchorRef.current = true;
+    node.scrollTop = Math.max(0, node.scrollTop + delta);
+    measure(node);
+    clearWritingAwayAnchorFrame();
+    writingAwayAnchorFrameRef.current = uiClock.frame(() => {
+      writingAwayAnchorFrameRef.current = null;
+      writingAwayAnchorRef.current = false;
+    });
+  }, [clearWritingAwayAnchorFrame, measure, viewport]);
 
   const clearRetainedFocus = useCallback(() => {
     retainedFocusRef.current = null;
@@ -297,7 +388,8 @@ export function useStickToBottom(
     anchoredTurnRef.current = null;
     clearRetainedFocus();
     enterAway();
-  }, [cancelReveal, clearRetainedFocus, enterAway]);
+    scheduleAwayAnchorCapture();
+  }, [cancelReveal, clearRetainedFocus, enterAway, scheduleAwayAnchorCapture]);
 
   const revealElement = useCallback(
     (
@@ -353,6 +445,7 @@ export function useStickToBottom(
           if (Math.abs(node.scrollTop - top) > BOTTOM_EPSILON_PX) return;
           node.removeEventListener("scrollend", finish);
           revealRef.current = null;
+          captureAwayAnchor();
           if (target.isConnected) onRevealed(true);
           else onCancel?.();
         });
@@ -384,22 +477,24 @@ export function useStickToBottom(
       node.scrollTo({ top, behavior });
       return true;
     },
-    [readMaxScrollTop, stopFollowing, viewport]
+    [captureAwayAnchor, readMaxScrollTop, stopFollowing, viewport]
   );
 
   const followDuringInteraction = useCallback(() => {
     const state = stateRef.current;
     state.followMode = "following";
     bottomPinnedRef.current = true;
+    clearAwayAnchor();
     state.deferredUnseen = 0;
     publishUnseen(0);
-  }, [publishUnseen]);
+  }, [clearAwayAnchor, publishUnseen]);
 
   const forceFollow = useCallback(
     (pinBottom = false) => {
       cancelReveal();
       anchoredTurnRef.current = null;
       bottomPinnedRef.current = pinBottom;
+      clearAwayAnchor();
       clearInteraction();
       clearRetainedFocus();
       stateRef.current = {
@@ -411,7 +506,14 @@ export function useStickToBottom(
       publishUnseen(0);
       syncBottom();
     },
-    [cancelReveal, clearInteraction, clearRetainedFocus, publishUnseen, syncBottom]
+    [
+      cancelReveal,
+      clearAwayAnchor,
+      clearInteraction,
+      clearRetainedFocus,
+      publishUnseen,
+      syncBottom,
+    ]
   );
 
   const pinToBottom = useCallback(() => forceFollow(true), [forceFollow]);
@@ -450,6 +552,7 @@ export function useStickToBottom(
 
       clearInteraction();
       clearRetainedFocus();
+      clearAwayAnchor();
       bottomPinnedRef.current = false;
       stateRef.current = {
         deferredUnseen: 0,
@@ -459,15 +562,18 @@ export function useStickToBottom(
       };
       publishUnseen(0);
       node.scrollTop = target;
+      if (!follow) scheduleAwayAnchorCapture();
       syncShowScrollToBottom(node);
     },
     [
       cancelReveal,
+      clearAwayAnchor,
       clearInteraction,
       clearRetainedFocus,
       followTarget,
       forceFollow,
       publishUnseen,
+      scheduleAwayAnchorCapture,
       turnAnchorTarget,
       syncShowScrollToBottom,
       viewport,
@@ -646,9 +752,10 @@ export function useStickToBottom(
         }
       } else {
         commitDeferredUnseen();
+        captureAwayAnchor();
       }
     },
-    [commitDeferredUnseen, publishUnseen, reconcileFollowingLayout]
+    [captureAwayAnchor, commitDeferredUnseen, publishUnseen, reconcileFollowingLayout]
   );
 
   const scheduleInteractionSettlement = useCallback(
@@ -671,6 +778,7 @@ export function useStickToBottom(
 
       anchoredTurnRef.current = null;
       clearRetainedFocus();
+      clearAwayAnchor();
       if (maxScrollTopRef.current === 0) {
         // ConversationThread captures intent as the wheel arrives, before
         // anything has touched styles for it (the browser scrolls the wheel
@@ -718,6 +826,7 @@ export function useStickToBottom(
     },
     [
       cancelReveal,
+      clearAwayAnchor,
       clearInteraction,
       clearRetainedFocus,
       enterAway,
@@ -739,13 +848,14 @@ export function useStickToBottom(
 
     anchoredTurnRef.current = null;
     clearRetainedFocus();
+    clearAwayAnchor();
     clearInteraction();
     stateRef.current.interaction = {
       id: nextInteractionIdRef.current++,
       kind: "continuous",
       lastScrollTop: node.scrollTop,
     };
-  }, [cancelReveal, clearInteraction, clearRetainedFocus, viewport]);
+  }, [cancelReveal, clearAwayAnchor, clearInteraction, clearRetainedFocus, viewport]);
 
   const handleScrollGestureEnd = useCallback(() => {
     const interaction = stateRef.current.interaction;
@@ -845,8 +955,22 @@ export function useStickToBottom(
         maxScrollTop,
         scrollTop: metrics.scrollTop,
       });
+      if (
+        stateRef.current.followMode === "away" &&
+        !writingAwayAnchorRef.current &&
+        awayAnchorRef.current === null
+      ) {
+        const node = viewport();
+        if (
+          node &&
+          (lastViewportWidthRef.current === null ||
+            lastViewportWidthRef.current === node.clientWidth)
+        ) {
+          captureAwayAnchor();
+        }
+      }
     },
-    [commitScrollGeometry]
+    [captureAwayAnchor, commitScrollGeometry, viewport]
   );
 
   /**
@@ -908,6 +1032,7 @@ export function useStickToBottom(
       if (isCommaSurfacePaused(viewport()) || transcriptHeld(viewport())) return;
       const state = stateRef.current;
       if (state.followMode === "away") {
+        reconcileAwayWidthResize();
         ensureFocusedTargetVisible();
         return;
       }
@@ -916,7 +1041,12 @@ export function useStickToBottom(
       }
       reconcileFollowingLayout(refreshAnchor);
     },
-    [ensureFocusedTargetVisible, reconcileFollowingLayout, viewport]
+    [
+      ensureFocusedTargetVisible,
+      reconcileAwayWidthResize,
+      reconcileFollowingLayout,
+      viewport,
+    ]
   );
   const handleContentResize = useCallback(() => {
     const node = viewport();
@@ -1025,15 +1155,38 @@ export function useStickToBottom(
     };
   }, [handleScrollGestureEnd]);
 
+  useLayoutEffect(() => {
+    const node = viewport();
+    if (!node) return undefined;
+    const handleScrollEnd = () => {
+      if (stateRef.current.followMode === "away" && !writingAwayAnchorRef.current) {
+        captureAwayAnchor();
+      }
+    };
+    node.addEventListener("scrollend", handleScrollEnd);
+    return () => {
+      node.removeEventListener("scrollend", handleScrollEnd);
+    };
+  }, [captureAwayAnchor, viewport]);
+
   useLayoutEffect(
     () => () => {
       cancelReveal();
       clearInteractionTimeout();
       clearFocusReconcileFrame();
       clearPendingFocus();
+      clearAwayAnchor();
+      clearWritingAwayAnchorFrame();
       retainedFocusRef.current = null;
     },
-    [cancelReveal, clearFocusReconcileFrame, clearInteractionTimeout, clearPendingFocus]
+    [
+      cancelReveal,
+      clearAwayAnchor,
+      clearFocusReconcileFrame,
+      clearInteractionTimeout,
+      clearPendingFocus,
+      clearWritingAwayAnchorFrame,
+    ]
   );
 
   return {
@@ -1088,6 +1241,43 @@ function findTurnAnchor(node: HTMLElement, turnKey: string) {
   return Array.from(
     node.querySelectorAll<HTMLElement>("[data-chat-turn-anchor][data-turn-key]")
   ).find((candidate) => candidate.dataset.turnKey === turnKey);
+}
+
+/**
+ * Picks the first message (or block inside a tall message spanning the top
+ * edge) whose top starts inside the viewport, so wrapping text above the fold
+ * never pushes what the reader is looking at during a horizontal resize.
+ */
+function findReadingAnchor(node: HTMLElement): ReadingAnchor | null {
+  if (node.scrollTop <= 0) return null;
+  const viewportRect = node.getBoundingClientRect();
+  const viewportTop = viewportRect.top;
+  const viewportBottom =
+    viewportRect.height > 0 ? viewportRect.bottom : viewportTop + node.clientHeight;
+  const messages = node.querySelectorAll<HTMLElement>("article[data-message-id]");
+  let clippedFallback: ReadingAnchor | null = null;
+  for (const message of messages) {
+    const rect = message.getBoundingClientRect();
+    if (rect.bottom <= viewportTop || rect.height <= 0) continue;
+    if (rect.top >= viewportTop - 1 && rect.top < viewportBottom) {
+      return { element: message, offset: rect.top - viewportTop };
+    }
+    if (rect.top < viewportTop) {
+      const blocks = message.querySelectorAll<HTMLElement>(
+        READING_ANCHOR_BLOCK_SELECTOR
+      );
+      for (const block of blocks) {
+        const blockRect = block.getBoundingClientRect();
+        if (blockRect.bottom <= viewportTop || blockRect.height <= 0) continue;
+        if (blockRect.top >= viewportTop - 1 && blockRect.top < viewportBottom) {
+          return { element: block, offset: blockRect.top - viewportTop };
+        }
+        clippedFallback ??= { element: block, offset: blockRect.top - viewportTop };
+      }
+    }
+    clippedFallback ??= { element: message, offset: rect.top - viewportTop };
+  }
+  return clippedFallback;
 }
 
 function readTurnTopInset(anchor: HTMLElement, viewport: HTMLElement) {

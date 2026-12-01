@@ -1126,7 +1126,8 @@ defmodule SalixIM.RouterConversationLogTest do
            }
   end
 
-  test "Home omits Worker sends and unidentified receipts", ctx do
+  test "Home omits Worker sends, unidentified receipts, and sends from channels outside Home",
+       ctx do
     connect = %{"provider" => "telegram", "connect_id" => "telegram-one"}
     sent = {:ok, %{"message_id" => 42}}
     router = %{group_id: ctx.group, agent_id: ctx.agent["agent_id"], tool_call_id: "router"}
@@ -1146,6 +1147,17 @@ defmodule SalixIM.RouterConversationLogTest do
 
     assert {:ok, %{}} =
              send_text.(Map.delete(router, :tool_call_id), "No receipt", {:ok, %{}})
+
+    for provider <- ~w(line wecom) do
+      assert ^sent =
+               SalixIM.PlatformMessage.record_success(
+                 sent,
+                 %{router | tool_call_id: provider},
+                 %{"provider" => provider, "connect_id" => provider <> "-one"},
+                 provider <> ".send_message",
+                 %{"text" => "Outside Home", "chat_id" => "123"}
+               )
+    end
 
     assert ^sent = send_text.(router, "Router", sent)
     {_input, _context} = append_wechat_input(ctx, "wechat-one", "inbound")

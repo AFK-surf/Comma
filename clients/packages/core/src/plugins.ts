@@ -1,3 +1,4 @@
+import { getWorkspaceCapabilities } from "./workspace-capabilities.ts";
 // Plugins: a workspace's catalog (kept on the device, `doc` "plugins:<workspace>", read again each time a page shows
 // it and every 10 s while a read fails), installs and their browser authorization, uninstalls, and an installed
 // plugin's personal connections and its tool groups. What is under way belongs to the core, not to a window: an authorization started in
@@ -82,7 +83,16 @@ const STATION_CONNECT_MS = 600_000;
 const PREFERRED_ORDER = ["google", "github", "notion", "slack", "linear", "feishu"];
 /** Plugins the Plugins page does not list. */
 // Comma on a Mac lists the Mac apps plugin itself; nowhere else lists it.
-const UNLISTED = new Set(["mac-apps"]);
+const UNLISTED: ReadonlySet<string> = new Set(["mac-apps"]);
+/**
+ * A Team Workspace runs only in its cloud: the plugins that work through a station on the person's own computer
+ * (still.fail, Mac apps, Blender) are no plugins of it.
+ */
+const TEAM_UNLISTED: ReadonlySet<string> = new Set([
+  ...UNLISTED,
+  "stillfail",
+  "blender",
+]);
 
 const catalogDoc = (workspace: string) => `plugins:${workspace}`;
 const sourcesDoc = (workspace: string, plugin: string) =>
@@ -260,33 +270,40 @@ const pluginRow = madeOnce(
   (p: Plugin, activity: object): PluginRow => ({ ...p, ...activity }) as PluginRow
 );
 
-/** The catalog's installed plugins and the categories of the others, made once per catalog. */
-const catalogLists = madeOnce(
-  (
-    catalog: readonly Plugin[]
-  ): { installed: string[]; categories: PluginCategory[] } => {
-    const listed = catalog.filter((p) => !UNLISTED.has(p.id));
-    const categories = new Map<string, PluginCategory>();
-    for (const p of listed) {
-      if (p.installed) continue;
-      const source = p.category.trim();
-      const id = source || "Integrations";
-      let category = categories.get(id);
-      if (!category) {
-        category = {
-          id: id.toLocaleLowerCase().replace(/[^a-z0-9]+/g, "-"),
-          name: id === "Integrations" ? null : id,
-          plugins: [],
-        };
-        categories.set(id, category);
-      }
-      category.plugins.push(p.id);
+/** The catalog's installed plugins and the categories of the others, less the `unlisted` ones. */
+function listsOf(
+  catalog: readonly Plugin[],
+  unlisted: ReadonlySet<string>
+): { installed: string[]; categories: PluginCategory[] } {
+  const listed = catalog.filter((p) => !unlisted.has(p.id));
+  const categories = new Map<string, PluginCategory>();
+  for (const p of listed) {
+    if (p.installed) continue;
+    const source = p.category.trim();
+    const id = source || "Integrations";
+    let category = categories.get(id);
+    if (!category) {
+      category = {
+        id: id.toLocaleLowerCase().replace(/[^a-z0-9]+/g, "-"),
+        name: id === "Integrations" ? null : id,
+        plugins: [],
+      };
+      categories.set(id, category);
     }
-    return {
-      installed: listed.filter((p) => p.installed).map((p) => p.id),
-      categories: [...categories.values()],
-    };
+    category.plugins.push(p.id);
   }
+  return {
+    installed: listed.filter((p) => p.installed).map((p) => p.id),
+    categories: [...categories.values()],
+  };
+}
+
+// Made once per catalog, for a personal workspace and for a Team Workspace.
+const catalogLists = madeOnce((catalog: readonly Plugin[]) =>
+  listsOf(catalog, UNLISTED)
+);
+const teamCatalogLists = madeOnce((catalog: readonly Plugin[]) =>
+  listsOf(catalog, TEAM_UNLISTED)
 );
 
 export class Plugins {
@@ -541,6 +558,49 @@ export class Plugins {
             route`/v1/comma/workspaces/${workspace}/mcp-servers/${server}`
           ).pipe(Effect.as(null));
         },
+      },
+      "mcpServer.bind": {
+        run: (p) => {
+          const workspace = params.string(p, "workspace");
+          const server = params.string(p, "server");
+          return this.#changeMcpServers(
+            workspace,
+            "POST",
+            route`/v1/comma/workspaces/${workspace}/mcp-servers/${server}/bind`,
+            {}
+          );
+        },
+      },
+      "mcpServer.editDefinition": {
+        run: (p) => {
+          const workspace = params.string(p, "workspace");
+          const server = params.string(p, "server");
+          return this.#changeMcpServers(
+            workspace,
+            "PATCH",
+            route`/v1/comma/workspaces/${workspace}/mcp-servers/${server}/definition`,
+            {
+              name: params.string(p, "name"),
+              url: params.string(p, "url"),
+              transport: params.string(p, "transport"),
+            }
+          ).pipe(Effect.as(null));
+        },
+      },
+      "mcpServer.removeDefinition": {
+        run: (p) => {
+          const workspace = params.string(p, "workspace");
+          const server = params.string(p, "server");
+          return this.#changeMcpServers(
+            workspace,
+            "DELETE",
+            route`/v1/comma/workspaces/${workspace}/mcp-servers/${server}/definition`
+          ).pipe(Effect.as(null));
+        },
+      },
+      "mcpServers.refresh": {
+        run: (p) =>
+          this.#readMcpServers(params.string(p, "workspace")).pipe(Effect.as(null)),
       },
       "plugin.notice.claim": {
         // The UI that started what a notice is about says it while it is connected; any other once it is gone.
@@ -802,7 +862,10 @@ export class Plugins {
     const plugins: PluginRow[] = catalog.map((p) =>
       pluginRow(p, this.#activity(workspace, p.id))
     );
-    const lists = catalogLists(catalog);
+    const scope = this.#workspaces.list(account)?.find((w) => w.id === workspace);
+    const lists = getWorkspaceCapabilities(scope).has("orgPlugins")
+      ? teamCatalogLists(catalog)
+      : catalogLists(catalog);
     // A change of one plugin makes the catalog again: the categories it did not move stay as they were.
     const { installed, categories } = this.#lists.of(workspace, lists);
     return { status: "ready", workspace, plugins, installed, categories };
@@ -1618,6 +1681,17 @@ export class Plugins {
     this.#ctx.kernel.store.invalidate({ topic: "mcpServers", workspace });
   }
 
+  #acceptMcpServers(
+    workspace: string,
+    { servers, organization_servers }: z.infer<typeof mcpServersSchema>
+  ): void {
+    this.#setMcpServers(workspace, {
+      servers,
+      error: null,
+      ...(organization_servers ? { organizationServers: organization_servers } : {}),
+    });
+  }
+
   #readMcpServers(workspace: string): Effect.Effect<void> {
     const ctx = this.#ctx;
     return ctx.session.account().pipe(
@@ -1633,9 +1707,9 @@ export class Plugins {
             mcpServersSchema
           )
           .pipe(
-            Effect.tap(({ servers }) =>
+            Effect.tap((answer) =>
               Effect.sync(() => {
-                if (current()) this.#setMcpServers(workspace, { servers, error: null });
+                if (current()) this.#acceptMcpServers(workspace, answer);
               })
             ),
             Effect.tapError(() =>
@@ -1671,7 +1745,7 @@ export class Plugins {
   /** A change the server answers with the new list; a read afterwards shows what a failed one did all the same. */
   #changeMcpServers(
     workspace: string,
-    method: "POST" | "DELETE",
+    method: "POST" | "PATCH" | "DELETE",
     path: string,
     body?: unknown
   ): Effect.Effect<{ authorizationUrl?: string }, CoreError> {
@@ -1695,13 +1769,35 @@ export class Plugins {
             MCP_CONNECT_TIMEOUT_MS
           )
           .pipe(
-            Effect.tap(({ servers, authorizationUrl }) =>
+            Effect.tap((answer) =>
               Effect.sync(() => {
                 fence();
                 if (account.closed) return;
-                this.#setMcpServers(workspace, { servers, error: null });
-                if (authorizationUrl && this.#live.live(topic))
+                const organizationServers =
+                  this.#mcpServersValue(workspace).organizationServers;
+                const refreshOrganization =
+                  answer.organization_servers === undefined &&
+                  organizationServers !== undefined;
+                this.#acceptMcpServers(workspace, {
+                  ...answer,
+                  organization_servers:
+                    answer.organization_servers ?? organizationServers,
+                });
+                if (!this.#live.live(topic)) return;
+                // The older binding writes only return the Group list.
+                if (refreshOrganization) {
+                  const read = this.#readMcpServers(workspace);
+                  this.#live.run(
+                    topic,
+                    answer.authorizationUrl
+                      ? read.pipe(
+                          Effect.andThen(this.#awaitMcpAuthorization(workspace))
+                        )
+                      : read
+                  );
+                } else if (answer.authorizationUrl) {
                   this.#live.run(topic, this.#awaitMcpAuthorization(workspace));
+                }
               })
             ),
             Effect.tapError(() =>

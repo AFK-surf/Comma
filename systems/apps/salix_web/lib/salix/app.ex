@@ -65,6 +65,13 @@ defmodule Salix.App do
 
     SystemsRuntime.put_env(:salix_agent, :composio_store_mod, Salix.Bindings.AgentComposioStore)
     SystemsRuntime.put_env(:salix_agent, :drive_mod, Salix.Bindings.AgentDrive)
+
+    SystemsRuntime.put_env(
+      :salix_agent,
+      :organization_drive_access,
+      Salix.Bindings.AgentOrganizationDrive
+    )
+
     SystemsRuntime.put_env(:salix_agent, :remote_shell_mod, Salix.RemoteShell)
 
     SystemsRuntime.put_env(:salix_agent, :plugin_store_mod, Salix.Bindings.AgentPluginStore)

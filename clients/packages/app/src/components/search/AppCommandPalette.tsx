@@ -63,10 +63,30 @@ type Message = (inputs?: undefined, options?: { locale?: CommaLocale }) => strin
 // none elsewhere). Those the shortcuts above already offer are not repeated.
 const menuPaletteActions = [
   { icon: "reload", id: "check-updates", title: messages.search_palette_check_updates },
-  { icon: "mic", id: "record-start", title: messages.search_palette_record_start },
-  { icon: "mic", id: "record-pause", title: messages.search_palette_record_pause },
-  { icon: "mic", id: "record-resume", title: messages.search_palette_record_resume },
-  { icon: "mic", id: "record-stop", title: messages.search_palette_record_stop },
+  {
+    icon: "mic",
+    id: "record-start",
+    keywords: ["录制", "开始录制", "会议录制", "会议录音"],
+    title: messages.search_palette_record_start,
+  },
+  {
+    icon: "mic",
+    id: "record-pause",
+    keywords: ["暂停录制"],
+    title: messages.search_palette_record_pause,
+  },
+  {
+    icon: "mic",
+    id: "record-resume",
+    keywords: ["继续录制"],
+    title: messages.search_palette_record_resume,
+  },
+  {
+    icon: "mic",
+    id: "record-stop",
+    keywords: ["停止录制", "保存录制"],
+    title: messages.search_palette_record_stop,
+  },
   { icon: "plus", id: "drive-upload", title: messages.search_palette_drive_upload },
   {
     icon: "plus",
@@ -98,11 +118,13 @@ const menuPaletteActions = [
   {
     icon: "mic",
     id: "go-recording-settings",
+    keywords: ["录制设置"],
     title: messages.search_palette_recording_settings,
   },
 ] as const satisfies readonly {
   icon: AppIconName;
   id: ApplicationMenuCommand;
+  keywords?: readonly string[];
   title: Message;
 }[];
 
@@ -400,24 +422,29 @@ export function AppCommandPalette({
         ];
       })
     : [];
-  const menuItems = menuPaletteActions.flatMap<CommandPaletteItem<string>>(
-    ({ icon, id, title: message }) => {
-      if (!enabledMenuCommands.includes(id)) return [];
-      const title = message();
-      if (
-        normalizedQuery &&
-        !titleMatches(normalizedQuery, title, message(undefined, { locale: "en" }))
+  const menuItems = menuPaletteActions.flatMap<CommandPaletteItem<string>>((action) => {
+    const { icon, id, title: message } = action;
+    if (!enabledMenuCommands.includes(id)) return [];
+    const title = message();
+    const keywords = "keywords" in action ? action.keywords : [];
+    if (
+      normalizedQuery &&
+      !titleMatches(
+        normalizedQuery,
+        title,
+        message(undefined, { locale: "en" }),
+        ...keywords
       )
-        return [];
-      return [
-        {
-          icon: <AppIcon name={icon} />,
-          title: highlightedText(title, findTextHighlights(title, normalizedQuery)),
-          value: `${menuValuePrefix}${id}`,
-        },
-      ];
-    }
-  );
+    )
+      return [];
+    return [
+      {
+        icon: <AppIcon name={icon} />,
+        title: highlightedText(title, findTextHighlights(title, normalizedQuery)),
+        value: `${menuValuePrefix}${id}`,
+      },
+    ];
+  });
   const actionGroup: CommandPaletteGroup<string> = {
     heading: m.search_palette_actions(),
     id: "actions",

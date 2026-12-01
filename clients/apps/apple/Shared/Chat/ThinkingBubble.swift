@@ -5,14 +5,13 @@ import SwiftUI
 struct ThinkingBubble: View {
     var label: String = String(localized: "Thinking…")
     var compact = false
-    /// The mark redraws itself on a 30 Hz clock; it stops while the bubble is scrolled out of view or covered.
+    /// Stops redrawing while the bubble is scrolled out of view or covered.
     @State private var onScreen = true
     @Environment(\.ambientMotionPaused) private var motionPaused
 
     var body: some View {
         HStack(spacing: 6) {
-            CommaLogoAnimation(ink: CommaTheme.textPrimary, aperture: CommaTheme.bubbleAssistant,
-                               paused: !onScreen || motionPaused)
+            CommaLogoAnimation(ink: CommaTheme.textPrimary, paused: !onScreen || motionPaused)
                 .frame(width: 16, height: 16)
             ShimmerText(text: label, font: compact ? .footnote : .subheadline)
                 .contentTransition(.opacity)

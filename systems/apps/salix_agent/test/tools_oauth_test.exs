@@ -112,6 +112,7 @@ defmodule SalixAgent.Tools.OAuthTest do
   end
 
   @app_envs [
+    :tenant_config_writes_adapter_mod,
     :oauth_store_mod,
     :oauth_store_stub,
     :oauth_store_test_pid,
@@ -134,6 +135,8 @@ defmodule SalixAgent.Tools.OAuthTest do
     end
 
     prev = Map.new(@app_envs, fn k -> {k, SystemsRuntime.get_env(:salix_agent, k)} end)
+    # The stub Agents belong to no Comma Workspace: Salix alone decides here.
+    SystemsRuntime.delete_env(:salix_agent, :tenant_config_writes_adapter_mod)
     SystemsRuntime.put_env(:salix_agent, :oauth_store_mod, StubStore)
 
     SystemsRuntime.put_env(

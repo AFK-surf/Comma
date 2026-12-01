@@ -1,5 +1,9 @@
 import { useCall, useTopic } from "@comma/core-client";
-import type { TeamWorkspaceInvitation, WorkspaceSummary } from "@comma/core/contract";
+import type {
+  CreatedTeamWorkspace,
+  TeamWorkspaceInvitation,
+  WorkspaceSummary,
+} from "@comma/core/contract";
 import { useCommaMessages } from "@comma/i18n/react";
 import { Badge } from "@comma/ui/components/Badge";
 import { Button } from "@comma/ui/components/Button";
@@ -65,6 +69,7 @@ import { useSidebarNavReorder } from "./useSidebarNavReorder";
 import { useHomeTabUnread } from "./CommaCenterStatusContext";
 import { useOnboardingAhead } from "../onboarding/useOnboardingAhead";
 import { useDesktopCall } from "../voice/DesktopCall";
+import { CreateTeamWorkspaceDialog } from "./CreateTeamWorkspaceDialog";
 
 type SidebarItem = {
   icon: AppIconName;
@@ -132,11 +137,37 @@ export function SidebarChrome() {
     order,
     suspended: collapsed || isGuest,
   });
+  // Creating a Team Workspace starts from the workspace switcher, or from the account menu while there is no switcher
+  // (one workspace and no invitation). A guest has neither.
+  const [creatingTeam, setCreatingTeam] = useState(false);
+  // The switcher says whether it shows; it keeps the subscriptions it always had, in their order.
+  const [switcherShown, setSwitcherShown] = useState(false);
+  // Read when it is created, so a page switch does not render the whole rail again.
+  const router = useRouter();
+  const openCreateTeam = useCallback(() => setCreatingTeam(true), []);
+  const teamCreated = useCallback(
+    (created: CreatedTeamWorkspace) => {
+      // The core already works in the new workspace: a page of the one before goes Home.
+      if (isWorkspaceDetailPath(router.state.location.pathname))
+        void router.navigate({ to: "/" });
+      toast.success(
+        messages.workspace_create_done({
+          name: created.workspace.orgName ?? created.organization.name,
+        })
+      );
+    },
+    [messages, router]
+  );
 
   return (
     <div className="comma-sidebar-body flex min-h-0 flex-1 flex-col items-center justify-between pt-sm">
       <div className="flex w-full flex-col items-center gap-xs">
-        {!isGuest ? <SidebarWorkspaceSwitcher /> : null}
+        {!isGuest ? (
+          <SidebarWorkspaceSwitcher
+            onCreateTeam={openCreateTeam}
+            onShownChange={setSwitcherShown}
+          />
+        ) : null}
         <nav
           aria-label={messages.nav_primary()}
           className={cx("comma-sidebar-nav", leftRailNavClassName)}
@@ -167,7 +198,15 @@ export function SidebarChrome() {
           })}
         </nav>
       </div>
-      <SidebarSettingsItem />
+      <SidebarSettingsItem
+        {...(!isGuest && !switcherShown ? { onCreateTeam: openCreateTeam } : {})}
+      />
+      {creatingTeam ? (
+        <CreateTeamWorkspaceDialog
+          onClose={() => setCreatingTeam(false)}
+          onCreated={teamCreated}
+        />
+      ) : null}
     </div>
   );
 }
@@ -190,7 +229,14 @@ function isWorkspaceDetailPath(pathname: string): boolean {
   );
 }
 
-function SidebarWorkspaceSwitcher() {
+function SidebarWorkspaceSwitcher({
+  onCreateTeam,
+  onShownChange,
+}: {
+  onCreateTeam: () => void;
+  /** Told whether the switcher shows (more than one workspace, or an invitation). */
+  onShownChange: (shown: boolean) => void;
+}) {
   const messages = useCommaMessages();
   const call = useCall();
   const navigate = useNavigate();
@@ -217,6 +263,9 @@ function SidebarWorkspaceSwitcher() {
   }, [call]);
 
   const visible = workspaces.length >= 2 || invitations.length > 0;
+  useEffect(() => {
+    onShownChange(visible);
+  }, [onShownChange, visible]);
   if (!visible) return null;
 
   const current =
@@ -352,6 +401,16 @@ function SidebarWorkspaceSwitcher() {
                   </MenuItem>
                 );
               })}
+              <MenuSeparator />
+              <MenuItem
+                id="create-team-workspace"
+                onAction={() => {
+                  setMenuOpen(false);
+                  onCreateTeam();
+                }}
+              >
+                {messages.workspace_create_team()}
+              </MenuItem>
             </Menu>
             {invitations.length > 0 ? (
               <div
@@ -380,6 +439,19 @@ function SidebarWorkspaceSwitcher() {
                             email: inv.commaEmail,
                           })}
                         </div>
+                        {inv.invitedByName || inv.invitedByEmail ? (
+                          <div
+                            className="truncate text-xs text-tertiary"
+                            title={inv.invitedByEmail ?? undefined}
+                          >
+                            {messages.workspace_invitation_invited_by({
+                              inviter:
+                                inv.invitedByName && inv.invitedByEmail
+                                  ? `${inv.invitedByName} (${inv.invitedByEmail})`
+                                  : (inv.invitedByName ?? inv.invitedByEmail ?? ""),
+                            })}
+                          </div>
+                        ) : null}
                         <div className="flex items-center justify-end gap-1.5 pt-0.5">
                           <Button
                             hierarchy="tertiary-gray"
@@ -414,7 +486,7 @@ function SidebarWorkspaceSwitcher() {
 // The account's item at the foot of the rail opens its menu: Settings (a modal over the current surface, so the route
 // the user is working on stays), the accounts signed in on this device to switch between and adding another, and
 // signing out.
-function SidebarSettingsItem() {
+function SidebarSettingsItem({ onCreateTeam }: { onCreateTeam?: () => void }) {
   const messages = useCommaMessages();
   const auth = useCommaAuth();
   const avatarUrl = useProfileAvatarUrl(auth.avatarRevision);
@@ -465,6 +537,11 @@ function SidebarSettingsItem() {
           >
             {messages.nav_settings()}
           </MenuItem>
+          {onCreateTeam ? (
+            <MenuItem id="create-team-workspace" onAction={onCreateTeam}>
+              {messages.workspace_create_team()}
+            </MenuItem>
+          ) : null}
           <MenuSeparator />
           {others ? (
             <SubmenuTrigger delay={motionDuration.submenuOpenDelay}>

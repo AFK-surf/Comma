@@ -1387,6 +1387,9 @@ defmodule SalixAnalytics.SlackSemanticIndexTest do
   end
 
   test "accepted live sources survive a dispatcher and Oban restart", ctx do
+    SystemsClock.manual(scope: ["Elixir.Salix"])
+    on_exit(&SystemsClock.reset/0)
+
     opts =
       SlackSemanticQueue.oban_options() |> Keyword.put(:queues, []) |> Keyword.put(:plugins, [])
 
@@ -1394,6 +1397,7 @@ defmodule SalixAnalytics.SlackSemanticIndexTest do
     start_supervised!(SlackSemanticQueue)
     ts = SystemsClock.system_time(:microsecond) - 1_000_000
     live_message!(ts, "survive restart")
+    :sys.get_state(SlackSemanticQueue)
 
     assert [[1, 0]] =
              SalixStore.Repo.query!(
@@ -1404,6 +1408,7 @@ defmodule SalixAnalytics.SlackSemanticIndexTest do
 
     stop_supervised!(SlackSemanticQueue)
     stop_supervised!(SlackSemanticQueue.Oban)
+    SystemsClock.reset()
     start_queue!()
 
     eventually(fn ->

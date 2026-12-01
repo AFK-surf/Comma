@@ -2359,10 +2359,43 @@
    "dir": "due"
   },
   {
-   "at": 208,
+   "at": 192,
    "dir": "out",
    "data": {
     "id": 44,
+    "call": "notifications.readRouter",
+    "params": {
+     "group": "grp-smoke",
+     "messageId": "msg-assistant-smoke"
+    }
+   }
+  },
+  {
+   "at": 192,
+   "dir": "rest"
+  },
+  {
+   "at": 192,
+   "dir": "in",
+   "data": {
+    "id": 44,
+    "ok": {
+     "conversationId": "cnv_public_chat_smoke",
+     "unreadCount": 0,
+     "latestMessageId": "msg-assistant-smoke",
+     "latestSeq": 0
+    }
+   }
+  },
+  {
+   "at": 192,
+   "dir": "rest"
+  },
+  {
+   "at": 208,
+   "dir": "out",
+   "data": {
+    "id": 45,
     "call": "taskRequests.refresh",
     "params": {}
    }
@@ -2371,7 +2404,7 @@
    "at": 208,
    "dir": "out",
    "data": {
-    "id": 45,
+    "id": 46,
     "call": "tasks.focus",
     "params": {
      "workspace": "ws-smoke"
@@ -2410,7 +2443,7 @@
    "at": 208,
    "dir": "in",
    "data": {
-    "id": 45,
+    "id": 46,
     "ok": null
    }
   },
@@ -2422,7 +2455,7 @@
    "at": 208,
    "dir": "in",
    "data": {
-    "id": 44,
+    "id": 45,
     "ok": null
    }
   },
@@ -2526,7 +2559,7 @@
    "at": 576,
    "dir": "out",
    "data": {
-    "id": 46,
+    "id": 47,
     "call": "recommendations.visit",
     "params": {
      "workspace": "ws-smoke"
@@ -2537,7 +2570,7 @@
    "at": 576,
    "dir": "out",
    "data": {
-    "id": 47,
+    "id": 48,
     "subscribe": {
      "topic": "mentionTasks",
      "group": "grp-smoke"
@@ -2548,7 +2581,7 @@
    "at": 576,
    "dir": "out",
    "data": {
-    "id": 48,
+    "id": 49,
     "call": "tasks.focus",
     "params": {
      "workspace": "ws-smoke"
@@ -2559,7 +2592,7 @@
    "at": 576,
    "dir": "out",
    "data": {
-    "id": 49,
+    "id": 50,
     "subscribe": {
      "topic": "agentRequests",
      "group": "grp-smoke",
@@ -2571,7 +2604,7 @@
    "at": 576,
    "dir": "out",
    "data": {
-    "id": 50,
+    "id": 51,
     "subscribe": {
      "topic": "sessionBrowser",
      "workspace": "ws-smoke",
@@ -2588,7 +2621,7 @@
    "at": 576,
    "dir": "in",
    "data": {
-    "id": 46,
+    "id": 47,
     "ok": null
    }
   },
@@ -2596,7 +2629,7 @@
    "at": 576,
    "dir": "in",
    "data": {
-    "id": 48,
+    "id": 49,
     "ok": null
    }
   },
@@ -2608,7 +2641,7 @@
    "at": 576,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 48,
     "value": [
      {
       "id": "cnv_public_task_smoke",
@@ -2623,7 +2656,7 @@
    "at": 576,
    "dir": "in",
    "data": {
-    "id": 49,
+    "id": 50,
     "value": {
      "requests": [],
      "loading": false,
@@ -2635,7 +2668,7 @@
    "at": 576,
    "dir": "in",
    "data": {
-    "id": 50,
+    "id": 51,
     "value": null
    }
   },

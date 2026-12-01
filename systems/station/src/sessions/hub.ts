@@ -889,7 +889,13 @@ export class Hub {
       workspaceInstructions: (workspace, key) => {
         const checkout = this.coding?.get(workspace) ?? null;
         const parts = [
-          checkout ? codingInstructions(checkout.owner, checkout.name, checkout.branch, checkout.pull_request) : null,
+          checkout
+            ? codingInstructions(checkout.owner, checkout.name, checkout.branch, checkout.pull_request, {
+                isolated: checkout.isolated,
+                primaryBranch: checkout.primary_branch,
+                baseRef: checkout.base_ref,
+              })
+            : null,
           this.tasks?.salixHost?.(key) ? salixToolsInstructions : null,
           this.drivers.get(this.store.getSession(key)?.runtime ?? "")?.browser?.() ? browserInstructions : null,
         ].filter((p): p is string => p !== null);

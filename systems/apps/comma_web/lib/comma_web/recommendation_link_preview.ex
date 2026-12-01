@@ -489,7 +489,8 @@ defmodule CommaWeb.RecommendationLinkPreview do
          get = fn endpoint -> slack_request(token, endpoint) end,
          {:ok, message, channel_name, author} <-
            slack_message_get(get, identity, host, channel_id, ts, thread_ts) do
-      {:ok, slack_message_preview(message, channel_id, channel_name, author, href, identity)}
+      {:ok,
+       slack_message_preview(message, channel_id, channel_name, author, href, token, identity)}
     end
   end
 
@@ -903,7 +904,9 @@ defmodule CommaWeb.RecommendationLinkPreview do
   # One bounded GET against the Slack Web API with the user token. Slack
   # answers method errors inside an HTTP 200 (`ok: false`), which the callers
   # map; a non-2xx status or a transport failure is an unavailable provider.
-  defp slack_request(token, endpoint) do
+  defp slack_request(token, endpoint, timeout_ms \\ 10_000) do
+    timeout_ms = max(timeout_ms, 1)
+
     options =
       Keyword.merge(
         [
@@ -913,9 +916,9 @@ defmodule CommaWeb.RecommendationLinkPreview do
           headers: [{"user-agent", "Comma"}],
           retry: false,
           redirect: false,
-          receive_timeout: 10_000,
-          pool_timeout: 10_000,
-          connect_options: [timeout: 10_000]
+          receive_timeout: timeout_ms,
+          pool_timeout: timeout_ms,
+          connect_options: [timeout: timeout_ms]
         ],
         SystemsRuntime.get_env(:comma_web, :recommendation_oauth_http_options, [])
       )
@@ -1054,12 +1057,7 @@ defmodule CommaWeb.RecommendationLinkPreview do
   end
 
   defp slack_author(get, identity, user_id) when is_binary(user_id) and user_id != "" do
-    workspace_id = if is_map(identity), do: identity["provider_workspace_id"]
-
-    case CommaWeb.SlackLocalMirror.user_profile(workspace_id, user_id, fn ->
-           response = get.(slack_endpoint("users.info", [{"user", user_id}]))
-           CommaWeb.SlackLocalMirror.classify_user_info(response)
-         end) do
+    case slack_user_profile(get, identity, user_id) do
       %{"name" => name} = profile when is_binary(name) and name != "" ->
         Map.merge(%{"name" => name}, avatar(string(profile["avatar_url"])))
 
@@ -1070,49 +1068,38 @@ defmodule CommaWeb.RecommendationLinkPreview do
 
   defp slack_author(_get, _identity, _user_id), do: nil
 
+  defp slack_user_profile(get, identity, user_id) do
+    workspace_id = if is_map(identity), do: identity["provider_workspace_id"]
+
+    CommaWeb.SlackLocalMirror.user_profile(workspace_id, user_id, fn ->
+      response = get.(slack_endpoint("users.info", [{"user", user_id}]))
+      CommaWeb.SlackLocalMirror.classify_user_info(response)
+    end)
+  end
+
   defp slack_endpoint(method, params), do: CommaWeb.SlackWebAPI.url(method, params)
 
-  defp slack_message_preview(message, channel_id, channel_name, author, href, identity) do
+  defp slack_message_preview(message, channel_id, channel_name, author, href, token, identity) do
     %{
       "kind" => "slack_message",
       "href" => href,
       "channel" => %{"id" => channel_id, "name" => channel_name},
       "author" => author,
-      "text" => slack_text(message["text"], identity),
+      "text" => slack_text(message["text"], token, identity),
       "postedAt" => slack_ts_ms(message["ts"])
     }
   end
 
   @slack_text_limit 280
+  @slack_mention_lookup_limit 5
+  @slack_mention_budget_ms 2_000
+  @slack_user_mention ~r/<@([UW][A-Z0-9]+)(?:\|([^>]*))?>/
+  @slack_channel_mention ~r/<#([CG][A-Z0-9]+)(?:\|([^>]*))?>/
 
-  defp slack_text(text, identity) when is_binary(text) do
-    workspace_id = if is_map(identity), do: identity["provider_workspace_id"]
-    viewer_id = if is_map(identity), do: identity["provider_user_id"]
-
-    user_names =
-      ~r/<@([UW][A-Z0-9]+)(?:\|[^>]*)?>/
-      |> Regex.scan(text, capture: :all_but_first)
-      |> List.flatten()
-      |> Enum.uniq()
-      |> Enum.reduce(%{}, fn id, acc ->
-        case CommaWeb.SlackLocalMirror.cached_user_name(workspace_id, id) do
-          {:ok, name} -> Map.put(acc, id, name)
-          :miss -> acc
-        end
-      end)
-
-    channel_names =
-      ~r/<#([CG][A-Z0-9]+)(?:\|[^>]*)?>/
-      |> Regex.scan(text, capture: :all_but_first)
-      |> List.flatten()
-      |> Enum.uniq()
-      |> Enum.reduce(%{}, fn id, acc ->
-        case CommaWeb.SlackLocalMirror.cached_channel_name(workspace_id, viewer_id, id) do
-          {:ok, name} -> Map.put(acc, id, name)
-          _ -> acc
-        end
-      end)
-
+  defp slack_text(text, token, identity) when is_binary(text) do
+    deadline = SystemsClock.monotonic_time(:millisecond) + @slack_mention_budget_ms
+    user_names = slack_mentioned_user_names(text, token, identity, deadline)
+    channel_names = slack_mentioned_channel_names(text, token, identity, deadline)
     humanized = Comma.ProviderDisplay.humanize_text(text, user_names, channel_names)
 
     if String.length(humanized) > @slack_text_limit,
@@ -1120,7 +1107,105 @@ defmodule CommaWeb.RecommendationLinkPreview do
       else: humanized
   end
 
-  defp slack_text(_text, _identity), do: ""
+  defp slack_text(_text, _token, _identity), do: ""
+
+  defp slack_mentioned_user_names(text, token, identity, deadline) do
+    workspace_id = if is_map(identity), do: identity["provider_workspace_id"]
+
+    {cached, misses} =
+      text
+      |> mention_ids_needing_lookup(@slack_user_mention)
+      |> Enum.reduce({%{}, []}, fn id, {hits, missing} ->
+        case CommaWeb.SlackLocalMirror.cached_user_name(workspace_id, id) do
+          {:ok, name} ->
+            {Map.put(hits, id, name), missing}
+
+          :miss ->
+            case CommaWeb.SlackLocalMirror.cached_user_profile(workspace_id, id) do
+              {:ok, %{"name" => name}} when is_binary(name) and name != "" ->
+                {Map.put(hits, id, name), missing}
+
+              :not_found ->
+                {hits, missing}
+
+              _ ->
+                {hits, [id | missing]}
+            end
+        end
+      end)
+
+    misses
+    |> Enum.reverse()
+    |> Enum.take(@slack_mention_lookup_limit)
+    |> Enum.reduce_while(cached, fn id, acc ->
+      remaining_ms = deadline - SystemsClock.monotonic_time(:millisecond)
+
+      if remaining_ms <= 0 do
+        {:halt, acc}
+      else
+        get = fn endpoint -> slack_request(token, endpoint, remaining_ms) end
+
+        case slack_user_profile(get, identity, id) do
+          %{"name" => name} when is_binary(name) and name != "" ->
+            {:cont, Map.put(acc, id, name)}
+
+          _ ->
+            {:cont, acc}
+        end
+      end
+    end)
+  end
+
+  defp slack_mentioned_channel_names(text, token, identity, deadline) do
+    workspace_id = if is_map(identity), do: identity["provider_workspace_id"]
+    viewer_id = if is_map(identity), do: identity["provider_user_id"]
+
+    {cached, misses} =
+      text
+      |> mention_ids_needing_lookup(@slack_channel_mention)
+      |> Enum.reduce({%{}, []}, fn id, {hits, missing} ->
+        case CommaWeb.SlackLocalMirror.cached_channel_name(workspace_id, viewer_id, id) do
+          {:ok, name} -> {Map.put(hits, id, name), missing}
+          :not_found -> {hits, missing}
+          :miss -> {hits, [id | missing]}
+        end
+      end)
+
+    misses
+    |> Enum.reverse()
+    |> Enum.take(@slack_mention_lookup_limit)
+    |> Enum.reduce_while(cached, fn id, acc ->
+      remaining_ms = deadline - SystemsClock.monotonic_time(:millisecond)
+
+      if remaining_ms <= 0 do
+        {:halt, acc}
+      else
+        get = fn endpoint -> slack_request(token, endpoint, remaining_ms) end
+
+        case slack_channel_name(get, identity, id) do
+          name when is_binary(name) and name != "" -> {:cont, Map.put(acc, id, name)}
+          _ -> {:cont, acc}
+        end
+      end
+    end)
+  end
+
+  defp mention_ids_needing_lookup(text, regex) do
+    regex
+    |> Regex.scan(text)
+    |> Enum.reduce([], fn
+      [_, id], acc ->
+        [id | acc]
+
+      [_, id, label], acc ->
+        if CommaWeb.SlackLocalMirror.valid_channel_name?(id, label), do: acc, else: [id | acc]
+
+      _, acc ->
+        acc
+    end)
+    |> Enum.reverse()
+    |> Enum.uniq()
+  end
 
   defp slack_ts_ms(ts) when is_binary(ts) do
     with [seconds, micros] <- String.split(ts, ".", parts: 2),

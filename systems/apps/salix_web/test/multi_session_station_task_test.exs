@@ -1199,7 +1199,7 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
       "metadata" => %{"declared" => "all_done"}
     }
 
-    # Primary terminal post atomically writes metadata.pending_review without any separate RPC!
+    # Multi-session worker all_done NEVER auto-records pending_review (must be set explicitly by an agent).
     assert {:ok, %{"seq" => 1, "inserted" => true}} =
              ConversationServer.append_group_conversation_agent_message(
                ctx.group,
@@ -1209,11 +1209,11 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
              )
 
     assert {:ok, c1} = Conversations.get_group_conversation(ctx.group, ctx.conv)
+    assert is_nil(get_in(c1, ["metadata", "pending_review"]))
 
-    assert get_in(c1, ["metadata", "pending_review"]) == %{
-             "declared_seq" => 1,
-             "membership_revision" => 0
-           }
+    # Explicit record_coding_pending_review still records it and is cleared on a new delegation.
+    assert {:ok, %{"declared_seq" => 1, "membership_revision" => 0}} =
+             ConversationServer.record_coding_pending_review(ctx.group, ctx.conv, 1)
 
     # New delegation clears pending_review
     assert {:ok, %{"seq" => 2}} =
@@ -1245,6 +1245,160 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
 
     assert {:ok, c3} = Conversations.get_group_conversation(ctx.group, ctx.conv)
     assert is_nil(get_in(c3, ["metadata", "pending_review"]))
+  end
+
+  test "coding sandbox group chat: all_done never auto-sets pending_review/ready_for_review; unaddressed wakes everyone; StationTaskWatch notifies Router when stopped",
+       ctx do
+    now = SystemsClock.system_time(:millisecond)
+    router = Ids.new_agent_id(ctx.group)
+
+    spec = %{
+      "conversation" => %{
+        "conversation_id" => ctx.conv,
+        "group_id" => ctx.group,
+        "kind" => "agent_task",
+        "title" => "Coding Group Chat E2E",
+        "status" => "active",
+        "task_worker_agent_id" => ctx.agent,
+        "created_by_agent_id" => router,
+        "runs_on" => %{
+          "kind" => "sandbox",
+          "device_id" => SalixStore.CodingSandboxes.device_id(ctx.conv)
+        },
+        "created_at" => now,
+        "updated_at" => now,
+        "participants" => [
+          %{
+            "actor_type" => "agent",
+            "agent_id" => router,
+            "role_label" => "router",
+            "state" => "active",
+            "payload" => %{"session_id" => Ids.new_session_id()},
+            "notification_filter" => %{"messages" => "all", "statuses" => "all"},
+            "joined_at" => now,
+            "updated_at" => now
+          },
+          %{
+            "actor_type" => "agent",
+            "agent_id" => ctx.agent,
+            "role_label" => "worker",
+            "target_key" => nil,
+            "state" => "active",
+            "payload" => %{"session_id" => Ids.new_session_id()},
+            "notification_filter" => %{"messages" => "none", "statuses" => "none"},
+            "joined_at" => now,
+            "updated_at" => now
+          },
+          %{
+            "actor_type" => "agent",
+            "agent_id" => ctx.agent,
+            "role_label" => "worker",
+            "target_key" => "reviewer",
+            "state" => "active",
+            "payload" => %{"session_id" => Ids.new_session_id()},
+            "notification_filter" => %{"messages" => "none", "statuses" => "none"},
+            "joined_at" => now,
+            "updated_at" => now
+          }
+        ]
+      },
+      "worker_agent_id" => ctx.agent
+    }
+
+    assert {:ok, _} = ConversationServer.create_task(ctx.group, ctx.conv, spec)
+
+    {:ok, %{"participants" => parts}} =
+      Conversations.list_group_conversation_participants(ctx.group, ctx.conv)
+
+    router_pid =
+      Enum.find(parts, &(&1["agent_id"] == router))["participant_id"]
+
+    lead_pid =
+      Enum.find(parts, &(&1["role_label"] == "worker" and is_nil(&1["target_key"])))[
+        "participant_id"
+      ]
+
+    rev_pid =
+      Enum.find(parts, &(&1["role_label"] == "worker" and &1["target_key"] == "reviewer"))[
+        "participant_id"
+      ]
+
+    # 1. @lead posts "@reviewer ..." WITH declared: "all_done" -> wakes ONLY @reviewer, NO pending_review!
+    assert {:ok, %{"seq" => 1}} =
+             ConversationServer.append_group_conversation_agent_message(
+               ctx.group,
+               ctx.conv,
+               ctx.agent,
+               %{
+                 "kind" => "message",
+                 "actor_type" => "agent",
+                 "agent_id" => ctx.agent,
+                 "participant_id" => lead_pid,
+                 "content" => "@reviewer Please review commit abc123",
+                 "client_request_id" => "gc_req_1",
+                 "metadata" => %{"declared" => "all_done"}
+               }
+             )
+
+    {:ok, c1} = Conversations.get_group_conversation(ctx.group, ctx.conv)
+    assert c1["status"] == "active"
+    assert is_nil(get_in(c1, ["metadata", "pending_review"]))
+
+    {:ok, [m1]} = Conversations.list_group_conversation_messages(ctx.group, ctx.conv)
+    assert get_in(m1, ["metadata", "wake_targets"]) == [rev_pid]
+
+    # 2. @reviewer posts "@lead LGTM" WITH declared: "all_done" -> wakes ONLY @lead, still active & NO pending_review!
+    assert {:ok, %{"seq" => 2}} =
+             ConversationServer.append_group_conversation_agent_message(
+               ctx.group,
+               ctx.conv,
+               ctx.agent,
+               %{
+                 "kind" => "message",
+                 "actor_type" => "agent",
+                 "agent_id" => ctx.agent,
+                 "participant_id" => rev_pid,
+                 "content" => "@lead LGTM",
+                 "client_request_id" => "gc_req_2",
+                 "metadata" => %{"declared" => "all_done"}
+               }
+             )
+
+    {:ok, c2} = Conversations.get_group_conversation(ctx.group, ctx.conv)
+    assert c2["status"] == "active"
+    assert is_nil(get_in(c2, ["metadata", "pending_review"]))
+
+    {:ok, msgs2} = Conversations.list_group_conversation_messages(ctx.group, ctx.conv)
+    m2 = Enum.find(msgs2, &(&1["seq"] == 2))
+    assert get_in(m2, ["metadata", "wake_targets"]) == [lead_pid]
+
+    # 3. @lead posts unaddressed wrap-up WITH declared: "all_done" -> wakes EVERYONE else (@reviewer + Router),
+    #    and STILL does NOT auto-set pending_review or ready_for_review!
+    assert {:ok, %{"seq" => 3}} =
+             ConversationServer.append_group_conversation_agent_message(
+               ctx.group,
+               ctx.conv,
+               ctx.agent,
+               %{
+                 "kind" => "message",
+                 "actor_type" => "agent",
+                 "agent_id" => ctx.agent,
+                 "participant_id" => lead_pid,
+                 "content" => "Implemented, reviewed, and pushed.",
+                 "client_request_id" => "gc_req_3",
+                 "metadata" => %{"declared" => "all_done"}
+               }
+             )
+
+    {:ok, c3} = Conversations.get_group_conversation(ctx.group, ctx.conv)
+    assert c3["status"] == "active"
+    assert is_nil(get_in(c3, ["metadata", "pending_review"]))
+
+    {:ok, msgs3} = Conversations.list_group_conversation_messages(ctx.group, ctx.conv)
+    m3 = Enum.find(msgs3, &(&1["seq"] == 3))
+
+    assert MapSet.new(get_in(m3, ["metadata", "wake_targets"])) ==
+             MapSet.new([rev_pid, router_pid])
   end
 
   test "R1-1/9/10/13/16: strict slot fallback, legacy deliver_to_slots to lead only, session_statuses completeness, all_sessions primary obligation, out-of-order usage merge, slot echo check",
@@ -1614,7 +1768,10 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
              )
 
     assert {:ok, c_seq3} = Conversations.get_group_conversation(ctx.group, ctx.conv)
-    assert get_in(c_seq3, ["metadata", "pending_review", "declared_seq"]) == 3
+    assert is_nil(get_in(c_seq3, ["metadata", "pending_review"]))
+
+    assert {:ok, %{"declared_seq" => 3, "membership_revision" => 0}} =
+             ConversationServer.record_coding_pending_review(ctx.group, ctx.conv, 3)
 
     assert {:ok, "ready_for_review"} =
              ConversationServer.coding_turn_ended_multi(ctx.group, ctx.conv, 3, 3, 0)
@@ -2075,7 +2232,7 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
                    "actor_type" => "agent",
                    "agent_id" => ctx.agent,
                    "participant_id" => lead_pid,
-                   "content" => "Lead step #{i}",
+                   "content" => "@router Lead step #{i}",
                    "client_request_id" => "req_c1_#{i}",
                    "metadata" => %{}
                  }

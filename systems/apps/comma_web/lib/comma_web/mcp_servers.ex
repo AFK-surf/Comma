@@ -7,17 +7,65 @@ defmodule CommaWeb.McpServers do
   """
 
   alias Comma.Workspaces
+  alias CommaWeb.TenantConfigWrites
   alias Salix.Control.RemoteMCPOAuth
-  alias SalixMCP.{Gateway, Store}
+  alias SalixMCP.{Gateway, Store, URLPolicy}
 
   # A server that refuses Streamable HTTP may still speak the older SSE.
   @transports ~w(streamable-http sse)
   @connected ~w(running degraded)
   @needs_authorization ~w(not_authorized reauthorization_required authorization_pending)
+  @operation "mcp_definition_create"
 
   def list(user, session, workspace_id) do
     with {:ok, workspace} <- Workspaces.authorize(user, session, workspace_id) do
-      {:ok, %{"servers" => servers(workspace)}}
+      snapshot(workspace)
+    end
+  end
+
+  def bind(user, session, workspace_id, mcp_id) do
+    with {:ok, workspace} <- authorize_team_workspace(user, session, workspace_id),
+         {:ok, binding} <-
+           Store.bind_tenant_definition(tenant(workspace), group(workspace), mcp_id),
+         {:ok, binding} <- connect_bound_server(workspace, binding) do
+      answer(workspace, binding, fn -> :ok end, &snapshot/1)
+    end
+  end
+
+  defp connect_bound_server(workspace, binding) do
+    if status(binding) == "failed" or binding["enabled"] == false do
+      connect_binding(workspace, binding)
+    else
+      {:ok, binding}
+    end
+  end
+
+  def update_definition(user, session, workspace_id, mcp_id, attrs) do
+    with {:ok, workspace} <- authorize_team_workspace(user, session, workspace_id),
+         :ok <-
+           TenantConfigWrites.authorize_client(user, session, workspace, "update_mcp_definition"),
+         {:ok, _definition} <- Store.update_remote_definition(tenant(workspace), mcp_id, attrs) do
+      snapshot(workspace)
+    end
+  end
+
+  def delete_definition(user, session, workspace_id, mcp_id) do
+    with {:ok, workspace} <- authorize_team_workspace(user, session, workspace_id),
+         :ok <-
+           TenantConfigWrites.authorize_client(user, session, workspace, "delete_mcp_definition"),
+         {:ok, count} <-
+           Store.delete_definition(tenant(workspace), mcp_id, &RemoteMCPOAuth.disconnect/3),
+         {:ok, snapshot} <- snapshot(workspace) do
+      {:ok, Map.put(snapshot, "removed_bindings_count", count)}
+    end
+  end
+
+  defp authorize_team_workspace(user, session, workspace_id) do
+    case Workspaces.authorize(user, session, workspace_id) do
+      {:ok, %{"kind" => "team"} = workspace} -> {:ok, workspace}
+      {:ok, _workspace} -> {:error, :not_found}
+      {:error, :workspace_unavailable} -> {:error, :team_workspace_inactive}
+      {:error, _} = error -> error
     end
   end
 
@@ -28,8 +76,15 @@ defmodule CommaWeb.McpServers do
       name = display_name(attrs["name"], url)
       alias_name = binding_alias(name, url)
 
+      creator = fn ->
+        with :ok <- TenantConfigWrites.authorize_client(user, session, workspace, @operation) do
+          if workspace["kind"] == "team", do: URLPolicy.validate_public_http_url(url), else: :ok
+        end
+      end
+
       with :ok <- alias_free(workspace, alias_name),
-           {:ok, binding} <- connect_first(workspace, name, url, alias_name, @transports) do
+           {:ok, binding} <-
+             connect_first(workspace, name, url, alias_name, @transports, creator) do
         answer(workspace, binding, fn ->
           Gateway.delete_binding(tenant(workspace), group(workspace), binding["binding_id"])
         end)
@@ -43,11 +98,17 @@ defmodule CommaWeb.McpServers do
   def connect(user, session, workspace_id, binding_id) do
     with {:ok, workspace} <- Workspaces.authorize(user, session, workspace_id),
          {:ok, binding} <- listed_binding(workspace, binding_id),
-         :ok <- enable(workspace, binding),
+         {:ok, refreshed} <- connect_binding(workspace, binding) do
+      answer(workspace, refreshed, fn -> :ok end)
+    end
+  end
+
+  defp connect_binding(workspace, %{"binding_id" => binding_id} = binding) do
+    with :ok <- enable(workspace, binding),
          {:ok, _connection} <-
            Gateway.refresh_binding(tenant(workspace), group(workspace), binding_id),
          {:ok, refreshed} <- Store.get_binding(tenant(workspace), group(workspace), binding_id) do
-      answer(workspace, Store.public_binding_with_connection(refreshed), fn -> :ok end)
+      {:ok, Store.public_binding_with_connection(refreshed)}
     end
   end
 
@@ -60,11 +121,11 @@ defmodule CommaWeb.McpServers do
     end
   end
 
-  defp connect_first(_workspace, _name, _url, _alias_name, []),
+  defp connect_first(_workspace, _name, _url, _alias_name, [], _creator),
     do: {:error, {:bad_request, "mcp_server_unreachable"}}
 
-  defp connect_first(workspace, name, url, alias_name, [transport | rest]) do
-    with {:ok, definition} <- definition_for(workspace, name, url, transport),
+  defp connect_first(workspace, name, url, alias_name, [transport | rest], creator) do
+    with {:ok, definition} <- definition_for(workspace, name, url, transport, creator),
          {:ok, binding} <-
            Gateway.create_binding(tenant(workspace), group(workspace), %{
              "mcp_id" => definition["mcp_id"],
@@ -74,39 +135,47 @@ defmodule CommaWeb.McpServers do
            }) do
       if status(binding) == "failed" do
         _ = Gateway.delete_binding(tenant(workspace), group(workspace), binding["binding_id"])
-        connect_first(workspace, name, url, alias_name, rest)
+        connect_first(workspace, name, url, alias_name, rest, creator)
       else
         {:ok, binding}
       end
     end
   end
 
-  # Adding a server again after removing it uses its definition again.
-  defp definition_for(workspace, name, url, transport) do
-    existing =
-      tenant(workspace)
-      |> tenant_definitions()
-      |> Enum.find(fn definition ->
-        remote = remote(definition)
+  # Adding a server again after removing it uses its definition again. The
+  # definition is the Tenant's, so a new one is a Tenant-level write
+  # (`CommaWeb.TenantConfigWrites`): in a Team Workspace only an org owner or
+  # admin makes one. Anyone binds a definition the Tenant already has at that
+  # address, whatever its name.
+  defp definition_for(workspace, name, url, transport, creator) do
+    definitions = tenant_definitions(tenant(workspace))
 
-        definition["name"] == name and remote["url"] == url and remote["transport"] == transport
-      end)
+    same_address? = fn definition ->
+      remote = remote(definition)
+      remote["url"] == url and remote["transport"] == transport
+    end
+
+    existing =
+      Enum.find(definitions, &(&1["name"] == name and same_address?.(&1))) ||
+        if(workspace["kind"] == "team", do: Enum.find(definitions, same_address?))
 
     case existing do
       nil ->
-        Store.create_definition(%{
-          "tenant_id" => tenant(workspace),
-          "name" => name,
-          "url" => url,
-          "transport" => transport
-        })
+        with :ok <- creator.() do
+          Store.create_definition(%{
+            "tenant_id" => tenant(workspace),
+            "name" => name,
+            "url" => url,
+            "transport" => transport
+          })
+        end
 
       definition ->
         {:ok, definition}
     end
   end
 
-  defp answer(workspace, binding, undo) do
+  defp answer(workspace, binding, undo, read_snapshot \\ &group_snapshot/1) do
     if status(binding) == "needs_authorization" do
       case RemoteMCPOAuth.start_authorization(
              tenant(workspace),
@@ -115,23 +184,74 @@ defmodule CommaWeb.McpServers do
              %{}
            ) do
         {:ok, %{"authorization_url" => url}} ->
-          {:ok, %{"servers" => servers(workspace), "authorizationUrl" => url}}
+          with {:ok, result} <- read_snapshot.(workspace) do
+            {:ok, Map.put(result, "authorizationUrl", url)}
+          end
 
         {:error, _reason} ->
           _ = undo.()
           {:error, {:bad_request, "mcp_server_authorization_unavailable"}}
       end
     else
-      {:ok, %{"servers" => servers(workspace)}}
+      read_snapshot.(workspace)
     end
   end
 
-  defp servers(workspace) do
-    definitions = Map.new(tenant_definitions(tenant(workspace)), &{&1["mcp_id"], &1})
+  defp group_snapshot(workspace), do: {:ok, %{"servers" => servers(workspace)}}
 
-    tenant(workspace)
-    |> Store.list_group_bindings(group(workspace), include_disabled: true)
-    |> Enum.flat_map(fn binding ->
+  defp snapshot(%{"kind" => "team"} = workspace) do
+    definitions = tenant_definitions(tenant(workspace))
+
+    bindings =
+      Store.list_group_bindings(tenant(workspace), group(workspace), include_disabled: true)
+
+    bound_ids = MapSet.new(bindings, & &1["mcp_id"])
+
+    with {:ok, counts} <- Store.tenant_definition_binding_counts(tenant(workspace), definitions) do
+      organization_servers =
+        Enum.map(definitions, fn %{"mcp_id" => id} = definition ->
+          remote = remote(definition)
+
+          %{
+            "id" => id,
+            "name" => definition["name"],
+            "url" => organization_url(remote["url"]),
+            "transport" => remote["transport"],
+            "auth_type" => remote["auth_type"],
+            "bound" => MapSet.member?(bound_ids, id),
+            "bound_groups_count" => Map.get(counts, id, 0)
+          }
+        end)
+
+      {:ok,
+       %{
+         "servers" => servers(definitions, bindings),
+         "organization_servers" => organization_servers
+       }}
+    end
+  end
+
+  defp snapshot(workspace), do: group_snapshot(workspace)
+
+  defp organization_url(url) when is_binary(url) do
+    %{URI.parse(url) | userinfo: nil, fragment: nil} |> URI.to_string()
+  end
+
+  defp organization_url(_url), do: nil
+
+  defp servers(workspace) do
+    definitions = tenant_definitions(tenant(workspace))
+
+    bindings =
+      Store.list_group_bindings(tenant(workspace), group(workspace), include_disabled: true)
+
+    servers(definitions, bindings)
+  end
+
+  defp servers(definitions, bindings) do
+    definitions = Map.new(definitions, &{&1["mcp_id"], &1})
+
+    Enum.flat_map(bindings, fn binding ->
       case definitions[binding["mcp_id"]] do
         nil -> []
         definition -> [server(definition, binding)]

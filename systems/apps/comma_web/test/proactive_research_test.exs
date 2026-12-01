@@ -704,6 +704,124 @@ defmodule CommaWeb.ProactiveResearchTest do
     assert ProactiveResearch.local_context(matter, env) == []
   end
 
+  test "local_context does not cross-link unrelated account security alerts via wrapper prefixes, URL fragments, or mid-word truncation" do
+    apple_item = %{
+      "app" => "Microsoft Outlook",
+      "title" => "你最近使用 Apple 账户下载的项目",
+      "url" => "https://outlook.live.com/owa/?ItemID=apple-alert",
+      "excerpt" => "你最近使用 Apple 账户下载的项目",
+      "context" => %{
+        "text" =>
+          "body: [Apple] 近期下载 guozanwei，你好：刚刚有人使用你的 Apple 账户 (gis1on1995@outlook.com<mailto:gis1on1995@outlook.com>) 下载了“Lovart”。" <>
+            "Apple 账户<https://buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/accountSummary?mt=8> 隐私政策<https://www.apple.com/legal/privacy/>"
+      }
+    }
+
+    pricing_item = %{
+      "app" => "Gmail",
+      "title" => "[Pricing Update] Changes to Google Workspace API usage limits",
+      "url" => "https://mail.google.com/mail/u/0/#spam/google-pricing",
+      "excerpt" => "Review new API usage limits and Workspace AI policies before enforcement.",
+      "context" => %{
+        "text" =>
+          "sender: Google Cloud Platform <developer@cue.surf>\nmessageText: Hello Google Cloud customer, review your account policies and security settings."
+      }
+    }
+
+    figma_receipt = %{
+      "app" => "Gmail",
+      "title" => "Your Figma receipt",
+      "url" => "https://mail.google.com/mail/u/0/#inbox/figma-receipt",
+      "excerpt" => "Payment receipt for Figma Professional.",
+      "context" => %{
+        "text" =>
+          "If this was you, you don't need to do anything. If not, contact billing support."
+      }
+    }
+
+    cn_apple_receipt = %{
+      "app" => "Microsoft Outlook",
+      "title" => "Apple 账户下载收据",
+      "url" => "https://outlook.live.com/owa/?ItemID=apple-cn-receipt",
+      "excerpt" => "你的设备刚完成下载操作",
+      "context" => %{
+        "text" => "如果不是本人操作，请及时保护账户安全并查看登录设备详情。"
+      }
+    }
+
+    env =
+      ProactiveResearch.from_replay(
+        %{"pool_items" => [apple_item, pricing_item, figma_receipt, cn_apple_receipt]},
+        "https://outlook.live.com/owa/?ItemID=google-signin"
+      )
+
+    google_signin = %{
+      "title" => "Security alert",
+      "excerpt" => "Security alert",
+      "context" => %{
+        "text" =>
+          "body: [Google] A new sign-in on Mac OS [https://lh3.googleusercontent.com/a/ACg8ocIHEud4NsDabSi7Em9ORbZVP2-_JZGOXU53pD5yS2MHZEq4KNE=s96-c] " <>
+            "islandgision@gmail.com We noticed a new sign-in to your Google Account on a Mac OS device. " <>
+            "If this was you, you don't need to do anything. If not, we'll help you secure your account."
+      }
+    }
+
+    cn_google_signin = %{
+      "title" => "安全提醒：新设备登录",
+      "excerpt" => "检测到新设备登录你的 Google 账号",
+      "context" => %{
+        "text" => "如果是本人操作，无需采取任何措施；如果不是本人操作，请查看设备并保护账号安全。"
+      }
+    }
+
+    assert ProactiveResearch.local_context(google_signin, env) == []
+    assert ProactiveResearch.local_context(cn_google_signin, env) == []
+    assert "device" in ProactiveResearch.tokens("on a Mac OS device. anything.")
+    refute "device." in ProactiveResearch.tokens("on a Mac OS device. anything.")
+  end
+
+  test "local_context filters high document-frequency pool boilerplate while recalling specific cross-source items" do
+    boilerplate_items =
+      for i <- 1..4 do
+        %{
+          "app" => "Gmail",
+          "title" => "Quarterly compliance briefing ##{i}",
+          "url" => "https://mail.google.com/mail/u/0/#inbox/compliance-#{i}",
+          "excerpt" => "Quarterly compliance briefing for all workspace members.",
+          "context" => %{"text" => "Standard compliance attestation footer across every mail."}
+        }
+      end
+
+    matching_pr = %{
+      "app" => "GitHub",
+      "title" => "Fix falcon_gateway crash on ENG-4521",
+      "url" => "https://github.com/acme/core/pull/4521",
+      "excerpt" => "Patches falcon_gateway retry loop for ENG-4521.",
+      "context" => %{"text" => "Root cause isolated in falcon_gateway pool."}
+    }
+
+    env =
+      ProactiveResearch.from_replay(
+        %{"pool_items" => boilerplate_items ++ [matching_pr]},
+        "https://afk-ai.slack.com/archives/C1/p1"
+      )
+
+    repeated_boilerplate = %{
+      "title" => "Quarterly compliance briefing #5",
+      "excerpt" => "Standard compliance attestation footer across every mail."
+    }
+
+    assert ProactiveResearch.local_context(repeated_boilerplate, env) == []
+
+    specific_slack = %{
+      "title" => "Seeing falcon_gateway retries spike again",
+      "excerpt" => "Looks like ENG-4521 regression on falcon_gateway."
+    }
+
+    assert [%{"url" => "https://github.com/acme/core/pull/4521"}] =
+             ProactiveResearch.local_context(specific_slack, env)
+  end
+
   test "MemberPortrait grounds personal interests from personalSignals, enforces caps/work priority/Chinese colons, and isolates Slack and Web Radar" do
     # Real MemberSourceItem pool filtering: reads context["text"], excludes Outlook calendar,
     # excludes OTP/login/2FA/financial/alert cues in title OR body, sorts by receipt timestamp.

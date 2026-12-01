@@ -24,11 +24,11 @@ Provider cards and client timeouts cannot complete, cancel, or reopen Tasks. Tel
 
 ### Multi-session Tasks
 
-A Router may create a multi-session Task (`sessions` 1..6, `initial_wake`: `primary | all`, `human_wakeup_policy`: `primary_only | all_sessions`), add a secondary Session (`im_api.internal.task.add_session`, Router-only), or toggle `human_wakeup_policy` (`im_api.internal.task.update`).
+A Router may create a multi-session Task (`sessions` 1..6, `initial_wake`: `primary | all`) or add a secondary Session (`im_api.internal.task.add_session`, Router-only).
 Exclusions in v1: Loop (including ended), Collaborative (`People`), Triage, Scheduled, legacy Task Graph, and `TaskRun.switch` on multi-session Tasks return `:bad_request`. `TaskRun.switch` vs `add_session` exclusion is enforced at the ConversationActor commit boundary with an in-memory switch guard (not a cross-system 2PC lock); an owner restart mid-switch falls back to Station `gone` cleanup.
 Primary uses `target_key: nil` (`"lead"` alias) and `notification_filter.messages: "all"`; secondaries use unique slug `target_key` (`^[a-z0-9][a-z0-9_-]{0,31}$`, excluding `all`, `router`, `delegator`, `lead`) and `notification_filter.messages: "mentioned"`.
-`ConversationActor` keeps visibility in `delivery_filter`/explicit `mentions` and freezes `metadata.wake_targets` (leading `@slot` only; `@all` Human/Router only; unaddressed secondary routes to Lead only, never `TaskContinuation` or `TaskCardProjection`).
-Consecutive worker-to-worker handoffs cap at 8 (`worker_handoff_count`, reset on Human/Router messages); hop 9 wakes zero Workers and appends one Router notice (excluding Telegram bound-topic Router).
+`ConversationActor` keeps visibility in `delivery_filter`/explicit `mentions` and freezes `metadata.wake_targets` using symmetric group-chat routing: slot names (`lead`, `reviewer`, etc.) are participant names with no role-based routing hierarchy; explicit `mentions` or leading `@slot` wake only the addressed participant(s) (never self), while unaddressed messages or leading `@all` from any participant wake every other eligible participant in the Task.
+There is no worker-to-worker hop cap, and a Worker ending a turn (`all_done`) never auto-sets `pending_review` or `ready_for_review`; when all active Worker Sessions settle idle (including after peer-only `@slot` exchanges that did not wake the Router), `TaskWorkerWatch` / `StationTaskWatch` notifies the Router so an agent actively decides status transitions.
 Unwoken Sessions incur zero turns or attachment materialization; on wake, delivery prepends live Task Roster and bounded catch-up (<= 200 scan, <= 20 visible non-system messages, <= 16 KiB, filenames only, reference only). `TaskExecution` grants apply only to primary.
 
 ## Station Tasks

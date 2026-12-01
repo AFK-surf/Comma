@@ -2431,6 +2431,39 @@
    "dir": "due"
   },
   {
+   "at": 192,
+   "dir": "out",
+   "data": {
+    "id": 46,
+    "call": "notifications.readRouter",
+    "params": {
+     "group": "grp-smoke",
+     "messageId": "msg-assistant-smoke"
+    }
+   }
+  },
+  {
+   "at": 192,
+   "dir": "rest"
+  },
+  {
+   "at": 192,
+   "dir": "in",
+   "data": {
+    "id": 46,
+    "ok": {
+     "conversationId": "cnv_public_chat_smoke",
+     "unreadCount": 0,
+     "latestMessageId": "msg-assistant-smoke",
+     "latestSeq": 0
+    }
+   }
+  },
+  {
+   "at": 192,
+   "dir": "rest"
+  },
+  {
    "at": 784,
    "dir": "step",
    "data": {
@@ -2452,7 +2485,7 @@
    "at": 1252,
    "dir": "out",
    "data": {
-    "id": 46,
+    "id": 47,
     "subscribe": {
      "topic": "taskPreview",
      "group": "grp-smoke",
@@ -2469,7 +2502,7 @@
    "at": 1252,
    "dir": "in",
    "data": {
-    "id": 46,
+    "id": 47,
     "value": {
      "status": "loading"
     }
@@ -2497,7 +2530,7 @@
    "at": 1302,
    "dir": "in",
    "data": {
-    "id": 46,
+    "id": 47,
     "delta": [
      {
       "path": [
@@ -2566,7 +2599,7 @@
    "at": 3152,
    "dir": "out",
    "data": {
-    "id": 47,
+    "id": 48,
     "call": "tasks.archive",
     "params": {
      "group": "grp-smoke",
@@ -2584,7 +2617,7 @@
    "at": 3152,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 48,
     "ok": true
    }
   },
@@ -2771,7 +2804,7 @@
    "at": 3202,
    "dir": "out",
    "data": {
-    "id": 48,
+    "id": 49,
     "call": "taskLabels.refresh",
     "params": {
      "group": "grp-smoke"
@@ -2835,7 +2868,7 @@
    "at": 3202,
    "dir": "in",
    "data": {
-    "id": 48,
+    "id": 49,
     "ok": null
    }
   },

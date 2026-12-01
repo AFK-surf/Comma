@@ -1148,11 +1148,9 @@ defmodule SalixWeb.StationTasks do
       {false, _runtime, _tier} ->
         {:ok, start}
 
-      {true, runtime, {:ok, tier}} when runtime in [nil, "", "codex"] ->
-        {:ok, Map.merge(start, %{"runtime" => "codex", "model" => tier["model"]})}
-
-      {true, "claude", {:ok, _tier}} ->
-        {:ok, start}
+      {true, runtime, {:ok, %{"station_runtime" => platform_runtime} = tier}}
+      when runtime in [nil, ""] or runtime == platform_runtime ->
+        {:ok, Map.merge(start, %{"runtime" => platform_runtime, "model" => tier["model"]})}
 
       {true, _runtime, _no_tier} ->
         {:ok, start}
@@ -1213,10 +1211,20 @@ defmodule SalixWeb.StationTasks do
             if is_map(wire_start) and stillfail_device?(current, caps) do
               _ = SalixStore.StillfailStations.ensure(tenant, group, device)
 
-              Map.put(wire_start, "memory", %{
-                "mode" => "comma",
-                "content" => SalixWeb.StationTaskMemory.snapshot(tenant, group)
-              })
+              if personal_stillfail_device?(current) do
+                wire_start
+              else
+                case SalixWeb.StationTaskMemory.snapshot(tenant, group) do
+                  "" ->
+                    wire_start
+
+                  snapshot ->
+                    Map.put(wire_start, "memory", %{
+                      "mode" => "comma",
+                      "content" => snapshot
+                    })
+                end
+              end
             else
               wire_start
             end
@@ -6335,6 +6343,13 @@ defmodule SalixWeb.StationTasks do
   defp stillfail_device?(current, caps) do
     get_in(current, ["meta", "device_kind"]) == "stillfail" or
       (is_map(caps) and caps["execution_boundary"] == "stillfail-connect")
+  end
+
+  defp personal_stillfail_device?(current) do
+    case get_in(current, ["meta", "owner_user_id"]) do
+      owner when is_binary(owner) and owner != "" -> true
+      _ -> false
+    end
   end
 
   defp online_run(tenant, group, device) do

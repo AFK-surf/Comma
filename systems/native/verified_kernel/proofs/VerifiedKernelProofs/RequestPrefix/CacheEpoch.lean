@@ -77,10 +77,10 @@ theorem same_epoch_share_prefix {s s' delta delta' body body' : Term} {e : Reque
     SessionEpoch.of s' = SessionEpoch.of s ∧
     let pr := String.fromUTF8! e.protocol
     let md := String.fromUTF8! (Provider.bytes e.mode)
-    ∃ D Y tools' b₁ b₂, e.tools = list tools' ∧
-      (∃ X j k, Provider.Request.body pr e.cfg (wireMessages pr e.cfg (D ++ X)) (wire pr tools') md j = .ok (b₁, k)) ∧
+    ∃ D Y X X' tools' b₁ b₂, e.tools = list tools' ∧
+      (∃ j k, Provider.Request.body pr e.cfg (wireMessages pr e.cfg (D ++ X)) (wire pr tools') md j = .ok (b₁, k)) ∧
       (∃ j k, Provider.encode (Provider.scrub b₁) j = .ok (body, k)) ∧
-      (∃ X j k, Provider.Request.body pr e.cfg (wireMessages pr e.cfg (D ++ (Y ++ X))) (wire pr tools') md j = .ok (b₂, k)) ∧
+      (∃ j k, Provider.Request.body pr e.cfg (wireMessages pr e.cfg (D ++ (Y ++ X'))) (wire pr tools') md j = .ok (b₂, k)) ∧
       (∃ j k, Provider.encode (Provider.scrub b₂) j = .ok (body', k)) ∧
       (∃ C C', (∃ j k, Session.Request.context s j = .ok (list C, k)) ∧
         (∃ j k, Session.Request.context s' j = .ok (list (C ++ C'), k)) ∧
@@ -88,7 +88,7 @@ theorem same_epoch_share_prefix {s s' delta delta' body body' : Term} {e : Reque
           (inlineOne host (watermark s)) ∧
         Y = C'.map (inlineOne host (watermark s'))) ∧
       ∀ b₀ j k, Provider.Request.body pr e.cfg (wireMessages pr e.cfg D) (wire pr tools') md j = .ok (b₀, k) →
-        ProviderLoop.ClosedHistory (wireMessages pr e.cfg D) →
+        ProviderLoop.ClosedHistory (wireMessages pr e.cfg D) → Undisturbed D X → Undisturbed D (Y ++ X') →
         ProviderLoop.headOf pr b₁ = ProviderLoop.headOf pr b₀ ∧ ProviderLoop.headOf pr b₂ = ProviderLoop.headOf pr b₀ ∧
           ProviderLoop.messagesOf pr b₀ <+: ProviderLoop.messagesOf pr b₁ ∧
           ProviderLoop.messagesOf pr b₀ <+: ProviderLoop.messagesOf pr b₂ :=

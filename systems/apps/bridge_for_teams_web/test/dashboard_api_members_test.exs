@@ -501,6 +501,51 @@ defmodule BridgeForTeamsWeb.DashboardAPIMembersTest do
 
       assert Enum.any?(StubCommaWorkspace.suspensions(), &(&1.workspace_id == bob_ws["id"]))
     end
+
+    test "resends and withdraws a pending invitation: admins only, with cooldown, inviter shown",
+         %{conn: conn, org: org, user: owner} do
+      alice = add_member(org, "member")
+      member_conn = log_in_user(build_conn(), add_member(org, "member"))
+
+      assert %{"data" => data} =
+               conn
+               |> put(comma_binding_path(org, alice), %{"comma_email" => "alice-ws@example.com"})
+               |> json_response(200)
+
+      ws = Enum.find(data["members"], &(&1["user_id"] == alice.id))["team_workspace"]
+      assert ws["status"] == "pending_signup"
+      assert ws["invited_by_email"] == owner.email
+      assert is_binary(ws["invited_at"])
+
+      assert %{"error" => %{"code" => "forbidden"}} =
+               member_conn |> post(invite_resend_path(org, alice)) |> json_response(403)
+
+      assert %{"error" => %{"code" => "forbidden"}} =
+               member_conn |> delete(invite_path(org, alice)) |> json_response(403)
+
+      assert [denied] =
+               Observability.list_audit_logs(org.id,
+                 action: "org_member.comma_invite_resent",
+                 result: "denied"
+               )
+
+      assert denied.resource_id == alice.id
+
+      assert %{"error" => %{"code" => "invite_cooldown"}} =
+               conn |> post(invite_resend_path(org, alice)) |> json_response(429)
+
+      assert %{"data" => data} = conn |> delete(invite_path(org, alice)) |> json_response(200)
+      assert data["sync_status"] in ["converged", "pending_sync"]
+      ws = Enum.find(data["members"], &(&1["user_id"] == alice.id))["team_workspace"]
+      assert ws["status"] == "unbound"
+      assert ws["binding_version"] == 2
+
+      assert %{"error" => %{"code" => "invite_not_pending"}} =
+               conn |> post(invite_resend_path(org, alice)) |> json_response(409)
+
+      assert %{"error" => %{"code" => "invite_not_pending"}} =
+               conn |> delete(invite_path(org, alice)) |> json_response(409)
+    end
   end
 
   defp add_member(org, role) do
@@ -515,6 +560,10 @@ defmodule BridgeForTeamsWeb.DashboardAPIMembersTest do
 
   defp comma_binding_path(org, user),
     do: ~p"/dashboard/api/v1/orgs/#{org.slug}/members/#{user.id}/comma-binding"
+
+  defp invite_path(org, user), do: comma_binding_path(org, user) <> "/invite"
+
+  defp invite_resend_path(org, user), do: invite_path(org, user) <> "/resend"
 
   defp credit_cap_path(org, user),
     do: ~p"/dashboard/api/v1/orgs/#{org.slug}/members/#{user.id}/credit-cap"

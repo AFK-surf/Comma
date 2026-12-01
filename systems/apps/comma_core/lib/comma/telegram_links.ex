@@ -37,20 +37,23 @@ defmodule Comma.TelegramLinks do
   end
 
   def get(user, session, workspace_id) do
-    with {:ok, workspace} <- Workspaces.authorize_standard(user, session, workspace_id) do
+    with {:ok, workspace} <-
+           Workspaces.authorize_capability(user, session, workspace_id, :personal_im) do
       {:ok, workspace, get_link(workspace_id)}
     end
   end
 
   def create_claim(user, session, workspace_id) do
-    with {:ok, workspace} <- Workspaces.authorize_standard(user, session, workspace_id) do
+    with {:ok, workspace} <-
+           Workspaces.authorize_capability(user, session, workspace_id, :personal_im) do
       expires_at = DateTime.add(SystemsClock.utc_now(), @claim_ttl_seconds, :second)
       create_claim(workspace, user["id"], expires_at, 0)
     end
   end
 
   def create_oidc_attempt(user, session, workspace_id, attrs) when is_map(attrs) do
-    with {:ok, workspace} <- Workspaces.authorize_standard(user, session, workspace_id),
+    with {:ok, workspace} <-
+           Workspaces.authorize_capability(user, session, workspace_id, :personal_im),
          true <- Enum.all?(~w(state nonce pkce_verifier), &nonblank?(attrs[&1])) do
       expires_at = DateTime.add(SystemsClock.utc_now(), @oidc_attempt_ttl_seconds, :second)
 
@@ -96,7 +99,8 @@ defmodule Comma.TelegramLinks do
       attempt = attempt |> Ecto.Changeset.change(consumed_at: now) |> Repo.update!()
 
       with {:ok, user} <- Accounts.get_user(attempt.owner_user_id),
-           {:ok, workspace} <- Workspaces.authorize_standard(user, %{}, attempt.workspace_id) do
+           {:ok, workspace} <-
+             Workspaces.authorize_capability(user, %{}, attempt.workspace_id, :personal_im) do
         %{attempt: attempt, user: user, workspace: workspace}
       else
         _unavailable -> Repo.rollback(:invalid_telegram_oidc_attempt)
@@ -124,7 +128,8 @@ defmodule Comma.TelegramLinks do
       claim = claim |> Ecto.Changeset.change(consumed_at: now) |> Repo.update!()
 
       with {:ok, user} <- Accounts.get_user(claim.owner_user_id),
-           {:ok, workspace} <- Workspaces.authorize_standard(user, %{}, claim.workspace_id) do
+           {:ok, workspace} <-
+             Workspaces.authorize_capability(user, %{}, claim.workspace_id, :personal_im) do
         %{claim: claim, user: user, workspace: workspace}
       else
         _unavailable -> Repo.rollback(:invalid_telegram_claim)
@@ -149,7 +154,8 @@ defmodule Comma.TelegramLinks do
 
   def put_link(user_id, workspace_id, telegram_identity, connect_id, proof) do
     with {:ok, user} <- Accounts.get_user(user_id),
-         {:ok, _workspace} <- Workspaces.authorize_standard(user, %{}, workspace_id) do
+         {:ok, _workspace} <-
+           Workspaces.authorize_capability(user, %{}, workspace_id, :personal_im) do
       Repo.transaction(fn ->
         lock_workspace!(workspace_id)
         require_current_attempt!(proof, workspace_id, user_id)
@@ -184,7 +190,8 @@ defmodule Comma.TelegramLinks do
 
       link ->
         with {:ok, user} <- Accounts.get_user(link.owner_user_id),
-             {:ok, workspace} <- Workspaces.authorize_standard(user, %{}, link.workspace_id) do
+             {:ok, workspace} <-
+               Workspaces.authorize_capability(user, %{}, link.workspace_id, :personal_im) do
           {:ok, %{link: link, user: user, workspace: workspace}}
         else
           _unavailable -> {:error, :telegram_not_linked}
@@ -193,7 +200,8 @@ defmodule Comma.TelegramLinks do
   end
 
   def delete(user, session, workspace_id) do
-    with {:ok, workspace} <- Workspaces.authorize_standard(user, session, workspace_id) do
+    with {:ok, workspace} <-
+           Workspaces.authorize_capability(user, session, workspace_id, :personal_im) do
       Repo.transaction(fn ->
         lock_workspace!(workspace_id)
 
@@ -238,7 +246,8 @@ defmodule Comma.TelegramLinks do
   # callback. A stale tab must not cancel a newer intent or disconnect a link.
   # This is the model's Expire transition, serialized with final publication.
   def cancel_attempt(user, session, workspace_id, attrs) do
-    with {:ok, _workspace} <- Workspaces.authorize_standard(user, session, workspace_id) do
+    with {:ok, _workspace} <-
+           Workspaces.authorize_capability(user, session, workspace_id, :personal_im) do
       with_lifecycle_lock(fn ->
         Repo.transaction(fn ->
           lock_workspace!(workspace_id)

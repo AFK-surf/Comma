@@ -36,7 +36,12 @@ export interface ApiWorkspace {
   id: string;
   groupId: string;
   name: string;
+  kind?: "standard" | "guest" | "team" | undefined;
+  /** A team workspace's organization. */
+  orgName?: string | undefined;
 }
+
+const WORKSPACE_KINDS = new Set(["standard", "guest", "team"]);
 
 export interface ApiTask {
   conversationId: string;
@@ -120,11 +125,19 @@ export class CommaApi {
     const answer = record(await this.#request("GET", "/v1/comma/workspaces"));
     return list(answer["data"])
       .map(record)
-      .map((row) => ({
-        id: text(row["id"]),
-        groupId: text(row["group_id"]),
-        name: text(row["name"], "Workspace"),
-      }))
+      .map((row): ApiWorkspace => {
+        const kind = row["kind"];
+        const orgName = text(row["org_name"]);
+        return {
+          id: text(row["id"]),
+          groupId: text(row["group_id"]),
+          name: text(row["name"], "Workspace"),
+          ...(typeof kind === "string" && WORKSPACE_KINDS.has(kind)
+            ? { kind: kind as ApiWorkspace["kind"] }
+            : {}),
+          ...(orgName ? { orgName } : {}),
+        };
+      })
       .filter((workspace) => workspace.id && workspace.groupId);
   }
 

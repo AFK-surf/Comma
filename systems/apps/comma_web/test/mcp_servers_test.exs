@@ -58,6 +58,9 @@ defmodule CommaWeb.McpServersTest do
       end)
 
       Ecto.Adapters.SQL.Sandbox.stop_owner(owner)
+
+      if SystemsRuntime.Proc.whereis(BillingCore.Repo),
+        do: Ecto.Adapters.SQL.Sandbox.mode(BillingCore.Repo, :auto)
     end)
 
     user = new_user()
@@ -80,9 +83,14 @@ defmodule CommaWeb.McpServersTest do
 
     RemoteMCPOAuth.handle_callback(%{"state" => state(added), "code" => "test"})
 
-    assert {:ok, %{"servers" => [connected]}} = McpServers.list(user, %{}, id)
+    assert {:ok, %{"servers" => [connected]} = snapshot} = McpServers.list(user, %{}, id)
+    refute Map.has_key?(snapshot, "organization_servers")
     assert connected["status"] == "connected"
     assert connected["tools"] > 0
+
+    assert {:error, :not_found} = McpServers.bind(user, %{}, id, server["id"])
+    assert {:error, :not_found} = McpServers.update_definition(user, %{}, id, server["id"], %{})
+    assert {:error, :not_found} = McpServers.delete_definition(user, %{}, id, server["id"])
 
     assert {:ok, again} = McpServers.connect(user, %{}, id, server["id"])
     refute Map.has_key?(again, "authorizationUrl")

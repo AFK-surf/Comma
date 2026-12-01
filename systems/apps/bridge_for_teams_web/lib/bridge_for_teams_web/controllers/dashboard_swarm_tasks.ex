@@ -238,7 +238,7 @@ defmodule BridgeForTeamsWeb.DashboardSwarmTasks do
                 "label" => gettext("A sandbox"),
                 # A sandbox runs Codex or Claude Code on the runtime's default
                 # model unless the Task names one.
-                "models" => %{"codex" => [], "claude" => []}
+                "models" => Map.new(SalixStore.StationRuntime.supported(), &{&1, []})
               }
             ],
             else: []

@@ -632,6 +632,7 @@ internal class RequestDetailPage(ctx: SettingsContext, private val model: TaskRe
             "accepted" -> taskStatus?.takeIf { it.isNotBlank() }?.let(TaskStatusBucket::fromTaskStatus) ?: TaskStatusBucket.IN_PROGRESS
             else -> TaskStatusBucket.CANCELLED
         }
+        val declined = status == "declined"
         val quiet = status != "pending" && status != "accepted"
         val tintRes = if (quiet || bucket == null) R.color.token_fg_quaternary else statusTintRes(bucket)
         val statusText = activity.requestStatus(status, taskStatus)
@@ -687,18 +688,17 @@ internal class RequestDetailPage(ctx: SettingsContext, private val model: TaskRe
                 val row = LinearLayout(activity).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.END
-                    addView(messageBubble(requestText, outgoing = true), LinearLayout.LayoutParams(-2, -2).apply {
+                    addView(messageBubble(requestText, outgoing = true, muted = declined), LinearLayout.LayoutParams(-2, -2).apply {
                         marginStart = activity.dp(48)
                     })
                 }
                 thread.addView(row, LinearLayout.LayoutParams(-1, -2))
             } else {
-                thread.addView(incomingRow(counterparty, avatarSource, isComma = false, counterparty, requestText), LinearLayout.LayoutParams(-1, -2))
+                thread.addView(incomingRow(counterparty, avatarSource, isComma = false, counterparty, requestText, muted = declined), LinearLayout.LayoutParams(-1, -2))
             }
         }
 
         val reply = current.string("reply")?.trim().orEmpty()
-        val declineReason = current.string("decline_reason")?.trim().orEmpty()
         when {
             reply.isNotEmpty() -> {
                 val caption = if (!incoming && counterparty.isNotEmpty()) activity.getString(R.string.people_request_to, counterparty) else ""
@@ -706,11 +706,15 @@ internal class RequestDetailPage(ctx: SettingsContext, private val model: TaskRe
                     topMargin = activity.dp(14)
                 })
             }
-            declineReason.isNotEmpty() -> {
-                thread.addView(
-                    incomingRow(counterparty, avatarSource, isComma = false, activity.getString(R.string.ds_requests_declined), declineReason),
-                    LinearLayout.LayoutParams(-1, -2).apply { topMargin = activity.dp(14) },
-                )
+            declined -> {
+                val noticeTitle = when {
+                    incoming -> activity.getString(R.string.ds_requests_declined_by_you)
+                    counterparty.isNotEmpty() -> activity.getString(R.string.ds_requests_declined_by, counterparty)
+                    else -> activity.getString(R.string.ds_requests_declined_by_someone)
+                }
+                thread.addView(declinedNotice(noticeTitle), LinearLayout.LayoutParams(-1, -2).apply {
+                    topMargin = activity.dp(24)
+                })
             }
             !incoming && status !in setOf("declined", "withdrawn", "expired") -> {
                 thread.addView(activity.text(Level.SMALL, R.color.token_text_tertiary).apply {
@@ -727,7 +731,40 @@ internal class RequestDetailPage(ctx: SettingsContext, private val model: TaskRe
         }
     }
 
-    private fun incomingRow(counterparty: String, avatarSource: JSONObject?, isComma: Boolean, caption: String, body: String): View {
+    private fun declinedNotice(title: String): View {
+        val iconSize = activity.dp(14)
+        val titleView = activity.text(Level.SMALL, R.color.token_text_secondary, DesignFonts.medium).apply {
+            text = title
+            gravity = Gravity.CENTER_HORIZONTAL
+            includeFontPadding = false
+        }
+        val titleRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.TOP
+            addView(ImageView(activity).apply {
+                setImageResource(R.drawable.ic_task_cancelled)
+                imageTintList = android.content.res.ColorStateList.valueOf(activity.color(R.color.token_fg_error))
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            }, LinearLayout.LayoutParams(iconSize, iconSize).apply {
+                topMargin = activity.dp(1)
+                marginEnd = activity.dp(6)
+            })
+            addView(titleView, LinearLayout.LayoutParams(-2, -2))
+        }
+        return LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(activity.dp(24), 0, activity.dp(24), 0)
+            addView(titleRow, LinearLayout.LayoutParams(-2, -2))
+            addView(activity.text(Level.MINI, R.color.token_text_tertiary).apply {
+                text = activity.getString(R.string.ds_requests_declined_detail)
+                gravity = Gravity.CENTER_HORIZONTAL
+                includeFontPadding = false
+            }, LinearLayout.LayoutParams(-2, -2).apply { topMargin = activity.dp(4) })
+        }
+    }
+
+    private fun incomingRow(counterparty: String, avatarSource: JSONObject?, isComma: Boolean, caption: String, body: String, muted: Boolean = false): View {
         val tailDepthPx = activity.dp(BubbleTail.DEPTH_DP.toInt())
         return LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -756,22 +793,30 @@ internal class RequestDetailPage(ctx: SettingsContext, private val model: TaskRe
                         setPadding(activity.dp(14), 0, 0, 0)
                     }, LinearLayout.LayoutParams(-2, -2).apply { bottomMargin = activity.dp(4) })
                 }
-                addView(messageBubble(body, outgoing = false), LinearLayout.LayoutParams(-2, -2))
+                addView(messageBubble(body, outgoing = false, muted = muted), LinearLayout.LayoutParams(-2, -2))
             }, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = activity.dp(42) })
         }
     }
 
-    private fun messageBubble(text: String, outgoing: Boolean) = activity.text(
+    private fun messageBubble(text: String, outgoing: Boolean, muted: Boolean = false) = activity.text(
         Level.REGULAR,
-        if (outgoing) R.color.token_text_primary else R.color.token_markdown_text_primary,
+        when {
+            muted -> R.color.token_text_tertiary
+            outgoing -> R.color.token_text_primary
+            else -> R.color.token_markdown_text_primary
+        },
     ).apply {
         this.text = text
-        if (outgoing) setTextColor(Color.WHITE)
+        if (outgoing && !muted) setTextColor(Color.WHITE)
         setTextIsSelectable(true)
         val tailDepthPx = activity.dp(BubbleTail.DEPTH_DP.toInt())
         setPadding(activity.dp(14), activity.dp(9), activity.dp(14), activity.dp(9) + tailDepthPx)
         background = BubbleDrawable(
-            fill = activity.color(if (outgoing) R.color.token_bg_brand_solid else R.color.token_markdown_bg_message),
+            fill = activity.color(when {
+                muted -> R.color.token_bg_tertiary
+                outgoing -> R.color.token_bg_brand_solid
+                else -> R.color.token_markdown_bg_message
+            }),
             right = outgoing,
             density = resources.displayMetrics.density,
         )

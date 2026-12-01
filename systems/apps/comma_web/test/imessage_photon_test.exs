@@ -394,6 +394,23 @@ defmodule CommaWeb.IMessagePhotonTest do
 
     connect_id = state["link"]["connection_id"]
 
+    assert [
+             %{
+               "provider" => "imessage",
+               "tool" => "im_api.imessage.send_message",
+               "connect_id" => ^connect_id,
+               "chat_id" => @space,
+               "ready" => true
+             }
+           ] = CommaWeb.ProactiveDelivery.personal_targets(workspace, user["id"])
+
+    assert CommaWeb.ProactiveDelivery.personal_targets(workspace, "other-user") == []
+
+    photon_cfg = SystemsRuntime.get_env(:salix_im, :imessage_photon)
+    SystemsRuntime.put_env(:salix_im, :imessage_photon, Keyword.put(photon_cfg, :enabled, false))
+    assert CommaWeb.ProactiveDelivery.personal_targets(workspace, user["id"]) == []
+    SystemsRuntime.put_env(:salix_im, :imessage_photon, photon_cfg)
+
     assert {:ok, %{"message_id" => "pho_msg_sent"}} =
              SalixIM.Provider.call_api(router, "imessage", "imessage.send_message", %{
                "connect_id" => connect_id,
@@ -413,6 +430,7 @@ defmodule CommaWeb.IMessagePhotonTest do
 
     api(session, :delete, path, %{}) |> json(200)
     settle_receive({:photon, "DELETE", "/platforms/imessage/assignments/asg-1", _, _})
+    assert CommaWeb.ProactiveDelivery.personal_targets(workspace, user["id"]) == []
     refute IMessageLinks.get_link(workspace["id"])
 
     # A second disconnect removes nothing and adds no second analytics event.

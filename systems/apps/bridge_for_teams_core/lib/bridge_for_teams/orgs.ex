@@ -8,64 +8,101 @@ defmodule BridgeForTeams.Orgs do
   import Ecto.Query
   require Logger
 
-  alias BridgeForTeams.{Observability, Outbox, Repo}
+  alias BridgeForTeams.{Observability, OrgSlug, Outbox, Repo, TeamWorkspaceProjection}
   alias BridgeForTeams.Salix.Identity
   alias BridgeForTeams.Salix.TenantConfig
   alias BridgeForTeams.Schema.{Organization, OrgMembership, OrgSsoConnection, Project}
   alias SalixStore.Ids
 
-  @doc "Create an organization (allocates its Salix tenant + enqueues reconcile)."
+  @doc """
+  Create an organization (allocates its Salix tenant + enqueues reconcile).
+
+  Options:
+
+    * `:id` - a reserved Organization id (paid signup).
+    * `:billing_tier` - `:default` (operator, invite, and paid signup Organizations,
+      which receive the platform default entitlement) or `:self_serve`. A self-serve
+      Organization bills to `ba_teams_<org.id>`, is marked `teams_self_serve`, and
+      receives no default entitlement, so it starts with a zero balance.
+  """
   @spec create_org(map()) :: {:ok, Organization.t()} | {:error, Ecto.Changeset.t() | term()}
   @spec create_org(map(), keyword()) :: {:ok, Organization.t()} | {:error, term()}
   def create_org(attrs, opts \\ []) do
     attrs = normalize_attrs(attrs)
-    Identity.retry_generated(fn -> create_org_once(attrs, opts) end, [:salix_tenant_id])
+
+    case Keyword.get(opts, :billing_tier, :default) do
+      tier when tier in [:default, :self_serve] ->
+        Identity.retry_generated(fn -> create_org_once(attrs, tier, opts) end, [:salix_tenant_id])
+
+      _other ->
+        {:error, :invalid_billing_tier}
+    end
   end
 
-  defp create_org_once(attrs, opts) do
+  defp create_org_once(attrs, tier, opts) do
     tenant_id = Ids.new_tenant_id()
+    org_id = opts[:id] || if(tier == :self_serve, do: SystemsRuntime.Proc.uuid())
 
-    attrs =
-      attrs
-      |> Map.put("salix_tenant_id", tenant_id)
-      |> put_default_billing_account_id(tenant_id)
+    with {:ok, attrs} <- put_billing_account_id(attrs, tier, tenant_id, org_id) do
+      changeset =
+        %Organization{}
+        |> Organization.changeset(Map.put(attrs, "salix_tenant_id", tenant_id))
+        |> then(&if(org_id, do: Ecto.Changeset.put_change(&1, :id, org_id), else: &1))
 
-    changeset = Organization.changeset(%Organization{}, attrs)
+      Repo.transaction(fn ->
+        case Repo.insert(changeset) do
+          {:ok, org} ->
+            outbox_base = SystemsClock.timestamp(:utc_datetime_usec)
 
-    changeset =
-      if opts[:id], do: Ecto.Changeset.put_change(changeset, :id, opts[:id]), else: changeset
+            with :ok <- ensure_billing_account(org, tier),
+                 :ok <- enqueue_create_tenant(org, DateTime.add(outbox_base, 0, :microsecond)),
+                 :ok <-
+                   TenantConfig.enqueue_ensure_tenant_config(org,
+                     created_at: DateTime.add(outbox_base, 1, :microsecond)
+                   ),
+                 {:ok, _default_entitlement} <- issue_default_entitlement(org, tier) do
+              org
+            else
+              {:error, reason} ->
+                Repo.rollback(reason)
+            end
 
-    Repo.transaction(fn ->
-      case Repo.insert(changeset) do
-        {:ok, org} ->
-          outbox_base = SystemsClock.timestamp(:utc_datetime_usec)
-
-          with :ok <-
-                 BillingCore.Accounts.ensure_account(%{
-                   billing_account_id: org.billing_account_id,
-                   surface: "bridge",
-                   product_owner_type: "organization",
-                   product_owner_id: org.id
-                 }),
-               :ok <- enqueue_create_tenant(org, DateTime.add(outbox_base, 0, :microsecond)),
-               :ok <-
-                 TenantConfig.enqueue_ensure_tenant_config(org,
-                   created_at: DateTime.add(outbox_base, 1, :microsecond)
-                 ),
-               {:ok, _default_entitlement} <- issue_default_entitlement(org) do
-            org
-          else
-            {:error, reason} ->
-              Repo.rollback(reason)
-          end
-
-        {:error, cs} ->
-          Repo.rollback(cs)
-      end
-    end)
+          {:error, cs} ->
+            Repo.rollback(cs)
+        end
+      end)
+    end
   end
 
-  defp issue_default_entitlement(%Organization{} = org) do
+  defp put_billing_account_id(attrs, :default, tenant_id, _org_id),
+    do: {:ok, put_default_billing_account_id(attrs, tenant_id)}
+
+  defp put_billing_account_id(attrs, :self_serve, _tenant_id, org_id) do
+    account_id = BillingCore.TeamWorkspacePools.org_billing_account_id(org_id)
+
+    if blank?(attrs["billing_account_id"]) or attrs["billing_account_id"] == account_id,
+      do: {:ok, Map.put(attrs, "billing_account_id", account_id)},
+      else: {:error, :invalid_self_serve_billing_account}
+  end
+
+  defp ensure_billing_account(%Organization{} = org, tier) do
+    account = %{
+      billing_account_id: org.billing_account_id,
+      surface: "bridge",
+      product_owner_type: "organization",
+      product_owner_id: org.id
+    }
+
+    case tier do
+      :default -> BillingCore.Accounts.ensure_account(account)
+      :self_serve -> BillingCore.Accounts.ensure_teams_self_serve_account(account)
+    end
+  end
+
+  defp issue_default_entitlement(%Organization{}, :self_serve),
+    do: {:ok, %{skipped: :self_serve}}
+
+  defp issue_default_entitlement(%Organization{} = org, :default) do
     if billing_commerce_repo_started?() do
       BillingCommerce.issue_bridge_platform_unlimited(%{
         billing_account_id: org.billing_account_id,
@@ -153,6 +190,21 @@ defmodule BridgeForTeams.Orgs do
     end
   end
 
+  @doc """
+  Whether `slug` can name a new organization. The caller normalizes it with
+  `BridgeForTeams.OrgSlug.normalize/1` first. A free answer is advisory: the
+  unique index still decides at insert.
+  """
+  @spec check_slug_availability(String.t()) ::
+          {:ok, :available} | {:error, :invalid_format | :reserved | :taken}
+  def check_slug_availability(slug) do
+    with :ok <- OrgSlug.validate(slug) do
+      if Repo.exists?(from(o in Organization, where: o.slug == ^slug)),
+        do: {:error, :taken},
+        else: {:ok, :available}
+    end
+  end
+
   @doc "Fetch an organization by slug."
   @spec get_org_by_slug(String.t()) :: {:ok, Organization.t()} | {:error, :not_found}
   def get_org_by_slug(slug) do
@@ -194,6 +246,7 @@ defmodule BridgeForTeams.Orgs do
     result =
       Repo.transaction(fn ->
         with {:ok, updated} <- Repo.update(changeset),
+             {:ok, updated} <- TeamWorkspaceProjection.after_org_update(org, updated),
              :ok <- maybe_enqueue_billing_owner_updates(org, updated),
              {:ok, _audit} <- maybe_record_org_update_audit(org, updated, attrs, opts) do
           updated
@@ -202,9 +255,27 @@ defmodule BridgeForTeams.Orgs do
         end
       end)
 
-    maybe_record_model_validation_event(result, org, attrs, opts)
-    maybe_record_org_update_write_attempt(result, org, attrs, opts)
+    # A refusal inside a caller's transaction aborts that transaction, so a
+    # row written now could not commit: that caller records the refusal with
+    # `record_update_failure/4` after its rollback.
+    unless match?({:error, _}, result) and Repo.in_transaction?() do
+      maybe_record_model_validation_event(result, org, attrs, opts)
+      maybe_record_org_update_write_attempt(result, org, attrs, opts)
+    end
+
     result
+  end
+
+  @doc """
+  Record the refusal rows (write attempt and, for model settings, validation
+  event) of an `update_org/3` call that a caller's transaction rolled back.
+  """
+  @spec record_update_failure(Organization.t(), map(), term(), keyword()) :: :ok
+  def record_update_failure(%Organization{} = org, attrs, reason, opts) do
+    attrs = normalize_attrs(attrs)
+    maybe_record_model_validation_event({:error, reason}, org, attrs, opts)
+    maybe_record_org_update_write_attempt({:error, reason}, org, attrs, opts)
+    :ok
   end
 
   defp maybe_enqueue_billing_owner_updates(%Organization{} = old, %Organization{} = updated) do
@@ -455,13 +526,17 @@ defmodule BridgeForTeams.Orgs do
         resource_label: updated.name,
         result: "ok",
         request_id: Keyword.get(opts, :request_id, SystemsRuntime.Proc.uuid()),
-        metadata: %{
-          "org_id" => updated.id,
-          "org_name" => updated.name,
-          "org_slug" => updated.slug,
-          "settings_surface" => org_settings_surface(attrs),
-          "changed_fields" => Map.keys(org_update_diff(old, updated, attrs))
-        },
+        metadata:
+          Map.merge(
+            %{
+              "org_id" => updated.id,
+              "org_name" => updated.name,
+              "org_slug" => updated.slug,
+              "settings_surface" => org_settings_surface(attrs),
+              "changed_fields" => Map.keys(org_update_diff(old, updated, attrs))
+            },
+            caller_audit_metadata(opts)
+          ),
         redacted_diff: org_update_diff(old, updated, attrs)
       })
     else
@@ -584,11 +659,15 @@ defmodule BridgeForTeams.Orgs do
         reason: reason,
         request_id: Keyword.get(opts, :request_id, SystemsRuntime.Proc.uuid()),
         surface: org_settings_surface(attrs),
-        metadata: %{
-          "org_id" => org.id,
-          "settings_surface" => org_settings_surface(attrs),
-          "changed_fields" => Map.keys(attrs)
-        }
+        metadata:
+          Map.merge(
+            %{
+              "org_id" => org.id,
+              "settings_surface" => org_settings_surface(attrs),
+              "changed_fields" => Map.keys(attrs)
+            },
+            caller_audit_metadata(opts)
+          )
       })
     end
   end
@@ -793,6 +872,14 @@ defmodule BridgeForTeams.Orgs do
 
   defp existing_secret_configured?(%OrgSsoConnection{client_secret: secret}), do: present?(secret)
   defp existing_secret_configured?(_), do: false
+
+  # Caller facts stamped on every row, e.g. `TeamWorkspaceAdminAuth.audit_opts/1`.
+  defp caller_audit_metadata(opts) do
+    case Keyword.get(opts, :audit_metadata) do
+      %{} = metadata -> metadata
+      _ -> %{}
+    end
+  end
 
   defp audit_enabled?(opts) do
     Keyword.get(opts, :audit, false) ||

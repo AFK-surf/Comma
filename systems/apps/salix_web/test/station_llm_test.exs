@@ -415,7 +415,7 @@ defmodule SalixWeb.StationLLMTest do
   end
 
   def account_read_barrier(_event, _measurements, metadata, {parent, tenant}) do
-    if metadata.params == [tenant] and
+    if match?([^tenant | _], metadata.params) and
          String.contains?(metadata.query, "FROM subscription_accounts") and
          String.contains?(metadata.query, "LIMIT 50") and
          Process.get(:station_accounts_barrier) != true do

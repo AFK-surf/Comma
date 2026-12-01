@@ -27,6 +27,10 @@ defmodule Comma.Ports.CftBridge.Erpc do
     do: rpc(:list_pending_invitations, [comma_user_id])
 
   @impl true
+  def check_org_slug_availability(comma_user_id, slug),
+    do: rpc(:check_org_slug_availability, [comma_user_id, slug])
+
+  @impl true
   def accept_member_binding(params),
     do: rpc(:accept_member_binding, [params])
 
@@ -57,6 +61,74 @@ defmodule Comma.Ports.CftBridge.Erpc do
   @impl true
   def send_to_swarm(org_id, bft_user_id, swarm_id, payload),
     do: rpc(:send_to_swarm, [org_id, bft_user_id, swarm_id, payload])
+
+  @impl true
+  def authorize_org_action(principal, org_ref, capability, opts),
+    do: rpc(:authorize_org_action, [principal, org_ref, capability, opts])
+
+  @impl true
+  def resolve_member_context(principal, org_ref),
+    do: rpc(:resolve_member_context, [principal, org_ref])
+
+  @impl true
+  def find_or_create_bft_user_for_comma_user(principal),
+    do: rpc(:find_or_create_bft_user_for_comma_user, [principal])
+
+  @impl true
+  def create_self_serve_team_workspace(principal, params),
+    do: rpc(:create_self_serve_team_workspace, [principal, params])
+
+  @impl true
+  def sole_owner_orgs_for_comma_user(comma_user_id),
+    do: rpc(:sole_owner_orgs_for_comma_user, [comma_user_id])
+
+  @impl true
+  def update_org_general(principal, org_ref, attrs, opts),
+    do: rpc(:update_org_general, [principal, org_ref, attrs, opts])
+
+  @impl true
+  def update_org_models(principal, org_ref, attrs, opts),
+    do: rpc(:update_org_models, [principal, org_ref, attrs, opts])
+
+  @impl true
+  def get_team_admin_overview(principal, org_ref, opts),
+    do: rpc(:get_team_admin_overview, [principal, org_ref, opts])
+
+  @impl true
+  def list_team_admin_members(principal, org_ref, params, opts),
+    do: rpc(:list_team_admin_members, [principal, org_ref, params, opts])
+
+  @impl true
+  def get_team_admin_icon(principal, org_ref, opts),
+    do: rpc(:get_team_admin_icon, [principal, org_ref, opts])
+
+  @impl true
+  def leave_org(principal, org_ref, opts),
+    do: rpc(:leave_org, [principal, org_ref, opts])
+
+  @impl true
+  def invite_team_member(principal, org_ref, params, opts),
+    do: rpc(:invite_team_member, [principal, org_ref, params, opts])
+
+  @impl true
+  def update_team_member_role(principal, org_ref, bft_user_id, role, opts),
+    do: rpc(:update_team_member_role, [principal, org_ref, bft_user_id, role, opts])
+
+  @impl true
+  def update_team_member_cap(principal, org_ref, bft_user_id, params, opts),
+    do: rpc(:update_team_member_cap, [principal, org_ref, bft_user_id, params, opts])
+
+  @impl true
+  def unbind_team_member_workspace(principal, org_ref, bft_user_id, opts),
+    do: rpc(:unbind_team_member_workspace, [principal, org_ref, bft_user_id, opts])
+
+  @impl true
+  def remove_team_member(principal, org_ref, bft_user_id, opts),
+    do: rpc(:remove_team_member, [principal, org_ref, bft_user_id, opts])
+
+  @impl true
+  def get_org_icon(org_id),
+    do: rpc(:get_org_icon, [org_id])
 
   defp rpc(fun, args) do
     total_timeout =

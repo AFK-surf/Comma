@@ -8,7 +8,7 @@ defmodule BridgeForTeams.TeamWorkspaceBindings do
   import Ecto.Query
 
   alias BillingCore.TeamWorkspacePools
-  alias BridgeForTeams.{Memberships, Observability, Outbox, Repo}
+  alias BridgeForTeams.{Memberships, Observability, Outbox, Repo, TeamWorkspaceInvites}
   alias BridgeForTeams.Schema.{AuditLog, Organization, OrgMemberCommaBinding, ReconcileOutbox}
   alias BridgeForTeams.Workers.TeamWorkspaceSync
 
@@ -24,10 +24,13 @@ defmodule BridgeForTeams.TeamWorkspaceBindings do
   @max_settle_steps 100
   @last_error_limit 255
 
-  @doc "Return all bindings for an org keyed by `user_id` in one query."
+  @doc """
+  Return all bindings for an org keyed by `user_id`, with the inviting admin
+  (`bound_by_user`) preloaded.
+  """
   @spec list_org_bindings_by_user(Ecto.UUID.t()) :: %{Ecto.UUID.t() => OrgMemberCommaBinding.t()}
   def list_org_bindings_by_user(org_id) when is_binary(org_id) do
-    from(b in OrgMemberCommaBinding, where: b.org_id == ^org_id)
+    from(b in OrgMemberCommaBinding, where: b.org_id == ^org_id, preload: [:bound_by_user])
     |> Repo.all()
     |> Map.new(&{&1.user_id, &1})
   end
@@ -57,6 +60,11 @@ defmodule BridgeForTeams.TeamWorkspaceBindings do
   job, `old + 2` for the new pending binding), preserves current-month usage
   windows (keyed by `(org_id, bft_user_id, window_id)`), and synchronously
   suspends the old workspace after commit.
+
+  Every new or changed binding enqueues an invitation email in the same
+  transaction (`BridgeForTeams.TeamWorkspaceInvites`). The org and inviting
+  admin send limits apply first: over the limit, nothing is written and the
+  result is `{:error, :invite_rate_limited}`.
   """
   @spec bind_member(Organization.t(), Ecto.UUID.t(), String.t(), keyword()) ::
           {:ok, OrgMemberCommaBinding.t(), :bound | :rebound | :unchanged | :pending_sync}
@@ -123,25 +131,100 @@ defmodule BridgeForTeams.TeamWorkspaceBindings do
           {:ok, OrgMemberCommaBinding.t(), :converged | :pending_sync} | {:error, term()}
   def unbind_member(%Organization{} = org, user_id, opts \\ [])
       when is_binary(user_id) and is_list(opts) do
+    case unbind_member_in_tx(org, user_id, opts) do
+      {:ok, {binding, outbox_row, suspend_payload}} ->
+        case TeamWorkspaceSync.settle_after_commit(outbox_row, suspend_payload) do
+          :converged -> {:ok, binding, :converged}
+          {:pending_sync, _reason} -> {:ok, binding, :pending_sync}
+        end
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  @doc """
+  Step 1 of `unbind_member/3` (the revocation transaction), for a caller that
+  already holds a transaction (it opens a nested one). After the outer
+  transaction commits, pass `{outbox_row, suspend_payload}` to
+  `settle_cascade_suspend/1`.
+  """
+  @spec unbind_member_in_tx(Organization.t(), Ecto.UUID.t(), keyword()) ::
+          {:ok, {OrgMemberCommaBinding.t(), ReconcileOutbox.t(), map()}} | {:error, term()}
+  def unbind_member_in_tx(%Organization{} = org, user_id, opts \\ [])
+      when is_binary(user_id) and is_list(opts) do
     target_status = Keyword.get(opts, :status, "unbound")
     now = Keyword.get(opts, :at) || SystemsClock.utc_now()
 
+    Repo.transaction(fn ->
+      existing =
+        from(b in OrgMemberCommaBinding,
+          where: b.org_id == ^org.id and b.user_id == ^user_id,
+          lock: "FOR UPDATE"
+        )
+        |> Repo.one()
+
+      case existing do
+        nil ->
+          Repo.rollback(:not_found)
+
+        %OrgMemberCommaBinding{} = binding ->
+          revoke_binding_in_tx(org.id, binding, target_status, now, opts)
+      end
+    end)
+  end
+
+  @doc """
+  Send a pending binding's invitation email again.
+
+  Only `pending_signup` and `pending_acceptance` bindings take a resend
+  (`{:error, :not_pending}` otherwise). The binding's resend cooldown and the
+  org and inviting admin send limits apply (`{:error, :invite_cooldown}`,
+  `{:error, :invite_rate_limited}`). The binding itself does not change.
+  """
+  @spec resend_binding_invite(Organization.t(), Ecto.UUID.t(), keyword()) ::
+          {:ok, OrgMemberCommaBinding.t()} | {:error, term()}
+  def resend_binding_invite(%Organization{} = org, user_id, opts \\ [])
+      when is_binary(user_id) and is_list(opts) do
+    Repo.transaction(fn ->
+      binding = lock_pending_binding(org.id, user_id)
+
+      with :ok <- TeamWorkspaceInvites.check_cooldown(binding.id, :resend),
+           :ok <-
+             TeamWorkspaceInvites.check_send_limits(org.id, Keyword.get(opts, :actor_user_id)),
+           {:ok, _invite} <- TeamWorkspaceInvites.enqueue_in_tx(binding, "resend"),
+           {:ok, _audit} <-
+             maybe_record_audit(org.id, "org_member.comma_invite_resent", user_id, opts, %{
+               "target_user_id" => user_id,
+               "binding_id" => binding.id,
+               "binding_version" => binding.binding_version,
+               "status" => binding.status
+             }) do
+        binding
+      else
+        {:error, reason} -> Repo.rollback(reason)
+      end
+    end)
+  end
+
+  @doc """
+  Withdraw a pending invitation: the binding becomes `"unbound"` with
+  `binding_version + 1`, so a later accept of the old version is refused, and
+  the usual durable suspend row is enqueued (see `unbind_member/3`). Only
+  `pending_signup` and `pending_acceptance` bindings can be withdrawn
+  (`{:error, :not_pending}` otherwise).
+  """
+  @spec revoke_binding_invite(Organization.t(), Ecto.UUID.t(), keyword()) ::
+          {:ok, OrgMemberCommaBinding.t(), :converged | :pending_sync} | {:error, term()}
+  def revoke_binding_invite(%Organization{} = org, user_id, opts \\ [])
+      when is_binary(user_id) and is_list(opts) do
+    now = Keyword.get(opts, :at) || SystemsClock.utc_now()
+    opts = Keyword.put(opts, :audit_action, "org_member.comma_invite_revoked")
+
     tx_result =
       Repo.transaction(fn ->
-        existing =
-          from(b in OrgMemberCommaBinding,
-            where: b.org_id == ^org.id and b.user_id == ^user_id,
-            lock: "FOR UPDATE"
-          )
-          |> Repo.one()
-
-        case existing do
-          nil ->
-            Repo.rollback(:not_found)
-
-          %OrgMemberCommaBinding{} = binding ->
-            revoke_binding_in_tx(org.id, binding, target_status, now, opts)
-        end
+        binding = lock_pending_binding(org.id, user_id)
+        revoke_binding_in_tx(org.id, binding, "unbound", now, opts)
       end)
 
     case tx_result do
@@ -245,12 +328,28 @@ defmodule BridgeForTeams.TeamWorkspaceBindings do
           {:ok, map()} | {:error, term()}
   def update_member_credit_cap(%Organization{} = org, user_id, params, opts \\ [])
       when is_binary(user_id) and is_map(params) and is_list(opts) do
+    with {:ok, %{binding_id: binding_id, op_id: op_id}} <-
+           enqueue_member_credit_cap(org, user_id, params, opts) do
+      settle_credit_cap_aggregate(binding_id, op_id)
+    end
+  end
+
+  @doc """
+  Step 1 of `update_member_credit_cap/4`: validate and enqueue the durable
+  FIFO row. A caller that already holds a transaction may call it (it opens a
+  nested one) and must call `settle_credit_cap_aggregate/2` with the returned
+  ids only after its transaction commits.
+  """
+  @spec enqueue_member_credit_cap(Organization.t(), Ecto.UUID.t(), map(), keyword()) ::
+          {:ok, %{binding_id: Ecto.UUID.t(), op_id: String.t()}} | {:error, term()}
+  def enqueue_member_credit_cap(%Organization{} = org, user_id, params, opts \\ [])
+      when is_binary(user_id) and is_map(params) and is_list(opts) do
     op_id = Keyword.get(opts, :request_id) || "cap:" <> SystemsRuntime.Proc.uuid()
 
     with {:ok, _role} <- require_org_member(org.id, user_id),
          {:ok, cap_opts} <- parse_cap_params(params, opts),
          {:ok, binding} <- enqueue_credit_cap_update(org.id, user_id, op_id, cap_opts, opts) do
-      settle_credit_cap_aggregate(binding.id, op_id)
+      {:ok, %{binding_id: binding.id, op_id: op_id}}
     end
   end
 
@@ -353,7 +452,8 @@ defmodule BridgeForTeams.TeamWorkspaceBindings do
                        "reset_to_default" => Keyword.get(cap_opts, :reset_to_default, false),
                        "actor_user_id" => Keyword.get(opts, :actor_user_id),
                        "actor_label" => Keyword.get(opts, :actor_label),
-                       "audit" => audit_enabled?(opts)
+                       "audit" => audit_enabled?(opts),
+                       "audit_metadata" => caller_audit_metadata(opts)
                      }
 
                      case Outbox.enqueue(
@@ -605,6 +705,7 @@ defmodule BridgeForTeams.TeamWorkspaceBindings do
         audit: payload["audit"] == true,
         actor_user_id: payload["actor_user_id"],
         actor_label: payload["actor_label"],
+        audit_metadata: payload["audit_metadata"],
         request_id: op_id
       ]
 
@@ -965,6 +1066,7 @@ defmodule BridgeForTeams.TeamWorkspaceBindings do
   # ---- internal ----
 
   defp do_bind_in_tx(org, user_id, nil, normalized_email, comma_user_id, now, opts) do
+    check_invite_limits_in_tx(org.id, opts)
     initial_status = initial_bind_status(comma_user_id, opts)
 
     changeset =
@@ -977,7 +1079,8 @@ defmodule BridgeForTeams.TeamWorkspaceBindings do
         binding_version: 1,
         status: initial_status,
         bound_by_user_id: Keyword.get(opts, :actor_user_id),
-        bound_at: now
+        bound_at: now,
+        initial_cap_credits: Keyword.get(opts, :initial_cap_credits)
       })
 
     with {:ok, binding} <- Repo.insert(changeset),
@@ -987,7 +1090,8 @@ defmodule BridgeForTeams.TeamWorkspaceBindings do
              "binding_id" => binding.id,
              "binding_version" => binding.binding_version,
              "status" => binding.status
-           }) do
+           }),
+         {:ok, _invite} <- enqueue_invite_in_tx(binding, "invite") do
       {:bound, binding, nil}
     else
       {:error, reason} -> Repo.rollback(reason)
@@ -1016,6 +1120,8 @@ defmodule BridgeForTeams.TeamWorkspaceBindings do
         {:unchanged, existing}
       end
     else
+      check_invite_limits_in_tx(org.id, opts)
+
       needs_old_suspend? =
         existing.status in ["active", "provisioning", "pending_acceptance"] and
           (is_binary(existing.team_workspace_id) or is_binary(existing.comma_user_id))
@@ -1058,7 +1164,8 @@ defmodule BridgeForTeams.TeamWorkspaceBindings do
           bound_by_user_id: Keyword.get(opts, :actor_user_id),
           bound_at: now,
           accepted_at: nil,
-          revoked_at: nil
+          revoked_at: nil,
+          initial_cap_credits: Keyword.get(opts, :initial_cap_credits)
         })
 
       with {:ok, updated} <- Repo.update(changeset),
@@ -1069,7 +1176,8 @@ defmodule BridgeForTeams.TeamWorkspaceBindings do
                "binding_version" => updated.binding_version,
                "status" => updated.status,
                "rebound" => needs_old_suspend?
-             }) do
+             }),
+           {:ok, _invite} <- enqueue_invite_in_tx(updated, "invite") do
         if needs_old_suspend?,
           do: {:rebound, updated, suspend_info},
           else: {:bound, updated, nil}
@@ -1105,15 +1213,51 @@ defmodule BridgeForTeams.TeamWorkspaceBindings do
     with {:ok, updated} <- Repo.update(changeset),
          {:ok, outbox_row} <- TeamWorkspaceSync.enqueue_suspend(suspend_params),
          {:ok, _audit} <-
-           maybe_record_audit(org_id, "org_member.comma_unbound", binding.user_id, opts, %{
-             "target_user_id" => binding.user_id,
-             "binding_id" => updated.id,
-             "binding_version" => updated.binding_version,
-             "status" => updated.status
-           }) do
+           maybe_record_audit(
+             org_id,
+             Keyword.get(opts, :audit_action, "org_member.comma_unbound"),
+             binding.user_id,
+             opts,
+             %{
+               "target_user_id" => binding.user_id,
+               "binding_id" => updated.id,
+               "binding_version" => updated.binding_version,
+               "status" => updated.status
+             }
+           ) do
       {updated, outbox_row, suspend_params}
     else
       {:error, reason} -> Repo.rollback(reason)
+    end
+  end
+
+  defp check_invite_limits_in_tx(org_id, opts) do
+    case TeamWorkspaceInvites.check_send_limits(org_id, Keyword.get(opts, :actor_user_id)) do
+      :ok -> :ok
+      {:error, reason} -> Repo.rollback(reason)
+    end
+  end
+
+  # A new invitation starts the binding's resend cooldown.
+  defp enqueue_invite_in_tx(%OrgMemberCommaBinding{} = binding, "invite") do
+    :ok = TeamWorkspaceInvites.check_cooldown(binding.id, :start)
+    TeamWorkspaceInvites.enqueue_in_tx(binding, "invite")
+  end
+
+  defp lock_pending_binding(org_id, user_id) do
+    from(b in OrgMemberCommaBinding,
+      where: b.org_id == ^org_id and b.user_id == ^user_id,
+      lock: "FOR UPDATE"
+    )
+    |> Repo.one()
+    |> case do
+      nil ->
+        Repo.rollback(:not_found)
+
+      %OrgMemberCommaBinding{status: status} = binding ->
+        if status in TeamWorkspaceInvites.pending_statuses(),
+          do: binding,
+          else: Repo.rollback(:not_pending)
     end
   end
 
@@ -1247,7 +1391,8 @@ defmodule BridgeForTeams.TeamWorkspaceBindings do
         resource_label: "Org member #{String.slice(user_id, 0, 8)}",
         result: "ok",
         request_id: Keyword.get(opts, :request_id, SystemsRuntime.Proc.uuid()),
-        metadata: metadata,
+        # The row's own facts win: its `binding_id` is the target binding.
+        metadata: Map.merge(caller_audit_metadata(opts), metadata),
         redacted_diff: %{}
       }
 
@@ -1261,6 +1406,14 @@ defmodule BridgeForTeams.TeamWorkspaceBindings do
       recorder.(audit_attrs)
     else
       {:ok, nil}
+    end
+  end
+
+  # Caller facts stamped on every row, e.g. `TeamWorkspaceAdminAuth.audit_opts/1`.
+  defp caller_audit_metadata(opts) do
+    case Keyword.get(opts, :audit_metadata) do
+      %{} = metadata -> metadata
+      _ -> %{}
     end
   end
 

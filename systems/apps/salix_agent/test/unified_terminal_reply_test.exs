@@ -138,6 +138,17 @@ defmodule SalixAgent.UnifiedTerminalReplyTest do
     assert {:error, _} = TerminalReply.authorize(foreign, ctx)
   end
 
+  test "Slack uses the source message timestamp only when the thread is absent" do
+    source = %{"connect_id" => "c", "channel_id" => "C", "message_ts" => "1.0"}
+
+    assert [%{"tool" => "im_api.slack.reply_message", "params" => params}] =
+             query(state("slack", source), :terminal_reply_targets)
+
+    assert params == %{"connect_id" => "c", "channel" => "C", "thread_ts" => "1.0"}
+
+    assert query(state("slack", Map.put(source, "thread_ts", "")), :terminal_reply_targets) == []
+  end
+
   test "a WeCom terminal decision settles only on the source connect and chat" do
     state = state("wecom", %{"connect_id" => "c", "chat_id" => "group:team"})
 

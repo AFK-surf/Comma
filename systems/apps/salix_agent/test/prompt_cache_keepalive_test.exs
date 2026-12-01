@@ -167,8 +167,7 @@ defmodule SalixAgent.PromptCacheKeepaliveTest do
       enabled: true,
       interval_ms: 285_000,
       max_pings: 2,
-      min_prompt_tokens: 30_000,
-      model_prefixes: ["gemini-4-"]
+      min_prompt_tokens: 30_000
     )
 
     set_route("google-ai-studio/gemini-4-hydrogen")
@@ -344,22 +343,45 @@ defmodule SalixAgent.PromptCacheKeepaliveTest do
     assert {:ok, _ctx, :final} = Round.run(%{agent_id: agent2, session_id: session2}, session2)
     settle_refute_receive({:metered, %{entrypoint: "cache_keepalive"}}, 120)
     assert length(recorded(requests2)) == 1
+  end
 
-    # Catalog route model matching helper works with both :model and :catalog_model.
-    assert PromptCacheKeepalive.eligible_model?(
-             %{"catalog_model" => "gemini-4-hydrogen"},
-             ["gemini-4-"]
-           )
+  test "prefix overrides replace the default and still respect the served protocol",
+       %{agent: agent, session: session} do
+    opts = %{"catalog_model" => " example/Custom-Model "}
+    pending = %{llm_opts: opts, request_input: [%{"role" => "user", "content" => "hi"}]}
+    usage = %{"prompt_tokens" => 50_000}
+    identity = %{agent_id: agent, session_id: session}
 
-    assert PromptCacheKeepalive.eligible_model?(
-             %{"model" => "google/gemini-4-hydrogen"},
-             ["gemini-4-"]
-           )
+    SystemsRuntime.put_env(:salix_agent, :prompt_cache_keepalive, %{
+      "model_prefixes" => ["CUSTOM-"]
+    })
 
-    refute PromptCacheKeepalive.eligible_model?(
-             %{"model" => "deepseek-v4.1-flash-1017"},
-             ["gemini-4-"]
-           )
+    state =
+      PromptCacheKeepalive.arm(
+        PromptCacheKeepalive.new(),
+        pending,
+        {:final, "ok", %{"usage" => usage}},
+        identity
+      )
+
+    assert is_reference(state.timer)
+    PromptCacheKeepalive.cancel(state)
+
+    assert PromptCacheKeepalive.arm(
+             PromptCacheKeepalive.new(),
+             pending,
+             {:final, "ok", %{"usage" => usage, "protocol" => "anthropic"}},
+             identity
+           ).timer == nil
+
+    SystemsRuntime.put_env(:salix_agent, :prompt_cache_keepalive, model_prefixes: [])
+
+    assert PromptCacheKeepalive.arm(
+             PromptCacheKeepalive.new(),
+             put_in(pending, [:llm_opts, "catalog_model"], "gemini-4-hydrogen"),
+             {:final, "ok", %{"usage" => usage}},
+             identity
+           ).timer == nil
   end
 
   test "fails open on provider error: stops pinging without hurting future real turns", %{

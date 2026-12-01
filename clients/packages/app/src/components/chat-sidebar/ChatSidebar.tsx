@@ -101,6 +101,7 @@ import {
   sessionParticipantName,
 } from "../chat/session-history/SessionHistory";
 import { useRouterDisplayName } from "../router-identity/RouterIdentityProvider";
+import { useActiveWorkspace, useWorkspaces } from "../activeWorkspace";
 import { useCommaClientSettings } from "../commaClientSettings";
 import { needsDesktopApp, requestDesktopApp } from "../DesktopAppPrompt";
 import { StillfailPreviewPanel } from "./StillfailPreviewPanel";
@@ -495,10 +496,10 @@ export function ChatSidebarSurface({
     if (!displayedHost || conversationRef.kind !== "agent_task") return;
     openChat(displayedHost, {
       conversationId: conversationRef.conversationId,
-      groupId: conversationRef.groupId ?? displayedHost.groupId,
+      groupId: conversationRef.groupId ?? activeChat?.groupId ?? displayedHost.groupId,
       kind: "agent_task",
       title: conversationRef.title,
-      workspaceId: displayedHost.workspaceId,
+      workspaceId: activeChat?.workspaceId ?? displayedHost.workspaceId,
     });
   };
   const clearExitedContent = () => {
@@ -1261,6 +1262,27 @@ function useBrowserErrorToast(error: string | undefined) {
   );
 }
 
+function useBrowserWorkspaceBadge() {
+  const messages = useCommaMessages();
+  const activeWorkspace = useActiveWorkspace();
+  const workspacesList = useWorkspaces();
+  const ws =
+    activeWorkspace?.status === "ready" ? activeWorkspace.workspace : undefined;
+  const isTeam = ws?.kind === "team";
+  const hasMultiple =
+    isTeam ||
+    (workspacesList?.status === "ready" && workspacesList.workspaces.length >= 2);
+  if (!hasMultiple || !ws) return undefined;
+  const label = isTeam
+    ? ws.orgName || ws.name || messages.workspace_team_badge()
+    : messages.workspace_personal_label();
+  return {
+    ariaLabel: messages.browser_workspace_badge_aria({ name: label }),
+    kind: isTeam ? ("team" as const) : ("standard" as const),
+    label,
+  };
+}
+
 function BrowserNewTabPanel({
   onSubmitUrl,
   page,
@@ -1268,6 +1290,7 @@ function BrowserNewTabPanel({
   onSubmitUrl: (url: string) => void;
   page: ChatSidebarBrowserPage;
 }) {
+  const workspaceBadge = useBrowserWorkspaceBadge();
   const [address, setAddress] = useState(page.url);
   const [addressError, setAddressError] = useState<string | undefined>();
   useBrowserErrorToast(addressError);
@@ -1302,6 +1325,7 @@ function BrowserNewTabPanel({
         onBack={() => undefined}
         onForward={() => undefined}
         onReload={() => undefined}
+        workspaceBadge={workspaceBadge}
       />
       <div className="comma-chat-sidebar-browser-unavailable">
         <p>Search or enter a URL to open a page.</p>
@@ -1344,6 +1368,7 @@ function BrowserSidebarPanel({
 }) {
   const bridge = getNativeBridge();
   const messages = useCommaMessages();
+  const workspaceBadge = useBrowserWorkspaceBadge();
   const [unavailableReason, setUnavailableReason] = useState<string | undefined>(
     bridge.platform === "electron" ? undefined : nativeBrowserUnavailable
   );
@@ -1607,6 +1632,7 @@ function BrowserSidebarPanel({
           onStop={() => {
             void navigate("stop");
           }}
+          workspaceBadge={workspaceBadge}
         />
       )}
       {visible && browserState.active && browserState.passkey ? (

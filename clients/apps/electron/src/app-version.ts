@@ -56,6 +56,20 @@ export function resolveElectronDisplayVersion({
   return explicitReleaseVersion;
 }
 
+/**
+ * Version embedded into the packaged app bundle (macOS `Info.plist` and Windows PE version info).
+ * Uses the validated release version when provided for prod (`X.Y.Z`) or staging (`X.Y.Z-staging.N`,
+ * which Windows `resedit` parses as `X.Y.Z.N`), and falls back to the numeric `package.json`
+ * version for local/dev builds (avoiding `-dev` / `-staging.local` suffixes with non-numeric parts).
+ */
+export function resolveElectronPackagerVersion(input: ElectronDisplayVersionInput) {
+  const displayVersion = resolveElectronDisplayVersion(input);
+  if (input.flavor === "dev" || !input.releaseVersion?.trim()) {
+    return requireStableVersion(input.packageVersion, "Electron package");
+  }
+  return displayVersion;
+}
+
 export function getElectronDisplayVersion(
   input: Omit<ElectronDisplayVersionInput, "releaseVersion">
 ) {

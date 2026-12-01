@@ -116,6 +116,9 @@ function scriptedCore(
                     presets: [],
                     profiles: [],
                     moreProfiles: false,
+                    cloudTaskModels: [
+                      { id: "gpt-5.5", name: "GPT 5.5", vendor: "openai" },
+                    ],
                     models: [
                       {
                         id: "gpt-5.5",
@@ -485,6 +488,10 @@ it("keeps a declined incoming request open in a read-only pane when it is only i
   expect(screen.getByTestId("inbox-answered-request-from")).toHaveTextContent(
     "Not this week"
   );
+  expect(pane.querySelector('[data-declined="true"]')).not.toBeNull();
+  const notice = screen.getByTestId("inbox-answered-request-declined");
+  expect(notice).toHaveTextContent("You declined this request");
+  expect(notice).toHaveTextContent("No task was created.");
 });
 
 /** The `taskRequests` topic with these requests waiting. */
@@ -733,6 +740,63 @@ it("follows a request the person sent as the Task it asked for, and raises its r
     "taskRequests.hide",
     { request: "trq_9", workspace: "w1" },
   ]);
+});
+
+it("marks a declined sent request in the chat thread with its decline notice", async () => {
+  const core = scriptedCore(
+    [],
+    [],
+    [
+      sentRequest({
+        id: "trq_declined_plain",
+        status: "declined",
+        task_status: null,
+        reply: null,
+        decline_reason: null,
+      }),
+    ]
+  );
+  const root = createRootRoute({
+    component: () =>
+      core.wrap(
+        <InboxFiltersProvider>
+          <InboxLaunchProvider>
+            <InboxDetailPane>
+              <Outlet />
+            </InboxDetailPane>
+          </InboxLaunchProvider>
+        </InboxFiltersProvider>
+      ),
+  });
+  const router = createRouter({
+    routeTree: root.addChildren([
+      createRoute({
+        getParentRoute: () => root,
+        path: "/inbox",
+        component: () => null,
+      }),
+      createRoute({
+        getParentRoute: () => root,
+        path: "/inbox/request/$requestId",
+        component: InboxRequestPane,
+      }),
+    ]),
+    history: createMemoryHistory({
+      initialEntries: ["/inbox/request/trq_declined_plain"],
+    }),
+  });
+  render(<RouterProvider router={router} />);
+  await flush();
+
+  const pane = screen.getByTestId("inbox-sent-request-pane");
+  expect(pane.querySelector('[data-declined="true"]')).not.toBeNull();
+  expect(screen.getByTestId("inbox-sent-request-status")).toHaveAttribute(
+    "data-status",
+    "cancelled"
+  );
+  const notice = screen.getByTestId("inbox-sent-request-declined");
+  expect(notice).toHaveTextContent("CatsJuice declined your request");
+  expect(notice).toHaveTextContent("No task was created.");
 });
 
 /** The result toasts on screen: those Sonner has not taken away. */

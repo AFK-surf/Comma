@@ -1,27 +1,34 @@
 defmodule SalixWeb.StationTaskMemory do
   @moduledoc """
-  Assembles a bounded UTF-8 snapshot of a Group Router's durable memory
-  (`/memory/`) to hand to a `still.fail` (Monoid) station when Comma starts a
-  Task there (`task.invite` `start.memory = %{"mode" => "comma", "content" => ...}`).
+  Assembles a bounded UTF-8 snapshot of a team (CFT) Group Router's durable
+  memory (`/memory/`) to hand to a `still.fail` (Monoid) station when Comma
+  starts a Task there (`task.invite` `start.memory = %{"mode" => "comma", "content" => ...}`).
 
-  When Comma manages memory for a `still.fail` Task, Monoid suppresses its own
-  local `MEMORY.md` / team skills and injects this snapshot as `<comma-memory>`.
+  Audience and overlay semantics:
+    * Only attached for team (CFT) Group connections (no `meta.owner_user_id`).
+      Personal Comma `still.fail` devices omit `start.memory` so personal
+      `/memory/` is never sent wholesale to a shared team station; the Router
+      places only minimal task-specific background in the Task brief.
+    * Monoid overlays this `<comma-memory>` snapshot in addition to its own
+      local `MEMORY.md` and team skills, rather than replacing them.
 
   Boundaries:
+    * Includes `index.md`, `semantic/{user,agent,people,glossary}.md`, and
+      `semantic/environments/*.md`.
     * `/memory/scoped/*` is per-audience memory and is NEVER included.
+    * `/memory/episodes/*` is excluded: time-sensitive context belongs in the
+      Router's Task brief and daily episodes would churn the station's Prompt
+      Cache.
     * Fails open to `""` on any lookup/storage error so a Task launch is never
-      blocked; `mode: "comma"` is still sent so Monoid does not leak its own
-      workspace memory into the Comma Task.
+      blocked; empty snapshots are omitted on the wire.
   """
 
   alias SalixAgent.AgentWorkspace
   alias SalixStore.Blob
 
   @max_bytes 16 * 1024
-  @max_episodes 7
   @scoped_prefix "/memory/scoped/"
   @environments_prefix "/memory/semantic/environments/"
-  @episodes_prefix "/memory/episodes/"
   @priority_paths [
     "/memory/index.md",
     "/memory/semantic/user.md",
@@ -116,16 +123,7 @@ defmodule SalixWeb.StationTaskMemory do
       end)
       |> Enum.sort()
 
-    episodes =
-      keys
-      |> Enum.filter(fn path ->
-        String.starts_with?(path, @episodes_prefix) and String.ends_with?(path, ".md") and
-          not String.starts_with?(path, @scoped_prefix)
-      end)
-      |> Enum.sort(:desc)
-      |> Enum.take(@max_episodes)
-
-    (priority ++ environments ++ episodes)
+    (priority ++ environments)
     |> Enum.uniq()
     |> Enum.reject(&String.starts_with?(&1, @scoped_prefix))
   end

@@ -144,6 +144,26 @@ describe("AirDrop reception presentation", () => {
     expect(h.notch.update).toHaveBeenLastCalledWith({ airDrop: {} });
   });
 
+  it("names the chat's workspace in the toast and the Notch, and says why a refused one was not received", () => {
+    const h = harness();
+    void h.reception.confirm(
+      { ...h.offer, workspaceKind: "team", workspaceLabel: "Acme" },
+      new AbortController().signal
+    );
+    expect(h.reception.state().transfers).toMatchObject([
+      { workspaceKind: "team", workspaceLabel: "Acme" },
+    ]);
+    expect(h.notchTransfer()).toMatchObject({
+      subtitle: "Adds to “Acme · Design review”",
+    });
+    h.reception.fail(requestId, "workspace");
+    expect(h.notchTransfer()).toMatchObject({
+      phase: "failed",
+      subtitle:
+        "The destination workspace changed or is no longer available, so the files were not received.",
+    });
+  });
+
   it("shows the result with previews, then leaves the Notch before the toast", async () => {
     const h = harness();
     h.focus(undefined);

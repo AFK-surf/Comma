@@ -11,6 +11,11 @@ export type AskOutcome =
   | { kind: "draft"; reconnect: boolean }
   /** The account has several Workspaces and none is chosen yet. */
   | { kind: "choose_workspace" }
+  /**
+   * The chosen team Workspace is no longer the account's (the person left the organization or was removed). Nothing
+   * is sent: the words do not go to another Workspace until the person chooses one.
+   */
+  | { kind: "workspace_lost"; workspace: Workspace }
   /** A link cannot carry this much text; connect to send it. */
   | { kind: "too_long" }
   /** Nothing but blank space: nothing is sent or handed over. */
@@ -29,14 +34,15 @@ export interface AskDeps {
  * Does `use` in the Workspace the extension works in: the chosen one, else the account's only one. Answers undefined
  * when the person has to choose one first.
  *
- * A chosen Workspace the account no longer has (the server answers 403 or 404) is forgotten, and the choice is made
- * again once: the commands recover without a Switch Workspace or a reconnect.
+ * A chosen Workspace the account no longer has (the server answers 403 or 404) is forgotten. A personal one is
+ * chosen again once: the commands recover without a Switch Workspace or a reconnect. A team one, or one chosen before
+ * the extension knew kinds, answers `lost` and nothing falls back to another Workspace.
  */
 export async function inWorkspace<T>(
   store: CommaStore,
   api: CommaApi,
   use: (workspace: Workspace) => Promise<T>
-): Promise<{ workspace: Workspace; value: T } | undefined> {
+): Promise<{ workspace: Workspace; value: T } | { lost: Workspace } | undefined> {
   const chosen = await store.workspace();
   if (chosen) {
     try {
@@ -48,6 +54,8 @@ export async function inWorkspace<T>(
       )
         throw error;
       await store.clearWorkspace();
+      if (chosen.kind !== "standard" && chosen.kind !== "guest")
+        return { lost: chosen };
     }
   }
   const all = await api.workspaces();
@@ -103,6 +111,7 @@ export async function ask(text: string, deps: AskDeps): Promise<AskOutcome> {
       sendHome(deps.store, api, workspace.groupId, text, requestId)
     );
     if (!sent) return { kind: "choose_workspace" };
+    if ("lost" in sent) return { kind: "workspace_lost", workspace: sent.lost };
     return { kind: "sent", workspace: sent.workspace };
   } catch (error) {
     if (!(error instanceof Unauthorized)) throw error;

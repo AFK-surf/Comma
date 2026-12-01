@@ -131,9 +131,116 @@ describe("MCP servers", () => {
     await time.pass(100);
     expect(value().servers).toEqual([]);
   });
+
+  it("keeps the organization catalog and workspace bindings together across MCP changes", async () => {
+    const { client, core, time, api, watch } = setup();
+    const server = "mcp_docs";
+    const definition = {
+      id: server,
+      name: "Acme Docs",
+      url: "https://docs.example.com/mcp",
+      transport: "streamable-http",
+      bound: false,
+      bound_groups_count: 1,
+    };
+    const bound = { ...definition, bound: true, bound_groups_count: 2 };
+    const connected = mcpServerRow("connected", 4);
+    const updated = { ...bound, name: "Acme Handbook", transport: "sse" };
+    const local = { ...definition, id: "mcp_local", url: null, transport: null };
+    api.on("GET", path, { servers: [], organization_servers: [definition, local] });
+    api.on("POST", `${path}/${server}/bind`, {
+      servers: [mcpServerRow("needs_authorization")],
+      organization_servers: [bound],
+      authorizationUrl: "https://auth.example/go",
+    });
+    api.on("PATCH", `${path}/${server}/definition`, {
+      servers: [connected],
+      organization_servers: [updated],
+    });
+    api.on("DELETE", `${path}/${server}/definition`, {
+      servers: [],
+      organization_servers: [],
+      removed_bindings_count: 2,
+    });
+
+    core.observeSession(signedIn());
+    const value = watch<McpServersValue>({ topic: "mcpServers", workspace: WS });
+    await time.pass(100);
+    expect(value()).toMatchObject({
+      servers: [],
+      organizationServers: [definition, local],
+    });
+
+    await expect(
+      client.call("mcpServer.bind", { workspace: WS, server })
+    ).resolves.toEqual({
+      authorizationUrl: "https://auth.example/go",
+    });
+    await time.pass(100);
+    expect(value()).toMatchObject({
+      servers: [{ status: "needs_authorization" }],
+      organizationServers: [bound],
+    });
+
+    const { name, url, transport } = updated;
+    await client.call("mcpServer.editDefinition", {
+      workspace: WS,
+      server,
+      name,
+      url,
+      transport,
+    });
+    await time.pass(100);
+    expect(api.seen("PATCH", `${path}/${server}/definition`).at(-1)?.body).toEqual({
+      name,
+      url,
+      transport,
+    });
+    expect(value()).toMatchObject({
+      servers: [connected],
+      organizationServers: [updated],
+    });
+
+    const disconnected = { ...updated, bound: false, bound_groups_count: 1 };
+    api.on("DELETE", `${path}/b1`, { servers: [] });
+    api.on("GET", path, { servers: [], organization_servers: [disconnected] });
+    await client.call("mcpServer.remove", { workspace: WS, server: "b1" });
+    await time.pass(100);
+    expect(value()).toMatchObject({ servers: [], organizationServers: [disconnected] });
+
+    await client.call("mcpServer.removeDefinition", { workspace: WS, server });
+    await time.pass(100);
+    expect(value()).toEqual({ servers: [], organizationServers: [], error: null });
+  });
 });
 
 describe("the plugin catalog", () => {
+  it("lists no plugin that works through the person's own computer in a Team Workspace", async () => {
+    const host = new FakeHost();
+    host.api.on("GET", "/v1/comma/workspaces", {
+      data: [{ ...workspace, kind: "team", org_name: "Acme" }],
+    });
+    host.api.on("GET", catalogPath, {
+      data: [
+        plugin("github", { installed: true }),
+        plugin("stillfail", { installed: true }),
+        plugin("blender"),
+        plugin("notion"),
+      ],
+    });
+    const t = setup(host);
+    t.core.observeSession(signedIn());
+    // The app keeps the account's workspaces: their kinds are known.
+    t.watch({ topic: "workspaces" });
+    const shown = t.watch<PluginsValue>({ topic: "plugins", workspace: WS });
+    await t.time.pass(100);
+    const value = shown();
+    expect(value).toMatchObject({ status: "ready", installed: ["github"] });
+    expect(
+      value.status === "ready" ? value.categories.flatMap((c) => c.plugins) : []
+    ).toEqual(["notion"]);
+  });
+
   it("shows what the device kept at once, offline, and what the server says once it answers", async () => {
     const host = new FakeHost();
     host.api.on("GET", catalogPath, {

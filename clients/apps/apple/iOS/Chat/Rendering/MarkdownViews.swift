@@ -73,7 +73,7 @@ struct MarkdownBubbles: View {
                                     Text(language.lowercased()).font(.footnote.weight(.medium))
                                         .foregroundStyle(CommaTheme.textQuaternary)
                                 }
-                                SelectableBubbleText(text: SelectableMessageText.code(text), first: index == 0, controller: selection)
+                                SelectableBubbleText(text: SelectableMessageText.code(text), first: index == 0, breaks: .lines, controller: selection)
                             }
                             .padding(padding)
                             .fixedSize(horizontal: false, vertical: true)
@@ -93,7 +93,7 @@ struct MarkdownBubbles: View {
                             // The cells of a row on one line, a tab between them: a selection runs across cells and rows.
                             let rows = SelectableMessageText.table(table)
                             let shape = RoundedRectangle(cornerRadius: radius - 4, style: .continuous)
-                            SelectableBubbleText(text: rows.text, first: index == 0, controller: selection)
+                            SelectableBubbleText(text: rows.text, first: index == 0, breaks: .lines, controller: selection)
                                 .frame(minWidth: rows.width, alignment: .leading)
                                 .padding(.horizontal, 12).padding(.vertical, 8)
                                 .background(CommaTheme.markdownSurface, in: shape)
@@ -351,7 +351,7 @@ struct MarkdownTableView: View {
                 // A cell's words are 12pt inside its column, where the text's leading edge is.
                 let spans = (0..<columns.count).compactMap { columns[$0] }.map { ($0.lowerBound)...($0.upperBound - 24) }
                 SelectableBubbleText(text: SelectableMessageText.table(table, columns: spans).text, first: takesSelection,
-                                     controller: selection)
+                                     breaks: .lines, controller: selection)
                     .padding(.horizontal, 12).padding(.vertical, 8)
             }
         }

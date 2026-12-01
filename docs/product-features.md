@@ -126,6 +126,7 @@ The caller gets a queue receipt and no reply channel. The Router decides where, 
 Four surfaces mint these keys: the Comma app, the Salix dashboard, the tenant runtime API,
 and the Router through the `inbound_api` tools. BFT has no surface for these keys.
 The plaintext is returned once and never stored.
+Team Workspace suspension deletes both kinds of its Group's keys.
 The creator is a stored fact, because a key acts with its creator's authority.
 A key the Router mints holds no membership, so an Agent cannot mint itself new reach.
 The separate `voice` key kind opens only voice calls: see [voice agent API keys](messaging-voice.md#voice-agent-api-keys).

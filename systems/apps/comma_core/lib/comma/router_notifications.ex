@@ -91,6 +91,18 @@ defmodule Comma.RouterNotifications do
     |> public()
   end
 
+  @doc "The owner's last committed Router read sequence number, or `nil` before any read state exists."
+  def read_seq(workspace_id) when is_binary(workspace_id) do
+    case Repo.one(
+           from(w in Workspace, where: w.id == ^workspace_id, select: w.router_notification_state)
+         ) do
+      %{"read_seq" => seq} when is_integer(seq) and seq >= 0 -> seq
+      _ -> nil
+    end
+  end
+
+  def read_seq(_workspace_id), do: nil
+
   def read(user, session, group_id, message_id) when is_binary(message_id) do
     with :ok <- unrestricted(session),
          {:ok, workspace} <- Workspaces.authorize_group(user, session, group_id),

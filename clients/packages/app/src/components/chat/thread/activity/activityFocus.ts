@@ -23,6 +23,7 @@ export type ActivityFocusMode = "following" | "waiting" | "working";
 
 export type ActivityFocusTaskRef = {
   conversationId: string;
+  groupId?: string | undefined;
   statusBucket?: TaskStatusBucket | undefined;
   title?: string | undefined;
   /**
@@ -169,8 +170,10 @@ export function resolveActivityFocus(
   const tasks = target.tasks
     .map((task): ActivityFocusTask => {
       const known = facts.titles.get(task.conversationId);
+      const resolvedGroupId = task.groupId ?? known?.groupId;
       return {
         ...task,
+        ...(resolvedGroupId === undefined ? {} : { groupId: resolvedGroupId }),
         statusBucket: task.statusBucket ?? known?.statusBucket,
         title: task.title || known?.title || undefined,
         updatedAt: task.updatedAt ?? known?.updatedAt,

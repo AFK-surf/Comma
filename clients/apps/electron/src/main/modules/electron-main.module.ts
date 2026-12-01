@@ -1,3 +1,4 @@
+import { getWorkspaceCapabilities } from "@comma/core/contract";
 import { LocalComputeOperator } from "./compute-node/local-operator";
 import { observeDesktopLaunch } from "../analytics-launch";
 import { clockInterval, realMainClock, type MainClock } from "../clock";
@@ -83,6 +84,7 @@ import type {
   ProductInboxListResult,
   QuickChatDictationTicket,
   QuickChatMessage,
+  WorkspacesValue,
 } from "@comma/core/contract";
 import {
   CoreChannelService,
@@ -155,11 +157,13 @@ import { canonicalizeSessionAudience } from "./session/credential";
 import { MainNativeSessionAdmissionGuard } from "./session";
 import { NativeSurfaceService } from "./surfaces";
 import {
+  browserSidebarPartition,
   NativeBrowserSidebarService,
   type BrowserSidebarOwnerWindowLike,
   type BrowserSidebarProvider,
   type BrowserSidebarViewLike,
 } from "./browser-sidebar";
+import { TeamBrowserPartitionStore } from "./browser-sidebar/partition-store";
 import {
   AgentVMMCommandAdapter,
   runCommand,
@@ -428,9 +432,18 @@ export interface ElectronMainRuntimeDeps {
   browserSitePermissionPlatform?: SitePermissionPlatform | undefined;
   handleAppLink?: ((url: string) => boolean) | undefined;
   browserImportPlatform?: BrowserImportPlatform | undefined;
+  resolveBrowserImportPlatform?:
+    | ((partition: string) => BrowserImportPlatform | undefined)
+    | undefined;
   /** Answers passkey requests of browser tabs with a phone. */
   browserHybridPasskeys?: HybridPasskeys | undefined;
-  createBrowserSidebarView?: (() => BrowserSidebarViewLike) | undefined;
+  createBrowserSidebarView?:
+    | ((ownerWindowId: string, partition: string) => BrowserSidebarViewLike)
+    | undefined;
+  ensureBrowserSidebarPartitionReady?: ((partition: string) => void) | undefined;
+  clearBrowserSidebarPartitionStorage?:
+    | ((partition: string) => Promise<void>)
+    | undefined;
   createBrowserInspectionComposerView?: (() => BrowserSidebarViewLike) | undefined;
   browserInspectionComposerUrl?: string | undefined;
   readClipboardImage: () => Promise<Uint8Array | null>;
@@ -891,8 +904,21 @@ export async function createElectronMainContext(
   let publishedSessionGeneration = 0;
   let coreHost: CoreHostService | undefined;
   let localDrive: LocalDriveSource | undefined;
-  let activeWorkspaceKind: "standard" | "guest" | "team" | undefined;
-  let stopWorkspaceKindWatch: (() => void) | undefined;
+  let activeWorkspaceGrants = getWorkspaceCapabilities(undefined);
+  let activeBrowserPartition = browserSidebarPartition();
+  let stopActiveWorkspaceWatch: (() => void) | undefined;
+  let stopWorkspacesPartitionWatch: (() => void) | undefined;
+  /** The account's Team Workspaces, as the core lists them: none connects to this computer. */
+  let teamWorkspaceIds: ReadonlySet<string> = new Set();
+  /** The account's workspaces as the core last said them: AirDrop names and checks the one it receives for. */
+  let latestWorkspaces: WorkspacesValue | undefined;
+  const teamBrowserPartitionsPath = join(
+    dirname(deps.secureSessionFilePath),
+    "team-browser-partitions.json"
+  );
+  const teamBrowserPartitions = new TeamBrowserPartitionStore(
+    teamBrowserPartitionsPath
+  );
   let localFileStore: LocalFileSnapshotStore | undefined;
   let computeNodeSession: AccountComputeNodeService | undefined;
 
@@ -1013,7 +1039,8 @@ export async function createElectronMainContext(
           localFilePicker.renderImagePreview(input, new AbortController().signal),
         // Default personal local Drive auto-mount is strictly fail-closed to `kind === "standard"` workspaces
         // so personal directories are never exposed to organization-managed team workspaces even during cold boot.
-        localDrive: () => (activeWorkspaceKind === "standard" ? localDrive : undefined),
+        localDrive: () =>
+          activeWorkspaceGrants.has("localDrive") ? localDrive : undefined,
         // Set once the snapshot store below is open; a pick needs it first anyway.
         localFileUpload: (localFileRef) => {
           if (!localFileStore)
@@ -1029,27 +1056,90 @@ export async function createElectronMainContext(
     : undefined;
   coreHost?.start();
   if (coreHost) {
-    stopWorkspaceKindWatch = coreHost.client().subscribe(
+    stopActiveWorkspaceWatch = coreHost.client().subscribe(
       { topic: "workspace" },
       (value) => {
         const parsed = value as {
           status?: unknown;
-          workspace?: { kind?: unknown } | null;
+          workspace?: { id?: unknown; kind?: unknown } | null;
         } | null;
-        const kind = parsed?.workspace?.kind;
-        const nextKind =
-          parsed?.status === "ready" && parsed.workspace
-            ? kind === "team" || kind === "guest"
-              ? kind
-              : "standard"
+        const workspace = parsed?.status === "ready" ? parsed.workspace : null;
+        const kind = typeof workspace?.kind === "string" ? workspace.kind : undefined;
+        const grants = getWorkspaceCapabilities(workspace ? { kind } : undefined);
+        const nextWorkspaceId =
+          parsed?.status === "ready" && typeof parsed.workspace?.id === "string"
+            ? parsed.workspace.id
             : undefined;
-        if (nextKind !== activeWorkspaceKind) {
-          activeWorkspaceKind = nextKind;
-          if (nextKind !== "standard") {
+        const nextPartition = browserSidebarPartition({
+          id: nextWorkspaceId,
+          kind,
+        });
+        if (grants.has("isolatedBrowser") && nextWorkspaceId) {
+          const snapshot = session.state();
+          if (snapshot.phase === "signed_in") {
+            void teamBrowserPartitions.record(
+              snapshot.principal.userId,
+              nextWorkspaceId
+            );
+          }
+        }
+        if (nextPartition !== activeBrowserPartition) {
+          activeBrowserPartition = nextPartition;
+          void browserSidebarService
+            ?.closeOtherPartitions(nextPartition)
+            .catch(() => undefined);
+        }
+        if (grants !== activeWorkspaceGrants) {
+          activeWorkspaceGrants = grants;
+          if (!grants.has("localDrive")) {
             (localDrive as SynchronicityProvider | undefined)?.abortStreams?.();
           }
           coreHost.driveChanged();
         }
+      },
+      () => undefined
+    );
+    stopWorkspacesPartitionWatch = coreHost.client().subscribe(
+      { topic: "workspaces" },
+      (value) => {
+        latestWorkspaces = (value as WorkspacesValue | null) ?? undefined;
+        const parsed = value as {
+          status?: unknown;
+          workspaces?: readonly { id?: unknown; kind?: unknown }[];
+        } | null;
+        if (
+          parsed?.status !== "ready" ||
+          !Array.isArray(parsed.workspaces) ||
+          parsed.workspaces.length === 0
+        ) {
+          return;
+        }
+        const snapshot = session.state();
+        if (snapshot.phase !== "signed_in") return;
+        const activeTeamIds = parsed.workspaces
+          .filter(
+            (workspace): workspace is { id: string; kind?: unknown } =>
+              typeof workspace?.kind === "string" &&
+              getWorkspaceCapabilities({ kind: workspace.kind }).has(
+                "isolatedBrowser"
+              ) &&
+              typeof workspace.id === "string" &&
+              workspace.id.length > 0
+          )
+          .map((workspace) => workspace.id);
+        teamWorkspaceIds = new Set(activeTeamIds);
+        void teamBrowserPartitions
+          .reconcile(snapshot.principal.userId, activeTeamIds)
+          .then((removedIds) =>
+            Promise.all(
+              removedIds.map((removedId) =>
+                browserSidebarService
+                  ?.purgeWorkspacePartition(removedId)
+                  .catch(() => undefined)
+              )
+            )
+          )
+          .catch(() => undefined);
       },
       () => undefined
     );
@@ -1074,6 +1164,7 @@ export async function createElectronMainContext(
     deps.connectorRuntime ??
     new WorkspaceConnectorRuntimeService({
       clock,
+      teamWorkspace: (workspaceId) => teamWorkspaceIds.has(workspaceId),
       station: deps.station,
       computerMesh: computerMesh !== undefined,
       computerUseHelperApp: deps.computerUseHelperApp,
@@ -1256,6 +1347,14 @@ export async function createElectronMainContext(
           // Null while the core has not read a list yet.
           (value) => {
             if (value) listener(value as ProductInboxListResult);
+          },
+          () => undefined
+        ),
+      subscribeWorkspaces: (listener) =>
+        host.client().subscribe(
+          { topic: "workspaces" },
+          (value) => {
+            if (value) listener(value as WorkspacesValue);
           },
           () => undefined
         ),
@@ -1478,7 +1577,11 @@ export async function createElectronMainContext(
         clock,
         hybridPasskeys: deps.browserHybridPasskeys,
         createView: deps.createBrowserSidebarView,
+        resolvePartition: () => activeBrowserPartition,
+        ensurePartitionReady: deps.ensureBrowserSidebarPartitionReady,
+        clearPartitionStorage: deps.clearBrowserSidebarPartitionStorage,
         browserImport: deps.browserImportPlatform,
+        resolveBrowserImport: deps.resolveBrowserImportPlatform,
         sitePermissions: deps.browserSitePermissionPlatform
           ? new BrowserSitePermissions(
               deps.browserSitePermissionPlatform,
@@ -1603,6 +1706,8 @@ export async function createElectronMainContext(
           offer,
           signal,
           surfaceId: deps.getAirDropSurfaceId?.(),
+          workspaces: () => latestWorkspaces,
+          locale: currentMainLocale,
           chat,
           picker: localFilePicker,
           reception: airDropReception,
@@ -1776,7 +1881,7 @@ export async function createElectronMainContext(
         return value.bind(target);
       }
       return (...args: unknown[]) => {
-        if (activeWorkspaceKind !== "standard") {
+        if (!activeWorkspaceGrants.has("localDrive")) {
           return Promise.reject(
             new Error("Local Drive is unavailable in this workspace.")
           );
@@ -1846,7 +1951,9 @@ export async function createElectronMainContext(
       await connectorRuntime.close();
       stopDriveChanges?.();
       stopNetworkRecovery?.();
-      stopWorkspaceKindWatch?.();
+      stopActiveWorkspaceWatch?.();
+      stopWorkspacesPartitionWatch?.();
+      await teamBrowserPartitions.flush();
       await synchronicity.close();
       await clientControlApi.close();
       await macApps.stop();
@@ -1862,6 +1969,14 @@ export async function createElectronMainContext(
       gateway.close();
     },
     async erase() {
+      const trackedTeamIds = await teamBrowserPartitions.listAllWorkspaceIds();
+      await Promise.all(
+        trackedTeamIds.map((workspaceId) =>
+          deps.clearBrowserSidebarPartitionStorage?.(
+            browserSidebarPartition({ id: workspaceId, kind: "team" })
+          )
+        )
+      ).catch(() => undefined);
       await Promise.all(
         [
           deps.appPreferencesFilePath,
@@ -1877,6 +1992,7 @@ export async function createElectronMainContext(
           airDropDataDir,
           clientControlArtifactRoot,
           browserSitePermissionsPath,
+          teamBrowserPartitionsPath,
         ].map(
           (path) => path && rm(path, { force: true, maxRetries: 2, recursive: true })
         )

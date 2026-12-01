@@ -56,7 +56,7 @@ defmodule SalixAgent.LlmResolver do
 
         model ->
           with {:ok, record} <- SalixAgent.Control.get_record(agent_id),
-               {:ok, llm} <- session_llm(model, record["tenant_id"]) do
+               {:ok, llm} <- session_llm(model, record) do
             {:ok, SalixAgent.AgentModel.with_handover(llm, record)}
           end
       end
@@ -117,11 +117,16 @@ defmodule SalixAgent.LlmResolver do
     end
   end
 
-  @doc "The LLM options of a Session model choice for `tenant_id`."
-  @spec session_llm(map(), String.t()) :: {:ok, term()} | {:error, term()}
-  def session_llm(model, tenant_id) do
-    case SalixAgent.ModelChoice.resolve_llm(model, tenant_id) do
-      {:ok, llm} -> {:ok, llm}
+  @doc """
+  The LLM options of a Session model choice of the Agent `record`, under the
+  product's model policy of its Group (`SalixAgent.AgentModel.session_choice/2`).
+  """
+  @spec session_llm(map(), map()) :: {:ok, term()} | {:error, term()}
+  def session_llm(model, record) when is_map(record) do
+    with {:ok, model} <- SalixAgent.AgentModel.session_choice(model, record),
+         {:ok, llm} <- SalixAgent.ModelChoice.resolve_llm(model, record["tenant_id"]) do
+      {:ok, llm}
+    else
       {:error, reason} -> {:error, {:llm_resolver, reason}}
     end
   end

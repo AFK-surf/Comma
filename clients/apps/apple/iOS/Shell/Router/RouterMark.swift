@@ -9,7 +9,7 @@ struct RouterMark: View {
     var body: some View {
         ZStack {
             if replying {
-                CommaLogoAnimation(ink: ink, aperture: CommaTheme.bgPrimary)
+                CommaLogoAnimation(ink: ink, opticalInset: true)
                     .transition(.opacity)
             } else {
                 CommaMark(size: size).foregroundStyle(ink).transition(.opacity)

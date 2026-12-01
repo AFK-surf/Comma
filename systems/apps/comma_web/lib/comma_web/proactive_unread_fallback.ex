@@ -1,0 +1,384 @@
+defmodule CommaWeb.ProactiveUnreadFallback do
+  @moduledoc """
+  Zero-LLM unread fallback for proactive Home reminders.
+
+  When the owner is considered desktop-active (`app_active: true`), the Router
+  sends automatic non-code, non-signal reminders only in Home. If the owner has
+  ready bound personal IM targets, `HomeMail` schedules one delayed check
+  (3 minutes). When the job runs, if the Router's committed Home reminder is
+  still unread (`read_seq < msg.seq`), unanswered in Home, and the matter has
+  not been handled/quieted/snoozed or superseded, the server forwards that
+  exact Router-authored text to each currently ready personal target.
+  """
+
+  use Oban.Worker,
+    queue: :comma_external,
+    max_attempts: 1
+
+  require Logger
+
+  alias Comma.{RouterNotifications, Workspaces}
+  alias CommaWeb.{Proactive, ProactiveDelivery}
+  alias SalixIM.{Conversations, MailInteraction}
+  alias SalixIM.Provider.OperationRegistry
+
+  @delay_seconds 180
+  @unique_period_seconds 600
+  @page_limit 30
+  @max_text_chars 4_000
+
+  @doc "The fallback delay in seconds."
+  def delay_seconds, do: @delay_seconds
+
+  @doc "Whether a committed `MailInteraction` entry qualifies for unread personal IM fallback."
+  def eligible?(%{} = entry) do
+    entry["automatic"] == true and
+      entry["account_id"] != "station_task" and
+      entry["pool"] not in ~w(code agent_code signal) and
+      get_in(entry, ["assessment", "code"]) != true and
+      get_in(entry, ["assessment", "signal"]) != true and
+      get_in(entry, ["decision", "decision"]) == "notify" and
+      entry["state"] not in ~w(handled quiet snoozed failed)
+  end
+
+  def eligible?(_entry), do: false
+
+  @doc """
+  Schedules a delayed unread fallback check after `HomeMail` commits `notify`
+  for an automatic non-code, non-signal reminder while the owner is active on
+  the desktop App and has at least one ready personal IM target.
+
+  Best-effort: never raises or blocks the `notify` action.
+  """
+  def maybe_enqueue(workspace, owner_id, home_id, key, entry, request_id, opts \\ [])
+
+  def maybe_enqueue(
+        %{"id" => workspace_id, "default_group_id" => group_id} = workspace,
+        owner_id,
+        home_id,
+        key,
+        %{"generation" => generation} = entry,
+        request_id,
+        opts
+      )
+      when is_binary(workspace_id) and is_binary(group_id) and is_binary(owner_id) and
+             is_binary(home_id) and is_binary(key) and is_integer(generation) and
+             is_binary(request_id) and request_id != "" do
+    with true <- eligible?(entry),
+         true <- present?(owner_id, opts),
+         [_ | _] <- ready_targets(workspace, owner_id) do
+      # Establish the workspace's Router read baseline before the Router emits
+      # its visible Home reply so desktop-only workspaces do not initialize
+      # `read_seq` past the reminder on a later badge poll.
+      _ = safe_reconcile(workspace)
+      after_seq = current_tail_seq(group_id, home_id)
+      delay = Keyword.get(opts, :delay_seconds, @delay_seconds)
+
+      job_args = %{
+        "workspace_id" => workspace_id,
+        "group_id" => group_id,
+        "home_id" => home_id,
+        "owner_user_id" => owner_id,
+        "key" => key,
+        "generation" => generation,
+        "notify_request_id" => request_id,
+        "after_seq" => after_seq
+      }
+
+      job =
+        new(job_args,
+          schedule_in: delay,
+          unique: [
+            period: @unique_period_seconds,
+            fields: [:worker, :args],
+            keys: [:workspace_id, :key, :generation, :notify_request_id],
+            states: [:available, :scheduled, :executing, :retryable, :completed]
+          ]
+        )
+
+      case Oban.insert(Comma.Oban, job) do
+        {:ok, inserted} -> {:ok, inserted}
+        {:error, _reason} -> :skipped
+      end
+    else
+      _ -> :skipped
+    end
+  rescue
+    _ -> :skipped
+  catch
+    _, _ -> :skipped
+  end
+
+  def maybe_enqueue(_workspace, _owner_id, _home_id, _key, _entry, _request_id, _opts),
+    do: :skipped
+
+  @impl Oban.Worker
+  def timeout(_job), do: 30_000
+
+  @impl Oban.Worker
+  def perform(%Oban.Job{args: args}) do
+    deliver(args)
+  end
+
+  @doc false
+  def deliver(args, opts \\ [])
+
+  def deliver(
+        %{
+          "workspace_id" => workspace_id,
+          "group_id" => group_id,
+          "home_id" => home_id,
+          "owner_user_id" => owner_id,
+          "key" => key,
+          "generation" => generation,
+          "notify_request_id" => request_id,
+          "after_seq" => after_seq
+        },
+        opts
+      )
+      when is_binary(workspace_id) and is_binary(group_id) and is_binary(home_id) and
+             is_binary(owner_id) and is_binary(key) and is_integer(generation) and
+             is_binary(request_id) and is_integer(after_seq) do
+    with {:ok, workspace} <-
+           Workspaces.authorize_group_owner(workspace_id, group_id, owner_id),
+         {:ok, workspace} <- CommaWeb.SalixClient.resolve_workspace_scope(workspace),
+         {:ok, true} <- Proactive.automatic?(group_id, owner_id),
+         {:ok, conversation} <- Conversations.get_group_conversation_record(group_id, home_id),
+         %{} = entry <- MailInteraction.entries(conversation)[key],
+         true <- entry["owner_id"] == owner_id and entry["generation"] == generation,
+         true <- eligible?(entry),
+         {:ok, messages} <- list_messages_after(group_id, home_id, after_seq),
+         false <- owner_engaged?(messages),
+         {:ok, reminder_seq, text} <-
+           find_reminder_message(messages, workspace["router_agent_id"], key),
+         false <- read_past?(workspace_id, reminder_seq),
+         targets when targets != [] <-
+           ready_targets(workspace, owner_id)
+           |> Enum.reject(&already_sent_to_connect?(messages, &1["connect_id"])) do
+      dispatch = Keyword.get(opts, :dispatch, &default_dispatch/4)
+      bounded_text = bound_text(text)
+
+      Enum.each(targets, fn target ->
+        send_target(
+          workspace["router_agent_id"],
+          target,
+          bounded_text,
+          request_id,
+          dispatch
+        )
+      end)
+
+      :ok
+    else
+      _ -> :ok
+    end
+  end
+
+  def deliver(_args, _opts), do: :ok
+
+  defp present?(owner_id, opts) do
+    case Keyword.fetch(opts, :present?) do
+      {:ok, value} when is_boolean(value) -> value
+      {:ok, fun} when is_function(fun, 0) -> fun.() == true
+      :error -> Comma.Accounts.present?(owner_id)
+    end
+  end
+
+  defp ready_targets(workspace, owner_id) do
+    workspace
+    |> ProactiveDelivery.personal_targets(owner_id)
+    |> Enum.filter(fn target ->
+      is_map(target) and target["ready"] == true and is_binary(target["tool"]) and
+        target["tool"] == OperationRegistry.personal_message_tool(target["provider"]) and
+        is_binary(target["provider"]) and is_binary(target["connect_id"]) and
+        target["connect_id"] != ""
+    end)
+  end
+
+  defp safe_reconcile(workspace) do
+    RouterNotifications.reconcile(workspace, continue?: false)
+  rescue
+    _ -> :error
+  catch
+    _, _ -> :error
+  end
+
+  defp current_tail_seq(group_id, home_id) do
+    case Conversations.list_group_conversation_message_page(group_id, home_id, limit: 1) do
+      {:ok, %{"bounds" => %{"tail_seq" => seq}}} when is_integer(seq) and seq > 0 -> seq
+      _ -> 0
+    end
+  end
+
+  defp list_messages_after(group_id, home_id, after_seq) do
+    opts =
+      if after_seq > 0, do: [after: after_seq, limit: @page_limit], else: [limit: @page_limit]
+
+    case Conversations.list_group_conversation_message_page(group_id, home_id, opts) do
+      {:ok, %{"messages" => messages}} when is_list(messages) ->
+        {:ok, Enum.filter(messages, &(is_integer(&1["seq"]) and &1["seq"] > after_seq))}
+
+      _ ->
+        {:error, :messages_unavailable}
+    end
+  end
+
+  defp owner_engaged?(messages) do
+    Enum.any?(messages, fn msg ->
+      cond do
+        msg["actor_type"] == "user" ->
+          true
+
+        get_in(msg, ["platform_message", "role"]) == "user" ->
+          true
+
+        is_map(msg["agent_input"]) ->
+          origin =
+            Map.get(msg["agent_input"], :trusted_origin) ||
+              Map.get(msg["agent_input"], "trusted_origin") || %{}
+
+          origin["source_actor_type"] == "provider_user"
+
+        true ->
+          false
+      end
+    end)
+  end
+
+  defp find_reminder_message(messages, router_agent_id, key) when is_binary(router_agent_id) do
+    messages
+    |> Enum.reduce_while(:not_found, fn msg, :not_found ->
+      cond do
+        different_mail_event?(msg, key) ->
+          {:halt, :not_found}
+
+        visible_router_reply?(msg, router_agent_id) ->
+          case extract_text(msg["content"]) do
+            text when is_binary(text) and text != "" -> {:halt, {:ok, msg["seq"], text}}
+            _ -> {:cont, :not_found}
+          end
+
+        true ->
+          {:cont, :not_found}
+      end
+    end)
+  end
+
+  defp find_reminder_message(_messages, _router_agent_id, _key), do: :not_found
+
+  defp different_mail_event?(
+         %{
+           "actor_type" => "system",
+           "kind" => "app_event",
+           "metadata" => %{"event_type" => event_type, "mail_source" => source}
+         },
+         key
+       )
+       when event_type in ~w(mail.notify mail.present) and is_binary(source),
+       do: source != key
+
+  defp different_mail_event?(_msg, _key), do: false
+
+  defp visible_router_reply?(msg, router_agent_id) do
+    is_integer(msg["seq"]) and msg["seq"] > 0 and
+      msg["actor_type"] == "agent" and
+      msg["agent_id"] == router_agent_id and
+      msg["visibility"] not in ["hidden", "private"] and
+      not is_map(msg["agent_input"])
+  end
+
+  defp extract_text(text) when is_binary(text), do: String.trim(text)
+
+  defp extract_text(blocks) when is_list(blocks) do
+    blocks
+    |> Enum.flat_map(fn
+      %{"type" => "text", "text" => text} when is_binary(text) ->
+        case String.trim(text) do
+          "" -> []
+          clean -> [clean]
+        end
+
+      _ ->
+        []
+    end)
+    |> Enum.join("\n\n")
+  end
+
+  defp extract_text(_content), do: ""
+
+  defp read_past?(workspace_id, reminder_seq) do
+    case RouterNotifications.read_seq(workspace_id) do
+      seq when is_integer(seq) -> seq >= reminder_seq
+      _ -> false
+    end
+  end
+
+  defp already_sent_to_connect?(messages, connect_id) do
+    Enum.any?(messages, fn
+      %{
+        "actor_type" => "system",
+        "kind" => "app_event",
+        "metadata" => %{"event_type" => "provider.message"} = metadata,
+        "platform_message" => %{"role" => "assistant"}
+      } ->
+        metadata["connect_id"] == connect_id
+
+      _ ->
+        false
+    end)
+  end
+
+  defp bound_text(text) do
+    if String.length(text) <= @max_text_chars do
+      text
+    else
+      text
+      |> String.slice(0, @max_text_chars - 1)
+      |> String.trim_trailing()
+      |> Kernel.<>("…")
+    end
+  end
+
+  defp send_target(router_agent_id, target, text, request_id, dispatch) do
+    provider = target["provider"]
+    api = String.replace_prefix(target["tool"], "im_api.", "")
+    connect_id = target["connect_id"]
+
+    params =
+      %{"text" => text}
+      |> then(fn map ->
+        case target["chat_id"] do
+          chat when is_binary(chat) and chat != "" -> Map.put(map, "chat_id", chat)
+          _ -> map
+        end
+      end)
+
+    args = %{
+      "connect_id" => connect_id,
+      "params" => params,
+      "tool_call_id" => "proactive-unread-fallback:#{provider}:#{request_id}"
+    }
+
+    outcome =
+      case dispatch.(router_agent_id, provider, api, args) do
+        {:ok, _} -> "sent"
+        {:error, _} -> "error"
+        _ -> "error"
+      end
+
+    Logger.info("proactive_unread_fallback provider=#{provider} outcome=#{outcome}")
+    :ok
+  rescue
+    _ ->
+      Logger.warning("proactive_unread_fallback provider=#{target["provider"]} outcome=exception")
+      :ok
+  catch
+    _, _ ->
+      Logger.warning("proactive_unread_fallback provider=#{target["provider"]} outcome=exception")
+      :ok
+  end
+
+  defp default_dispatch(router_agent_id, provider, api, args) do
+    SalixIM.Provider.call_api(router_agent_id, provider, api, args)
+  end
+end

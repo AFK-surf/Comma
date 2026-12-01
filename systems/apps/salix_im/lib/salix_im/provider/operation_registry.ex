@@ -1,6 +1,75 @@
 defmodule SalixIM.Provider.OperationRegistry do
   @moduledoc false
 
+  # Home projection and sends to a product-bound personal chat are separate
+  # surfaces. LINE has a personal send target and no Home projection.
+  @channels [
+    {"telegram",
+     %{
+       personal_send: {"telegram.send_message", :text},
+       home: [
+         text: ~w(telegram.remove_reply_keyboard),
+         media: ~w(telegram.send_photo telegram.send_document)
+       ]
+     }},
+    {"wechat",
+     %{
+       personal_send: {"wechat.reply_text", :text},
+       home: [media: ~w(wechat.reply_image wechat.reply_file wechat.reply_video)]
+     }},
+    {"imessage",
+     %{
+       personal_send: {"imessage.send_message", :text},
+       home: [media: ~w(imessage.send_image imessage.send_file)]
+     }},
+    {"line", %{personal_send: {"line.send_message", nil}}},
+    {"slack",
+     %{
+       home: [
+         text:
+           ~w(slack.post_message slack.reply_message slack.post_channel_message slack.send_dm),
+         media: ~w(slack.upload_file)
+       ]
+     }},
+    {"feishu",
+     %{
+       home: [
+         text: ~w(feishu.send_text feishu.reply_text),
+         media: ~w(feishu.send_image feishu.send_file feishu.reply_file),
+         text_with_path: ~w(feishu.send_message)
+       ]
+     }},
+    {"signal", %{home: [text_with_path: ~w(signal.send_message)]}},
+    {"discord", %{home: []}},
+    {"lark", %{home: [text_with_path: ~w(lark.send_message)]}}
+  ]
+
+  @home_providers for {provider, %{home: _}} <- @channels, do: provider
+  @personal_sends for {provider, %{personal_send: {operation, kind}}} <- @channels,
+                      do: {provider, operation, kind}
+  @home_sends Map.new(
+                for(
+                  {_provider, %{home: home}} <- @channels,
+                  {kind, operations} <- home,
+                  operation <- operations,
+                  do: {operation, kind}
+                ) ++
+                  for(
+                    {_provider, operation, kind} <- @personal_sends,
+                    kind != nil,
+                    do: {operation, kind}
+                  )
+              )
+  @personal_providers Enum.map(@personal_sends, &elem(&1, 0))
+  @personal_tools Map.new(@personal_sends, fn {provider, operation, _kind} ->
+                    {provider, "im_api." <> operation}
+                  end)
+
+  def home_providers, do: @home_providers
+  def home_send_kind(operation), do: Map.get(@home_sends, operation)
+  def personal_providers, do: @personal_providers
+  def personal_message_tool(provider), do: Map.get(@personal_tools, provider)
+
   @manual_keys [
     "name",
     "description",
@@ -1956,7 +2025,12 @@ defmodule SalixIM.Provider.OperationRegistry do
 
   # The other providers describe their operations only in their manual.
   def metadata(provider, api)
-      when provider in ~w(wechat telegram imessage voice signal qq line) do
+      when provider in ~w(wechat telegram imessage voice signal qq line),
+      do: manual_metadata(provider, api)
+
+  def metadata(_provider, _api), do: {:error, :unsupported}
+
+  defp manual_metadata(provider, api) do
     with {:ok, %{"apis" => apis}} <- SalixIM.Provider.Manuals.manual(provider),
          %{} = operation <- Enum.find(apis, &(&1["name"] == api)) do
       {:ok, %{"method" => operation["method"], "safety" => operation["safety"]}}
@@ -1965,7 +2039,73 @@ defmodule SalixIM.Provider.OperationRegistry do
     end
   end
 
-  def metadata(_provider, _api), do: {:error, :unsupported}
+  # These operations may change provider state without publishing research content.
+  @research_contentless MapSet.new(~w(
+    slack.add_reaction slack.pin_message slack.unpin_message slack.delete_message
+    slack.join_channel slack.leave_thread slack.create_channel slack.invite_users slack.list_emoji
+    slack.set_canvas_access slack.delete_canvas_access slack.delete_canvas
+    feishu.add_reaction feishu.remove_reaction feishu.pin_message
+    feishu.unpin_message feishu.delete_message
+    feishu.resolve_doc_comment feishu.remove_doc_member feishu.delete_doc
+    feishu.request_minute_access feishu.join_chat
+    signal.react signal.delete_message signal.join_group signal.add_members
+    signal.remove_members signal.leave_group
+    qq.delete_message
+    lark.add_reaction lark.remove_reaction lark.pin_message lark.unpin_message
+    lark.delete_message
+    lark.resolve_doc_comment lark.remove_doc_member lark.delete_doc
+    lark.request_minute_access lark.join_chat
+  ))
+
+  @research_private_media ~w(
+    slack.fetch_file feishu.fetch_message_resource feishu.fetch_doc_media
+    feishu.fetch_minute_media lark.fetch_doc_media lark.fetch_minute_media qq.fetch_file
+  )
+
+  # These reads are outside the current Triage grant.
+  @research_excluded_reads ~w(
+    internal.apps.get internal.apps.list internal.apps.link.get telegram.list_chats telegram.list_users
+  )
+
+  # A direct call can reach the Triage gate with disclosure guidance attached.
+  # Keep its existing error precedence for names the registry does not describe.
+  @unlisted_research_prefixes ~w(
+    slack.get_ slack.list_ slack.search slack.message_search slack.semantic_search
+    slack.fetch_ feishu.get_ feishu.list_ feishu.search_ feishu.fetch_ feishu.lookup_ feishu.read_
+    internal.read_ internal.search_ internal.list_ internal.get_
+    telegram.get_ wechat.get_ signal.list_ qq.list_ qq.search_ qq.fetch_ qq.get_ line.list_
+    lark.get_ lark.list_ lark.search_ lark.fetch_ lark.lookup_ lark.read_
+  )
+
+  def research_access(operation) do
+    cond do
+      MapSet.member?(@research_contentless, operation) -> :contentless
+      operation in @research_private_media -> :read_only
+      operation in @research_excluded_reads -> :restricted
+      true -> research_operation_access(operation)
+    end
+  end
+
+  defp research_operation_access(operation) do
+    provider = operation |> String.split(".", parts: 2) |> hd()
+
+    description =
+      if provider == "internal",
+        do: manual_metadata(provider, operation),
+        else: metadata(provider, operation)
+
+    case description do
+      {:ok, %{"safety" => "read"}} -> :read_only
+      {:ok, _} -> :restricted
+      {:error, :unsupported} -> unlisted_research_access(operation)
+    end
+  end
+
+  defp unlisted_research_access(operation) do
+    if Enum.any?(@unlisted_research_prefixes, &String.starts_with?(operation, &1)),
+      do: :unlisted_read_name,
+      else: :restricted
+  end
 
   # The group message index runs only where `SalixAnalytics.SlackSemanticIndex`
   # is active (not production). Where it does not, its operations are left out

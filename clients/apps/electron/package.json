@@ -2,6 +2,7 @@
   "name": "@comma/electron",
   "private": true,
   "version": "0.0.1",
+  "author": "Comma",
   "main": ".vite/build/main.js",
   "scripts": {
     "dev": "pnpm build:native --incremental && tsx ./scripts/install-dev-protocol-handler.ts && electron-forge start",

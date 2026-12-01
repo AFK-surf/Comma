@@ -30,16 +30,7 @@ defmodule CommaWeb.SalixClient do
     }
 
     with :ok <- ensure_default_platform_models(),
-         {:ok, tenant_config} <- workspace_tenant_config(workspace),
-         :ok <-
-           ensure_salix_tenant(
-             tenant_id,
-             %{
-               "tenant_id" => tenant_id,
-               "name" => workspace["name"]
-             }
-             |> maybe_put("config", tenant_config)
-           ),
+         :ok <- ensure_workspace_tenant(workspace),
          :ok <-
            ensure_salix_group(group_id, tenant_id, %{
              "group_id" => group_id,
@@ -375,13 +366,18 @@ defmodule CommaWeb.SalixClient do
            {:ok, router} <- workspace_agent_model(resolved_workspace, "router"),
            {:ok, worker} <- task_agent_model(resolved_workspace),
            {:ok, task_model} <- TaskModel.get(resolved_workspace["default_group_id"]),
-           {:ok, task_place} <- TaskPlace.get(resolved_workspace["default_group_id"]) do
+           {:ok, task_place} <- TaskPlace.get(resolved_workspace["default_group_id"]),
+           {:ok, cloud_task_model_ids} <- cloud_task_model_ids(workspace) do
+        policy = team_model_policy(workspace)
+
         {:ok,
          %{
            "workspace_id" => resolved_workspace["id"],
            "agents" => %{"router" => router, "worker" => worker},
            # The model a Task runs when it names none (`SalixAgent.TaskModel`).
-           "task_model" => %{"selection" => task_selection(task_model)},
+           "task_model" => %{
+             "selection" => task_selection(task_model || get_in(policy, ["default_task_model"]))
+           },
            # Where a Task runs when it names no place (`SalixAgent.TaskPlace`):
            # inside Salix unless a member chose a sandbox, the Cloud VM or a
            # station. `sandboxes` says whether this deployment has Task
@@ -394,9 +390,14 @@ defmodule CommaWeb.SalixClient do
              %{
                "place" => task_place || TaskPlace.salix(),
                "sandboxes" => SalixAgent.Sandboxes.enabled?(),
+               # A Team Workspace runs only in the cloud: no Cloud VM to offer.
                "cloud_vm_retired" =>
-                 SalixAgent.Sandboxes.cloud_vm_retired?(resolved_workspace["default_group_id"]),
-               "cloud_vm_station" => cloud_vm_station(resolved_workspace["default_group_id"])
+                 resolved_workspace["kind"] == "team" or
+                   SalixAgent.Sandboxes.cloud_vm_retired?(resolved_workspace["default_group_id"]),
+               "cloud_vm_station" =>
+                 if(resolved_workspace["kind"] != "team",
+                   do: cloud_vm_station(resolved_workspace["default_group_id"])
+                 )
              }
              |> maybe_put("sandbox_runtimes", sandbox_runtimes(resolved_workspace)),
            # Kept only for old clients: desktop apps already shipped require
@@ -408,10 +409,27 @@ defmodule CommaWeb.SalixClient do
              "router" => platform_default_model("router"),
              "worker" => platform_default_model("worker")
            }
-         }}
+         }
+         # A Team Workspace's org model policy (`Comma.TeamModelPolicy`):
+         # the models it may choose and the org defaults it runs.
+         |> maybe_put("org_model_policy", policy)
+         |> maybe_put("cloud_task_model_ids", cloud_task_model_ids)}
       end
     end)
   end
+
+  defp team_model_policy(workspace) do
+    if Comma.TeamModelPolicy.team?(workspace),
+      do: Comma.TeamModelPolicy.public(workspace["org_model_policy"])
+  end
+
+  defp cloud_task_model_ids(%{"kind" => "team"} = workspace) do
+    with {:ok, models} <-
+           Comma.TeamModelPolicy.platform_catalog_models(workspace["org_model_policy"]),
+         do: {:ok, Enum.map(models, & &1["id"])}
+  end
+
+  defp cloud_task_model_ids(_workspace), do: {:ok, nil}
 
   # The runtimes a new sandbox of the Workspace can run on the accounts it
   # lends one (`SalixAgent.Sandboxes.runtimes/2`): a read of at most 50 of its
@@ -454,7 +472,8 @@ defmodule CommaWeb.SalixClient do
       )
       when is_boolean(allow_paid) do
     observe_salix(:salix_boundary, fn ->
-      with {:ok, scope} <- resolve_workspace_scope(workspace),
+      with :ok <- Comma.TeamModelPolicy.check(workspace, selection),
+           {:ok, scope} <- resolve_workspace_scope(workspace),
            tenant_id = scope["salix_tenant_id"],
            {:ok, agent} <- model_target(scope, target),
            :ok <- agent_model_writable(agent),
@@ -492,9 +511,12 @@ defmodule CommaWeb.SalixClient do
   def update_workspace_task_model(_workspace, _selection),
     do: {:error, :invalid_model_configuration}
 
+  # A Team Workspace stores only a model its org allows
+  # (`Comma.TeamModelPolicy`).
   defp put_task_model(workspace, choice) do
     observe_salix(:salix_boundary, fn ->
-      with {:ok, scope} <- resolve_workspace_scope(workspace),
+      with :ok <- Comma.TeamModelPolicy.check(workspace, choice),
+           {:ok, scope} <- resolve_workspace_scope(workspace),
            {:ok, stored} <-
              TaskModel.put(scope["salix_tenant_id"], scope["default_group_id"], choice),
            do: {:ok, %{"selection" => task_selection(stored)}}
@@ -594,7 +616,8 @@ defmodule CommaWeb.SalixClient do
   def update_workspace_agent_model(workspace, target, model)
       when is_map(workspace) and is_binary(target) and (is_map(model) or is_nil(model)) do
     observe_salix(:salix_boundary, fn ->
-      with {:ok, scope} <- resolve_workspace_scope(workspace),
+      with :ok <- Comma.TeamModelPolicy.check(workspace, model),
+           {:ok, scope} <- resolve_workspace_scope(workspace),
            tenant_id = scope["salix_tenant_id"],
            {:ok, agent} <- model_target(scope, target),
            :ok <- agent_model_writable(agent),
@@ -732,6 +755,7 @@ defmodule CommaWeb.SalixClient do
     do: SalixAgent.TaskAgent.get(workspace["default_group_id"])
 
   defp public_source(:platform_default), do: "platform_default"
+  defp public_source(:org_policy), do: "org_policy"
   defp public_source(_chosen), do: "pinned"
 
   defp public_workspace_agent_model(agent, model, source) do
@@ -798,9 +822,14 @@ defmodule CommaWeb.SalixClient do
   def update_workspace_vm(workspace, vm) when is_map(workspace) and is_map(vm) do
     workspace = Map.put(workspace, "vm", strip_vm_command_flags(vm))
 
-    with {:ok, workspace} <- resolve_workspace_scope(workspace),
-         {:ok, tenant_config} <- workspace_tenant_config(workspace),
-         do: ensure_salix_tenant_config(workspace["salix_tenant_id"], tenant_config)
+    with false <- shared_org_tenant?(workspace),
+         {:ok, workspace} <- resolve_workspace_scope(workspace),
+         {:ok, tenant_config} <- workspace_tenant_config(workspace) do
+      ensure_salix_tenant_config(workspace["salix_tenant_id"], tenant_config)
+    else
+      true -> {:error, :forbidden}
+      {:error, _} = error -> error
+    end
   end
 
   # The Group's Cloud VM is retired with its IM connections: no Agent of a
@@ -826,7 +855,12 @@ defmodule CommaWeb.SalixClient do
       tenant_id = workspace["salix_tenant_id"]
       group_id = workspace["default_group_id"]
 
-      with :ok <-
+      # The Group API keys (Router `inbound` and `voice`) go first: a departed
+      # member's key must not keep writing into the retained workspace. The
+      # caller holds the lifecycle lock, and the re-check above fences a
+      # rebound workspace, so keys minted after reactivation are never touched.
+      with :ok <- revoke_group_api_keys(group_id, tenant_id),
+           :ok <-
              connects_retired(
                SalixIM.ProviderConnects.delete_group_im_connects(tenant_id, group_id)
              ),
@@ -852,6 +886,12 @@ defmodule CommaWeb.SalixClient do
   end
 
   defp workspace_reactivated?(_workspace), do: false
+
+  defp revoke_group_api_keys(group_id, tenant_id)
+       when is_binary(group_id) and is_binary(tenant_id),
+       do: Salix.Control.GroupApiKeys.revoke_group(group_id, tenant_id)
+
+  defp revoke_group_api_keys(_group_id, _tenant_id), do: :ok
 
   @impl true
   def retire_collaboration_group(%{"salix_tenant_id" => tenant_id, "group_id" => group_id})
@@ -1035,10 +1075,15 @@ defmodule CommaWeb.SalixClient do
   # (`purpose: "collaboration"`, `hidden: true`, `router_agent_id: nil`) with a
   # dedicated Worker (`SalixAgent.CollaborationPolicy`). Both group and worker
   # IDs are derived from `client_request_id` so retries are idempotent.
+  # The most files people put in one Task together.
+  @task_uploads_max 200
+
   @impl true
   def create_collaborative_task(workspace, attrs) do
     observe_salix(:salix_boundary, fn ->
       with {:ok, workspace} <- resolve_workspace_scope(workspace),
+           {:ok, upload_source_agent_id} <-
+             prepare_collaboration_upload_source(workspace, attrs),
            tenant_id = workspace["salix_tenant_id"],
            collab_group_id = collaboration_group_id(tenant_id, attrs["client_request_id"]),
            billing_owner = %{
@@ -1088,7 +1133,12 @@ defmodule CommaWeb.SalixClient do
                "initial_author" => "owner",
                "collaboration" => attrs["collaboration"],
                "conversation_metadata" => %{"origin" => %{"provider" => "collaboration"}}
-             },
+             }
+             |> then(fn map ->
+               if is_binary(upload_source_agent_id),
+                 do: Map.put(map, "carry_uploads_from_agent_id", upload_source_agent_id),
+                 else: map
+             end),
            {:ok, created} <-
              SalixIM.TaskPlacement.create_collaborative_task_conversation(
                collab_group_id,
@@ -1113,6 +1163,48 @@ defmodule CommaWeb.SalixClient do
         String.pad_leading(Integer.to_string(rem(number, 1_000_000_000_000_000_000)), 18, "0")
 
     SalixStore.Ids.group_id_prefix_for_tenant!(tenant_id) <> body
+  end
+
+  # Validates up front (before allocating the collaboration group/worker) that
+  # every uploaded workspace file named in a Home share message exists on the
+  # workspace's Router, returning only the Router's agent id so `TaskSchedules`
+  # resolves refs itself rather than accepting caller-supplied blob refs.
+  defp prepare_collaboration_upload_source(
+         workspace,
+         %{"carry_uploads" => true, "content" => content}
+       )
+       when is_binary(content) do
+    paths = SalixIM.ShareMention.upload_paths(content)
+
+    cond do
+      paths == [] ->
+        {:ok, nil}
+
+      length(paths) > @task_uploads_max ->
+        {:error, {:bad_request, "A Task together holds at most #{@task_uploads_max} files."}}
+
+      true ->
+        with {:ok, %{"router_agent_id" => router}} when is_binary(router) and router != "" <-
+               SalixIM.GroupDirectory.get_group(workspace["default_group_id"]),
+             :ok <- verify_collaboration_uploads(router, paths) do
+          {:ok, router}
+        else
+          {:ok, _group} -> {:error, {:upload, hd(paths), :no_router}}
+          {:error, {:upload, _path, _reason}} = error -> error
+          {:error, reason} -> {:error, {:upload, hd(paths), reason}}
+        end
+    end
+  end
+
+  defp prepare_collaboration_upload_source(_workspace, _attrs), do: {:ok, nil}
+
+  defp verify_collaboration_uploads(router, paths) do
+    Enum.reduce_while(paths, :ok, fn path, :ok ->
+      case SalixIM.Ports.AgentWorkspace.file_ref(router, path) do
+        {:ok, _ref} -> {:cont, :ok}
+        {:error, reason} -> {:halt, {:error, {:upload, path, reason}}}
+      end
+    end)
   end
 
   defp collaboration_worker_id(group_id, client_request_id) when is_binary(client_request_id) do
@@ -1258,6 +1350,28 @@ defmodule CommaWeb.SalixClient do
           workspace["default_group_id"],
           attrs
         )
+      end
+    end)
+  end
+
+  @impl true
+  def list_groups_conversations(_workspace, group_ids, opts)
+      when is_list(group_ids) and is_list(opts) do
+    observe_salix(:salix_boundary, fn ->
+      SalixIM.Conversations.list_groups_conversations(group_ids, opts)
+    end)
+  end
+
+  @impl true
+  def collaboration_group_workspace_id(group_id) when is_binary(group_id) do
+    observe_salix(:salix_boundary, fn ->
+      with {:ok, %{"purpose" => "collaboration", "billing_owner" => owner}} <-
+             Salix.Control.Groups.get(group_id),
+           %{"product_owner_type" => "workspace", "product_owner_id" => workspace_id}
+           when is_binary(workspace_id) and workspace_id != "" <- owner do
+        {:ok, workspace_id}
+      else
+        _ -> {:error, :not_found}
       end
     end)
   end
@@ -1882,9 +1996,6 @@ defmodule CommaWeb.SalixClient do
       do: base |> String.split("-", parts: 2) |> List.last(),
       else: base
   end
-
-  # The most files people put in one Task together.
-  @task_uploads_max 200
 
   defp task_folder_room(worker, folder) do
     if length(SalixAgent.AgentWorkspace.list(worker, folder)) >= @task_uploads_max,
@@ -2900,8 +3011,31 @@ defmodule CommaWeb.SalixClient do
     end
   end
 
-  # Every Tenant Comma ensures, a Workspace's or the guest Tenant, is
-  # Comma's: the record and the Tenant directory say so.
+  defp ensure_workspace_tenant(workspace) do
+    if shared_org_tenant?(workspace) do
+      :ok
+    else
+      tenant_id = workspace["salix_tenant_id"]
+
+      with {:ok, config} <- workspace_tenant_config(workspace) do
+        ensure_salix_tenant(
+          tenant_id,
+          %{"tenant_id" => tenant_id, "name" => workspace["name"]}
+          |> maybe_put("config", config)
+        )
+      end
+    end
+  end
+
+  defp shared_org_tenant?(workspace) do
+    Comma.Workspaces.shared_org_tenant?(
+      workspace["kind"],
+      workspace["salix_tenant_id"],
+      workspace["org_salix_tenant_id"]
+    )
+  end
+
+  # Comma ensures only Tenants it owns. CFT owns the Organization's Tenant.
   defp ensure_salix_tenant(id, attrs) do
     case Salix.Control.Tenants.get(id) do
       {:ok, _tenant} ->

@@ -730,6 +730,180 @@ defmodule CommaWeb.RecommendationLinkPreviewTest do
       refute_received {:slack, "/api/users.info", _, _}
     end
 
+    test "resolves uncached user and channel mentions in preview text and caches them", ctx do
+      slack_api(%{
+        "/api/auth.test" => @auth_ok,
+        "/api/conversations.history" => %{
+          "ok" => true,
+          "messages" => [
+            %{
+              "ts" => @message_ts,
+              "user" => "U777",
+              "text" =>
+                "Ack <@U09L4CPK3BL> in <#C09999999> cc <@U0INLINE1|alice> <#C0INLINE1|design> <@U0MISSING> <#C0MISSING>"
+            }
+          ]
+        },
+        "/api/conversations.info" => fn
+          %{"channel" => "C01234567"} ->
+            %{
+              "ok" => true,
+              "channel" => %{
+                "id" => "C01234567",
+                "name" => "launch",
+                "is_channel" => true,
+                "is_private" => false
+              }
+            }
+
+          %{"channel" => "C09999999"} ->
+            %{
+              "ok" => true,
+              "channel" => %{
+                "id" => "C09999999",
+                "name" => "comma-app",
+                "is_channel" => true,
+                "is_private" => false
+              }
+            }
+
+          %{"channel" => "C0MISSING"} ->
+            %{"ok" => false, "error" => "channel_not_found"}
+        end,
+        "/api/users.info" => fn
+          %{"user" => "U777"} ->
+            %{"ok" => true, "user" => %{"profile" => %{"display_name" => "Gemini-Monoid"}}}
+
+          %{"user" => "U09L4CPK3BL"} ->
+            %{"ok" => true, "user" => %{"profile" => %{"display_name" => "zanwei"}}}
+
+          %{"user" => "U0MISSING"} ->
+            %{"ok" => false, "error" => "user_not_found"}
+        end
+      })
+
+      assert {:ok, preview} =
+               authorized_preview(
+                 workspace(),
+                 [ctx.source],
+                 @message_href,
+                 ctx.source["connectionId"]
+               )
+
+      assert preview["text"] ==
+               "Ack @zanwei in #comma-app cc @alice #design <@U0MISSING> <#C0MISSING>"
+
+      assert_received {:slack, "/api/users.info", %{"user" => "U777"}, _}
+      assert_received {:slack, "/api/users.info", %{"user" => "U09L4CPK3BL"}, _}
+      assert_received {:slack, "/api/users.info", %{"user" => "U0MISSING"}, _}
+      refute_received {:slack, "/api/users.info", %{"user" => "U0INLINE1"}, _}
+
+      assert_received {:slack, "/api/conversations.info", %{"channel" => "C01234567"}, _}
+      assert_received {:slack, "/api/conversations.info", %{"channel" => "C09999999"}, _}
+      assert_received {:slack, "/api/conversations.info", %{"channel" => "C0MISSING"}, _}
+      refute_received {:slack, "/api/conversations.info", %{"channel" => "C0INLINE1"}, _}
+
+      # Both resolved mentions and permanent misses are cached for subsequent previews.
+      assert {:ok, preview2} =
+               authorized_preview(
+                 workspace(),
+                 [ctx.source],
+                 @message_href,
+                 ctx.source["connectionId"]
+               )
+
+      assert preview2["text"] == preview["text"]
+      refute_received {:slack, "/api/users.info", _, _}
+      refute_received {:slack, "/api/conversations.info", _, _}
+    end
+
+    test "bounds uncached mention lookups while still resolving cached mentions", ctx do
+      # Warm one user name and one negative-cached permanent miss ahead of time.
+      CommaWeb.SlackLocalMirror.user_name("TCOMMA", "U0CACHED1", fn -> "cached_user" end)
+      CommaWeb.SlackLocalMirror.user_profile("TCOMMA", "U0NEGCACH", fn -> :not_found end)
+
+      slack_api(%{
+        "/api/auth.test" => @auth_ok,
+        "/api/conversations.history" => %{
+          "ok" => true,
+          "messages" => [
+            %{
+              "ts" => @message_ts,
+              "text" =>
+                "<@U0NEGCACH> <@U0MISS001> <@U0MISS002> <@U0MISS003> <@U0MISS004> <@U0MISS005> <@U0MISS006> <@U0CACHED1>"
+            }
+          ]
+        },
+        "/api/conversations.info" => %{
+          "ok" => true,
+          "channel" => %{"id" => "C01234567", "name" => "launch"}
+        },
+        "/api/users.info" => fn %{"user" => uid} ->
+          %{"ok" => true, "user" => %{"profile" => %{"display_name" => "name_" <> uid}}}
+        end
+      })
+
+      assert {:ok, preview} =
+               authorized_preview(
+                 workspace(),
+                 [ctx.source],
+                 @message_href,
+                 ctx.source["connectionId"]
+               )
+
+      assert preview["text"] ==
+               "<@U0NEGCACH> @name_U0MISS001 @name_U0MISS002 @name_U0MISS003 @name_U0MISS004 @name_U0MISS005 <@U0MISS006> @cached_user"
+
+      refute_received {:slack, "/api/users.info", %{"user" => "U0NEGCACH"}, _}
+      refute_received {:slack, "/api/users.info", %{"user" => "U0MISS006"}, _}
+      refute_received {:slack, "/api/users.info", %{"user" => "U0CACHED1"}, _}
+    end
+
+    test "stops uncached mention lookups once the shared deadline expires", ctx do
+      CommaWeb.SlackLocalMirror.user_name("TCOMMA", "U0CACHED1", fn -> "cached_user" end)
+
+      slack_api(%{
+        "/api/auth.test" => @auth_ok,
+        "/api/conversations.history" => %{
+          "ok" => true,
+          "messages" => [
+            %{
+              "ts" => @message_ts,
+              "text" => "<@U0SLOW001> <@U0AFTER01> in <#C0AFTER01> cc <@U0CACHED1>"
+            }
+          ]
+        },
+        "/api/conversations.info" => fn
+          %{"channel" => "C01234567"} ->
+            %{"ok" => true, "channel" => %{"id" => "C01234567", "name" => "launch"}}
+
+          %{"channel" => "C0AFTER01"} ->
+            %{"ok" => true, "channel" => %{"id" => "C0AFTER01", "name" => "after"}}
+        end,
+        "/api/users.info" => fn
+          %{"user" => "U0SLOW001"} ->
+            SystemsClock.advance(2_000)
+            %{"ok" => true, "user" => %{"profile" => %{"display_name" => "slow_user"}}}
+
+          %{"user" => "U0AFTER01"} ->
+            %{"ok" => true, "user" => %{"profile" => %{"display_name" => "after_user"}}}
+        end
+      })
+
+      assert {:ok, preview} =
+               authorized_preview(
+                 workspace(),
+                 [ctx.source],
+                 @message_href,
+                 ctx.source["connectionId"]
+               )
+
+      assert preview["text"] == "@slow_user <@U0AFTER01> in <#C0AFTER01> cc @cached_user"
+      assert_received {:slack, "/api/users.info", %{"user" => "U0SLOW001"}, _}
+      refute_received {:slack, "/api/users.info", %{"user" => "U0AFTER01"}, _}
+      refute_received {:slack, "/api/conversations.info", %{"channel" => "C0AFTER01"}, _}
+    end
+
     test "trims long text and keeps failed garnishes silent", ctx do
       slack_api(%{
         "/api/auth.test" => @auth_ok,
@@ -1443,9 +1617,20 @@ defmodule CommaWeb.RecommendationLinkPreviewTest do
       )
 
       case Map.fetch(answers, conn.request_path) do
-        {:ok, {status, body}} -> conn |> Plug.Conn.put_status(status) |> Req.Test.json(body)
-        {:ok, body} -> Req.Test.json(conn, body)
-        :error -> Req.Test.json(conn, %{"ok" => false, "error" => "unknown_method"})
+        {:ok, fun} when is_function(fun, 1) ->
+          case fun.(conn.query_params) do
+            {status, body} -> conn |> Plug.Conn.put_status(status) |> Req.Test.json(body)
+            body -> Req.Test.json(conn, body)
+          end
+
+        {:ok, {status, body}} ->
+          conn |> Plug.Conn.put_status(status) |> Req.Test.json(body)
+
+        {:ok, body} ->
+          Req.Test.json(conn, body)
+
+        :error ->
+          Req.Test.json(conn, %{"ok" => false, "error" => "unknown_method"})
       end
     end)
   end

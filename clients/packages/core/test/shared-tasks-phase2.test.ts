@@ -5,8 +5,11 @@ import type {
   MiniAppImageValue,
   MiniAppSessionInfo,
   ProductInboxListResult,
+  TaskMembersValue,
+  TaskOrderValue,
   TaskSummariesValue,
 } from "../src/contract.ts";
+import { createdTasksOf } from "../src/chat/model/conversationChannel.ts";
 import { decodeInlineMessagePart } from "../src/chat/model/inlineElementContract.ts";
 import {
   FakeHost,
@@ -277,6 +280,118 @@ describe("Shared Tasks Phase 2 core support", () => {
       expect(cover?.status).toBe("ready");
       expect(cover?.src).toMatch(/^data:image\/png;base64,/);
       expect(viaHeader(imageRequests[0]!)).toBe("collaboration/g_collab/t_collab");
+    } finally {
+      t.client.close();
+      await t.core.close();
+    }
+  });
+
+  it("preserves groupId in createdTasksOf for inline collaborative tasks and refs", () => {
+    const inline = decodeInlineMessagePart({
+      type: "conversation_ref",
+      presentation: "inline",
+      kind: "agent_task",
+      conversation_id: "cnv_collab_1",
+      group_id: "g_collab_iso",
+      title: "Shared Task",
+      status: "running",
+    });
+    expect(inline).toBeDefined();
+    expect(
+      createdTasksOf(
+        [inline!],
+        [
+          {
+            conversationId: "cnv_collab_2",
+            groupId: "g_collab_iso_2",
+            kind: "agent_task",
+            title: "Ref Task",
+          },
+        ]
+      )
+    ).toEqual({
+      createdTasks: [
+        {
+          conversationId: "cnv_collab_1",
+          groupId: "g_collab_iso",
+          title: "Shared Task",
+        },
+        {
+          conversationId: "cnv_collab_2",
+          groupId: "g_collab_iso_2",
+          title: "Ref Task",
+        },
+      ],
+    });
+  });
+
+  it("includes hosted isolated-group collaborative tasks in workspace taskOrder sections", async () => {
+    const t = setup();
+    t.api.on("GET", "/v1/comma/groups/g_home/conversations", {
+      data: [
+        {
+          id: "cnv_collab_1",
+          group_id: "g_collab_iso",
+          kind: "agent_task",
+          title: "Shared task",
+          status: "running",
+          together: ["u_bob"],
+          updated_at: 20,
+        },
+      ],
+      has_more: false,
+      next_cursor: null,
+    });
+    t.api.on("GET", "/v1/comma/groups/g_home/task-order", { orders: {} });
+
+    try {
+      const readTasks = t.watch<ProductInboxListResult>({
+        topic: "tasks",
+        workspace: "",
+      });
+      const readOrder = t.watch<TaskOrderValue>({
+        topic: "taskOrder",
+        group: "g_home",
+      });
+      await t.time.pass(100);
+
+      expect(readTasks()?.items.map((item) => item.conversationId)).toContain(
+        "cnv_collab_1"
+      );
+      const inProgress = readOrder()?.sections.find(
+        (section) => section.bucket === "in_progress"
+      );
+      expect(inProgress?.ids).toContain("cnv_collab_1");
+    } finally {
+      t.client.close();
+      await t.core.close();
+    }
+  });
+
+  it("does not overwrite taskMembers with [] on transient 503, while 404 resolves to []", async () => {
+    const t = setup();
+    t.api.on("GET", "/v1/comma/workspaces/wsp_1/collaborations/t_503/members", () =>
+      json(503, { error: "unavailable" })
+    );
+    t.api.on("GET", "/v1/comma/workspaces/wsp_1/collaborations/t_404/members", () =>
+      json(404, { error: "not_found" })
+    );
+
+    try {
+      const read503 = t.watch<TaskMembersValue>({
+        topic: "taskMembers",
+        workspace: "wsp_1",
+        task: "t_503",
+      });
+      const read404 = t.watch<TaskMembersValue>({
+        topic: "taskMembers",
+        workspace: "wsp_1",
+        task: "t_404",
+      });
+      await t.time.pass(100);
+
+      expect(read503()?.members).toBeNull();
+      expect(read404()?.members).toEqual([]);
     } finally {
       t.client.close();
       await t.core.close();

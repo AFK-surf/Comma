@@ -34,6 +34,9 @@ class ChatTimelineView @JvmOverloads constructor(
     attrs: AttributeSet? = null,
     defStyleAttr: Int = 0,
 ) : RecyclerView(context, attrs, defStyleAttr) {
+    /** The title a share card of this conversation's text carries: a Task's. The router chat's card has none. */
+    var shareTitle: (() -> String)? = null
+
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
         if (event.actionMasked == MotionEvent.ACTION_DOWN) {
             // Handle drags use their own windows; a new touch on the transcript resumes scrolling.

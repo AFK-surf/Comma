@@ -54,12 +54,27 @@ import type {
   TaskModelSelection,
   TaskPlace,
 } from "./contract.ts";
+import { TOPIC_SPECS } from "./contract.ts";
 import { type Ctx, Live } from "./ctx.ts";
-import { DEVICE_SIGN_IN, modelsView } from "./model-view.ts";
+import {
+  cloudTaskModels,
+  DEVICE_SIGN_IN,
+  modelsView,
+  sandboxTaskRuns,
+} from "./model-view.ts";
 import type { Workspaces } from "./workspaces.ts";
 
 /** The models view of a catalog and profiles, made once while both are the same. */
 const shownModels = madeOnce(modelsView);
+const servedModels = madeOnce((models: ModelsValue["models"]) =>
+  models.filter((model) => model.serving.length > 0)
+);
+const platformModels = madeOnce((catalog: ModelCatalog | null, ids: string[]) => {
+  const allowed = new Set(ids);
+  return catalog?.models.filter((model) => allowed.has(model.id)) ?? [];
+});
+const shownCloudTaskModels = madeOnce(cloudTaskModels);
+const shownSandboxTaskRuns = madeOnce(sandboxTaskRuns);
 
 const CATALOG = "/v1/comma/model-catalog";
 const profilesPath = (ws: string) =>
@@ -152,7 +167,13 @@ export class Models {
   readonly #workspaces: Workspaces;
   readonly #live: Live;
   readonly #shown = new Map<string, Shown>();
-  readonly #views = new LastMade<string, ReturnType<typeof modelsView>>();
+  readonly #views = new LastMade<
+    string,
+    Pick<
+      ModelsValue,
+      "models" | "profiles" | "presets" | "cloudTaskModels" | "sandboxTaskRuns"
+    >
+  >(TOPIC_SPECS.models);
   /** What was last read for each workspace a page preferred: a page shown again starts from it. */
   readonly #held = new Map<string, Raw>();
   readonly #saves = new Map<string, Save>();
@@ -579,12 +600,28 @@ export class Models {
 
   #value(topic: Topic): ModelsValue {
     const shown = this.#shown.get(keyOf(topic)) ?? empty();
+    const view = shownModels(shown.catalog, shown.profiles);
+    const platformIds = shown.agents?.cloud_task_model_ids;
     return {
       workspace: shown.workspace,
       catalog: shown.catalog,
       // Presets, models and profiles relate to one another: a view made again for a changed profile shares with the
       // last what did not change.
-      ...this.#views.of(keyOf(topic), shownModels(shown.catalog, shown.profiles)),
+      ...this.#views.of(keyOf(topic), {
+        ...view,
+        cloudTaskModels: shownCloudTaskModels(
+          platformIds
+            ? platformModels(shown.catalog, platformIds)
+            : servedModels(view.models),
+          shown.agents?.task_model.selection,
+          platformIds !== undefined
+        ),
+        sandboxTaskRuns: shownSandboxTaskRuns(
+          view.profiles,
+          view.models,
+          shown.agents?.task_place.sandbox_runtimes
+        ),
+      }),
       moreProfiles: !!shown.next,
       agents: shown.agents,
       error: shown.error,

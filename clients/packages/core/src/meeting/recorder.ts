@@ -39,7 +39,12 @@ import type {
 } from "../host.ts";
 import { meetingSubmissionError } from "./errors.ts";
 import { meetingCommand } from "./ports.ts";
-import { MeetingTasks, type MeetingTaskState } from "./tasks.ts";
+import {
+  isManualMeetingKey,
+  MANUAL_KEY_PREFIX,
+  MeetingTasks,
+  type MeetingTaskState,
+} from "./tasks.ts";
 
 export const unavailableMeetingCapture: MeetingCaptureState = {
   available: false,
@@ -98,6 +103,11 @@ type Input =
       reply?: Reply;
     }
   | {
+      kind: "startManual";
+      generation: number;
+      reply: Reply;
+    }
+  | {
       kind: "microphone";
       deviceId: string | null;
       meetingKey: string;
@@ -150,6 +160,32 @@ function message(error: unknown, fallback: string): string {
 /** What a failed step failed with. */
 const failure = (exit: Exit.Failure<unknown, unknown>) => Cause.squash(exit.cause);
 
+function manualMeeting(now: number, sequence: number): MeetingPresenceMeeting {
+  return {
+    bundleIdentifier: "surf.comma.manual",
+    key: `${MANUAL_KEY_PREFIX}${now}:${sequence}`,
+    kind: "manual",
+    name: "Meeting",
+    processId: 0,
+    since: now,
+    status: "active",
+  };
+}
+
+function manualMeetingFromKey(key: string): MeetingPresenceMeeting {
+  const parts = key.slice(MANUAL_KEY_PREFIX.length).split(":");
+  const parsedSince = Number(parts[0]);
+  return {
+    bundleIdentifier: "surf.comma.manual",
+    key,
+    kind: "manual",
+    name: "Meeting",
+    processId: 0,
+    since: Number.isFinite(parsedSince) && parsedSince >= 0 ? parsedSince : 0,
+    status: "active",
+  };
+}
+
 const unavailable = () =>
   Effect.fail(new CoreError("unavailable", "Meeting recording is unavailable here."));
 
@@ -162,6 +198,7 @@ export function registerNoMeetingRecorder(ctx: Ctx): void {
   });
   ctx.kernel.calls({
     "meetingRecorder.action": { run: unavailable },
+    "meetingRecorder.startManual": { run: unavailable },
     "meetingRecorder.selectMicrophone": { run: unavailable },
     "meetingRecorder.retryTaskSync": {
       run: () => Effect.succeed(unavailableMeetingRecorder),
@@ -186,12 +223,18 @@ export class MeetingRecorder {
   /** Meetings the person (or Auto) answered: not offered again while present. */
   #answered = new Set<string>();
   #initialized = false;
+  #captureKnown = false;
+  /** The meeting key Main last reported for an active capture (`recording`, `paused`, or `finalizing`). */
+  #captureMeetingKey: string | undefined;
+  /** True while a capture released on account change is still draining to `idle`/`unavailable`. */
+  #releasedCapture = false;
   /** The capture is this recorder's (it started it). */
   #owned = false;
   /** A step runs: other controls wait for it to end. */
   #busy = false;
   #generation = 0;
   #receipt = 0;
+  #manualSequence = 0;
   #savedMeetingKey: string | undefined;
   #ending: Fiber.Fiber<unknown, unknown> | undefined;
   #account: string | undefined;
@@ -237,6 +280,19 @@ export class MeetingRecorder {
               kind: "action",
               action: action as MeetingRecorderAction,
               meetingKey,
+              generation,
+              reply,
+            }));
+          }),
+      },
+      "meetingRecorder.startManual": {
+        run: (p) =>
+          Effect.suspend(() => {
+            const { generation } = (p ?? {}) as Record<string, unknown>;
+            if (typeof generation !== "number")
+              return Effect.fail(CoreError.invalid("generation"));
+            return this.#ask((reply) => ({
+              kind: "startManual",
               generation,
               reply,
             }));
@@ -354,6 +410,29 @@ export class MeetingRecorder {
     return value.phase === "signed_in" ? value.userId : undefined;
   }
 
+  #liveManualKey(): string | undefined {
+    const current = this.#snapshot.meeting;
+    if (current?.kind === "manual" && (this.#owned || this.#busy)) return current.key;
+    const status = this.#snapshot.capture.status;
+    if (
+      this.#captureMeetingKey &&
+      isManualMeetingKey(this.#captureMeetingKey) &&
+      (status === "recording" || status === "paused" || status === "finalizing")
+    )
+      return this.#captureMeetingKey;
+    return undefined;
+  }
+
+  #settleTasks(): void {
+    if (!this.#presenceAvailable && !this.#captureKnown) return;
+    this.tasks.settle({
+      meetings: this.#meetings,
+      presenceAvailable: this.#presenceAvailable,
+      captureKnown: this.#captureKnown,
+      liveManualKey: this.#liveManualKey(),
+    });
+  }
+
   /** One input, start to end (nothing here waits: what waits is a step). */
   #take(input: Input): void {
     if (this.#closed) return;
@@ -368,6 +447,8 @@ export class MeetingRecorder {
         return this.#taskError(input.error, input.key);
       case "action":
         return this.#action(input);
+      case "startManual":
+        return this.#startManual(input);
       case "ending":
         this.#ending = undefined;
         return this.#action({ ...input, kind: "action", action: "stop" });
@@ -405,12 +486,13 @@ export class MeetingRecorder {
         }
         // The first presence snapshot follows the same saved policy as later meetings.
         this.#initialized = true;
-        if (this.#presenceAvailable) this.tasks.settle(this.#meetings);
+        this.#adoptCapture();
+        this.#settleTasks();
         this.#offerMeeting();
         return;
       }
       case "capture":
-        this.#acceptCapture(event.state, event.meetingKey);
+        this.#captureEvent(event.state, event.meetingKey);
         return;
       case "preferences":
         this.#preferences = event.preferences;
@@ -422,24 +504,54 @@ export class MeetingRecorder {
     }
   }
 
-  #acceptCapture(capture: MeetingCaptureState, meetingKey?: string): void {
-    // A capture Main started for a meeting before this core ran (the core restarted): it is this recorder's again.
+  /** Adopts a capture Main kept across a core restart once session, capture and meeting identity are known. */
+  #adoptCapture(capture: MeetingCaptureState = this.#snapshot.capture): boolean {
+    const meetingKey = this.#captureMeetingKey;
     if (
-      !this.#owned &&
-      !this.#busy &&
-      meetingKey &&
-      (capture.status === "recording" || capture.status === "paused") &&
-      this.#userId()
-    ) {
-      const meeting = this.#meetings.find((m) => m.key === meetingKey);
-      if (meeting) {
-        this.#owned = true;
-        this.#answered.add(meetingKey);
-        this.#set({ meeting, phase: capture.status, capture });
-        this.#updateEnding();
-        return;
-      }
+      this.#owned ||
+      this.#busy ||
+      !meetingKey ||
+      (capture.status !== "recording" && capture.status !== "paused") ||
+      !this.#userId()
+    )
+      return false;
+    const meeting =
+      this.#meetings.find((m) => m.key === meetingKey) ??
+      (isManualMeetingKey(meetingKey) ? manualMeetingFromKey(meetingKey) : undefined);
+    if (!meeting) return false;
+    this.#owned = true;
+    this.#answered.add(meetingKey);
+    this.#set({ meeting, phase: capture.status, capture });
+    this.#task(meeting.key, this.tasks.enter(meeting));
+    if (capture.capped)
+      this.#action({
+        kind: "action",
+        action: "stop",
+        meetingKey: meeting.key,
+        generation: this.#generation,
+      });
+    this.#updateEnding();
+    return true;
+  }
+
+  #captureEvent(capture: MeetingCaptureState, meetingKey?: string): void {
+    const firstCapture = !this.#captureKnown;
+    this.#captureKnown = true;
+    if (capture.status === "idle" || capture.status === "unavailable") {
+      this.#releasedCapture = false;
+      this.#captureMeetingKey = undefined;
+    } else if (!this.#releasedCapture) {
+      this.#captureMeetingKey = meetingKey;
     }
+    if (this.#adoptCapture(capture)) {
+      if (firstCapture) this.#settleTasks();
+      return;
+    }
+    this.#applyCapture(capture);
+    if (firstCapture) this.#settleTasks();
+  }
+
+  #applyCapture(capture: MeetingCaptureState): void {
     const phase =
       this.#owned &&
       (capture.status === "recording" || capture.status === "paused") &&
@@ -455,37 +567,45 @@ export class MeetingRecorder {
         generation: this.#generation,
       });
     if (this.#owned && !this.#busy && capture.status === "idle") {
+      const ended = this.#snapshot.meeting;
       this.#owned = false;
+      this.#captureMeetingKey = undefined;
       this.#set({ phase: "idle", meeting: null });
+      if (ended?.kind === "manual")
+        this.#task(ended.key, this.tasks.change(ended, "discard"));
     }
   }
 
   #sessionChanged(): void {
+    const account = this.#userId();
+    if (account !== this.#account) {
+      this.#account = account;
+      this.#generation++;
+      this.#clearEnding();
+      if (this.#owned || this.#busy) {
+        this.#releasedCapture = true;
+        this.#captureMeetingKey = undefined;
+      }
+      if (this.#owned) {
+        this.#ctx.runner.fork(
+          Effect.ignore(meetingCommand(this.#ports, "cancel", null)),
+          this.#scope
+        );
+      }
+      this.#owned = false;
+      this.#set({
+        phase: "idle",
+        meeting: null,
+        saved: null,
+        error: undefined,
+        generation: this.#generation,
+      });
+    }
+    this.#adoptCapture();
     if (this.#ctx.session.lease()) {
       this.#ctx.runner.fork(Effect.ignore(this.tasks.retryPending()), this.#scope);
-      if (this.#presenceAvailable) this.tasks.settle(this.#meetings);
+      this.#settleTasks();
     }
-    const account = this.#userId();
-    if (account === this.#account) {
-      this.#offerMeeting();
-      return;
-    }
-    this.#account = account;
-    this.#generation++;
-    this.#clearEnding();
-    if (this.#owned)
-      this.#ctx.runner.fork(
-        Effect.ignore(meetingCommand(this.#ports, "cancel", null)),
-        this.#scope
-      );
-    this.#owned = false;
-    this.#set({
-      phase: "idle",
-      meeting: null,
-      saved: null,
-      error: undefined,
-      generation: this.#generation,
-    });
     this.#offerMeeting();
   }
 
@@ -561,38 +681,10 @@ export class MeetingRecorder {
     this.#busy = true;
     this.#set({ error: undefined });
     switch (action) {
-      case "start": {
+      case "start":
         this.#answered.add(meetingKey);
-        this.#set({ phase: "starting" });
-        // Owner-approved Recappi-style mix. Meeting identity controls the queue,
-        // while the source includes system output rather than isolating a tab.
-        const tasks = this.tasks;
-        const ports = this.#ports;
-        this.#step(
-          Effect.gen({ self: this }, function* () {
-            yield* tasks
-              .enter(meeting)
-              .pipe(
-                Effect.catch((error) =>
-                  Effect.sync(() =>
-                    this.#offer({ kind: "taskError", key: meeting.key, error })
-                  )
-                )
-              );
-            // Audio remains available when Task sync is blocked.
-            const archiveAtMs = yield* tasks
-              .archiveTime(meeting.key)
-              .pipe(Effect.orElseSucceed(() => undefined));
-            return yield* meetingCommand(ports, "start", {
-              lease,
-              meeting,
-              ...(archiveAtMs !== undefined ? { archiveAtMs } : {}),
-            });
-          }),
-          (exit) => ({ kind: "started", generation, meeting, exit, reply })
-        );
+        this.#startCapture(meeting, generation, lease, reply);
         return;
-      }
       case "stop":
         this.#clearEnding();
         this.#set({ phase: "saving" });
@@ -635,10 +727,102 @@ export class MeetingRecorder {
     }
   }
 
+  #startManual(input: Extract<Input, { kind: "startManual" }>): void {
+    const { generation, reply } = input;
+    if (
+      generation !== this.#generation ||
+      this.#busy ||
+      this.#owned ||
+      this.#snapshot.capture.status === "recording" ||
+      this.#snapshot.capture.status === "paused" ||
+      this.#snapshot.capture.status === "finalizing"
+    ) {
+      this.#answer(reply);
+      return;
+    }
+    if (!this.#snapshot.capture.available) {
+      this.#answers.push([
+        reply,
+        Exit.fail(
+          new CoreError(
+            "unavailable",
+            this.#snapshot.capture.reason ?? "Audio capture is unavailable."
+          )
+        ),
+      ]);
+      return;
+    }
+    if (this.#snapshot.phase === "detected" && this.#snapshot.meeting) {
+      this.#action({
+        kind: "action",
+        action: "start",
+        meetingKey: this.#snapshot.meeting.key,
+        generation,
+        reply,
+      });
+      return;
+    }
+    const lease = this.#ctx.session.lease();
+    if (!this.#userId() || !lease) {
+      this.#answer(reply);
+      return;
+    }
+    const previous = this.#snapshot.meeting;
+    if (previous && this.#snapshot.phase === "error") {
+      this.#task(previous.key, this.tasks.change(previous, "dismiss"));
+    }
+    const meeting = manualMeeting(this.#ctx.now(), ++this.#manualSequence);
+    this.#busy = true;
+    this.#set({
+      meeting,
+      taskSync: { status: "pending" },
+      error: undefined,
+    });
+    this.#startCapture(meeting, generation, lease, reply);
+  }
+
+  #startCapture(
+    meeting: MeetingPresenceMeeting,
+    generation: number,
+    lease: NonNullable<ReturnType<Ctx["session"]["lease"]>>,
+    reply: Reply | undefined
+  ): void {
+    this.#set({ phase: "starting" });
+    // Owner-approved Recappi-style mix. Meeting identity controls the queue,
+    // while the source includes system output rather than isolating a tab.
+    const tasks = this.tasks;
+    const ports = this.#ports;
+    this.#step(
+      Effect.gen({ self: this }, function* () {
+        yield* tasks
+          .enter(meeting)
+          .pipe(
+            Effect.catch((error) =>
+              Effect.sync(() =>
+                this.#offer({ kind: "taskError", key: meeting.key, error })
+              )
+            )
+          );
+        // Audio remains available when Task sync is blocked.
+        const archiveAtMs = yield* tasks
+          .archiveTime(meeting.key)
+          .pipe(Effect.orElseSucceed(() => undefined));
+        return yield* meetingCommand(ports, "start", {
+          lease,
+          meeting,
+          ...(archiveAtMs !== undefined ? { archiveAtMs } : {}),
+        });
+      }),
+      (exit) => ({ kind: "started", generation, meeting, exit, reply })
+    );
+  }
+
   #started(input: Extract<Input, { kind: "started" }>): void {
     const { exit, meeting, generation } = input;
     if (generation !== this.#generation) {
       // The account changed while capture opened: what opened is let go.
+      this.#releasedCapture = true;
+      this.#captureMeetingKey = undefined;
       this.#ctx.runner.fork(
         Effect.ignore(meetingCommand(this.#ports, "cancel", null)),
         this.#scope
@@ -652,6 +836,9 @@ export class MeetingRecorder {
         input.reply
       );
     this.#owned = true;
+    this.#captureKnown = true;
+    this.#releasedCapture = false;
+    this.#captureMeetingKey = meeting.key;
     this.#set({ phase: "recording", capture: exit.value });
     this.#task(meeting.key, this.tasks.change(meeting, "recording"));
     this.#ended(input.reply);
@@ -660,6 +847,12 @@ export class MeetingRecorder {
   #stopped(input: Extract<Input, { kind: "stopped" }>): void {
     const { exit, meeting, generation } = input;
     this.#owned = false;
+    if (
+      this.#captureMeetingKey === meeting.key &&
+      (this.#snapshot.capture.status === "idle" ||
+        this.#snapshot.capture.status === "unavailable")
+    )
+      this.#captureMeetingKey = undefined;
     if (generation !== this.#generation) return this.#ended(input.reply);
     if (Exit.isFailure(exit)) return this.#failed(failure(exit), input.reply);
     const result = exit.value;
@@ -702,10 +895,12 @@ export class MeetingRecorder {
     if (Exit.isFailure(exit)) return this.#failed(failure(exit), input.reply);
     if (action === "discard") {
       this.#owned = false;
+      if (this.#captureMeetingKey === meeting.key) this.#captureMeetingKey = undefined;
       this.#clearEnding();
-      if (generation === this.#generation) this.#set({ phase: "idle", meeting: null });
+      if (generation === this.#generation)
+        this.#set({ phase: "idle", meeting: null, capture: exit.value });
     } else if (generation === this.#generation) {
-      this.#acceptCapture(exit.value);
+      this.#applyCapture(exit.value);
       this.#task(
         meeting.key,
         this.tasks.change(meeting, action === "pause" ? "paused" : "recording")
@@ -784,7 +979,7 @@ export class MeetingRecorder {
       this.#owned &&
       (this.#snapshot.phase === "recording" || this.#snapshot.phase === "paused")
     )
-      this.#acceptCapture(exit.value);
+      this.#applyCapture(exit.value);
     this.#answer(input.reply);
   }
 
@@ -886,7 +1081,7 @@ export class MeetingRecorder {
   #updateEnding(): void {
     if (!this.#owned || this.#busy) return;
     const meeting = this.#snapshot.meeting;
-    if (!meeting) return;
+    if (!meeting || meeting.kind === "manual") return;
     const current = this.#meetings.find((m) => m.key === meeting.key);
     if (current?.status === "active") {
       this.#clearEnding();

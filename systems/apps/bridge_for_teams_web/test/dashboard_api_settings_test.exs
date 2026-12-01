@@ -149,6 +149,20 @@ defmodule BridgeForTeamsWeb.DashboardAPISettingsTest do
       assert audit.actor_user_id == user.id
       assert audit.redacted_diff["name"] == %{"from" => org.name, "to" => "Renamed Org"}
     end
+
+    test "refuses a reserved or malformed slug and a forged name", %{conn: conn, org: org} do
+      for {attrs, field} <- [
+            {%{"slug" => "pricing"}, "slug"},
+            {%{"slug" => "bad--slug"}, "slug"},
+            {%{"name" => "Support\nTeam"}, "name"}
+          ] do
+        body = conn |> patch(settings_path(org, "general"), attrs) |> json_response(422)
+        assert body["error"]["details"]["fields"][field], inspect({attrs, body})
+      end
+
+      assert {:ok, %{slug: slug, name: name}} = Orgs.get_org(org.id)
+      assert {slug, name} == {org.slug, org.name}
+    end
   end
 
   describe "AI models" do

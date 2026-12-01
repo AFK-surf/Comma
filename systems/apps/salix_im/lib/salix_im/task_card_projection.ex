@@ -70,34 +70,10 @@ defmodule SalixIM.TaskCardProjection do
   Excludes `peer_handoff` messages and non-primary worker messages lacking
   `explicit_router_mention == true`.
   """
-  def projectable_card_message?(message, primary_pid \\ nil) when is_map(message) do
+  def projectable_card_message?(message, _primary_pid \\ nil) when is_map(message) do
     timeline_message?(message) and
-      get_in(message, ["metadata", "peer_handoff"]) != true and
-      worker_card_eligible?(message, primary_pid)
+      get_in(message, ["metadata", "peer_handoff"]) != true
   end
-
-  defp worker_card_eligible?(%{"actor_type" => "agent"} = message, primary_pid) do
-    if str(message["role_label"]) == "delegator" do
-      true
-    else
-      cond do
-        get_in(message, ["metadata", "explicit_router_mention"]) == true ->
-          true
-
-        get_in(message, ["metadata", "secondary_worker"]) == true ->
-          false
-
-        is_binary(primary_pid) and primary_pid != "" and
-          is_binary(message["participant_id"]) and message["participant_id"] != "" ->
-          message["participant_id"] == primary_pid
-
-        true ->
-          true
-      end
-    end
-  end
-
-  defp worker_card_eligible?(_message, _primary_pid), do: true
 
   def timeline_message?(%{"actor_type" => actor_type} = message)
       when actor_type in ["agent", "user", "provider_user"] do

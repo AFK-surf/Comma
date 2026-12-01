@@ -481,7 +481,9 @@ export class Tasks {
         if (account.doc(doc(workspace.id))) continue;
         const items = conversations.flatMap((raw) => {
           const parsed = taskConversationSchema.safeParse(raw);
-          return parsed.success && parsed.data.group_id === workspace.group_id
+          return parsed.success &&
+            (parsed.data.group_id === workspace.group_id ||
+              Boolean(parsed.data.together?.length))
             ? [this.#noted(taskItem(parsed.data, workspace))]
             : [];
         });

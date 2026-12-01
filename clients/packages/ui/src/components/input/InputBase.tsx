@@ -19,6 +19,8 @@ type InputBaseProps = Omit<AriaInputProps, "size"> &
     ref?: Ref<HTMLInputElement>;
     size?: InputBaseSize;
     leadingIcon?: ReactNode;
+    /** Fixed text the value continues (`comma.surf/`), in the field before it; a press on it puts the caret in the field. */
+    leadingText?: ReactNode;
     trailingIcon?: ReactNode;
     suppressFocusRing?: boolean;
     wrapperClassName?: string;
@@ -31,6 +33,7 @@ export const InputBase = ({
   isInvalid,
   isDisabled,
   leadingIcon,
+  leadingText,
   trailingIcon,
   suppressFocusRing = false,
   placeholder,
@@ -53,6 +56,7 @@ export const InputBase = ({
       ),
       iconLeading: "left-3",
       iconTrailing: "right-3",
+      leadingText: "pl-3",
       height: "min-h-9",
     },
     md: {
@@ -63,6 +67,7 @@ export const InputBase = ({
       ),
       iconLeading: "left-3.5",
       iconTrailing: "right-3.5",
+      leadingText: "pl-3.5",
       height: "min-h-10",
     },
   });
@@ -104,12 +109,29 @@ export const InputBase = ({
           {leadingIcon}
         </span>
       )}
+      {leadingText != null && (
+        // oxlint-disable-next-line jsx-a11y/no-static-element-interactions -- a pointer shortcut only: the text is part of the field's look, the input keeps focus and keyboard.
+        <span
+          aria-hidden="true"
+          className={cx(
+            "shrink-0 cursor-text select-none whitespace-nowrap text-sm text-tertiary",
+            sizes[inputSize].leadingText
+          )}
+          onMouseDown={(event) => {
+            event.preventDefault();
+            event.currentTarget.parentElement?.querySelector("input")?.focus();
+          }}
+        >
+          {leadingText}
+        </span>
+      )}
       <AriaInput
         {...inputProps}
         {...definedProps({ placeholder })}
         className={cx(
           "w-full min-w-0 bg-transparent text-primary outline-none placeholder:text-placeholder disabled:cursor-not-allowed disabled:text-disabled",
           sizes[inputSize].root,
+          leadingText != null && "pl-0",
           context.inputClassName,
           inputClassName
         )}

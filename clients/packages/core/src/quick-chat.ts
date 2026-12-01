@@ -132,8 +132,18 @@ export class QuickChat {
     return Effect.gen({ self: this }, function* () {
       const account = yield* ctx.session.account();
       const workspace = yield* this.#workspaceOf(account, wanted ?? "");
-      if (!workspace)
-        return yield* Effect.fail(new CoreError("not_found", "no workspace"));
+      if (!workspace) {
+        // The team workspace it was meant for is gone: it goes to no other workspace.
+        const lost = this.#workspaces.lost(account);
+        return yield* Effect.fail(
+          lost && (!wanted || wanted === lost.id)
+            ? new CoreError(
+                "workspace_lost",
+                "the team workspace is no longer available"
+              )
+            : new CoreError("not_found", "no workspace")
+        );
+      }
       const chat = this.chat;
       if (!chat) return yield* Effect.fail(new CoreError("not_found", "no chat"));
       const home = chat.knownHome(workspace.id) ?? {

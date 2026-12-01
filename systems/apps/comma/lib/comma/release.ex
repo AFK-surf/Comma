@@ -295,7 +295,7 @@ defmodule Comma.Release do
   @doc false
   # The product that made each of one page of Tenant ids, from the product
   # stores' own Tenant mappings, each read with one indexed query: a standard
-  # Comma Workspace's Tenant, the guest policy's Tenant and every router-only
+  # or legacy Team Workspace's Tenant, the guest policy's Tenant and every router-only
   # (guest) Tenant are Comma's; an Organization's Tenant is Comma for Teams'.
   # A store this node does not run maps nothing.
   def tenant_products(tenant_ids) when is_list(tenant_ids) do
@@ -329,7 +329,12 @@ defmodule Comma.Release do
       %{rows: workspace_rows} =
         sql_query!(
           repo,
-          "SELECT salix_tenant_id FROM comma_workspaces WHERE kind IN ('standard', 'team') AND salix_tenant_id = ANY($1)",
+          """
+          SELECT salix_tenant_id FROM comma_workspaces
+          WHERE salix_tenant_id = ANY($1)
+            AND kind IN ('standard', 'team')
+            AND (kind <> 'team' OR salix_tenant_id IS DISTINCT FROM org_salix_tenant_id)
+          """,
           [tenant_ids]
         )
 

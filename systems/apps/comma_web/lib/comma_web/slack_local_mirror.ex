@@ -30,9 +30,10 @@ defmodule CommaWeb.SlackLocalMirror do
     method_not_supported_for_channel_type
     invalid_arguments
   )
+  # `user_profile/3` caches by `{workspace_id, user_id}` across members, so
+  # credential-scoped `missing_scope` must stay an uncached `:error`.
   @permanent_user_errors ~w(
     user_not_found
-    missing_scope
     invalid_arguments
   )
 
@@ -154,6 +155,26 @@ defmodule CommaWeb.SlackLocalMirror do
   def classify_user_info(_other), do: :error
 
   @doc """
+  Reads a cached Slack user's profile without invoking Slack HTTP.
+
+  Returns `{:ok, profile}` on a hit, `:not_found` on a cached permanent miss,
+  or `:miss` when no fresh entry exists.
+  """
+  @spec cached_user_profile(String.t() | nil, String.t() | nil) ::
+          {:ok, map()} | :not_found | :miss
+  def cached_user_profile(workspace_id, user_id)
+      when is_binary(workspace_id) and workspace_id != "" and is_binary(user_id) and
+             user_id != "" do
+    case cache_get({:user_profile, workspace_id, user_id}) do
+      {:ok, :not_found} -> :not_found
+      {:ok, %{} = profile} -> {:ok, profile}
+      :miss -> :miss
+    end
+  end
+
+  def cached_user_profile(_workspace_id, _user_id), do: :miss
+
+  @doc """
   Reads a Slack user's profile (`%{"name" => ..., "avatar_url" => ...}`) from
   bounded ETS keyed by `{workspace_id, user_id}`, also warming `user_name/3`.
   Permanent misses are negative-cached for 5 minutes; transient `:error`
@@ -169,8 +190,8 @@ defmodule CommaWeb.SlackLocalMirror do
              user_id != "" and is_function(fetcher, 0) do
     key = {:user_profile, workspace_id, user_id}
 
-    case cache_get(key) do
-      {:ok, :not_found} ->
+    case cached_user_profile(workspace_id, user_id) do
+      :not_found ->
         nil
 
       {:ok, %{} = profile} ->

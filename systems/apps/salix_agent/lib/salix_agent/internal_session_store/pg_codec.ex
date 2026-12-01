@@ -13,7 +13,8 @@ defmodule SalixAgent.InternalSessionStore.PGCodec do
                        source_message_id dedupe_key no_wake created_at delivered_at_ms input_time
                        execution_timing model input_tokens output_tokens cache_read_input_tokens
                        cache_write_input_tokens request_summary_sequence request_compacted_through
-                       request_input_through turn_id round_id request_id trace_id profile_id protocol tool_call_id
+                       request_input_through record_input_through turn_id round_id request_id trace_id profile_id
+                       protocol tool_call_id
                        tool_calls do_not_send_to_llm provider_meta visible_reply_phase
                        tool_name status duration_ms input output error_class error_message
                        guidance_reason diagnostic_visibility public_summary repair_outcome

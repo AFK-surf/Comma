@@ -169,11 +169,25 @@ defmodule Comma.Compute do
     end
   end
 
-  def request_agent_vmm_install(user, session, workspace_id, attrs),
-    do: request_agent_vmm_delivery(user, session, workspace_id, attrs, "comma_main_device")
+  # An Agent VMM Host is a member's own machine: a Team Workspace, which runs
+  # only in the cloud, never installs, claims, recovers, retries, enables or
+  # initializes one (`Comma.Workspaces.team_group?/1`). Reads, cancel, disable
+  # and revoke stay open so an existing one can be removed.
+  def request_agent_vmm_install(user, session, workspace_id, attrs) do
+    with :ok <- local_computers_allowed(user, session, workspace_id),
+         do: request_agent_vmm_delivery(user, session, workspace_id, attrs, "comma_main_device")
+  end
 
-  def request_agent_vmm_headless_install(user, session, workspace_id, attrs),
-    do: request_agent_vmm_delivery(user, session, workspace_id, attrs, "headless")
+  def request_agent_vmm_headless_install(user, session, workspace_id, attrs) do
+    with :ok <- local_computers_allowed(user, session, workspace_id),
+         do: request_agent_vmm_delivery(user, session, workspace_id, attrs, "headless")
+  end
+
+  defp local_computers_allowed(user, session, workspace_id) do
+    with {:ok, _workspace} <-
+           Workspaces.authorize_capability(user, session, workspace_id, :local_computers),
+         do: :ok
+  end
 
   def cancel_agent_vmm_request(user, session, workspace_id, request_id),
     do:
@@ -230,7 +244,8 @@ defmodule Comma.Compute do
   end
 
   def agent_vmm_recovery_challenge(user, session, workspace_id, registration_id, candidate_hash) do
-    with {:ok, authority, options} <- recovery_authority(user, session, workspace_id) do
+    with :ok <- local_computers_allowed(user, session, workspace_id),
+         {:ok, authority, options} <- recovery_authority(user, session, workspace_id) do
       AgentVMMRegistrations.recovery_challenge(
         registration_id,
         authority,
@@ -246,7 +261,8 @@ defmodule Comma.Compute do
   end
 
   def replace_agent_vmm_credential(user, session, workspace_id, registration_id, proof, candidate) do
-    with {:ok, authority, options} <- recovery_authority(user, session, workspace_id) do
+    with :ok <- local_computers_allowed(user, session, workspace_id),
+         {:ok, authority, options} <- recovery_authority(user, session, workspace_id) do
       AgentVMMRegistrations.replace_credential(
         registration_id,
         authority,
@@ -350,9 +366,10 @@ defmodule Comma.Compute do
              registration.authorizing_subject_id
            ) do
       {:ok, workspace} ->
-        if workspace["salix_tenant_id"] == registration.tenant_id,
-          do: :ok,
-          else: {:error, :not_found}
+        if workspace["salix_tenant_id"] == registration.tenant_id and
+             Workspaces.Capabilities.allowed?(workspace["kind"], :local_computers),
+           do: :ok,
+           else: {:error, :not_found}
 
       _ ->
         {:error, :not_found}
@@ -404,7 +421,8 @@ defmodule Comma.Compute do
   end
 
   def retry_agent_vmm_install(user, session, workspace_id, registration_id) do
-    with {:ok, operation} <-
+    with :ok <- local_computers_allowed(user, session, workspace_id),
+         {:ok, operation} <-
            get_agent_vmm_install(user, session, workspace_id, registration_id),
          {:ok, descriptor} <-
            AgentVMMRegistrations.retry(registration_id,
@@ -435,7 +453,8 @@ defmodule Comma.Compute do
         enabled
       )
       when is_boolean(enabled) do
-    with {:ok, expected} <-
+    with :ok <- if(enabled, do: local_computers_allowed(user, session, workspace_id), else: :ok),
+         {:ok, expected} <-
            get_agent_vmm_install(user, session, workspace_id, registration_id),
          {:ok, operation} <-
            AgentVMMRegistrations.configure_registration(registration_id, enabled,
@@ -447,7 +466,8 @@ defmodule Comma.Compute do
   end
 
   def initialize_agent_vmm_workload(user, session, workspace_id, registration_id) do
-    with {:ok, operation} <- get_agent_vmm_install(user, session, workspace_id, registration_id),
+    with :ok <- local_computers_allowed(user, session, workspace_id),
+         {:ok, operation} <- get_agent_vmm_install(user, session, workspace_id, registration_id),
          {:ok, initialized} <-
            AgentVMMRegistrations.initialize_workload(registration_id,
              expected_authorization: operation,

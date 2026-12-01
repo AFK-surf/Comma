@@ -5,7 +5,6 @@ import { useTaskSummariesState } from "../../../tasks/useTaskArchive";
 import type { ChatMessage, ChatParticipantStatus } from "@comma/core/chat";
 import { useChatCreatedTasks } from "../../tasks/useChatCreatedTasks";
 import {
-  focusFeedIds,
   focusTurnKey,
   MAX_FOCUS_TASK_FEEDS,
   resolveActivityFocus,
@@ -72,13 +71,19 @@ export function useActivityFocus({
     [createdTasks, currentTurnKey, enabled, participantStatus, titles]
   );
   // Until the core says how the followed Tasks stand, follow only the feeds of
-  // Tasks known to run: a Task that ended never takes one.
-  const feedIds = focusFeedIds(
-    target && !settled
-      ? { ...target, tasks: target.tasks.filter((task) => task.statusBucket) }
-      : target
-  );
-  const workers = useTaskParticipantFeeds(groupId, feedIds);
+  // Tasks known to run: a Task that ended never takes one. Each Task's feed
+  // runs on its own Group so isolated-group Collaborative Tasks never poll Home.
+  const feedTasks = useMemo(() => {
+    const tasks =
+      target && !settled
+        ? target.tasks.filter((task) => task.statusBucket)
+        : (target?.tasks ?? []);
+    return tasks.slice(0, MAX_FOCUS_TASK_FEEDS).map((task) => ({
+      conversationId: task.conversationId,
+      groupId: task.groupId ?? titles.get(task.conversationId)?.groupId ?? groupId,
+    }));
+  }, [groupId, settled, target, titles]);
+  const workers = useGroupedTaskParticipantFeeds(feedTasks);
   const focus = useMemo(
     () => resolveActivityFocus(target, { groupId, titles, workers }),
     [groupId, target, titles, workers]
@@ -117,6 +122,9 @@ function useTaskTitles(
       // A Task without a title still says whether it ended.
       if (summary)
         known.set(id, {
+          ...(summary.group_id && summary.group_id !== groupId
+            ? { groupId: summary.group_id }
+            : {}),
           statusBucket: taskStatusBucket(summary.status, {
             loopState: summary.loop?.state,
           }),
@@ -124,8 +132,52 @@ function useTaskTitles(
         });
     }
     return known;
-  }, [ids, summaries]);
+  }, [groupId, ids, summaries]);
   return { titles, settled };
+}
+
+function useGroupedTaskParticipantFeeds(
+  tasks: readonly { conversationId: string; groupId: string }[]
+): ReadonlyMap<string, ActivityFocusWorker | null> {
+  // MAX_FOCUS_TASK_FEEDS is 2, so focused Tasks span at most two Groups.
+  const groups = useMemo(() => {
+    const byGroup = new Map<string, string[]>();
+    for (const task of tasks) {
+      if (!task.groupId) continue;
+      const list = byGroup.get(task.groupId);
+      if (list) list.push(task.conversationId);
+      else byGroup.set(task.groupId, [task.conversationId]);
+    }
+    return [...byGroup.entries()].map(([group, ids]) => ({
+      group,
+      ids: ids.join(","),
+    }));
+  }, [tasks]);
+  const first = groups[0];
+  const second = groups[1];
+  const firstValue = useTopic(
+    first && first.ids
+      ? { topic: "taskWorkers", group: first.group, ids: first.ids }
+      : null,
+    { lingerMs: 0 }
+  ).value;
+  const secondValue = useTopic(
+    second && second.ids
+      ? { topic: "taskWorkers", group: second.group, ids: second.ids }
+      : null,
+    { lingerMs: 0 }
+  ).value;
+  return useMemo(() => {
+    if (!firstValue && !secondValue) return NO_WORKERS;
+    const merged = new Map<string, ActivityFocusWorker | null>();
+    if (firstValue) {
+      for (const [id, worker] of Object.entries(firstValue)) merged.set(id, worker);
+    }
+    if (secondValue) {
+      for (const [id, worker] of Object.entries(secondValue)) merged.set(id, worker);
+    }
+    return merged;
+  }, [firstValue, secondValue]);
 }
 
 /**

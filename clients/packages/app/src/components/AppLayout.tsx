@@ -97,6 +97,7 @@ import { CommaConnectorRuntimeOwner } from "./useCommaConnectorScope";
 import { OnboardingHost } from "./onboarding/OnboardingHost";
 import { WebIntroCard } from "./web-intro/WebIntroCard";
 import { LegacyActiveWorkspace } from "./activeWorkspace";
+import { LostWorkspaceDialog } from "./LostWorkspaceDialog";
 import { ScreenWindowHost } from "./remote-screen/ScreenWindowHost";
 
 declare const COMMA_DEFINED_BUILD_FLAVOR: string | undefined;
@@ -207,6 +208,7 @@ function CommaAuthenticatedSession() {
             </CommaCenterStatusProvider>
           </CommandPaletteProvider>
         </NewTaskDialogProvider>
+        <LostWorkspaceDialog />
       </RouterIdentityProvider>
     </ChatSessionProvider>
   );

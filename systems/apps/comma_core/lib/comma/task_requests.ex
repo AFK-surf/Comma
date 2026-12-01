@@ -79,7 +79,7 @@ defmodule Comma.TaskRequests do
   """
   def create_invite(user, session, workspace_id, attrs) do
     with {:ok, workspace} <- authorize_owner(user, session, workspace_id),
-         :ok <- forbid_team_invite(workspace),
+         :ok <- Workspaces.Capabilities.check(workspace["kind"], :external_task_requests),
          {:ok, settings} <- settings(attrs, %{}),
          :ok <- below_grant_limit(workspace["id"]) do
       now = now()
@@ -391,7 +391,7 @@ defmodule Comma.TaskRequests do
       # A Workspace the person cannot grant from (a guest's, a team's, one not ready)
       # leaves the invite one way (`reciprocal: false`).
       id when is_binary(id) ->
-        case Workspaces.authorize_standard(user, session, id) do
+        case Workspaces.authorize_capability(user, session, id, :external_task_requests) do
           {:ok, %{"kind" => "standard"} = workspace} -> {:ok, workspace}
           _ -> {:ok, nil}
         end
@@ -1739,9 +1739,6 @@ defmodule Comma.TaskRequests do
       _ -> {:error, :not_found}
     end
   end
-
-  defp forbid_team_invite(%{"kind" => "team"}), do: {:error, :forbidden}
-  defp forbid_team_invite(_workspace), do: :ok
 
   defp resolve_domain(user, session, opts) do
     cond do

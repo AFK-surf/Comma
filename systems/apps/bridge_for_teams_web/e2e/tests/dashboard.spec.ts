@@ -2,10 +2,10 @@ import { test, expect, type Locator, type Page } from "@playwright/test";
 
 // Primary dashboard flows for BridgeForTeams, driven through the real dashboard UI
 // (port 4101). Auth uses the guarded /dev/login bypass against the seeded user
-// (e2e@example.com) + org (slug "e2e"). Run serially: tests share + mutate the
+// (e2e@example.com) + org (slug "e2e-org"). Run serially: tests share + mutate the
 // seeded org.
 const EMAIL = process.env.E2E_USER_EMAIL || "e2e@example.com";
-const ORG_SLUG = process.env.E2E_ORG_SLUG || "e2e";
+const ORG_SLUG = process.env.E2E_ORG_SLUG || "e2e-org";
 const PNG_ICON = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII=",
   "base64",
@@ -790,12 +790,12 @@ test("login page renders localStorage org shortcuts and submits the selected org
   await page.context().clearCookies();
   await page.goto("/login");
   await page.evaluate(
-    ({ validIcon }) => {
+    ({ validIcon, orgSlug }) => {
       window.localStorage.setItem(
         "bridge_for_teams:login_orgs",
         JSON.stringify([
-          { slug: "e2e", name: "E2E Org", icon: validIcon },
-          { slug: "e2e", name: "Duplicate E2E Org" },
+          { slug: orgSlug, name: "E2E Org", icon: validIcon },
+          { slug: orgSlug, name: "Duplicate E2E Org" },
           {
             slug: "bad-icon",
             name: "Bad Icon Org",
@@ -808,7 +808,7 @@ test("login page renders localStorage org shortcuts and submits the selected org
         JSON.stringify({ slug: "legacy-org", name: "Legacy Org" }),
       );
     },
-    { validIcon },
+    { validIcon, orgSlug: ORG_SLUG },
   );
   await page.reload();
 
@@ -821,7 +821,7 @@ test("login page renders localStorage org shortcuts and submits the selected org
 
   const e2eForm = shortcuts.locator("form").filter({ hasText: "E2E Org" });
   await expect(e2eForm.locator('input[name="_csrf_token"]')).toHaveValue(/.+/);
-  await expect(e2eForm.locator('input[name="org_slug"]')).toHaveValue("e2e");
+  await expect(e2eForm.locator('input[name="org_slug"]')).toHaveValue(ORG_SLUG);
   await expect(e2eForm.locator("img")).toHaveAttribute("src", validIcon);
 
   const badIconForm = shortcuts
@@ -841,7 +841,7 @@ test("login page renders localStorage org shortcuts and submits the selected org
   });
   await e2eForm.locator('button[type="submit"]').click();
 
-  await expect.poll(() => postData).toContain("org_slug=e2e");
+  await expect.poll(() => postData).toContain(`org_slug=${ORG_SLUG}`);
   expect(postData).toContain("_csrf_token=");
 });
 
@@ -859,7 +859,7 @@ test("Settings API saves an organization icon shown on General settings", async 
 test("org switcher keeps long organization names inside the top bar", async ({
   page,
 }) => {
-  const name = `Long Organization ${uniq()} with a customer name that should truncate in the switcher`;
+  const name = `Long Organization ${uniq()} customer name that should truncate in switcher`;
   const originalName = await renameOrg(page, name);
 
   try {

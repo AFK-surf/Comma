@@ -13,6 +13,7 @@ import type {
 import { taskStatusBucket, taskStatusLabel, type CommaLocale } from "@comma/i18n";
 import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
 import {
+  CircleXIcon,
   InviteIcon,
   MoreHorizontalIcon,
   ResetIcon,
@@ -754,7 +755,13 @@ export function InboxSentRowView({
             sent.status === "accepted" && sent.task_status ? (
               taskStatusIcon(taskStatusBucket(sent.task_status))
             ) : (
-              <InviteIcon className="text-orange-500" />
+              <InviteIcon
+                className={
+                  sent.status === "declined" || sent.status === "expired"
+                    ? "text-fg-quaternary"
+                    : "text-orange-500"
+                }
+              />
             )
           }
           layout="sidebar"
@@ -785,6 +792,25 @@ export function InboxSentRowView({
   );
 }
 
+/** Notice shown in the chat thread when a task request was declined instead of becoming a Task. */
+function DeclinedRequestNotice({ testId, title }: { testId: string; title: string }) {
+  const messages = useCommaMessages();
+  return (
+    <div
+      className="comma-chat-notice-card comma-task-request-declined-notice"
+      data-testid={testId}
+    >
+      <CircleXIcon aria-hidden className="comma-chat-notice-card-icon" />
+      <div className="comma-chat-notice-card-content">
+        <span className="comma-chat-notice-card-copy">{title}</span>
+        <span className="comma-chat-notice-card-detail">
+          {messages.task_requests_declined_detail()}
+        </span>
+      </div>
+    </div>
+  );
+}
+
 /**
  * A request the person sent, opened in the detail pane: whom it went to and what came of it, its words, and the
  * words of its Task's latest Agent Message once the Task has a result. The person reads nothing else of that Task.
@@ -801,6 +827,7 @@ function InboxSentRequestPane({ sent }: { sent: TaskRequestSent }) {
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const owner = sent.workspace?.owner;
   const status = sentStatusLabel(sent, messages, locale);
+  const declined = sent.status === "declined";
   const remove = () => {
     if (busy) return;
     setConfirmingDelete(false);
@@ -874,7 +901,14 @@ function InboxSentRequestPane({ sent }: { sent: TaskRequestSent }) {
       <div className="comma-chat-body" data-panel-open="true">
         <div className="comma-chat-thread">
           <div className="comma-chat-column flex flex-col gap-lg">
-            <div className="comma-chat-message-user">
+            <div
+              className={
+                declined
+                  ? "comma-chat-message-user comma-chat-message-declined"
+                  : "comma-chat-message-user"
+              }
+              data-declined={declined ? "true" : undefined}
+            >
               <div className="comma-chat-user-bubble-slot">
                 <div className="comma-chat-user-bubble">{sent.content}</div>
               </div>
@@ -891,7 +925,14 @@ function InboxSentRequestPane({ sent }: { sent: TaskRequestSent }) {
                   streamId={`task-request-reply:${sent.id}`}
                 />
               </div>
-            ) : sent.status === "declined" ? null : (
+            ) : declined ? (
+              <DeclinedRequestNotice
+                testId="inbox-sent-request-declined"
+                title={messages.task_requests_declined_by({
+                  name: recipientName(sent) || messages.task_requests_unknown_person(),
+                })}
+              />
+            ) : (
               <p className="m-0 text-sm text-tertiary">
                 {messages.task_requests_no_result()}
               </p>
@@ -916,12 +957,16 @@ function InboxSentRequestPane({ sent }: { sent: TaskRequestSent }) {
                   data-status={
                     sent.status === "accepted" && sent.task_status
                       ? taskStatusBucket(sent.task_status)
-                      : undefined
+                      : declined
+                        ? "cancelled"
+                        : undefined
                   }
                   data-testid="inbox-sent-request-status"
                 >
                   {sent.status === "accepted" && sent.task_status ? (
                     taskStatusIcon(taskStatusBucket(sent.task_status))
+                  ) : declined ? (
+                    taskStatusIcon("cancelled")
                   ) : (
                     <InviteIcon />
                   )}
@@ -1123,6 +1168,7 @@ function InboxAnsweredRequestPane({
 }) {
   const messages = useCommaMessages();
   const sender = request.sender;
+  const declined = request.status === "declined";
   return (
     <section
       aria-label={request.title}
@@ -1137,11 +1183,24 @@ function InboxAnsweredRequestPane({
       <div className="comma-chat-body" data-panel-open="true">
         <div className="comma-chat-thread">
           <div className="comma-chat-column flex flex-col gap-lg">
-            <div className="comma-chat-message-user">
+            <div
+              className={
+                declined
+                  ? "comma-chat-message-user comma-chat-message-declined"
+                  : "comma-chat-message-user"
+              }
+              data-declined={declined ? "true" : undefined}
+            >
               <div className="comma-chat-user-bubble-slot">
                 <div className="comma-chat-user-bubble">{request.content}</div>
               </div>
             </div>
+            {declined ? (
+              <DeclinedRequestNotice
+                testId="inbox-answered-request-declined"
+                title={messages.task_requests_declined_by_you()}
+              />
+            ) : null}
           </div>
         </div>
         <aside
@@ -1159,9 +1218,10 @@ function InboxAnsweredRequestPane({
               <div className="comma-task-panel-row">
                 <span
                   className="comma-task-panel-pill"
+                  data-status={declined ? "cancelled" : undefined}
                   data-testid="inbox-answered-request-status"
                 >
-                  <InviteIcon />
+                  {declined ? taskStatusIcon("cancelled") : <InviteIcon />}
                   {incomingStatusLabel(request, messages)}
                 </span>
               </div>

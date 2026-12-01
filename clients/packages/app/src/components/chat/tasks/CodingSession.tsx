@@ -202,18 +202,27 @@ const sandboxState = (place: SandboxPlace) =>
 /** What to do while the sandbox is not running; nothing while it is. */
 function sandboxHint(messages: CommaMessages, place: SandboxPlace): string | null {
   switch (sandboxState(place)) {
+    // A sandbox with no repository names no repository or branch.
     case "starting":
-      return messages.coding_hint_starting();
+      return place.repo
+        ? messages.coding_hint_starting()
+        : messages.coding_hint_starting_no_repo();
     case "stopped":
-      return messages.coding_hint_stopped();
+      return place.repo
+        ? messages.coding_hint_stopped()
+        : messages.coding_hint_stopped_no_repo();
     case "lost":
-      return messages.coding_hint_lost();
+      return place.repo
+        ? messages.coding_hint_lost()
+        : messages.coding_hint_lost_no_repo();
     case "failed":
       return place.reason
         ? messages.coding_hint_failed({ reason: place.reason })
         : messages.coding_hint_failed_unknown();
     case "ended":
-      return messages.coding_hint_ended();
+      return place.repo
+        ? messages.coding_hint_ended()
+        : messages.coding_hint_ended_no_repo();
     default:
       return null;
   }

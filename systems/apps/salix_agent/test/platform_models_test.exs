@@ -6,7 +6,7 @@ defmodule SalixAgent.PlatformModelsTest do
   """
   use SystemsClock.Case, async: false
 
-  alias SalixAgent.{AccountPool, AgentModel, ModelChoice, PlatformModels}
+  alias SalixAgent.{AccountPool, AgentModel, ModelChoice, PlatformModels, Sandboxes}
   alias SalixAgent.SubscriptionStore, as: Store
 
   setup do
@@ -44,6 +44,28 @@ defmodule SalixAgent.PlatformModelsTest do
           }
         }
       })
+  end
+
+  test "only the platform worker behind a Responses endpoint lends a Codex runtime", c do
+    assert {:ok, []} = Sandboxes.runtimes(c.tenant)
+
+    {:ok, chat_profile} =
+      AccountPool.create(AccountPool.platform_tenant(), %{
+        "credential_kind" => "provider_api_key",
+        "source" => "custom",
+        "api_key" => "sk-platform-chat-0123456789",
+        "base_url" => "https://chat.example.test/v1",
+        "protocol" => "chat_completions",
+        "models" => ["gpt-6-sol"]
+      })
+
+    configure(chat_profile)
+    assert {:error, :platform_model_not_responses} = PlatformModels.station_tier()
+    assert {:ok, []} = Sandboxes.runtimes(c.tenant)
+
+    configure(c.profile)
+    assert {:ok, %{"station_runtime" => "codex"}} = PlatformModels.station_tier()
+    assert {:ok, ["codex"]} = Sandboxes.runtimes(c.tenant, "missing-account")
   end
 
   test "a following Worker runs its tier's internal model at the platform's cost", c do

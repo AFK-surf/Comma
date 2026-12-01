@@ -7,11 +7,13 @@ import CommaCore
  * only the whole of itself, and a bubble is many of them (a paragraph, a list item, a table cell each), so while a
  * message is selected in, each of its bubbles shows its words as one text the system selects in
  * (`SelectableBubbleText`): a selection starts and stops anywhere in the bubble. A tap in the transcript outside the
- * bubbles ends it.
+ * bubbles ends it. The edit menu also offers the selection as a share image, in the system share sheet (`ShareImageSheet`).
  */
-@MainActor final class MessageSelectionController: NSObject, UIGestureRecognizerDelegate, UIEditMenuInteractionDelegate {
+@MainActor final class MessageSelectionController: NSObject, UIGestureRecognizerDelegate, UIEditMenuInteractionDelegate, UITextViewDelegate {
     let rowID: String
     private let end: () -> Void
+    /// Takes the selection to share as an image; false when it does not (it is too long), which keeps the selection.
+    private let share: (SelectionShare) -> Bool
     private let views = NSHashTable<UITextView>.weakObjects()
     private lazy var tap = UITapGestureRecognizer(target: self, action: #selector(tappedOutside))
     private var started = false
@@ -19,8 +21,9 @@ import CommaCore
     private weak var editMenuView: UITextView?
     private var menuTask: Task<Void, Never>?
 
-    init(rowID: String, end: @escaping () -> Void) {
+    init(rowID: String, share: @escaping (SelectionShare) -> Bool = { _ in false }, end: @escaping () -> Void) {
         self.rowID = rowID
+        self.share = share
         self.end = end
     }
 
@@ -52,6 +55,29 @@ import CommaCore
         end()
     }
 
+    /// The edit menu over `view`'s selection: the system's actions, with Share as Image after the first group (Copy).
+    fileprivate func menu(for view: UITextView, suggested: [UIMenuElement]) -> UIMenu {
+        let action = UIAction(title: String(localized: "Share as Image"), image: UIImage(named: "central-images-1")) { [weak self, weak view] _ in
+            guard let self, let view else { return }
+            self.shareImage(from: view)
+        }
+        action.accessibilityIdentifier = "messageShareAsImage"
+        var children = suggested
+        children.insert(action, at: min(1, children.count))
+        return UIMenu(children: children)
+    }
+
+    func textView(_ textView: UITextView, editMenuForTextIn range: NSRange, suggestedActions: [UIMenuElement]) -> UIMenu? {
+        menu(for: textView, suggested: suggestedActions)
+    }
+
+    private func shareImage(from view: UITextView) {
+        guard let view = view as? SelectableBubbleText.BubbleTextView,
+              let selection = ShareCardText.selection(in: view.text, range: view.selectedRange, breaks: view.breaks),
+              share(selection) else { return }
+        tappedOutside()
+    }
+
     private func scheduleEditMenu(for view: UITextView) {
         dismissEditMenu()
         let interaction = UIEditMenuInteraction(delegate: self)
@@ -80,6 +106,14 @@ import CommaCore
         }
         editMenu = nil
         editMenuView = nil
+    }
+
+    nonisolated func editMenuInteraction(_ interaction: UIEditMenuInteraction, menuFor configuration: UIEditMenuConfiguration,
+                                         suggestedActions: [UIMenuElement]) -> UIMenu? {
+        MainActor.assumeIsolated {
+            guard let view = editMenuView else { return nil }
+            return menu(for: view, suggested: suggestedActions)
+        }
     }
 
     nonisolated func editMenuInteraction(_ interaction: UIEditMenuInteraction,
@@ -147,6 +181,8 @@ struct SelectableBubbleText: UIViewRepresentable {
     var tint: UIColor? = nil
     /// The message's first bubble, which takes the selection when it starts.
     var first = true
+    /// What the text's line breaks are on a share card: a message's blocks, or lines the writer broke.
+    var breaks = ShareCardText.Breaks.blocks
     let controller: MessageSelectionController
 
     func makeUIView(context: Context) -> BubbleTextView {
@@ -163,7 +199,10 @@ struct SelectableBubbleText: UIViewRepresentable {
         view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         view.accessibilityIdentifier = "messageTextSelection"
         view.controller = controller
+        // The menu a tap on the selection, or a change to it, opens is the controller's too.
+        view.delegate = controller
         view.first = first
+        view.breaks = breaks
         return view
     }
 
@@ -186,6 +225,7 @@ struct SelectableBubbleText: UIViewRepresentable {
     final class BubbleTextView: UITextView {
         fileprivate var controller: MessageSelectionController?
         fileprivate var first = false
+        fileprivate var breaks = ShareCardText.Breaks.blocks
 
         override func didMoveToWindow() {
             super.didMoveToWindow()

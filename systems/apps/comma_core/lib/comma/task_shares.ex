@@ -102,7 +102,7 @@ defmodule Comma.TaskShares do
   def publish(user, session, group_id, conversation_id) do
     with {:ok, workspace, conversation} <-
            authorize_task(user, session, group_id, conversation_id),
-         :ok <- disallow_team_share(workspace),
+         :ok <- Workspaces.Capabilities.check(workspace["kind"], :public_shares),
          :ok <- not_together(conversation),
          through_seq = tail_seq(conversation),
          {:ok, snapshot} <- build_snapshot(workspace, conversation_id, through_seq) do
@@ -117,9 +117,6 @@ defmodule Comma.TaskShares do
       end
     end
   end
-
-  defp disallow_team_share(%{"kind" => "team"}), do: {:error, :forbidden}
-  defp disallow_team_share(_workspace), do: :ok
 
   # A Task together holds its members' words, which they did not publish: it
   # gets no public link.
@@ -150,7 +147,7 @@ defmodule Comma.TaskShares do
   def reset(user, session, group_id, conversation_id) do
     with {:ok, workspace, conversation} <-
            authorize_task(user, session, group_id, conversation_id),
-         :ok <- disallow_team_share(workspace) do
+         :ok <- Workspaces.Capabilities.check(workspace["kind"], :public_shares) do
       Repo.transaction(fn ->
         case active_share(conversation_id, lock: true) do
           nil ->

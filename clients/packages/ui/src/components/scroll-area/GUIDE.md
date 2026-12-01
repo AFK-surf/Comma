@@ -80,8 +80,10 @@ Do not add a local observer.
   `ResizeObserver`。
 - 需要在可视区本身变化时重算业务布局，使用同一共享 observer
   提供的 `onViewportResize`；回调只会在共享测量确认 block-size 变化之后触发。
-  纵向区域在 OS 窗口 resize 期间暂不通知，停止后再通知一次；回调摆放指针目标
-  （时间轴上的条）时传 `notifyViewportResizeDuringWindowResize`，让目标逐帧跟随新尺寸。
+  纵向区域在 OS 窗口 resize 期间默认暂不通知，停止后再通知一次；回调摆放指针目标
+  （时间轴上的条）或随窗口实时重排并维持滚动锚点（对话转录）时传
+  `notifyViewportResizeDuringWindowResize`（以及 `notifyContentResizeDuringWindowResize`），
+  在同帧绘制前逐帧跟随新尺寸。
 - 区域的测量走帧的共享布局读阶段（`@comma/ui/clock` 的 `scheduleLayoutRead`）：
   同一帧里所有区域先读同一次布局，再统一写滚动条和边缘状态。`onViewportResize`
   和 `onMetricsChange` 在读阶段内调用，回调可以读布局、写 `scrollTop`；要写样式或

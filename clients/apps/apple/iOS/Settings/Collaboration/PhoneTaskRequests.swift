@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import Observation
 import CommaCore
 
@@ -610,9 +611,9 @@ struct PhoneRequestDetail: View {
         let timestamp = current.int("created_at").map {
             Date(timeIntervalSince1970: TimeInterval($0)).formatted(date: .abbreviated, time: .shortened)
         } ?? ""
+        let declined = status == "declined"
         let requestText = (current.text("content") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let reply = (current.string("reply") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let declineReason = (current.string("decline_reason") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         return ScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 if !counterparty.isEmpty || !timestamp.isEmpty {
@@ -647,18 +648,21 @@ struct PhoneRequestDetail: View {
                     if !incoming {
                         HStack {
                             Spacer(minLength: 48)
-                            ChatBubbleSurface(fill: CommaTheme.brandSolid, tail: .trailing) {
+                            ChatBubbleSurface(
+                                fill: declined ? CommaTheme.bgTertiary : CommaTheme.brandSolid,
+                                tail: .trailing
+                            ) {
                                 Text(MessageBubbles.inline(requestText))
                                     .font(CommaTheme.messageFont)
-                                    .foregroundStyle(Color.white)
-                                    .tint(Color.white)
+                                    .foregroundStyle(declined ? CommaTheme.textTertiary : Color.white)
+                                    .tint(declined ? CommaTheme.textTertiary : Color.white)
                                     .padding(CommaTheme.bubblePadding)
                                     .fixedSize(horizontal: false, vertical: true)
                                     .textSelection(.enabled)
                             }
                         }
                     } else {
-                        incomingRow(counterparty: counterparty, avatarSource: avatarSource, isComma: false, caption: counterparty, body: requestText)
+                        incomingRow(counterparty: counterparty, avatarSource: avatarSource, isComma: false, caption: counterparty, body: requestText, muted: declined)
                     }
                 }
 
@@ -671,15 +675,15 @@ struct PhoneRequestDetail: View {
                         body: reply
                     )
                     .padding(.top, 22)
-                } else if !declineReason.isEmpty {
-                    incomingRow(
-                        counterparty: counterparty,
-                        avatarSource: avatarSource,
-                        isComma: false,
-                        caption: String(localized: "Declined"),
-                        body: declineReason
+                } else if declined {
+                    declinedNotice(
+                        title: incoming
+                            ? String(localized: "You declined this request")
+                            : counterparty.isEmpty
+                                ? String(localized: "Someone declined your request")
+                                : String(localized: "\(counterparty) declined your request")
                     )
-                    .padding(.top, 22)
+                    .padding(.top, 26)
                 } else if !incoming, !["declined", "withdrawn", "expired"].contains(status ?? "") {
                     Text("No result yet.")
                         .font(.footnote)
@@ -706,7 +710,32 @@ struct PhoneRequestDetail: View {
         .toolbar(.hidden, for: .tabBar)
     }
 
-    private func incomingRow(counterparty: String, avatarSource: NSDictionary?, isComma: Bool, caption: String, body: String) -> some View {
+    private func declinedNotice(title: String) -> some View {
+        VStack(spacing: 4) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                TaskStatusIcon(bucket: .cancelled, size: 14)
+                    .alignmentGuide(.firstTextBaseline) {
+                        $0[VerticalAlignment.center] + UIFont.preferredFont(forTextStyle: .subheadline).capHeight / 2
+                    }
+                Text(verbatim: title)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(CommaTheme.textSecondary)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Text("No task was created.")
+                .font(.footnote)
+                .foregroundStyle(CommaTheme.textTertiary)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 24)
+        .frame(maxWidth: .infinity)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("requestDetailDeclinedNotice")
+    }
+
+    private func incomingRow(counterparty: String, avatarSource: NSDictionary?, isComma: Bool, caption: String, body: String, muted: Bool = false) -> some View {
         HStack(alignment: .bottom, spacing: 0) {
             if isComma || !counterparty.isEmpty {
                 ZStack(alignment: .bottomLeading) {
@@ -726,10 +755,13 @@ struct PhoneRequestDetail: View {
                         .foregroundStyle(CommaTheme.textTertiary)
                         .padding(.leading, 13)
                 }
-                ChatBubbleSurface(fill: CommaTheme.bubbleAssistant, tail: .leading) {
+                ChatBubbleSurface(
+                    fill: muted ? CommaTheme.bgTertiary : CommaTheme.bubbleAssistant,
+                    tail: .leading
+                ) {
                     Text(MessageBubbles.inline(body))
                         .font(CommaTheme.messageFont)
-                        .foregroundStyle(CommaTheme.textPrimary)
+                        .foregroundStyle(muted ? CommaTheme.textTertiary : CommaTheme.textPrimary)
                         .padding(CommaTheme.bubblePadding)
                         .fixedSize(horizontal: false, vertical: true)
                         .textSelection(.enabled)

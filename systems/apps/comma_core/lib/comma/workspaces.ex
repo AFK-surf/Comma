@@ -8,7 +8,7 @@ defmodule Comma.Workspaces do
   alias Comma.Operations
   alias Comma.Repo
   alias Comma.WorkspaceGroupBinding
-  alias Comma.Workspaces.DefaultName
+  alias Comma.Workspaces.{Capabilities, DefaultName}
   alias Ecto.Multi
   alias SalixStore.Ids
 
@@ -127,6 +127,11 @@ defmodule Comma.Workspaces do
 
   def get(_id), do: {:error, :not_found}
 
+  @doc "Whether a Team Workspace uses the Organization's Salix Tenant."
+  def shared_org_tenant?(kind, tenant_id, org_tenant_id) do
+    kind == "team" and is_binary(org_tenant_id) and tenant_id == org_tenant_id
+  end
+
   @doc "The Workspace that owns an exact Salix Group. Grants no authority."
   def get_by_group(group_id) when is_binary(group_id) do
     with true <- Ids.valid_group_id?(group_id),
@@ -138,6 +143,24 @@ defmodule Comma.Workspaces do
   end
 
   def get_by_group(_group_id), do: {:error, :not_found}
+
+  @doc """
+  Whether an exact Salix Group is a Team Workspace's (`kind == "team"`). A Team
+  Workspace runs only in the cloud (in-Salix and L4ES sandboxes): it never
+  connects a member's own computer, so no Station enrollment, Connector
+  credential, Agent VMM Host or Task placement on one
+  (docs/architecture/DOMAIN_CONCEPTS.md, "Team Workspaces run only in the
+  cloud"). One read of the unique `salix_group_id` index. Grants no authority.
+  """
+  def team_group?(group_id) when is_binary(group_id) and group_id != "" do
+    Repo.exists?(
+      from(workspace in Workspace,
+        where: workspace.salix_group_id == ^group_id and workspace.kind == "team"
+      )
+    )
+  end
+
+  def team_group?(_group_id), do: false
 
   @doc """
   Requeues at most 100 failed Workspace provisions after rollout. Each retry
@@ -213,6 +236,7 @@ defmodule Comma.Workspaces do
     |> Map.put("kind", workspace["kind"] || "standard")
     |> Map.put("org_id", workspace["org_id"])
     |> Map.put("org_name", workspace["org_name"])
+    |> put_team_org_projection(workspace)
     |> Map.put("cft_connected", workspace["cft_connected"] == true)
     |> Map.drop([
       "salix_tenant_id",
@@ -220,6 +244,7 @@ defmodule Comma.Workspaces do
       "router_agent_id",
       "default_worker_agent_id",
       "org_salix_tenant_id",
+      "org_model_policy",
       "bft_user_id",
       "binding_id",
       "binding_version"
@@ -232,6 +257,36 @@ defmodule Comma.Workspaces do
     end)
     |> Map.update("status", nil, &public_status/1)
   end
+
+  # The CFT org projection of a Team Workspace, nil on other kinds. The icon
+  # is never inlined (a data URL of up to 512 KB): `org_icon_url` names
+  # `GET /v1/comma/workspaces/:id/org-icon`, versioned by `org_icon_hash`.
+  # `org_role` is a UI display projection only and never authorizes a write.
+  defp put_team_org_projection(public, %{"kind" => "team"} = workspace) do
+    icon_hash = workspace["org_icon_hash"]
+
+    public
+    |> Map.put("org_slug", workspace["org_slug"])
+    |> Map.put("org_icon_hash", icon_hash)
+    |> Map.put("org_icon_url", org_icon_url(workspace["id"], icon_hash))
+    |> Map.put("org_status", workspace["org_status"])
+    |> Map.put("org_role", workspace["org_role"])
+  end
+
+  defp put_team_org_projection(public, _workspace) do
+    Map.merge(public, %{
+      "org_slug" => nil,
+      "org_icon_hash" => nil,
+      "org_icon_url" => nil,
+      "org_status" => nil,
+      "org_role" => nil
+    })
+  end
+
+  defp org_icon_url(workspace_id, hash) when is_binary(hash) and hash != "",
+    do: "/v1/comma/workspaces/#{URI.encode(workspace_id)}/org-icon?v=#{URI.encode_www_form(hash)}"
+
+  defp org_icon_url(_workspace_id, _hash), do: nil
 
   def update(user, session, workspace_id, attrs) do
     with {:ok, _workspace} <- authorize(user, session, workspace_id),
@@ -255,11 +310,17 @@ defmodule Comma.Workspaces do
     end
   end
 
-  @doc "Authorizes a non-team (`kind != \"team\"`) Workspace (personal standard or guest)."
-  def authorize_standard(user, session, workspace_id) do
-    with {:ok, workspace} <- authorize(user, session, workspace_id) do
-      if workspace["kind"] != "team", do: {:ok, workspace}, else: {:error, :forbidden}
+  @doc "Checks Workspace ownership, readiness and session scope before the requested grant."
+  def authorize_capability(user, session, workspace_id, capability) do
+    with {:ok, workspace} <- authorize(user, session, workspace_id),
+         :ok <- Capabilities.check(workspace["kind"], capability) do
+      {:ok, workspace}
     end
+  end
+
+  @doc "Authorizes a personal Workspace for the still.fail station install adapter."
+  def authorize_standard(user, session, workspace_id) do
+    authorize_capability(user, session, workspace_id, :local_computers)
   end
 
   @doc """
@@ -310,13 +371,7 @@ defmodule Comma.Workspaces do
       nil ->
         with user_id when is_binary(user_id) <- user["id"],
              workspace_id when is_binary(workspace_id) <-
-               Repo.one(
-                 from(c in Comma.Data.TaskCollaborator,
-                   where: c.group_id == ^group_id and c.host_user_id == ^user_id,
-                   select: c.workspace_id,
-                   limit: 1
-                 )
-               ),
+               lookup_hosted_collaboration_workspace_id(user_id, group_id),
              %Workspace{} = workspace <- Repo.get(Workspace, workspace_id) do
           {:ok, workspace, true}
         else
@@ -325,24 +380,76 @@ defmodule Comma.Workspaces do
     end
   end
 
+  defp lookup_hosted_collaboration_workspace_id(user_id, group_id) do
+    Repo.one(
+      from(c in Comma.Data.TaskCollaborator,
+        where: c.group_id == ^group_id and c.host_user_id == ^user_id,
+        select: c.workspace_id,
+        limit: 1
+      )
+    ) ||
+      case Comma.Salix.Client.collaboration_group_workspace_id(group_id) do
+        {:ok, workspace_id} when is_binary(workspace_id) and workspace_id != "" -> workspace_id
+        _ -> nil
+      end
+  end
+
   @doc """
   Re-checks, without a session, that `user_id` still owns the ready Workspace
-  of an exact Group. A Task Share uses this to read as its creator.
+  of an exact Group (either its home Group or an isolated Collaborative Task
+  Group hosted in that Workspace). A Task Share uses this to read as its creator.
   """
   def authorize_group_owner(workspace_id, group_id, user_id)
       when is_binary(workspace_id) and is_binary(group_id) and is_binary(user_id) do
     with true <- Ids.valid_group_id?(group_id),
-         %Workspace{id: ^workspace_id} = workspace <-
-           Repo.get_by(Workspace, salix_group_id: group_id),
+         {:ok, workspace, collaboration_group?} <-
+           lookup_owned_group_workspace(workspace_id, group_id),
          true <- active_owner?(workspace, user_id),
          :ok <- workspace_ready(workspace) do
-      {:ok, workspace_map(workspace, memberships_for([workspace.id])[workspace.id] || [])}
+      base = workspace_map(workspace, memberships_for([workspace.id])[workspace.id] || [])
+
+      result =
+        if collaboration_group? do
+          base
+          |> Map.put("default_group_id", group_id)
+          |> Map.put("home_group_id", workspace.salix_group_id)
+        else
+          base
+        end
+
+      {:ok, result}
     else
       _ -> {:error, :not_found}
     end
   end
 
   def authorize_group_owner(_workspace_id, _group_id, _user_id), do: {:error, :not_found}
+
+  defp lookup_owned_group_workspace(workspace_id, group_id) do
+    case Repo.get_by(Workspace, salix_group_id: group_id) do
+      %Workspace{id: ^workspace_id} = workspace ->
+        {:ok, workspace, false}
+
+      %Workspace{} ->
+        {:error, :not_found}
+
+      nil ->
+        owned? =
+          Repo.exists?(
+            from(c in Comma.Data.TaskCollaborator,
+              where: c.workspace_id == ^workspace_id and c.group_id == ^group_id
+            )
+          ) or
+            Comma.Salix.Client.collaboration_group_workspace_id(group_id) == {:ok, workspace_id}
+
+        with true <- owned?,
+             %Workspace{} = workspace <- Repo.get(Workspace, workspace_id) do
+          {:ok, workspace, true}
+        else
+          _ -> {:error, :not_found}
+        end
+    end
+  end
 
   @doc false
   def active_owner?(
@@ -527,7 +634,13 @@ defmodule Comma.Workspaces do
           not active_owner?(workspace, user["id"]) ->
             {:error, :forbidden}
 
-          workspace.kind == "guest" and not is_nil(command_vm) ->
+          not is_nil(command_vm) and
+              (workspace.kind == "guest" or
+                 shared_org_tenant?(
+                   workspace.kind,
+                   workspace.salix_tenant_id,
+                   workspace.org_salix_tenant_id
+                 )) ->
             {:error, :forbidden}
 
           true ->
@@ -628,7 +741,14 @@ defmodule Comma.Workspaces do
       "kind" => workspace.kind,
       "org_id" => workspace.org_id,
       "org_name" => workspace.org_name,
+      "org_slug" => workspace.org_slug,
+      "org_icon_hash" => workspace.org_icon_hash,
+      "org_status" => workspace.org_status,
+      # UI display projection only. Never authorizes an admin write: CFT
+      # (`CftBridge.authorize_org_action/4`) is that authority.
+      "org_role" => workspace.org_role,
       "org_salix_tenant_id" => workspace.org_salix_tenant_id,
+      "org_model_policy" => workspace.org_model_policy,
       "bft_user_id" => workspace.bft_user_id,
       "binding_id" => workspace.binding_id,
       "binding_version" => workspace.binding_version,

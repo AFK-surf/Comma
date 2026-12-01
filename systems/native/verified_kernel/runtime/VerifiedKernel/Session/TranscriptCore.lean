@@ -75,7 +75,7 @@ def traceFields (event : Term) (names : List String) : KernelM Term :=
 def messageTrace (event : Term) : KernelM Term :=
   traceFields event ["execution_timing", "model", "input_tokens", "output_tokens", "cache_read_input_tokens",
     "cache_write_input_tokens", "request_summary_sequence", "request_compacted_through", "request_input_through",
-    "turn_id", "round_id", "request_id", "trace_id", "profile_id", "protocol"]
+    "record_input_through", "turn_id", "round_id", "request_id", "trace_id", "profile_id", "protocol"]
 
 def toolTrace (event : Term) : KernelM Term :=
   traceFields event ["execution_timing", "tool_name", "status", "duration_ms", "input", "output", "error_class",

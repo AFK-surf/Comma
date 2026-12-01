@@ -6704,7 +6704,10 @@ export const airDropTransferSchema = z
     /** Received files remain on this Mac and are not all in the chat draft. */
     canReveal: z.boolean(),
     chatTitle: z.string().max(512).optional(),
-    failure: z.enum(["no_chat", "directory", "transfer", "attach"]).optional(),
+    /** `workspace`: the chat's workspace went away, or the app switched from it, while the person decided. */
+    failure: z
+      .enum(["no_chat", "directory", "transfer", "attach", "workspace"])
+      .optional(),
     files: z
       .array(
         z
@@ -6730,6 +6733,9 @@ export const airDropTransferSchema = z
     /** The window whose chat receives the files; only it raises the toast. */
     surfaceId: z.string().min(1).max(256).optional(),
     unattachedCount: z.number().int().min(0).max(50),
+    /** The name of the chat's workspace, while the account has several. */
+    workspaceLabel: z.string().max(256).optional(),
+    workspaceKind: z.enum(["standard", "guest", "team"]).optional(),
   })
   .strict();
 export type AirDropTransfer = z.infer<typeof airDropTransferSchema>;

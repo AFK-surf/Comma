@@ -78,7 +78,7 @@ defmodule BridgeForTeams.TriageDelegationTest do
         "name" => "Triage owner"
       })
 
-    {:ok, org} = Orgs.create_org(%{name: "Triage", slug: "triage-delegation-#{suffix}"})
+    {:ok, org} = Orgs.create_org(%{name: "Triage", slug: "triage-#{String.downcase(suffix)}"})
     group_id = Ids.new_group_id(Ids.new_tenant_id())
 
     org =

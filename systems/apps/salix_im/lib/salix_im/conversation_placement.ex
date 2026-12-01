@@ -34,8 +34,36 @@ defmodule SalixIM.ConversationPlacement do
     do: impl().ensure_group_started(group_id, opts)
 
   @spec notify_group_conversation_mutation_if_running(String.t(), map()) :: :ok
-  def notify_group_conversation_mutation_if_running(group_id, mutation),
-    do: impl().notify_group_conversation_mutation_if_running(group_id, mutation)
+  def notify_group_conversation_mutation_if_running(group_id, mutation) do
+    impl().notify_group_conversation_mutation_if_running(group_id, mutation)
+    maybe_notify_collaboration_home_group(group_id, mutation)
+    :ok
+  end
+
+  # An isolated Collaborative Task lives in its own hidden Group whose
+  # `billing_owner["home_group_id"]` names the host's Workspace Group.
+  # Propagating its agent_task mutations there wakes the host's Task list SSE
+  # stream in real time without adding per-task subscriptions.
+  defp maybe_notify_collaboration_home_group(group_id, mutation) when is_map(mutation) do
+    if is_nil(mutation[:source_group_id]) and
+         (mutation[:kind] == "agent_task" or mutation[:previous_kind] == "agent_task") do
+      case SalixIM.GroupDirectory.get_group(group_id) do
+        {:ok, %{"purpose" => "collaboration", "billing_owner" => %{"home_group_id" => home}}}
+        when is_binary(home) and home != "" and home != group_id ->
+          impl().notify_group_conversation_mutation_if_running(
+            home,
+            Map.put(mutation, :source_group_id, group_id)
+          )
+
+        _ ->
+          :ok
+      end
+    else
+      :ok
+    end
+  end
+
+  defp maybe_notify_collaboration_home_group(_group_id, _mutation), do: :ok
 
   @spec owner?(String.t(), String.t()) :: boolean()
   def owner?(group_id, conversation_id), do: impl().owner?(group_id, conversation_id)

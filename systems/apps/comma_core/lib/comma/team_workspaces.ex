@@ -14,7 +14,17 @@ defmodule Comma.TeamWorkspaces do
     in the same org (`"removed"` + guest session revocation), enqueues
     `Comma.Workers.TeamWorkspaceSuspension` in the same transaction, and
     suspends the member cap in `BillingCore.TeamWorkspacePools`.
+  - `apply_org_projection/1`: applies CFT's versioned org projection (org
+    name, slug, icon cache key, status, model policy, and each member's org
+    role) to the org's team workspaces. Each value is fenced by a monotonic
+    watermark (`org_projection_version`, `org_role_version`), so a late or
+    replayed snapshot never rolls back a newer one.
   - Invitation & colleague helpers backing §4.3 HTTP endpoints.
+
+  `name` follows `org_name` until the owner renames the workspace: an org
+  rename changes `name` only while it still equals the previous `org_name`.
+  `org_role` is a UI display projection only. Never use it to authorize an
+  organization management write; CFT `Memberships` is that authority.
   """
 
   import Ecto.Query
@@ -97,6 +107,163 @@ defmodule Comma.TeamWorkspaces do
 
   def suspend_for_member(_), do: {:error, :invalid_suspend_params}
 
+  @doc """
+  Applies a versioned org projection from CFT
+  (`BridgeForTeams.TeamWorkspaceProjection`) to the org's `kind: "team"`
+  Workspaces in one statement per part:
+
+    * `org` (`name`, `slug`, `icon_hash`, `status`, `model_policy`) updates
+      every team Workspace of `org_id` whose `org_projection_version` is lower
+      than `version`.
+    * `member` (`bft_user_id`, `role`) updates that member's team Workspaces
+      whose `org_role_version` is lower than `version`.
+
+  A snapshot at or below the stored watermark changes nothing, so retries and
+  out-of-order deliveries are safe. Never touches `standard` or `guest`
+  Workspaces.
+  """
+  @spec apply_org_projection(map()) ::
+          {:ok, %{org_rows: non_neg_integer(), member_rows: non_neg_integer()}}
+          | {:error, :invalid_org_projection}
+  def apply_org_projection(params) when is_map(params) do
+    with {:ok, req} <- validate_projection_params(params) do
+      now = SystemsClock.timestamp(:utc_datetime_usec)
+
+      {:ok,
+       %{
+         org_rows: apply_org_snapshot(req.org_id, req.version, req.org, now),
+         member_rows: apply_member_role(req.org_id, req.version, req.member, now)
+       }}
+    end
+  end
+
+  def apply_org_projection(_params), do: {:error, :invalid_org_projection}
+
+  defp apply_org_snapshot(_org_id, _version, nil, _now), do: 0
+
+  defp apply_org_snapshot(org_id, version, org, now) do
+    {count, _} =
+      from(w in Workspace,
+        where:
+          w.kind == "team" and w.org_id == ^org_id and w.status != "deleted" and
+            w.org_projection_version < ^version,
+        update: [
+          set: [
+            name:
+              fragment(
+                "CASE WHEN ? IS NOT DISTINCT FROM ? THEN ? ELSE ? END",
+                w.name,
+                w.org_name,
+                ^org.name,
+                w.name
+              ),
+            org_name: ^org.name,
+            org_slug: ^org.slug,
+            org_icon_hash: ^org.icon_hash,
+            org_status: ^org.status,
+            org_model_policy: ^org.model_policy,
+            org_projection_version: ^version,
+            updated_at: ^now
+          ]
+        ]
+      )
+      |> Repo.update_all([])
+
+    count
+  end
+
+  defp apply_member_role(_org_id, _version, nil, _now), do: 0
+
+  defp apply_member_role(org_id, version, member, now) do
+    {count, _} =
+      from(w in Workspace,
+        where:
+          w.kind == "team" and w.org_id == ^org_id and w.bft_user_id == ^member.bft_user_id and
+            w.status != "deleted" and w.org_role_version < ^version
+      )
+      |> Repo.update_all(set: [org_role: member.role, org_role_version: version, updated_at: now])
+
+    count
+  end
+
+  # Provision carries the snapshot CFT read with the binding. It replaces the
+  # stored projection only when it is at least as new as the stored watermark.
+  defp provision_projection_changes(%Workspace{} = ws, req) do
+    version = req.org_projection_version
+
+    org_changes =
+      if version >= (ws.org_projection_version || 0) do
+        [
+          name: if(ws.name == ws.org_name, do: req.org_name, else: ws.name),
+          org_name: req.org_name,
+          org_slug: req.org_slug,
+          org_icon_hash: req.org_icon_hash,
+          org_status: req.org_status,
+          org_model_policy: req.org_model_policy,
+          org_projection_version: version
+        ]
+      else
+        []
+      end
+
+    role_changes =
+      if version >= (ws.org_role_version || 0),
+        do: [org_role: req.org_role, org_role_version: version],
+        else: []
+
+    org_changes ++ role_changes
+  end
+
+  defp validate_projection_params(params) do
+    org_id = fetch_str(params, :org_id)
+    version = fetch_non_neg_int(params, :version)
+    org = Map.get(params, :org, Map.get(params, "org"))
+    member = Map.get(params, :member, Map.get(params, "member"))
+
+    with true <- is_binary(org_id) and is_integer(version),
+         {:ok, org} <- validate_projection_org(org),
+         {:ok, member} <- validate_projection_member(member) do
+      {:ok, %{org_id: org_id, version: version, org: org, member: member}}
+    else
+      _ -> {:error, :invalid_org_projection}
+    end
+  end
+
+  defp validate_projection_org(nil), do: {:ok, nil}
+
+  defp validate_projection_org(%{} = org) do
+    case fetch_str(org, :name) do
+      name when is_binary(name) ->
+        {:ok,
+         %{
+           name: name,
+           slug: fetch_str(org, :slug),
+           icon_hash: fetch_str(org, :icon_hash),
+           status: fetch_str(org, :status),
+           model_policy: fetch_map(org, :model_policy)
+         }}
+
+      nil ->
+        :error
+    end
+  end
+
+  defp validate_projection_org(_org), do: :error
+
+  defp validate_projection_member(nil), do: {:ok, nil}
+
+  defp validate_projection_member(%{} = member) do
+    case fetch_str(member, :bft_user_id) do
+      bft_user_id when is_binary(bft_user_id) ->
+        {:ok, %{bft_user_id: bft_user_id, role: fetch_str(member, :role)}}
+
+      nil ->
+        :error
+    end
+  end
+
+  defp validate_projection_member(_member), do: :error
+
   @doc "Lists pending Team Workspace invitations for a Comma user via CftBridge."
   def list_pending_invitations(comma_user_id) when is_binary(comma_user_id) do
     case CftBridge.list_pending_invitations(comma_user_id) do
@@ -148,6 +315,38 @@ defmodule Comma.TeamWorkspaces do
   defp extract_workspace_id(%{workspace: %{id: ws_id}}) when is_binary(ws_id), do: ws_id
   defp extract_workspace_id(_response), do: nil
 
+  @doc """
+  Creates (or resumes, by `idempotency_key`) a self-serve Comma for Teams
+  Organization owned by `principal` (`CommaWeb.TeamWorkspaceAdminAuth`) and
+  returns its Team Comma Workspace and Organization summary.
+  """
+  @spec create_self_serve(CftBridge.admin_principal(), map()) ::
+          {:ok, %{String.t() => map()}} | {:error, atom()}
+  def create_self_serve(principal, params) when is_map(principal) and is_map(params) do
+    case CftBridge.create_self_serve_team_workspace(principal, params) do
+      {:ok, %{workspace_id: ws_id} = created} when is_binary(ws_id) and ws_id != "" ->
+        with {:ok, workspace} <- Workspaces.get(ws_id) do
+          {:ok,
+           %{
+             "workspace" => Workspaces.public(workspace),
+             "organization" => %{
+               "id" => created.org_id,
+               "name" => created.org_name,
+               "slug" => created.org_slug,
+               "billing_tier" => created.billing_tier,
+               "role" => created.role
+             }
+           }}
+        end
+
+      {:ok, _no_workspace} ->
+        {:error, :workspace_not_found}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
   @doc "Declines a pending Team Workspace invitation via CftBridge."
   def decline_invitation(comma_user_id, binding_id, binding_version)
       when is_binary(comma_user_id) and is_binary(binding_id) and is_integer(binding_version) and
@@ -161,6 +360,57 @@ defmodule Comma.TeamWorkspaces do
 
   def decline_invitation(_comma_user_id, _binding_id, _binding_version),
     do: {:error, {:bad_request, "invalid binding_version"}}
+
+  @org_icon_types %{
+    "image/png" => "image/png",
+    "image/jpeg" => "image/jpeg",
+    "image/jpg" => "image/jpeg",
+    "image/webp" => "image/webp"
+  }
+
+  @doc """
+  The CFT org icon of the caller's own active Team Workspace, read live from
+  CFT and decoded from its data URL. Only PNG, JPEG and WebP are served.
+
+  Returns `{:ok, %{content_type, body, etag}}`, where `etag` is the SHA-256
+  of the data URL (the same value as `org_icon_hash`). Errors: `:forbidden`
+  (not a Team Workspace), `:not_found` (no icon), `:org_icon_unsupported`,
+  `:bft_subsystem_unavailable`, or an error of `Workspaces.authorize/3`.
+  """
+  def org_icon(user, session, workspace_id) do
+    with {:ok, workspace} <- Workspaces.authorize(user, session, workspace_id),
+         {:ok, org_id} <- team_org_id(workspace),
+         {:ok, icon} <- read_org_icon(org_id) do
+      decode_org_icon(icon)
+    end
+  end
+
+  defp team_org_id(%{"kind" => "team", "org_id" => org_id}) when is_binary(org_id),
+    do: {:ok, org_id}
+
+  defp team_org_id(_workspace), do: {:error, :forbidden}
+
+  defp read_org_icon(org_id) do
+    case CftBridge.get_org_icon(org_id) do
+      {:ok, icon} when is_binary(icon) and icon != "" -> {:ok, icon}
+      {:ok, _none} -> {:error, :not_found}
+      {:error, :not_found} -> {:error, :not_found}
+      {:error, _reason} -> {:error, :bft_subsystem_unavailable}
+    end
+  end
+
+  defp decode_org_icon("data:" <> rest = icon) do
+    with [type, data] <- :binary.split(rest, ";base64,"),
+         {:ok, content_type} <- Map.fetch(@org_icon_types, String.downcase(type)),
+         {:ok, body} <- Base.decode64(data, ignore: :whitespace) do
+      etag = :crypto.hash(:sha256, icon) |> Base.encode16(case: :lower)
+      {:ok, %{content_type: content_type, body: body, etag: etag}}
+    else
+      _ -> {:error, :org_icon_unsupported}
+    end
+  end
+
+  defp decode_org_icon(_icon), do: {:error, :org_icon_unsupported}
 
   @doc """
   Lists active colleagues in the same organization for a Team Comma Workspace.
@@ -414,8 +664,6 @@ defmodule Comma.TeamWorkspaces do
         changeset =
           ws
           |> Ecto.Changeset.change(
-            name: req.org_name,
-            org_name: req.org_name,
             org_salix_tenant_id: req.org_salix_tenant_id,
             bft_user_id: req.bft_user_id,
             binding_id: req.binding_id,
@@ -424,6 +672,7 @@ defmodule Comma.TeamWorkspaces do
             lock_version: next_lock_version,
             updated_at: now
           )
+          |> Ecto.Changeset.change(provision_projection_changes(ws, req))
           |> Ecto.Changeset.unique_constraint([:org_id, :owner_user_id],
             name: :comma_workspaces_team_org_owner_uidx
           )
@@ -465,7 +714,7 @@ defmodule Comma.TeamWorkspaces do
 
       nil ->
         id = "wsp_" <> Base.url_encode64(SystemsRuntime.Proc.random_bytes(18), padding: false)
-        tenant_id = Ids.new_tenant_id()
+        tenant_id = req.org_salix_tenant_id
         group_id = Ids.new_group_id(tenant_id)
         router_agent_id = Ids.new_agent_id(group_id)
         billing_account_id = BillingCore.TeamWorkspacePools.member_billing_account_id(id)
@@ -494,6 +743,13 @@ defmodule Comma.TeamWorkspaces do
           binding_version: req.binding_version,
           billing_owner_id: billing_account_id,
           name: req.org_name,
+          org_slug: req.org_slug,
+          org_icon_hash: req.org_icon_hash,
+          org_status: req.org_status,
+          org_model_policy: req.org_model_policy,
+          org_role: req.org_role,
+          org_projection_version: req.org_projection_version,
+          org_role_version: req.org_projection_version,
           status: "provisioning"
         }
 
@@ -935,24 +1191,33 @@ defmodule Comma.TeamWorkspaces do
   defp validate_provision_params(params) do
     org_id = fetch_str(params, :org_id)
     org_name = fetch_str(params, :org_name)
+    org_salix_tenant_id = fetch_str(params, :org_salix_tenant_id)
     bft_user_id = fetch_str(params, :bft_user_id)
     comma_user_id = fetch_str(params, :comma_user_id)
     binding_id = fetch_str(params, :binding_id)
     binding_version = fetch_pos_int(params, :binding_version)
 
     if Enum.all?([org_id, org_name, bft_user_id, comma_user_id, binding_id], &is_binary/1) and
-         is_integer(binding_version) do
+         Ids.valid_tenant_id?(org_salix_tenant_id) and is_integer(binding_version) do
       {:ok,
        %{
          org_id: org_id,
          org_name: org_name,
-         org_salix_tenant_id: fetch_str(params, :org_salix_tenant_id),
+         org_salix_tenant_id: org_salix_tenant_id,
          bft_user_id: bft_user_id,
          comma_user_id: comma_user_id,
          binding_id: binding_id,
          binding_version: binding_version,
          cap_credits: Map.get(params, :cap_credits, Map.get(params, "cap_credits")),
-         actor_user_id: fetch_str(params, :actor_user_id)
+         actor_user_id: fetch_str(params, :actor_user_id),
+         # A provision from a CFT release without the projection carries
+         # version 0 and changes only a workspace that never got a projection.
+         org_projection_version: fetch_non_neg_int(params, :org_projection_version) || 0,
+         org_slug: fetch_str(params, :org_slug),
+         org_icon_hash: fetch_str(params, :org_icon_hash),
+         org_status: fetch_str(params, :org_status),
+         org_model_policy: fetch_map(params, :org_model_policy),
+         org_role: fetch_str(params, :org_role)
        }}
     else
       {:error, :invalid_provision_params}
@@ -988,6 +1253,20 @@ defmodule Comma.TeamWorkspaces do
       if trimmed == "", do: nil, else: trimmed
     else
       nil
+    end
+  end
+
+  defp fetch_non_neg_int(params, key) do
+    case Map.get(params, key, Map.get(params, Atom.to_string(key))) do
+      n when is_integer(n) and n >= 0 -> n
+      _ -> nil
+    end
+  end
+
+  defp fetch_map(params, key) do
+    case Map.get(params, key, Map.get(params, Atom.to_string(key))) do
+      %{} = map -> map
+      _ -> nil
     end
   end
 

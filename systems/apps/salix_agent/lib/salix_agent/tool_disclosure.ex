@@ -14,7 +14,7 @@ defmodule SalixAgent.ToolDisclosure do
   External runtimes call discovered canonical names through the session tool API.
   """
 
-  alias SalixAgent.Tools
+  alias SalixAgent.{Tools, WorkspacePolicy}
 
   @hidden "hidden"
   @manual "manual"
@@ -254,6 +254,7 @@ defmodule SalixAgent.ToolDisclosure do
 
   defp materialize_candidates(role, runtime_kind, ctx, dynamic) do
     disabled_tools = disabled_tools(ctx)
+    workspace_grants = WorkspacePolicy.tool_grants(ctx)
 
     triage_investigation? =
       normalize_role(role) == "worker" and triage_investigation_context?(ctx)
@@ -278,7 +279,9 @@ defmodule SalixAgent.ToolDisclosure do
       |> Enum.filter(&SalixAgent.InspectorPolicy.allowed_disclosure?(ctx, &1))
       |> Enum.map(&SalixAgent.InspectorPolicy.describe(&1, ctx))
       |> reject_unconfigured_capabilities(ctx)
-      |> reject_non_team_cft_tools(ctx)
+      |> Enum.filter(
+        &WorkspacePolicy.allowed_tool?(workspace_grants, &1["__workspace_capability__"])
+      )
       |> Enum.map(&SalixAgent.Tools.GroupSearch.describe(&1, ctx))
       |> reject_for_sandboxes(role, ctx)
       |> Enum.with_index()
@@ -304,20 +307,6 @@ defmodule SalixAgent.ToolDisclosure do
     if triage_investigation?,
       do: Map.put(disclosure, "triage_investigation", true),
       else: disclosure
-  end
-
-  defp reject_non_team_cft_tools(candidates, ctx) do
-    kind = ctx[:workspace_kind] || ctx["workspace_kind"]
-    org_id = ctx[:org_id] || ctx["org_id"]
-    team_workspace? = kind == "team" and is_binary(org_id) and org_id != ""
-
-    if team_workspace? do
-      candidates
-    else
-      Enum.reject(candidates, fn candidate ->
-        is_binary(candidate["name"]) and String.starts_with?(candidate["name"], "cft.")
-      end)
-    end
   end
 
   @doc """
@@ -559,6 +548,7 @@ defmodule SalixAgent.ToolDisclosure do
         "discovery_sources" => [],
         "roles" => Tools.entry_roles(entry),
         "runtimes" => Tools.entry_runtimes(entry),
+        "__workspace_capability__" => Tools.entry_workspace_capability(entry),
         "__source__" => source
       }
       |> maybe_put_safety(Tools.entry_safety(entry))

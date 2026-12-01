@@ -886,6 +886,8 @@ function OrgMembers({ org }: { org: string }) {
           bindComma: (userId, commaEmail) =>
             api.bindMemberComma(org, userId, commaEmail),
           unbindComma: (userId) => api.unbindMemberComma(org, userId),
+          resendCommaInvite: (userId) => api.resendMemberCommaInvite(org, userId),
+          revokeCommaInvite: (userId) => api.revokeMemberCommaInvite(org, userId),
           adjustCreditCap: (userId, input) =>
             api.updateMemberCreditCap(org, userId, input),
         }}

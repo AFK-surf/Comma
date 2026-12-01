@@ -8,6 +8,25 @@ defmodule CommaWeb.Router do
   """
 
   use Plug.Router
+
+  import Plug.Router,
+    except: [
+      get: 2,
+      get: 3,
+      post: 2,
+      post: 3,
+      put: 2,
+      put: 3,
+      patch: 2,
+      patch: 3,
+      delete: 2,
+      delete: 3
+    ]
+
+  import CommaWeb.WorkspaceRoutes
+
+  alias Comma.Workspaces
+  alias Comma.Workspaces.Capabilities
   require SystemsClock
 
   @local_recommendation_mock_compiled Application.compile_env(
@@ -48,7 +67,8 @@ defmodule CommaWeb.Router do
     :invalid_task_status,
     :tool_not_allowed,
     :exists,
-    :unsupported_for_kind
+    :unsupported_for_kind,
+    :model_not_allowed_by_org
   ]
   @conversation_public_billing_reasons ~w(
     account_inactive
@@ -125,20 +145,32 @@ defmodule CommaWeb.Router do
     end
   end
 
-  get "/v1/comma/workspaces/:workspace_id/browsers" do
+  get "/v1/comma/workspaces/:workspace_id/browsers", workspace_policy: :operation do
     CommaWeb.BrowserEndpoints.list(conn, workspace_id)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/browsers/clear-storage" do
+  post "/v1/comma/workspaces/:workspace_id/browsers/clear-storage",
+    workspace_policy: :operation do
     CommaWeb.BrowserEndpoints.clear_storage(conn, workspace_id)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/browsers/:agent_id/:session_id" do
+  post "/v1/comma/workspaces/:workspace_id/browsers/:agent_id/:session_id",
+    workspace_policy: :operation do
     CommaWeb.BrowserEndpoints.command(conn, workspace_id, agent_id, session_id)
   end
 
-  get "/v1/comma/workspaces/:workspace_id/browsers/:agent_id/:session_id/events" do
+  get "/v1/comma/workspaces/:workspace_id/browsers/:agent_id/:session_id/events",
+    workspace_policy: :operation do
     CommaWeb.BrowserEndpoints.stream(conn, workspace_id, agent_id, session_id)
+  end
+
+  # Team Workspace settings writes (CommaWeb.TeamWorkspaceAdminGeneralEndpoints).
+  patch "/v1/comma/workspaces/:workspace_id/team-admin/general", workspace_policy: :operation do
+    CommaWeb.TeamWorkspaceAdminGeneralEndpoints.update_general(conn, workspace_id)
+  end
+
+  patch "/v1/comma/workspaces/:workspace_id/team-admin/models", workspace_policy: :operation do
+    CommaWeb.TeamWorkspaceAdminGeneralEndpoints.update_models(conn, workspace_id)
   end
 
   get "/live" do
@@ -863,6 +895,78 @@ defmodule CommaWeb.Router do
     end)
   end
 
+  get "/v1/comma/me/team-workspaces/slug-availability" do
+    with_profile_management(conn, fn user, _session ->
+      # Guest sessions never reach here: `CommaWeb.GuestRoutes` does not list this path.
+      slug = fetch_query_params(conn).query_params["slug"]
+
+      with true <- is_binary(slug) and byte_size(slug) <= 256,
+           {:ok, %{slug: normalized, available: available, reason: reason}} <-
+             Comma.Ports.CftBridge.check_org_slug_availability(user["id"], slug) do
+        send_json(conn, 200, %{
+          "slug" => normalized,
+          "available" => available,
+          "reason" => reason && Atom.to_string(reason)
+        })
+      else
+        false -> send_error(conn, 400, :invalid_slug)
+        {:error, :rate_limited} -> send_rate_limited(conn, 2)
+        {:error, :rate_limiter_unavailable} -> send_error(conn, 503, :rate_limiter_unavailable)
+        {:error, :bft_subsystem_unavailable} -> send_error(conn, 503, :bft_subsystem_unavailable)
+        {:error, reason} -> comma_error(conn, reason)
+      end
+    end)
+  end
+
+  # A registered User creates a self-serve Comma for Teams Organization and
+  # their own Team Workspace in it (`Comma.TeamWorkspaces.create_self_serve/2`).
+  # A retry with the same idempotency key returns the same Organization.
+  post "/v1/comma/me/team-workspaces" do
+    with_profile_management(conn, fn user, _session ->
+      body = conn.body_params || %{}
+
+      params = %{
+        name: body["name"],
+        slug: body["slug"],
+        idempotency_key:
+          body["idempotency_key"] || conn |> get_req_header("idempotency-key") |> List.first()
+      }
+
+      with {:ok, principal} <-
+             CommaWeb.TeamWorkspaceAdminAuth.verified_principal(user["id"], "comma_client"),
+           {:ok, created} <- Comma.TeamWorkspaces.create_self_serve(principal, params) do
+        send_json(conn, 201, created)
+      else
+        {:error, reason} -> self_serve_team_workspace_error(conn, reason)
+      end
+    end)
+  end
+
+  # Team Workspace member writes: one CFT call authorizes and writes.
+  post "/v1/comma/workspaces/:workspace_id/team-admin/members", workspace_policy: :operation do
+    CommaWeb.TeamWorkspaceAdminMemberEndpoints.invite(conn, workspace_id)
+  end
+
+  patch "/v1/comma/workspaces/:workspace_id/team-admin/members/:bft_user_id/role",
+    workspace_policy: :operation do
+    CommaWeb.TeamWorkspaceAdminMemberEndpoints.update_role(conn, workspace_id, bft_user_id)
+  end
+
+  patch "/v1/comma/workspaces/:workspace_id/team-admin/members/:bft_user_id/cap",
+    workspace_policy: :operation do
+    CommaWeb.TeamWorkspaceAdminMemberEndpoints.update_cap(conn, workspace_id, bft_user_id)
+  end
+
+  delete "/v1/comma/workspaces/:workspace_id/team-admin/members/:bft_user_id/binding",
+    workspace_policy: :operation do
+    CommaWeb.TeamWorkspaceAdminMemberEndpoints.unbind(conn, workspace_id, bft_user_id)
+  end
+
+  delete "/v1/comma/workspaces/:workspace_id/team-admin/members/:bft_user_id",
+    workspace_policy: :operation do
+    CommaWeb.TeamWorkspaceAdminMemberEndpoints.remove(conn, workspace_id, bft_user_id)
+  end
+
   post "/v1/comma/me/team-workspace-invitations/:binding_id/accept" do
     with_profile_management(conn, fn user, _session ->
       version = (conn.body_params || %{})["binding_version"]
@@ -903,7 +1007,19 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  get "/v1/comma/workspaces/:workspace_id/team-colleagues" do
+  get "/v1/comma/workspaces/:workspace_id/team-admin/overview", workspace_policy: :operation do
+    CommaWeb.TeamWorkspaceAdminEndpoints.overview(conn, workspace_id)
+  end
+
+  get "/v1/comma/workspaces/:workspace_id/team-admin/members", workspace_policy: :operation do
+    CommaWeb.TeamWorkspaceAdminEndpoints.members(conn, workspace_id)
+  end
+
+  get "/v1/comma/workspaces/:workspace_id/team-admin/icon", workspace_policy: :operation do
+    CommaWeb.TeamWorkspaceAdminEndpoints.icon(conn, workspace_id)
+  end
+
+  get "/v1/comma/workspaces/:workspace_id/team-colleagues", workspace_policy: :operation do
     with_user(conn, fn user, session ->
       case Comma.TeamWorkspaces.list_colleagues(user, session, workspace_id) do
         {:ok, payload} -> send_json(conn, 200, payload)
@@ -912,7 +1028,41 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/team-colleagues/connect" do
+  # The CFT org icon of the caller's own Team Workspace. The workspace list
+  # sends only `org_icon_url` (versioned by `?v=<org_icon_hash>`), never the
+  # icon bytes.
+  get "/v1/comma/workspaces/:workspace_id/org-icon", workspace_policy: :operation do
+    with_user(conn, fn user, session ->
+      case Comma.TeamWorkspaces.org_icon(user, session, workspace_id) do
+        {:ok, %{content_type: content_type, body: body, etag: etag}} ->
+          quoted = ~s("#{etag}")
+
+          conn =
+            conn
+            |> put_resp_header("cache-control", "private, max-age=86400")
+            |> put_resp_header("etag", quoted)
+            |> put_resp_header("x-content-type-options", "nosniff")
+
+          if quoted in (conn |> get_req_header("if-none-match") |> Enum.flat_map(&etag_list/1)) do
+            send_resp(conn, 304, "")
+          else
+            conn |> put_resp_content_type(content_type, nil) |> send_resp(200, body)
+          end
+
+        {:error, :org_icon_unsupported} ->
+          send_error(conn, 404, :org_icon_unsupported)
+
+        {:error, :bft_subsystem_unavailable} ->
+          send_error(conn, 503, :bft_subsystem_unavailable)
+
+        {:error, reason} ->
+          comma_error(conn, reason)
+      end
+    end)
+  end
+
+  post "/v1/comma/workspaces/:workspace_id/team-colleagues/connect",
+    workspace_policy: :operation do
     with_user(conn, fn user, session ->
       target_ws_id =
         (conn.body_params || %{})["colleague_workspace_id"] ||
@@ -922,6 +1072,27 @@ defmodule CommaWeb.Router do
       case Comma.TeamWorkspaces.connect_colleague(user, session, workspace_id, target_ws_id) do
         {:ok, grant} -> send_json(conn, 200, %{"grant" => grant})
         {:error, reason} -> comma_error(conn, reason)
+      end
+    end)
+  end
+
+  # "Leave workspace": the account leaves the Team Workspace's org in CFT,
+  # which suspends the Workspace (its data stays for a re-invite).
+  post "/v1/comma/workspaces/:workspace_id/leave", workspace_policy: :operation do
+    with_user(conn, fn user, session ->
+      case CommaWeb.TeamWorkspaceAdminAuth.leave_client(user, session, workspace_id) do
+        {:ok, left} ->
+          send_json(conn, 200, %{
+            "status" => left.status,
+            "org_id" => left.org_id,
+            "workspace_id" => left.workspace_id,
+            "binding_version" => left.binding_version,
+            "sync" => left.sync
+          })
+
+        {:error, reason} ->
+          {status, code} = CommaWeb.TeamWorkspaceAdminAuth.http_error(reason)
+          send_error(conn, status, code)
       end
     end)
   end
@@ -2075,7 +2246,7 @@ defmodule CommaWeb.Router do
     CommaWeb.StationEndpoints.relay(conn)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/station-relay" do
+  post "/v1/comma/workspaces/:workspace_id/station-relay", workspace_policy: :operation do
     CommaWeb.StationEndpoints.relay_ticket(conn, workspace_id)
   end
 
@@ -2083,45 +2254,49 @@ defmodule CommaWeb.Router do
     CommaWeb.StationEndpoints.me(conn)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/stations/enrollments" do
+  post "/v1/comma/workspaces/:workspace_id/stations/enrollments", workspace_policy: :operation do
     CommaWeb.StationEndpoints.create_enrollment(conn, workspace_id)
   end
 
-  get "/v1/comma/workspaces/:workspace_id/stations" do
+  get "/v1/comma/workspaces/:workspace_id/stations", workspace_policy: :operation do
     CommaWeb.StationEndpoints.list(conn, workspace_id)
   end
 
-  get "/v1/comma/workspaces/:workspace_id/stations/events" do
+  get "/v1/comma/workspaces/:workspace_id/stations/events", workspace_policy: :operation do
     CommaWeb.StationEndpoints.events(conn, workspace_id)
   end
 
-  patch "/v1/comma/workspaces/:workspace_id/stations/:station_id" do
+  patch "/v1/comma/workspaces/:workspace_id/stations/:station_id", workspace_policy: :operation do
     CommaWeb.StationEndpoints.rename(conn, workspace_id, station_id)
   end
 
-  delete "/v1/comma/workspaces/:workspace_id/stations/:station_id" do
+  delete "/v1/comma/workspaces/:workspace_id/stations/:station_id",
+    workspace_policy: :operation do
     CommaWeb.StationEndpoints.delete(conn, workspace_id, station_id)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/station-credential" do
+  post "/v1/comma/workspaces/:workspace_id/station-credential", workspace_policy: :operation do
     CommaWeb.StationEndpoints.credential(conn, workspace_id)
   end
 
   # Collaborative Tasks: a Task the Workspace owner hosts with people of their
   # People (CommaWeb.CollaborationEndpoints).
-  post "/v1/comma/workspaces/:workspace_id/collaborations" do
+  post "/v1/comma/workspaces/:workspace_id/collaborations", workspace_policy: :operation do
     CommaWeb.CollaborationEndpoints.start(conn, workspace_id)
   end
 
-  get "/v1/comma/workspaces/:workspace_id/collaborations/:task_id/members" do
+  get "/v1/comma/workspaces/:workspace_id/collaborations/:task_id/members",
+    workspace_policy: :operation do
     CommaWeb.CollaborationEndpoints.members(conn, workspace_id, task_id)
   end
 
-  delete "/v1/comma/workspaces/:workspace_id/collaborations/:task_id/members/:user_id" do
+  delete "/v1/comma/workspaces/:workspace_id/collaborations/:task_id/members/:user_id",
+    workspace_policy: :operation do
     CommaWeb.CollaborationEndpoints.remove(conn, workspace_id, task_id, user_id)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/collaborations/:task_id/members/:member_id/resend" do
+  post "/v1/comma/workspaces/:workspace_id/collaborations/:task_id/members/:member_id/resend",
+    workspace_policy: :operation do
     CommaWeb.CollaborationEndpoints.resend(conn, workspace_id, task_id, member_id)
   end
 
@@ -2323,47 +2498,53 @@ defmodule CommaWeb.Router do
 
   # Task Requests: another person asks this Workspace for a Task
   # (CommaWeb.TaskRequestEndpoints).
-  get "/v1/comma/workspaces/:workspace_id/task-request-grants" do
+  get "/v1/comma/workspaces/:workspace_id/task-request-grants", workspace_policy: :operation do
     CommaWeb.TaskRequestEndpoints.list_grants(conn, workspace_id)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/task-request-grants" do
+  post "/v1/comma/workspaces/:workspace_id/task-request-grants", workspace_policy: :operation do
     CommaWeb.TaskRequestEndpoints.create_invite(conn, workspace_id)
   end
 
-  patch "/v1/comma/workspaces/:workspace_id/task-request-grants/:grant_id" do
+  patch "/v1/comma/workspaces/:workspace_id/task-request-grants/:grant_id",
+    workspace_policy: :operation do
     CommaWeb.TaskRequestEndpoints.update_grant(conn, workspace_id, grant_id)
   end
 
-  delete "/v1/comma/workspaces/:workspace_id/task-request-grants/:grant_id" do
+  delete "/v1/comma/workspaces/:workspace_id/task-request-grants/:grant_id",
+    workspace_policy: :operation do
     CommaWeb.TaskRequestEndpoints.revoke_grant(conn, workspace_id, grant_id)
   end
 
-  get "/v1/comma/workspaces/:workspace_id/task-request-grants/:grant_id/avatar/:avatar_id" do
+  get "/v1/comma/workspaces/:workspace_id/task-request-grants/:grant_id/avatar/:avatar_id",
+    workspace_policy: :operation do
     CommaWeb.TaskRequestEndpoints.grant_avatar(conn, workspace_id, grant_id, avatar_id)
   end
 
-  get "/v1/comma/workspaces/:workspace_id/task-request-own" do
+  get "/v1/comma/workspaces/:workspace_id/task-request-own", workspace_policy: :operation do
     CommaWeb.TaskRequestEndpoints.own_mode(conn, workspace_id)
   end
 
-  patch "/v1/comma/workspaces/:workspace_id/task-request-own" do
+  patch "/v1/comma/workspaces/:workspace_id/task-request-own", workspace_policy: :operation do
     CommaWeb.TaskRequestEndpoints.set_own_mode(conn, workspace_id)
   end
 
-  get "/v1/comma/workspaces/:workspace_id/task-requests" do
+  get "/v1/comma/workspaces/:workspace_id/task-requests", workspace_policy: :operation do
     CommaWeb.TaskRequestEndpoints.list_incoming(conn, workspace_id)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/task-requests/:request_id/accept" do
+  post "/v1/comma/workspaces/:workspace_id/task-requests/:request_id/accept",
+    workspace_policy: :operation do
     CommaWeb.TaskRequestEndpoints.accept(conn, workspace_id, request_id)
   end
 
-  get "/v1/comma/workspaces/:workspace_id/task-requests/:request_id/sender-avatar/:avatar_id" do
+  get "/v1/comma/workspaces/:workspace_id/task-requests/:request_id/sender-avatar/:avatar_id",
+    workspace_policy: :operation do
     CommaWeb.TaskRequestEndpoints.sender_avatar(conn, workspace_id, request_id, avatar_id)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/task-requests/:request_id/decline" do
+  post "/v1/comma/workspaces/:workspace_id/task-requests/:request_id/decline",
+    workspace_policy: :operation do
     CommaWeb.TaskRequestEndpoints.decline(conn, workspace_id, request_id)
   end
 
@@ -2424,148 +2605,163 @@ defmodule CommaWeb.Router do
   end
 
   # Coding sessions: Tasks that run on a cloud sandbox (CommaWeb.Coding.Endpoints).
-  get "/v1/comma/workspaces/:workspace_id/coding/repo-owners" do
+  get "/v1/comma/workspaces/:workspace_id/coding/repo-owners", workspace_policy: :operation do
     CommaWeb.Coding.Endpoints.repo_owners(conn, workspace_id)
   end
 
-  get "/v1/comma/workspaces/:workspace_id/coding/repo-search" do
+  get "/v1/comma/workspaces/:workspace_id/coding/repo-search", workspace_policy: :operation do
     CommaWeb.Coding.Endpoints.repo_search(conn, workspace_id)
   end
 
-  get "/v1/comma/workspaces/:workspace_id/coding/repos" do
+  get "/v1/comma/workspaces/:workspace_id/coding/repos", workspace_policy: :operation do
     CommaWeb.Coding.Endpoints.repos(conn, workspace_id)
   end
 
-  get "/v1/comma/workspaces/:workspace_id/coding/repos/:owner/:name/branches" do
+  get "/v1/comma/workspaces/:workspace_id/coding/repos/:owner/:name/branches",
+    workspace_policy: :operation do
     CommaWeb.Coding.Endpoints.branches(conn, workspace_id, owner, name)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/coding/sessions" do
+  post "/v1/comma/workspaces/:workspace_id/coding/sessions", workspace_policy: :operation do
     CommaWeb.Coding.Endpoints.start(conn, workspace_id)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/tasks" do
+  post "/v1/comma/workspaces/:workspace_id/tasks", workspace_policy: :operation do
     CommaWeb.WindowTasks.start(conn, workspace_id)
   end
 
-  get "/v1/comma/workspaces/:workspace_id/coding/sessions/:task_id" do
+  get "/v1/comma/workspaces/:workspace_id/coding/sessions/:task_id",
+    workspace_policy: :operation do
     CommaWeb.Coding.Endpoints.show(conn, workspace_id, task_id)
   end
 
-  get "/v1/comma/workspaces/:workspace_id/coding/sessions/:task_id/changes" do
+  get "/v1/comma/workspaces/:workspace_id/coding/sessions/:task_id/changes",
+    workspace_policy: :operation do
     CommaWeb.Coding.Endpoints.changes(conn, workspace_id, task_id)
   end
 
-  get "/v1/comma/workspaces/:workspace_id/coding/sessions/:task_id/history" do
+  get "/v1/comma/workspaces/:workspace_id/coding/sessions/:task_id/history",
+    workspace_policy: :operation do
     CommaWeb.Coding.Endpoints.history(conn, workspace_id, task_id)
   end
 
-  get "/v1/comma/workspaces/:workspace_id/coding/sessions/:task_id/pull-request" do
+  get "/v1/comma/workspaces/:workspace_id/coding/sessions/:task_id/pull-request",
+    workspace_policy: :operation do
     CommaWeb.Coding.Endpoints.pull_request_status(conn, workspace_id, task_id)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/coding/sessions/:task_id/pull-request" do
+  post "/v1/comma/workspaces/:workspace_id/coding/sessions/:task_id/pull-request",
+    workspace_policy: :operation do
     CommaWeb.Coding.Endpoints.pull_request(conn, workspace_id, task_id)
   end
 
-  patch "/v1/comma/workspaces/:workspace_id/coding/sessions/:task_id/pull-request" do
+  patch "/v1/comma/workspaces/:workspace_id/coding/sessions/:task_id/pull-request",
+    workspace_policy: :operation do
     CommaWeb.Coding.Endpoints.update_pull_request(conn, workspace_id, task_id)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/coding/sessions/:task_id/pull-request/merge" do
+  post "/v1/comma/workspaces/:workspace_id/coding/sessions/:task_id/pull-request/merge",
+    workspace_policy: :operation do
     CommaWeb.Coding.Endpoints.merge_pull_request(conn, workspace_id, task_id)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/coding/sessions/:task_id/terminal" do
+  post "/v1/comma/workspaces/:workspace_id/coding/sessions/:task_id/terminal",
+    workspace_policy: :operation do
     CommaWeb.Coding.Endpoints.terminal(conn, workspace_id, task_id)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/coding/sessions/:task_id/screen" do
+  post "/v1/comma/workspaces/:workspace_id/coding/sessions/:task_id/screen",
+    workspace_policy: :operation do
     CommaWeb.Coding.Endpoints.screen(conn, workspace_id, task_id)
   end
 
   # Mini Apps (CommaWeb.MiniAppEndpoints).
-  get "/v1/comma/workspaces/:workspace_id/apps" do
+  get "/v1/comma/workspaces/:workspace_id/apps", workspace_policy: :operation do
     CommaWeb.MiniAppEndpoints.list(conn, workspace_id)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/apps" do
+  post "/v1/comma/workspaces/:workspace_id/apps", workspace_policy: :operation do
     CommaWeb.MiniAppEndpoints.create(conn, workspace_id)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/apps/install" do
+  post "/v1/comma/workspaces/:workspace_id/apps/install", workspace_policy: :operation do
     CommaWeb.MiniAppEndpoints.install(conn, workspace_id)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/apps/remix" do
+  post "/v1/comma/workspaces/:workspace_id/apps/remix", workspace_policy: :operation do
     CommaWeb.MiniAppEndpoints.remix(conn, workspace_id)
   end
 
-  get "/v1/comma/workspaces/:workspace_id/apps/:app_id" do
+  get "/v1/comma/workspaces/:workspace_id/apps/:app_id", workspace_policy: :operation do
     CommaWeb.MiniAppEndpoints.show(conn, workspace_id, app_id)
   end
 
-  patch "/v1/comma/workspaces/:workspace_id/apps/:app_id" do
+  patch "/v1/comma/workspaces/:workspace_id/apps/:app_id", workspace_policy: :operation do
     CommaWeb.MiniAppEndpoints.update(conn, workspace_id, app_id)
   end
 
-  delete "/v1/comma/workspaces/:workspace_id/apps/:app_id" do
+  delete "/v1/comma/workspaces/:workspace_id/apps/:app_id", workspace_policy: :operation do
     CommaWeb.MiniAppEndpoints.delete(conn, workspace_id, app_id)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/apps/:app_id/publish" do
+  post "/v1/comma/workspaces/:workspace_id/apps/:app_id/publish", workspace_policy: :operation do
     CommaWeb.MiniAppEndpoints.publish(conn, workspace_id, app_id)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/apps/:app_id/rollback" do
+  post "/v1/comma/workspaces/:workspace_id/apps/:app_id/rollback", workspace_policy: :operation do
     CommaWeb.MiniAppEndpoints.rollback(conn, workspace_id, app_id)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/apps/:app_id/disable" do
+  post "/v1/comma/workspaces/:workspace_id/apps/:app_id/disable", workspace_policy: :operation do
     CommaWeb.MiniAppEndpoints.disable(conn, workspace_id, app_id)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/apps/:app_id/enable" do
+  post "/v1/comma/workspaces/:workspace_id/apps/:app_id/enable", workspace_policy: :operation do
     CommaWeb.MiniAppEndpoints.enable(conn, workspace_id, app_id)
   end
 
-  get "/v1/comma/workspaces/:workspace_id/apps/:app_id/link" do
+  get "/v1/comma/workspaces/:workspace_id/apps/:app_id/link", workspace_policy: :operation do
     CommaWeb.MiniAppEndpoints.get_link(conn, workspace_id, app_id)
   end
 
-  put "/v1/comma/workspaces/:workspace_id/apps/:app_id/link" do
+  put "/v1/comma/workspaces/:workspace_id/apps/:app_id/link", workspace_policy: :operation do
     CommaWeb.MiniAppEndpoints.put_link(conn, workspace_id, app_id)
   end
 
-  delete "/v1/comma/workspaces/:workspace_id/apps/:app_id/link" do
+  delete "/v1/comma/workspaces/:workspace_id/apps/:app_id/link", workspace_policy: :operation do
     CommaWeb.MiniAppEndpoints.delete_link(conn, workspace_id, app_id)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/apps/:app_id/link/reset" do
+  post "/v1/comma/workspaces/:workspace_id/apps/:app_id/link/reset",
+    workspace_policy: :operation do
     CommaWeb.MiniAppEndpoints.reset_link(conn, workspace_id, app_id)
   end
 
-  put "/v1/comma/workspaces/:workspace_id/apps/:app_id/grants" do
+  put "/v1/comma/workspaces/:workspace_id/apps/:app_id/grants", workspace_policy: :operation do
     CommaWeb.MiniAppEndpoints.put_grants(conn, workspace_id, app_id)
   end
 
-  put "/v1/comma/workspaces/:workspace_id/apps/:app_id/secrets/:name" do
+  put "/v1/comma/workspaces/:workspace_id/apps/:app_id/secrets/:name",
+    workspace_policy: :operation do
     CommaWeb.MiniAppEndpoints.put_secret(conn, workspace_id, app_id, name)
   end
 
-  delete "/v1/comma/workspaces/:workspace_id/apps/:app_id/secrets/:name" do
+  delete "/v1/comma/workspaces/:workspace_id/apps/:app_id/secrets/:name",
+    workspace_policy: :operation do
     CommaWeb.MiniAppEndpoints.delete_secret(conn, workspace_id, app_id, name)
   end
 
-  delete "/v1/comma/workspaces/:workspace_id/apps/:app_id/install" do
+  delete "/v1/comma/workspaces/:workspace_id/apps/:app_id/install",
+    workspace_policy: :operation do
     CommaWeb.MiniAppEndpoints.uninstall(conn, workspace_id, app_id)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/apps/:app_id/report" do
+  post "/v1/comma/workspaces/:workspace_id/apps/:app_id/report", workspace_policy: :operation do
     CommaWeb.MiniAppEndpoints.report(conn, workspace_id, app_id)
   end
 
-  get "/v1/comma/workspaces/:workspace_id/apps/:app_id/versions/:number/bundle" do
+  get "/v1/comma/workspaces/:workspace_id/apps/:app_id/versions/:number/bundle",
+    workspace_policy: :operation do
     CommaWeb.MiniAppEndpoints.version_bundle(conn, workspace_id, app_id, number)
   end
 
@@ -2706,26 +2902,49 @@ defmodule CommaWeb.Router do
   end
 
   # Platform data: every model, and the request id each source uses for it.
+  # With `workspace_id`, only the models that Workspace may choose: a Team
+  # Workspace's org may limit them (`Comma.TeamModelPolicy`).
   get "/v1/comma/model-catalog" do
-    with_user(conn, fn _user, _session ->
-      conn
-      |> put_resp_header("cache-control", "private, max-age=300")
-      |> send_json(200, %{
-        "sources" =>
-          Map.reject(SalixAgent.Models.sources(), fn {_id, source} ->
-            source["platform_only"] == true
-          end),
-        "models" => SalixAgent.Models.list()
-      })
+    with_user(conn, fn user, session ->
+      with {:ok, models, cache} <- catalog_models(user, session, conn.params["workspace_id"]) do
+        conn
+        |> put_resp_header("cache-control", cache)
+        |> send_json(200, %{
+          "sources" =>
+            Map.reject(SalixAgent.Models.sources(), fn {_id, source} ->
+              source["platform_only"] == true
+            end),
+          "models" => models
+        })
+      else
+        {:error, reason} -> comma_error(conn, reason)
+      end
     end)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/model-discovery" do
+  defp catalog_models(_user, _session, nil),
+    do: {:ok, SalixAgent.Models.list(), "private, max-age=300"}
+
+  defp catalog_models(user, session, workspace_id) do
+    with {:ok, workspace} <- Comma.Workspaces.authorize(user, session, workspace_id),
+         {:ok, models} <- workspace_catalog(workspace) do
+      {:ok, models, "no-store"}
+    end
+  end
+
+  defp workspace_catalog(workspace) do
+    if Capabilities.allowed?(workspace["kind"], :org_model_policy),
+      do: Comma.TeamModelPolicy.platform_catalog_models(workspace["org_model_policy"]),
+      else: {:ok, SalixAgent.Models.list()}
+  end
+
+  post "/v1/comma/workspaces/:workspace_id/model-discovery",
+    private: %{workspace_capability: :personal_llm_accounts} do
     conn = put_resp_header(conn, "cache-control", "no-store")
 
     with_user(conn, fn user, session ->
       with :ok <- full_workspace_session(session),
-           {:ok, workspace} <- Comma.Workspaces.authorize(user, session, workspace_id),
+           {:ok, workspace} <- authorize_workspace_route(conn, user, session, workspace_id),
            {:ok, result} <-
              SalixAgent.ModelDiscovery.discover(conn.body_params, workspace["salix_tenant_id"]) do
         send_json(conn, 200, result)
@@ -2736,36 +2955,49 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  get "/v1/comma/workspaces/:workspace_id/subscription-accounts" do
-    with_subscription_accounts(conn, workspace_id, fn tenant ->
-      # Apps that know Profiles ask for them; older apps get the accounts
-      # they can parse.
-      view = if conn.params["view"] == "profiles", do: :all, else: :legacy
-      SalixAgent.AccountPool.list(tenant, conn.params["after"] || "", view)
+  get "/v1/comma/workspaces/:workspace_id/subscription-accounts",
+    private: %{workspace_capability: :workspace} do
+    with_subscription_accounts(conn, workspace_id, fn workspace ->
+      if Capabilities.allowed?(workspace["kind"], :personal_llm_accounts) do
+        # Apps that know Profiles ask for them. Older apps get the accounts they can parse.
+        view = if conn.params["view"] == "profiles", do: :all, else: :legacy
+
+        SalixAgent.AccountPool.list(
+          workspace["salix_tenant_id"],
+          conn.params["after"] || "",
+          view
+        )
+      else
+        # Settings lists a Team Workspace's accounts as an empty page.
+        {:ok, %{"accounts" => [], "next" => ""}}
+      end
     end)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/subscription-accounts" do
-    with_subscription_accounts(conn, workspace_id, fn tenant ->
+  post "/v1/comma/workspaces/:workspace_id/subscription-accounts",
+    private: %{workspace_capability: :personal_llm_accounts} do
+    with_subscription_accounts(conn, workspace_id, fn %{"salix_tenant_id" => tenant} ->
       CommaWeb.SubscriptionAccounts.create(tenant, conn.body_params)
     end)
   end
 
-  patch "/v1/comma/workspaces/:workspace_id/subscription-accounts/:id" do
-    with_subscription_accounts(conn, workspace_id, fn tenant ->
+  patch "/v1/comma/workspaces/:workspace_id/subscription-accounts/:id",
+    private: %{workspace_capability: :personal_llm_accounts} do
+    with_subscription_accounts(conn, workspace_id, fn %{"salix_tenant_id" => tenant} ->
       CommaWeb.SubscriptionAccounts.update(tenant, id, conn.body_params)
     end)
   end
 
-  delete "/v1/comma/workspaces/:workspace_id/subscription-accounts/:id" do
-    with_subscription_accounts(conn, workspace_id, fn tenant ->
+  delete "/v1/comma/workspaces/:workspace_id/subscription-accounts/:id",
+    private: %{workspace_capability: :personal_llm_accounts} do
+    with_subscription_accounts(conn, workspace_id, fn %{"salix_tenant_id" => tenant} ->
       SalixAgent.AccountPool.delete(tenant, id, conn.body_params["version"])
     end)
   end
 
   # Nearby unprovisioned Comma devices that a member's phone found. A new one
   # gets a setup offer in Home (CommaWeb.DeviceSetupOffers).
-  post "/v1/comma/workspaces/:workspace_id/nearby-devices" do
+  post "/v1/comma/workspaces/:workspace_id/nearby-devices", workspace_policy: :operation do
     with_user(conn, fn user, session ->
       case CommaWeb.DeviceSetupOffers.report(user, session, workspace_id, conn.body_params || %{}) do
         {:ok, result} -> send_json(conn, 202, result)
@@ -2774,7 +3006,8 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  get "/v1/comma/workspaces/:workspace_id/nearby-devices/offers/:offer_id" do
+  get "/v1/comma/workspaces/:workspace_id/nearby-devices/offers/:offer_id",
+    workspace_policy: :operation do
     with_user(conn, fn user, session ->
       case CommaWeb.DeviceSetupOffers.get(user, session, workspace_id, offer_id) do
         {:ok, result} -> send_json(conn, 200, result)
@@ -2783,7 +3016,8 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/nearby-devices/offers/:offer_id" do
+  post "/v1/comma/workspaces/:workspace_id/nearby-devices/offers/:offer_id",
+    workspace_policy: :operation do
     with_user(conn, fn user, session ->
       case CommaWeb.DeviceSetupOffers.resolve(
              user,
@@ -2801,14 +3035,16 @@ defmodule CommaWeb.Router do
   # Saved secrets for devices on the user's network (miIO tokens). Values are
   # write-only: the agent saves them, and these routes list metadata and
   # delete.
-  get "/v1/comma/workspaces/:workspace_id/device-secrets" do
+  get "/v1/comma/workspaces/:workspace_id/device-secrets",
+    private: %{workspace_capability: :workspace} do
     with_device_secrets(conn, workspace_id, fn group_id ->
       with {:ok, secrets} <- SalixAgent.DeviceSecrets.list(group_id),
            do: {:ok, %{"secrets" => secrets}}
     end)
   end
 
-  delete "/v1/comma/workspaces/:workspace_id/device-secrets/:name" do
+  delete "/v1/comma/workspaces/:workspace_id/device-secrets/:name",
+    private: %{workspace_capability: :workspace} do
     with_device_secrets(conn, workspace_id, fn group_id ->
       case SalixAgent.DeviceSecrets.delete(group_id, name) do
         {:ok, nil} -> {:error, :not_found}
@@ -2819,34 +3055,39 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/subscription-accounts/:id/quota/reset" do
-    with_subscription_accounts(conn, workspace_id, fn tenant ->
+  post "/v1/comma/workspaces/:workspace_id/subscription-accounts/:id/quota/reset",
+    private: %{workspace_capability: :personal_llm_accounts} do
+    with_subscription_accounts(conn, workspace_id, fn %{"salix_tenant_id" => tenant} ->
       SalixAgent.AccountPool.reset_quota(tenant, id, conn.body_params)
     end)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/subscription-accounts/:id/quota" do
-    with_subscription_accounts(conn, workspace_id, fn tenant ->
+  post "/v1/comma/workspaces/:workspace_id/subscription-accounts/:id/quota",
+    private: %{workspace_capability: :personal_llm_accounts} do
+    with_subscription_accounts(conn, workspace_id, fn %{"salix_tenant_id" => tenant} ->
       SalixAgent.AccountPool.quota(tenant, id)
     end)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/subscription-accounts/oauth" do
-    with_subscription_accounts(conn, workspace_id, fn tenant ->
+  post "/v1/comma/workspaces/:workspace_id/subscription-accounts/oauth",
+    private: %{workspace_capability: :personal_llm_accounts} do
+    with_subscription_accounts(conn, workspace_id, fn %{"salix_tenant_id" => tenant} ->
       CommaWeb.SubscriptionAccounts.begin_oauth(tenant, conn.body_params)
     end)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/subscription-accounts/oauth/:id" do
-    with_subscription_accounts(conn, workspace_id, fn tenant ->
+  post "/v1/comma/workspaces/:workspace_id/subscription-accounts/oauth/:id",
+    private: %{workspace_capability: :personal_llm_accounts} do
+    with_subscription_accounts(conn, workspace_id, fn %{"salix_tenant_id" => tenant} ->
       CommaWeb.SubscriptionAccounts.complete_oauth(tenant, id, conn.body_params)
     end)
   end
 
-  get "/v1/comma/workspaces/:workspace_id/agent-models" do
+  get "/v1/comma/workspaces/:workspace_id/agent-models",
+    private: %{workspace_capability: :workspace} do
     with_user(conn, fn user, session ->
       with :ok <- full_workspace_session(session),
-           {:ok, workspace} <- Comma.Workspaces.authorize(user, session, workspace_id),
+           {:ok, workspace} <- authorize_workspace_route(conn, user, session, workspace_id),
            {:ok, result} <- Comma.Salix.Client.get_workspace_agent_models(workspace) do
         conn |> put_resp_header("cache-control", "no-store") |> send_json(200, result)
       else
@@ -2857,10 +3098,11 @@ defmodule CommaWeb.Router do
 
   # Kept only for old clients: desktop apps already shipped page through the
   # Workspace's Workers here. Settings > Models lists none now.
-  get "/v1/comma/workspaces/:workspace_id/agent-models/workers" do
+  get "/v1/comma/workspaces/:workspace_id/agent-models/workers",
+    private: %{workspace_capability: :workspace} do
     with_user(conn, fn user, session ->
       with :ok <- full_workspace_session(session),
-           {:ok, _workspace} <- Comma.Workspaces.authorize(user, session, workspace_id) do
+           {:ok, _workspace} <- authorize_workspace_route(conn, user, session, workspace_id) do
         conn
         |> put_resp_header("cache-control", "no-store")
         |> send_json(200, CommaWeb.SalixClient.empty_worker_page())
@@ -2870,10 +3112,11 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  put "/v1/comma/workspaces/:workspace_id/task-model" do
+  put "/v1/comma/workspaces/:workspace_id/task-model",
+    private: %{workspace_capability: :workspace} do
     with_user(conn, fn user, session ->
       with :ok <- full_workspace_session(session),
-           {:ok, workspace} <- Comma.Workspaces.authorize(user, session, workspace_id),
+           {:ok, workspace} <- authorize_workspace_route(conn, user, session, workspace_id),
            {:ok, result} <-
              CommaWeb.SalixClient.update_workspace_task_model(
                workspace,
@@ -2886,10 +3129,11 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  put "/v1/comma/workspaces/:workspace_id/reply-style" do
+  put "/v1/comma/workspaces/:workspace_id/reply-style",
+    private: %{workspace_capability: :workspace} do
     with_user(conn, fn user, session ->
       with :ok <- full_workspace_session(session),
-           {:ok, workspace} <- Comma.Workspaces.authorize(user, session, workspace_id),
+           {:ok, workspace} <- authorize_workspace_route(conn, user, session, workspace_id),
            {:ok, result} <-
              CommaWeb.SalixClient.update_workspace_reply_style(
                workspace,
@@ -2902,12 +3146,13 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  put "/v1/comma/workspaces/:workspace_id/task-place" do
+  put "/v1/comma/workspaces/:workspace_id/task-place",
+    private: %{workspace_capability: :workspace} do
     with_user(conn, fn user, session ->
       place = conn.body_params["place"]
 
       with :ok <- full_workspace_session(session),
-           {:ok, workspace} <- Comma.Workspaces.authorize(user, session, workspace_id),
+           {:ok, workspace} <- authorize_workspace_route(conn, user, session, workspace_id),
            :ok <- workspace_station(user, session, workspace_id, place),
            {:ok, result} <- CommaWeb.SalixClient.update_workspace_task_place(workspace, place) do
         conn |> put_resp_header("cache-control", "no-store") |> send_json(200, result)
@@ -2917,10 +3162,11 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  put "/v1/comma/workspaces/:workspace_id/agents/:agent_id/model" do
+  put "/v1/comma/workspaces/:workspace_id/agents/:agent_id/model",
+    private: %{workspace_capability: :workspace} do
     with_user(conn, fn user, session ->
       with :ok <- full_workspace_session(session),
-           {:ok, workspace} <- Comma.Workspaces.authorize(user, session, workspace_id),
+           {:ok, workspace} <- authorize_workspace_route(conn, user, session, workspace_id),
            {:ok, result} <-
              CommaWeb.SalixClient.update_user_workspace_agent_selection(
                workspace,
@@ -2934,10 +3180,11 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  patch "/v1/comma/workspaces/:workspace_id/agents/:agent_id" do
+  patch "/v1/comma/workspaces/:workspace_id/agents/:agent_id",
+    private: %{workspace_capability: :workspace} do
     with_user(conn, fn user, session ->
       with :ok <- full_workspace_session(session),
-           {:ok, workspace} <- Comma.Workspaces.authorize(user, session, workspace_id),
+           {:ok, workspace} <- authorize_workspace_route(conn, user, session, workspace_id),
            {:ok, result} <-
              CommaWeb.SalixClient.rename_workspace_agent(
                workspace,
@@ -2951,7 +3198,7 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  get "/v1/comma/workspaces/:workspace_id/integrations/linear" do
+  get "/v1/comma/workspaces/:workspace_id/integrations/linear", workspace_policy: :operation do
     with_user(conn, fn user, session ->
       case CommaWeb.LinearIntegration.state(user, session, workspace_id) do
         {:ok, state} -> send_json(conn, 200, state)
@@ -2960,7 +3207,8 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/integrations/linear/connect" do
+  post "/v1/comma/workspaces/:workspace_id/integrations/linear/connect",
+    workspace_policy: :operation do
     with_user(conn, fn user, session ->
       case CommaWeb.LinearIntegration.start_connect(
              user,
@@ -2974,7 +3222,7 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  patch "/v1/comma/workspaces/:workspace_id/integrations/linear" do
+  patch "/v1/comma/workspaces/:workspace_id/integrations/linear", workspace_policy: :operation do
     with_user(conn, fn user, session ->
       case CommaWeb.LinearIntegration.update_settings(
              user,
@@ -2988,7 +3236,7 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  delete "/v1/comma/workspaces/:workspace_id/integrations/linear" do
+  delete "/v1/comma/workspaces/:workspace_id/integrations/linear", workspace_policy: :operation do
     conn = fetch_query_params(conn)
     scope = conn.query_params["scope"] || "member"
 
@@ -3000,7 +3248,7 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  get "/v1/comma/workspaces/:workspace_id/integrations/telegram" do
+  get "/v1/comma/workspaces/:workspace_id/integrations/telegram", workspace_policy: :operation do
     with_user(conn, fn user, session ->
       case CommaWeb.TelegramIntegration.state(user, session, workspace_id) do
         {:ok, state} -> send_json(conn, 200, state)
@@ -3009,7 +3257,8 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/integrations/telegram/connect" do
+  post "/v1/comma/workspaces/:workspace_id/integrations/telegram/connect",
+    workspace_policy: :operation do
     with_user(conn, fn user, session ->
       case CommaWeb.TelegramIntegration.start_connect(
              user,
@@ -3023,7 +3272,8 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  delete "/v1/comma/workspaces/:workspace_id/integrations/telegram/connect" do
+  delete "/v1/comma/workspaces/:workspace_id/integrations/telegram/connect",
+    workspace_policy: :operation do
     with_user(conn, fn user, session ->
       case Comma.TelegramLinks.cancel_attempt(
              user,
@@ -3037,7 +3287,8 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  delete "/v1/comma/workspaces/:workspace_id/integrations/telegram" do
+  delete "/v1/comma/workspaces/:workspace_id/integrations/telegram",
+    workspace_policy: :operation do
     with_user(conn, fn user, session ->
       case CommaWeb.TelegramIntegration.disconnect(user, session, workspace_id) do
         {:ok, result} -> send_json(conn, 200, result)
@@ -3046,13 +3297,14 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  get "/v1/comma/workspaces/:workspace_id/integrations/wechat" do
+  get "/v1/comma/workspaces/:workspace_id/integrations/wechat", workspace_policy: :operation do
     with_user(conn, fn user, session ->
       wechat_result(conn, CommaWeb.WeChatIntegration.state(user, session, workspace_id))
     end)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/integrations/wechat/connect" do
+  post "/v1/comma/workspaces/:workspace_id/integrations/wechat/connect",
+    workspace_policy: :operation do
     with_user(conn, fn user, session ->
       wechat_result(
         conn,
@@ -3062,7 +3314,8 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/integrations/wechat/connect/poll" do
+  post "/v1/comma/workspaces/:workspace_id/integrations/wechat/connect/poll",
+    workspace_policy: :operation do
     with_user(conn, fn user, session ->
       wechat_result(
         conn,
@@ -3077,7 +3330,8 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  delete "/v1/comma/workspaces/:workspace_id/integrations/wechat/connect" do
+  delete "/v1/comma/workspaces/:workspace_id/integrations/wechat/connect",
+    workspace_policy: :operation do
     with_user(conn, fn user, session ->
       wechat_result(
         conn,
@@ -3091,13 +3345,13 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  delete "/v1/comma/workspaces/:workspace_id/integrations/wechat" do
+  delete "/v1/comma/workspaces/:workspace_id/integrations/wechat", workspace_policy: :operation do
     with_user(conn, fn user, session ->
       wechat_result(conn, CommaWeb.WeChatIntegration.disconnect(user, session, workspace_id))
     end)
   end
 
-  get "/v1/comma/workspaces/:workspace_id/integrations/imessage" do
+  get "/v1/comma/workspaces/:workspace_id/integrations/imessage", workspace_policy: :operation do
     with_user(conn, fn user, session ->
       case CommaWeb.IMessageIntegration.state(user, session, workspace_id) do
         {:ok, state} -> send_json(conn, 200, state)
@@ -3106,7 +3360,8 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/integrations/imessage/connect" do
+  post "/v1/comma/workspaces/:workspace_id/integrations/imessage/connect",
+    workspace_policy: :operation do
     with_user(conn, fn user, session ->
       case CommaWeb.IMessageIntegration.start_connect(
              user,
@@ -3120,7 +3375,8 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  delete "/v1/comma/workspaces/:workspace_id/integrations/imessage/connect" do
+  delete "/v1/comma/workspaces/:workspace_id/integrations/imessage/connect",
+    workspace_policy: :operation do
     with_user(conn, fn user, session ->
       case Comma.IMessageLinks.cancel_attempt(
              user,
@@ -3134,7 +3390,8 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  delete "/v1/comma/workspaces/:workspace_id/integrations/imessage" do
+  delete "/v1/comma/workspaces/:workspace_id/integrations/imessage",
+    workspace_policy: :operation do
     with_user(conn, fn user, session ->
       case CommaWeb.IMessageIntegration.disconnect(user, session, workspace_id) do
         {:ok, result} -> send_json(conn, 200, result)
@@ -3143,7 +3400,7 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  get "/v1/comma/workspaces/:workspace_id/integrations/line" do
+  get "/v1/comma/workspaces/:workspace_id/integrations/line", workspace_policy: :operation do
     with_user(conn, fn user, session ->
       case CommaWeb.LineIntegration.state(user, session, workspace_id) do
         {:ok, state} -> send_json(conn, 200, state)
@@ -3152,7 +3409,8 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/integrations/line/connect" do
+  post "/v1/comma/workspaces/:workspace_id/integrations/line/connect",
+    workspace_policy: :operation do
     with_user(conn, fn user, session ->
       case CommaWeb.LineIntegration.start_connect(user, session, workspace_id) do
         {:ok, attempt} -> send_json(conn, 201, attempt)
@@ -3161,7 +3419,8 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  delete "/v1/comma/workspaces/:workspace_id/integrations/line/connect" do
+  delete "/v1/comma/workspaces/:workspace_id/integrations/line/connect",
+    workspace_policy: :operation do
     with_user(conn, fn user, session ->
       case CommaWeb.LineIntegration.cancel_connect(user, session, workspace_id) do
         {:ok, :ok} -> send_json(conn, 200, %{"cancelled" => true})
@@ -3170,7 +3429,7 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  delete "/v1/comma/workspaces/:workspace_id/integrations/line" do
+  delete "/v1/comma/workspaces/:workspace_id/integrations/line", workspace_policy: :operation do
     with_user(conn, fn user, session ->
       case CommaWeb.LineIntegration.disconnect(user, session, workspace_id) do
         {:ok, result} -> send_json(conn, 200, result)
@@ -3210,7 +3469,7 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  get "/v1/comma/workspaces/:workspace_id/devices" do
+  get "/v1/comma/workspaces/:workspace_id/devices", workspace_policy: :operation do
     with_user(conn, fn user, session ->
       case Comma.Devices.computers(user, session, workspace_id, conn.query_params) do
         {:ok, page} -> send_json(conn, 200, page)
@@ -3219,7 +3478,7 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  get "/v1/comma/workspaces/:workspace_id/devices/:device_id" do
+  get "/v1/comma/workspaces/:workspace_id/devices/:device_id", workspace_policy: :operation do
     with_user(conn, fn user, session ->
       case Comma.Devices.get(user, session, workspace_id, device_id) do
         {:ok, device} -> send_json(conn, 200, device)
@@ -3228,7 +3487,8 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/devices/:device_id/probe" do
+  post "/v1/comma/workspaces/:workspace_id/devices/:device_id/probe",
+    workspace_policy: :operation do
     with_user(conn, fn user, session ->
       case Comma.Devices.probe(user, session, workspace_id, device_id) do
         {:ok, device} -> send_json(conn, 200, device)
@@ -3237,7 +3497,7 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  put "/v1/comma/workspaces/:workspace_id/devices/:device_id" do
+  put "/v1/comma/workspaces/:workspace_id/devices/:device_id", workspace_policy: :operation do
     with_user(conn, fn user, session ->
       case Comma.Devices.rename(user, session, workspace_id, device_id, conn.body_params || %{}) do
         {:ok, device} -> send_json(conn, 200, device)
@@ -3246,7 +3506,7 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  delete "/v1/comma/workspaces/:workspace_id/devices/:device_id" do
+  delete "/v1/comma/workspaces/:workspace_id/devices/:device_id", workspace_policy: :operation do
     with_user(conn, fn user, session ->
       case Comma.Devices.remove(user, session, workspace_id, device_id) do
         {:ok, result} -> send_json(conn, 200, result)
@@ -3255,7 +3515,8 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  put "/v1/comma/workspaces/:workspace_id/devices/:device_id/access" do
+  put "/v1/comma/workspaces/:workspace_id/devices/:device_id/access",
+    workspace_policy: :operation do
     with_user(conn, fn user, session ->
       case Comma.Devices.set_access(
              user,
@@ -3270,9 +3531,11 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/connector-token" do
+  post "/v1/comma/workspaces/:workspace_id/connector-token",
+    private: %{workspace_capability: :local_computers} do
     with_user(conn, fn user, session ->
       case create_workspace_connector_token(
+             conn,
              user,
              session,
              workspace_id,
@@ -3285,9 +3548,16 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  delete "/v1/comma/workspaces/:workspace_id/connector-token" do
+  delete "/v1/comma/workspaces/:workspace_id/connector-token",
+    private: %{workspace_capability: :workspace} do
     with_user(conn, fn user, session ->
-      case revoke_workspace_connector_token(user, session, workspace_id, conn.body_params || %{}) do
+      case revoke_workspace_connector_token(
+             conn,
+             user,
+             session,
+             workspace_id,
+             conn.body_params || %{}
+           ) do
         :ok -> send_json(conn, 200, %{"revoked" => true})
         {:error, reason} -> comma_error(conn, reason)
       end
@@ -3299,7 +3569,8 @@ defmodule CommaWeb.Router do
   # Keys that let an external service post to this workspace's Router. The
   # workspace's default group owns them; the signed-in user is the creator the
   # key acts as.
-  get "/v1/comma/workspaces/:workspace_id/router-api-keys" do
+  get "/v1/comma/workspaces/:workspace_id/router-api-keys",
+    private: %{workspace_capability: :workspace} do
     with_router_api_keys(conn, workspace_id, fn workspace, _user ->
       Salix.Control.GroupApiKeys.list(
         workspace["default_group_id"],
@@ -3308,7 +3579,8 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/router-api-keys" do
+  post "/v1/comma/workspaces/:workspace_id/router-api-keys",
+    private: %{workspace_capability: :workspace} do
     with_router_api_keys(conn, workspace_id, 201, fn workspace, user ->
       Salix.Control.GroupApiKeys.create(
         workspace["default_group_id"],
@@ -3319,7 +3591,8 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  patch "/v1/comma/workspaces/:workspace_id/router-api-keys/:key_id" do
+  patch "/v1/comma/workspaces/:workspace_id/router-api-keys/:key_id",
+    private: %{workspace_capability: :workspace} do
     with_router_api_keys(conn, workspace_id, fn workspace, _user ->
       Salix.Control.GroupApiKeys.update(
         workspace["default_group_id"],
@@ -3330,7 +3603,8 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  delete "/v1/comma/workspaces/:workspace_id/router-api-keys/:key_id" do
+  delete "/v1/comma/workspaces/:workspace_id/router-api-keys/:key_id",
+    private: %{workspace_capability: :workspace} do
     with_router_api_keys(conn, workspace_id, fn workspace, _user ->
       case Salix.Control.GroupApiKeys.delete(
              workspace["default_group_id"],
@@ -3348,7 +3622,8 @@ defmodule CommaWeb.Router do
   # Voice agent API keys are the `voice` kind of the same Group API Key record
   # as inbound keys. A voice key opens only the voice readiness and session
   # routes of the workspace's default group; it acts as the signed-in creator.
-  get "/v1/comma/workspaces/:workspace_id/voice-api-keys" do
+  get "/v1/comma/workspaces/:workspace_id/voice-api-keys",
+    private: %{workspace_capability: :voice} do
     with_voice_api_keys(conn, workspace_id, fn workspace, _user ->
       Salix.Control.GroupApiKeys.list(
         workspace["default_group_id"],
@@ -3358,7 +3633,8 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/voice-api-keys" do
+  post "/v1/comma/workspaces/:workspace_id/voice-api-keys",
+    private: %{workspace_capability: :voice} do
     with_voice_api_keys(conn, workspace_id, 201, fn workspace, user ->
       Salix.Control.GroupApiKeys.create(
         workspace["default_group_id"],
@@ -3370,7 +3646,8 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  patch "/v1/comma/workspaces/:workspace_id/voice-api-keys/:key_id" do
+  patch "/v1/comma/workspaces/:workspace_id/voice-api-keys/:key_id",
+    private: %{workspace_capability: :voice} do
     with_voice_api_keys(conn, workspace_id, fn workspace, _user ->
       Salix.Control.GroupApiKeys.update(
         workspace["default_group_id"],
@@ -3382,7 +3659,8 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  delete "/v1/comma/workspaces/:workspace_id/voice-api-keys/:key_id" do
+  delete "/v1/comma/workspaces/:workspace_id/voice-api-keys/:key_id",
+    private: %{workspace_capability: :voice} do
     with_voice_api_keys(conn, workspace_id, fn workspace, _user ->
       case Salix.Control.GroupApiKeys.delete(
              workspace["default_group_id"],
@@ -3399,7 +3677,8 @@ defmodule CommaWeb.Router do
   # The caller numbers verified for the workspace's default group, the
   # platform lines they call, their PINs and the platform readiness. An SMS
   # code proves each number; the PIN hash never leaves Salix.
-  get "/v1/comma/workspaces/:workspace_id/integrations/voice" do
+  get "/v1/comma/workspaces/:workspace_id/integrations/voice",
+    private: %{workspace_capability: :voice} do
     with_voice_numbers(conn, workspace_id, fn workspace, _user ->
       Salix.Control.VoiceNumbers.status(
         workspace["default_group_id"],
@@ -3408,7 +3687,8 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/integrations/voice/numbers/verify-start" do
+  post "/v1/comma/workspaces/:workspace_id/integrations/voice/numbers/verify-start",
+    private: %{workspace_capability: :voice} do
     with_voice_numbers(conn, workspace_id, fn workspace, _user ->
       Salix.Control.VoiceNumbers.verify_start(
         workspace["default_group_id"],
@@ -3418,7 +3698,8 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/integrations/voice/numbers/verify-check" do
+  post "/v1/comma/workspaces/:workspace_id/integrations/voice/numbers/verify-check",
+    private: %{workspace_capability: :voice} do
     with_voice_numbers(conn, workspace_id, fn workspace, _user ->
       Salix.Control.VoiceNumbers.verify_check(
         workspace["default_group_id"],
@@ -3428,7 +3709,8 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  delete "/v1/comma/workspaces/:workspace_id/integrations/voice/numbers/:e164" do
+  delete "/v1/comma/workspaces/:workspace_id/integrations/voice/numbers/:e164",
+    private: %{workspace_capability: :voice} do
     with_voice_numbers(conn, workspace_id, fn workspace, _user ->
       Salix.Control.VoiceNumbers.remove_number(
         workspace["default_group_id"],
@@ -3438,7 +3720,8 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  put "/v1/comma/workspaces/:workspace_id/integrations/voice/pin" do
+  put "/v1/comma/workspaces/:workspace_id/integrations/voice/pin",
+    private: %{workspace_capability: :voice} do
     with_voice_numbers(conn, workspace_id, fn workspace, _user ->
       Salix.Control.VoiceNumbers.set_pin(
         workspace["default_group_id"],
@@ -3450,7 +3733,8 @@ defmodule CommaWeb.Router do
 
   # The call preferences: the voice calls speak with and whether they speak
   # as the Router (docs/messaging-voice.md#call-preferences).
-  put "/v1/comma/workspaces/:workspace_id/integrations/voice/preferences" do
+  put "/v1/comma/workspaces/:workspace_id/integrations/voice/preferences",
+    private: %{workspace_capability: :voice} do
     with_voice_numbers(conn, workspace_id, fn workspace, _user ->
       Salix.Control.VoiceNumbers.set_preferences(
         workspace["default_group_id"],
@@ -3460,7 +3744,8 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/integrations/voice/custom-voice" do
+  post "/v1/comma/workspaces/:workspace_id/integrations/voice/custom-voice",
+    private: %{workspace_capability: :voice} do
     with_voice_numbers(conn, workspace_id, fn workspace, _user ->
       Salix.Control.VoiceNumbers.create_custom_voice(
         workspace["default_group_id"],
@@ -3471,7 +3756,8 @@ defmodule CommaWeb.Router do
   end
 
   # A short spoken sample of a call voice, as base64 WAV.
-  post "/v1/comma/workspaces/:workspace_id/integrations/voice/preview" do
+  post "/v1/comma/workspaces/:workspace_id/integrations/voice/preview",
+    private: %{workspace_capability: :voice} do
     with_workspace_voice(
       conn,
       workspace_id,
@@ -3494,13 +3780,15 @@ defmodule CommaWeb.Router do
   # The Signal chats connected to the workspace's default group. A connection
   # code is shown once; the user sends it on Signal to the workspace's Signal
   # number. The workspace may set its own number, overriding the platform one.
-  get "/v1/comma/workspaces/:workspace_id/integrations/signal" do
+  get "/v1/comma/workspaces/:workspace_id/integrations/signal",
+    private: %{workspace_capability: :personal_im} do
     with_workspace_signal(conn, workspace_id, fn workspace, _user ->
       Salix.Control.Signal.status(workspace["default_group_id"], workspace["salix_tenant_id"])
     end)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/integrations/signal/claims" do
+  post "/v1/comma/workspaces/:workspace_id/integrations/signal/claims",
+    private: %{workspace_capability: :personal_im} do
     with_workspace_signal(conn, workspace_id, fn workspace, user ->
       Salix.Control.Signal.start_claim(
         workspace["default_group_id"],
@@ -3510,7 +3798,8 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  delete "/v1/comma/workspaces/:workspace_id/integrations/signal/claims/:claim_id" do
+  delete "/v1/comma/workspaces/:workspace_id/integrations/signal/claims/:claim_id",
+    private: %{workspace_capability: :personal_im} do
     with_workspace_signal(conn, workspace_id, fn workspace, _user ->
       Salix.Control.Signal.cancel_claim(
         workspace["default_group_id"],
@@ -3520,7 +3809,8 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  delete "/v1/comma/workspaces/:workspace_id/integrations/signal/bindings/:binding_id" do
+  delete "/v1/comma/workspaces/:workspace_id/integrations/signal/bindings/:binding_id",
+    private: %{workspace_capability: :personal_im} do
     with_workspace_signal(conn, workspace_id, fn workspace, _user ->
       Salix.Control.Signal.remove_binding(
         workspace["default_group_id"],
@@ -3530,13 +3820,15 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  get "/v1/comma/workspaces/:workspace_id/integrations/signal/number" do
+  get "/v1/comma/workspaces/:workspace_id/integrations/signal/number",
+    private: %{workspace_capability: :personal_im} do
     with_workspace_signal(conn, workspace_id, fn workspace, _user ->
       Salix.Control.Signal.tenant_number(workspace["salix_tenant_id"])
     end)
   end
 
-  put "/v1/comma/workspaces/:workspace_id/integrations/signal/number" do
+  put "/v1/comma/workspaces/:workspace_id/integrations/signal/number",
+    private: %{workspace_capability: :personal_im} do
     with_workspace_signal(conn, workspace_id, fn workspace, _user ->
       Salix.Control.Signal.put_tenant_number(workspace["salix_tenant_id"], %{
         "number" => signal_number_param(conn.body_params)
@@ -3547,13 +3839,15 @@ defmodule CommaWeb.Router do
   # Settings › Tailscale: the workspace Group's node in the owner's own
   # tailnet (SalixAgent.Tailnet). The login link is in the status while the
   # node waits for a tailnet admin.
-  get "/v1/comma/workspaces/:workspace_id/integrations/tailnet" do
+  get "/v1/comma/workspaces/:workspace_id/integrations/tailnet",
+    private: %{workspace_capability: :workspace} do
     with_workspace_tailnet(conn, workspace_id, fn workspace, _user ->
       Salix.Control.Tailnet.status(workspace["default_group_id"], workspace["salix_tenant_id"])
     end)
   end
 
-  put "/v1/comma/workspaces/:workspace_id/integrations/tailnet" do
+  put "/v1/comma/workspaces/:workspace_id/integrations/tailnet",
+    private: %{workspace_capability: :workspace} do
     with_workspace_tailnet(conn, workspace_id, fn workspace, user ->
       Salix.Control.Tailnet.connect(
         workspace["default_group_id"],
@@ -3564,7 +3858,8 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  delete "/v1/comma/workspaces/:workspace_id/integrations/tailnet" do
+  delete "/v1/comma/workspaces/:workspace_id/integrations/tailnet",
+    private: %{workspace_capability: :workspace} do
     with_workspace_tailnet(conn, workspace_id, fn workspace, user ->
       Salix.Control.Tailnet.disconnect(
         workspace["default_group_id"],
@@ -3574,7 +3869,8 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  get "/v1/comma/workspaces/:workspace_id/integrations/tailnet/peers" do
+  get "/v1/comma/workspaces/:workspace_id/integrations/tailnet/peers",
+    private: %{workspace_capability: :workspace} do
     cursor = parse_int(conn.query_params["cursor"], 0)
 
     with_workspace_tailnet(conn, workspace_id, fn workspace, _user ->
@@ -3610,9 +3906,11 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/local-file-refs" do
+  post "/v1/comma/workspaces/:workspace_id/local-file-refs",
+    private: %{workspace_capability: :local_computers} do
     with_user(conn, fn user, session ->
       case register_workspace_local_file_ref(
+             conn,
              user,
              session,
              workspace_id,
@@ -3624,7 +3922,7 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  get "/v1/comma/workspaces/:workspace_id/compute" do
+  get "/v1/comma/workspaces/:workspace_id/compute", workspace_policy: :operation do
     with_user(conn, fn user, session ->
       case compute_page_options(conn.query_params) do
         {:ok, options} ->
@@ -3639,7 +3937,8 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  get "/v1/comma/workspaces/:workspace_id/compute/requests/:request_id" do
+  get "/v1/comma/workspaces/:workspace_id/compute/requests/:request_id",
+    workspace_policy: :operation do
     with_user(conn, fn user, session ->
       case Comma.Compute.get_creation(user, session, workspace_id, request_id) do
         {:ok, result} -> send_json(conn, 200, result)
@@ -3648,7 +3947,7 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/compute/environments" do
+  post "/v1/comma/workspaces/:workspace_id/compute/environments", workspace_policy: :operation do
     with_user(conn, fn user, session ->
       case Comma.Compute.create_environment(user, session, workspace_id, conn.body_params || %{}) do
         {:ok, result} -> send_json(conn, 201, result)
@@ -3657,7 +3956,7 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/compute/workloads" do
+  post "/v1/comma/workspaces/:workspace_id/compute/workloads", workspace_policy: :operation do
     with_user(conn, fn user, session ->
       case Comma.Compute.create_workload(user, session, workspace_id, conn.body_params || %{}) do
         {:ok, result} -> send_json(conn, 201, result)
@@ -3666,7 +3965,8 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  get "/v1/comma/workspaces/:workspace_id/compute/workloads/:workload_id" do
+  get "/v1/comma/workspaces/:workspace_id/compute/workloads/:workload_id",
+    workspace_policy: :operation do
     with_user(conn, fn user, session ->
       case Comma.Compute.get_workload(user, session, workspace_id, workload_id) do
         {:ok, result} -> send_json(conn, 200, result)
@@ -3675,7 +3975,8 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  patch "/v1/comma/workspaces/:workspace_id/compute/workloads/:workload_id" do
+  patch "/v1/comma/workspaces/:workspace_id/compute/workloads/:workload_id",
+    workspace_policy: :operation do
     with_user(conn, fn user, session ->
       case Comma.Compute.rename_workload(
              user,
@@ -3690,7 +3991,8 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/compute/workloads/:workload_id/retry" do
+  post "/v1/comma/workspaces/:workspace_id/compute/workloads/:workload_id/retry",
+    workspace_policy: :operation do
     with_user(conn, fn user, session ->
       case Comma.Compute.retry_workload(
              user,
@@ -3705,7 +4007,8 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/compute/workloads/:workload_id/deletion" do
+  post "/v1/comma/workspaces/:workspace_id/compute/workloads/:workload_id/deletion",
+    workspace_policy: :operation do
     with_user(conn, fn user, session ->
       case Comma.Compute.delete_workload(
              user,
@@ -3720,7 +4023,7 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/compute/grants" do
+  post "/v1/comma/workspaces/:workspace_id/compute/grants", workspace_policy: :operation do
     with_user(conn, fn user, session ->
       case Comma.Compute.issue_grant(user, session, workspace_id, conn.body_params || %{}) do
         {:ok, result} -> send_json(conn, 201, result)
@@ -3729,7 +4032,8 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/compute-nodes/agent-vmm/install-commands" do
+  post "/v1/comma/workspaces/:workspace_id/compute-nodes/agent-vmm/install-commands",
+    workspace_policy: :operation do
     conn = put_resp_header(conn, "cache-control", "no-store")
 
     with_user(conn, fn user, session ->
@@ -3750,7 +4054,8 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/compute-nodes/agent-vmm/registrations" do
+  post "/v1/comma/workspaces/:workspace_id/compute-nodes/agent-vmm/registrations",
+    workspace_policy: :operation do
     conn = put_resp_header(conn, "cache-control", "no-store")
 
     with_user(conn, fn user, session ->
@@ -3770,7 +4075,8 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/compute-nodes/agent-vmm/local-mappings" do
+  post "/v1/comma/workspaces/:workspace_id/compute-nodes/agent-vmm/local-mappings",
+    workspace_policy: :operation do
     conn = put_resp_header(conn, "cache-control", "no-store")
 
     with_user(conn, fn user, session ->
@@ -3781,7 +4087,8 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/compute-nodes/agent-vmm/local-workloads" do
+  post "/v1/comma/workspaces/:workspace_id/compute-nodes/agent-vmm/local-workloads",
+    workspace_policy: :operation do
     conn = put_resp_header(conn, "cache-control", "no-store")
 
     with_user(conn, fn user, session ->
@@ -3798,7 +4105,8 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/compute-nodes/agent-vmm/recovery/candidates" do
+  post "/v1/comma/workspaces/:workspace_id/compute-nodes/agent-vmm/recovery/candidates",
+    workspace_policy: :operation do
     conn = put_resp_header(conn, "cache-control", "no-store")
 
     with_user(conn, fn user, session ->
@@ -3814,7 +4122,8 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/compute-nodes/agent-vmm/registrations/:registration_id/recovery/challenge" do
+  post "/v1/comma/workspaces/:workspace_id/compute-nodes/agent-vmm/registrations/:registration_id/recovery/challenge",
+    workspace_policy: :operation do
     conn = put_resp_header(conn, "cache-control", "no-store")
 
     with_user(conn, fn user, session ->
@@ -3831,7 +4140,8 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/compute-nodes/agent-vmm/registrations/requests/:request_id/cancel" do
+  post "/v1/comma/workspaces/:workspace_id/compute-nodes/agent-vmm/registrations/requests/:request_id/cancel",
+    workspace_policy: :operation do
     conn = put_resp_header(conn, "cache-control", "no-store")
 
     with_user(conn, fn user, session ->
@@ -3842,7 +4152,8 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  get "/v1/comma/workspaces/:workspace_id/compute-nodes/agent-vmm/registrations/requests/:request_id" do
+  get "/v1/comma/workspaces/:workspace_id/compute-nodes/agent-vmm/registrations/requests/:request_id",
+    workspace_policy: :operation do
     conn = put_resp_header(conn, "cache-control", "no-store")
 
     with_user(conn, fn user, session ->
@@ -3863,7 +4174,8 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  get "/v1/comma/workspaces/:workspace_id/compute-nodes/agent-vmm/registrations/:registration_id" do
+  get "/v1/comma/workspaces/:workspace_id/compute-nodes/agent-vmm/registrations/:registration_id",
+    workspace_policy: :operation do
     conn = put_resp_header(conn, "cache-control", "no-store")
 
     with_user(conn, fn user, session ->
@@ -3874,7 +4186,8 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/compute-nodes/agent-vmm/registrations/:registration_id/retry" do
+  post "/v1/comma/workspaces/:workspace_id/compute-nodes/agent-vmm/registrations/:registration_id/retry",
+    workspace_policy: :operation do
     conn = put_resp_header(conn, "cache-control", "no-store")
 
     with_user(conn, fn user, session ->
@@ -3891,7 +4204,8 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/compute-nodes/agent-vmm/registrations/:registration_id/revoke" do
+  post "/v1/comma/workspaces/:workspace_id/compute-nodes/agent-vmm/registrations/:registration_id/revoke",
+    workspace_policy: :operation do
     conn = put_resp_header(conn, "cache-control", "no-store")
 
     with_user(conn, fn user, session ->
@@ -3902,7 +4216,8 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/compute-nodes/agent-vmm/registrations/:registration_id/enable" do
+  post "/v1/comma/workspaces/:workspace_id/compute-nodes/agent-vmm/registrations/:registration_id/enable",
+    workspace_policy: :operation do
     conn = put_resp_header(conn, "cache-control", "no-store")
 
     with_user(conn, fn user, session ->
@@ -3919,7 +4234,8 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/compute-nodes/agent-vmm/registrations/:registration_id/initialize-workload" do
+  post "/v1/comma/workspaces/:workspace_id/compute-nodes/agent-vmm/registrations/:registration_id/initialize-workload",
+    workspace_policy: :operation do
     conn = put_resp_header(conn, "cache-control", "no-store")
 
     with_user(conn, fn user, session ->
@@ -3935,7 +4251,8 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/compute-nodes/agent-vmm/registrations/:registration_id/disable" do
+  post "/v1/comma/workspaces/:workspace_id/compute-nodes/agent-vmm/registrations/:registration_id/disable",
+    workspace_policy: :operation do
     conn = put_resp_header(conn, "cache-control", "no-store")
 
     with_user(conn, fn user, session ->
@@ -3952,7 +4269,8 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/compute-nodes/agent-vmm/registrations/:registration_id/recovery" do
+  post "/v1/comma/workspaces/:workspace_id/compute-nodes/agent-vmm/registrations/:registration_id/recovery",
+    workspace_policy: :operation do
     conn = put_resp_header(conn, "cache-control", "no-store")
 
     with_user(conn, fn user, session ->
@@ -3979,7 +4297,8 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  put "/v1/comma/workspaces/:workspace_id/compute/environments/:environment_id/retention" do
+  put "/v1/comma/workspaces/:workspace_id/compute/environments/:environment_id/retention",
+    workspace_policy: :operation do
     with_user(conn, fn user, session ->
       case Comma.Compute.retain(
              user,
@@ -3994,7 +4313,8 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/compute/environments/:environment_id/drain" do
+  post "/v1/comma/workspaces/:workspace_id/compute/environments/:environment_id/drain",
+    workspace_policy: :operation do
     with_user(conn, fn user, session ->
       case Comma.Compute.drain(
              user,
@@ -4009,7 +4329,8 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/compute/environments/:environment_id/revoke" do
+  post "/v1/comma/workspaces/:workspace_id/compute/environments/:environment_id/revoke",
+    workspace_policy: :operation do
     with_user(conn, fn user, session ->
       case Comma.Compute.revoke(
              user,
@@ -4076,7 +4397,7 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  get "/v1/comma/workspaces/:workspace_id/skills" do
+  get "/v1/comma/workspaces/:workspace_id/skills", workspace_policy: :operation do
     with_user(conn, fn user, session ->
       with :ok <- full_workspace_session(session),
            {:ok, skills} <- Comma.Skills.list(user, session, workspace_id) do
@@ -4087,7 +4408,7 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  get "/v1/comma/workspaces/:workspace_id/skills/:skill_id/file" do
+  get "/v1/comma/workspaces/:workspace_id/skills/:skill_id/file", workspace_policy: :operation do
     with_user(conn, fn user, session ->
       with :ok <- full_workspace_session(session),
            path when is_binary(path) <- conn.query_params["path"],
@@ -4100,7 +4421,7 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  get "/v1/comma/workspaces/:workspace_id/skills/:skill_id" do
+  get "/v1/comma/workspaces/:workspace_id/skills/:skill_id", workspace_policy: :operation do
     with_user(conn, fn user, session ->
       with :ok <- full_workspace_session(session),
            {:ok, skill} <- Comma.Skills.get(user, session, workspace_id, skill_id) do
@@ -4111,7 +4432,7 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  get "/v1/comma/workspaces/:workspace_id/plugins" do
+  get "/v1/comma/workspaces/:workspace_id/plugins", workspace_policy: :operation do
     with_user(conn, fn user, session ->
       with :ok <- full_workspace_session(session),
            :ok <-
@@ -4129,7 +4450,7 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  get "/v1/comma/workspaces/:workspace_id/mcp-servers" do
+  get "/v1/comma/workspaces/:workspace_id/mcp-servers", workspace_policy: :operation do
     with_user(conn, fn user, session ->
       with :ok <- full_workspace_session(session),
            {:ok, servers} <- CommaWeb.McpServers.list(user, session, workspace_id) do
@@ -4140,7 +4461,7 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/mcp-servers" do
+  post "/v1/comma/workspaces/:workspace_id/mcp-servers", workspace_policy: :operation do
     with_user(conn, fn user, session ->
       with :ok <- full_workspace_session(session),
            {:ok, servers} <-
@@ -4152,7 +4473,8 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/mcp-servers/:server_id/connect" do
+  post "/v1/comma/workspaces/:workspace_id/mcp-servers/:server_id/connect",
+    workspace_policy: :operation do
     with_user(conn, fn user, session ->
       with :ok <- full_workspace_session(session),
            {:ok, servers} <-
@@ -4164,7 +4486,8 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  delete "/v1/comma/workspaces/:workspace_id/mcp-servers/:server_id" do
+  delete "/v1/comma/workspaces/:workspace_id/mcp-servers/:server_id",
+    workspace_policy: :operation do
     with_user(conn, fn user, session ->
       with :ok <- full_workspace_session(session),
            {:ok, servers} <- CommaWeb.McpServers.remove(user, session, workspace_id, server_id) do
@@ -4175,7 +4498,28 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  get "/v1/comma/workspaces/:workspace_id/plugins/slack/channels" do
+  post "/v1/comma/workspaces/:workspace_id/mcp-servers/:mcp_id/bind",
+    workspace_policy: :operation do
+    workspace_mcp_write(conn, fn user, session ->
+      CommaWeb.McpServers.bind(user, session, workspace_id, mcp_id)
+    end)
+  end
+
+  patch "/v1/comma/workspaces/:workspace_id/mcp-servers/:mcp_id/definition",
+    workspace_policy: :operation do
+    workspace_mcp_write(conn, fn user, session ->
+      CommaWeb.McpServers.update_definition(user, session, workspace_id, mcp_id, conn.body_params)
+    end)
+  end
+
+  delete "/v1/comma/workspaces/:workspace_id/mcp-servers/:mcp_id/definition",
+    workspace_policy: :operation do
+    workspace_mcp_write(conn, fn user, session ->
+      CommaWeb.McpServers.delete_definition(user, session, workspace_id, mcp_id)
+    end)
+  end
+
+  get "/v1/comma/workspaces/:workspace_id/plugins/slack/channels", workspace_policy: :operation do
     with_user(conn, fn user, session ->
       conn = Plug.Conn.fetch_query_params(conn)
 
@@ -4194,7 +4538,8 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  get "/v1/comma/workspaces/:workspace_id/plugins/slack/channels/:channel_id/members" do
+  get "/v1/comma/workspaces/:workspace_id/plugins/slack/channels/:channel_id/members",
+    workspace_policy: :operation do
     with_user(conn, fn user, session ->
       conn = Plug.Conn.fetch_query_params(conn)
 
@@ -4214,7 +4559,7 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  get "/v1/comma/workspaces/:workspace_id/plugins/slack/people" do
+  get "/v1/comma/workspaces/:workspace_id/plugins/slack/people", workspace_policy: :operation do
     with_user(conn, fn user, session ->
       conn = Plug.Conn.fetch_query_params(conn)
 
@@ -4235,7 +4580,8 @@ defmodule CommaWeb.Router do
 
   # Rolling-upgrade compatibility for clients that predate unified Install.
   # The current Comma client does not expose connection as a product action.
-  get "/v1/comma/workspaces/:workspace_id/plugins/:plugin_id/connection" do
+  get "/v1/comma/workspaces/:workspace_id/plugins/:plugin_id/connection",
+    workspace_policy: :operation do
     with_user(conn, fn user, session ->
       with :ok <- full_workspace_session(session),
            {:ok, status} <-
@@ -4247,7 +4593,8 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  get "/v1/comma/workspaces/:workspace_id/plugins/:plugin_id/personal-sources" do
+  get "/v1/comma/workspaces/:workspace_id/plugins/:plugin_id/personal-sources",
+    workspace_policy: :operation do
     with_user(conn, fn user, session ->
       with :ok <- full_workspace_session(session),
            {:ok, sources} <-
@@ -4259,7 +4606,8 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  get "/v1/comma/workspaces/:workspace_id/plugins/:plugin_id/tool-groups" do
+  get "/v1/comma/workspaces/:workspace_id/plugins/:plugin_id/tool-groups",
+    workspace_policy: :operation do
     with_user(conn, fn user, session ->
       with :ok <- full_workspace_session(session),
            {:ok, groups} <-
@@ -4319,7 +4667,8 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  put "/v1/comma/workspaces/:workspace_id/plugins/:plugin_id/tool-groups/:tool_group" do
+  put "/v1/comma/workspaces/:workspace_id/plugins/:plugin_id/tool-groups/:tool_group",
+    workspace_policy: :operation do
     with_user(conn, fn user, session ->
       with :ok <- full_workspace_session(session),
            {:ok, groups} <-
@@ -4338,7 +4687,8 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/plugins/:plugin_id/personal-sources/prepare" do
+  post "/v1/comma/workspaces/:workspace_id/plugins/:plugin_id/personal-sources/prepare",
+    workspace_policy: :operation do
     with_user(conn, fn user, session ->
       with :ok <- full_workspace_session(session),
            {:ok, confirmation} <-
@@ -4357,7 +4707,8 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/plugins/:plugin_id/personal-sources/confirm" do
+  post "/v1/comma/workspaces/:workspace_id/plugins/:plugin_id/personal-sources/confirm",
+    workspace_policy: :operation do
     with_user(conn, fn user, session ->
       with :ok <- full_workspace_session(session),
            {:ok, confirmed} <-
@@ -4375,7 +4726,8 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/plugins/:plugin_id/reauthorize" do
+  post "/v1/comma/workspaces/:workspace_id/plugins/:plugin_id/reauthorize",
+    workspace_policy: :operation do
     with_user(conn, fn user, session ->
       with :ok <- full_workspace_session(session),
            {:ok, result} <-
@@ -4393,7 +4745,8 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/plugins/:plugin_id/personal-sources/cancel" do
+  post "/v1/comma/workspaces/:workspace_id/plugins/:plugin_id/personal-sources/cancel",
+    workspace_policy: :operation do
     with_user(conn, fn user, session ->
       with :ok <- full_workspace_session(session),
            {:ok, :ok} <-
@@ -4411,7 +4764,8 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/plugins/:plugin_id/authorize" do
+  post "/v1/comma/workspaces/:workspace_id/plugins/:plugin_id/authorize",
+    workspace_policy: :operation do
     with_user(conn, fn user, session ->
       with :ok <- full_workspace_session(session),
            {:ok, authorization} <-
@@ -4435,10 +4789,11 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  get "/v1/comma/workspaces/:workspace_id/recommendations" do
+  get "/v1/comma/workspaces/:workspace_id/recommendations",
+    private: %{workspace_capability: :workspace} do
     with_user(conn, fn user, session ->
       with :ok <- full_workspace_session(session),
-           {:ok, workspace} <- Comma.Workspaces.authorize(user, session, workspace_id),
+           {:ok, workspace} <- authorize_workspace_route(conn, user, session, workspace_id),
            :ok <- adopt_client_locale(user, conn.query_params["locale"]),
            {:ok, recommendations} <-
              CommaWeb.RecommendationRuntime.ensure(
@@ -4455,10 +4810,11 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  patch "/v1/comma/workspaces/:workspace_id/recommendations/settings" do
+  patch "/v1/comma/workspaces/:workspace_id/recommendations/settings",
+    private: %{workspace_capability: :workspace} do
     with_user(conn, fn user, session ->
       with :ok <- full_workspace_session(session),
-           {:ok, workspace} <- Comma.Workspaces.authorize(user, session, workspace_id),
+           {:ok, workspace} <- authorize_workspace_route(conn, user, session, workspace_id),
            {:ok, _recommendations} <-
              CommaWeb.RecommendationRuntime.ensure(user, session, workspace),
            {:ok, recommendations} <-
@@ -4476,10 +4832,11 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  get "/v1/comma/workspaces/:workspace_id/recommendations/link-preview" do
+  get "/v1/comma/workspaces/:workspace_id/recommendations/link-preview",
+    private: %{workspace_capability: :workspace} do
     with_user(conn, fn user, session ->
       with :ok <- full_workspace_session(session),
-           {:ok, workspace} <- Comma.Workspaces.authorize(user, session, workspace_id),
+           {:ok, workspace} <- authorize_workspace_route(conn, user, session, workspace_id),
            {:ok, preview} <-
              CommaWeb.RecommendationLinkPreview.preview_connected(
                workspace,
@@ -4511,10 +4868,11 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/recommendations/refresh" do
+  post "/v1/comma/workspaces/:workspace_id/recommendations/refresh",
+    private: %{workspace_capability: :workspace} do
     with_user(conn, fn user, session ->
       with :ok <- full_workspace_session(session),
-           {:ok, workspace} <- Comma.Workspaces.authorize(user, session, workspace_id),
+           {:ok, workspace} <- authorize_workspace_route(conn, user, session, workspace_id),
            :ok <- CommaWeb.RecommendationRuntime.prepare_refresh(user, session, workspace),
            {:ok, result} <-
              Comma.Recommendations.request_refresh(user, session, workspace_id, "manual") do
@@ -4526,12 +4884,13 @@ defmodule CommaWeb.Router do
   end
 
   # The member does not want to hear about one Routine source item again.
-  post "/v1/comma/workspaces/:workspace_id/recommendations/dismissals" do
+  post "/v1/comma/workspaces/:workspace_id/recommendations/dismissals",
+    private: %{workspace_capability: :workspace} do
     with_user(conn, fn user, session ->
       body = conn.body_params || %{}
 
       with :ok <- full_workspace_session(session),
-           {:ok, workspace} <- Comma.Workspaces.authorize(user, session, workspace_id),
+           {:ok, workspace} <- authorize_workspace_route(conn, user, session, workspace_id),
            {:ok, envelope} <-
              Comma.Recommendations.dismiss(
                user,
@@ -4599,7 +4958,7 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  delete "/v1/comma/workspaces/:workspace_id/plugins/:plugin_id" do
+  delete "/v1/comma/workspaces/:workspace_id/plugins/:plugin_id", workspace_policy: :operation do
     with_user(conn, fn user, session ->
       with :ok <- full_workspace_session(session),
            {:ok, plugin} <-
@@ -4891,16 +5250,16 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  get "/v1/comma/workspaces/:workspace_id" do
+  get "/v1/comma/workspaces/:workspace_id", private: %{workspace_capability: :workspace} do
     with_user(conn, fn user, session ->
-      case Comma.Workspaces.authorize(user, session, workspace_id) do
+      case authorize_workspace_route(conn, user, session, workspace_id) do
         {:ok, workspace} -> send_json(conn, 200, Comma.Workspaces.public(workspace))
         {:error, reason} -> comma_error(conn, reason)
       end
     end)
   end
 
-  patch "/v1/comma/workspaces/:workspace_id" do
+  patch "/v1/comma/workspaces/:workspace_id", workspace_policy: :operation do
     with_user(conn, fn user, session ->
       with :ok <- full_workspace_session(session),
            {:ok, workspace} <-
@@ -4925,9 +5284,10 @@ defmodule CommaWeb.Router do
     end
   end
 
-  get "/v1/comma/workspaces/:workspace_id/billing/summary" do
+  get "/v1/comma/workspaces/:workspace_id/billing/summary",
+    private: %{workspace_capability: :workspace} do
     with_user(conn, fn user, session ->
-      with {:ok, workspace} <- Comma.Workspaces.authorize(user, session, workspace_id) do
+      with {:ok, workspace} <- authorize_workspace_route(conn, user, session, workspace_id) do
         send_json(conn, 200, billing_summary(workspace))
       else
         {:error, reason} -> comma_error(conn, reason)
@@ -4935,13 +5295,13 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/billing/checkout" do
+  post "/v1/comma/workspaces/:workspace_id/billing/checkout",
+    private: %{workspace_capability: :personal_billing} do
     with_user(conn, fn user, session ->
       attrs = conn.body_params || %{}
 
       with :ok <- full_workspace_session(session),
-           {:ok, workspace} <- Comma.Workspaces.authorize(user, session, workspace_id),
-           :ok <- forbid_team_workspace_billing(workspace),
+           {:ok, workspace} <- authorize_workspace_route(conn, user, session, workspace_id),
            {:ok, checkout} <- observed_checkout(workspace, user, attrs) do
         send_json(conn, 201, public_billing_session(checkout))
       else
@@ -4950,11 +5310,11 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/billing/subscription/change" do
+  post "/v1/comma/workspaces/:workspace_id/billing/subscription/change",
+    private: %{workspace_capability: :personal_billing} do
     with_user(conn, fn user, session ->
       with :ok <- full_workspace_session(session),
-           {:ok, workspace} <- Comma.Workspaces.authorize(user, session, workspace_id),
-           :ok <- forbid_team_workspace_billing(workspace),
+           {:ok, workspace} <- authorize_workspace_route(conn, user, session, workspace_id),
            {:ok, portal} <-
              create_subscription_change(workspace, user, conn.body_params || %{}, :change) do
         send_json(conn, 201, portal)
@@ -4964,11 +5324,11 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/billing/subscription/preview" do
+  post "/v1/comma/workspaces/:workspace_id/billing/subscription/preview",
+    private: %{workspace_capability: :personal_billing} do
     with_user(conn, fn user, session ->
       with :ok <- full_workspace_session(session),
-           {:ok, workspace} <- Comma.Workspaces.authorize(user, session, workspace_id),
-           :ok <- forbid_team_workspace_billing(workspace),
+           {:ok, workspace} <- authorize_workspace_route(conn, user, session, workspace_id),
            {:ok, preview} <-
              create_subscription_change(workspace, user, conn.body_params || %{}, :preview) do
         send_json(conn, 200, preview)
@@ -4978,11 +5338,11 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/billing/subscription/cancel" do
+  post "/v1/comma/workspaces/:workspace_id/billing/subscription/cancel",
+    private: %{workspace_capability: :personal_billing} do
     with_user(conn, fn user, session ->
       with :ok <- full_workspace_session(session),
-           {:ok, workspace} <- Comma.Workspaces.authorize(user, session, workspace_id),
-           :ok <- forbid_team_workspace_billing(workspace),
+           {:ok, workspace} <- authorize_workspace_route(conn, user, session, workspace_id),
            {:ok, attrs} <- subscription_provider_attrs(workspace, user, conn.body_params || %{}),
            {:ok, result} <- BillingStripe.cancel_subscription_renewal(attrs) do
         send_json(conn, 200, result)
@@ -4992,13 +5352,13 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/billing/redeem" do
+  post "/v1/comma/workspaces/:workspace_id/billing/redeem",
+    private: %{workspace_capability: :personal_billing} do
     with_user(conn, fn user, session ->
       attrs = conn.body_params || %{}
 
       with :ok <- full_workspace_session(session),
-           {:ok, workspace} <- Comma.Workspaces.authorize(user, session, workspace_id),
-           :ok <- forbid_team_workspace_billing(workspace),
+           {:ok, workspace} <- authorize_workspace_route(conn, user, session, workspace_id),
            {:ok, command} <-
              BillingCommerce.RedeemCodeCommands.legacy_apply(%{
                "code" => attrs["code"],
@@ -5025,13 +5385,13 @@ defmodule CommaWeb.Router do
 
   # Starts an App Store purchase: the client passes `account_token` to StoreKit
   # as `appAccountToken`, so the purchase is recorded for this Billing Account.
-  post "/v1/comma/workspaces/:workspace_id/billing/store/intent" do
+  post "/v1/comma/workspaces/:workspace_id/billing/store/intent",
+    private: %{workspace_capability: :personal_billing} do
     with_user(conn, fn user, session ->
       attrs = conn.body_params || %{}
 
       with :ok <- full_workspace_session(session),
-           {:ok, workspace} <- Comma.Workspaces.authorize(user, session, workspace_id),
-           :ok <- forbid_team_workspace_billing(workspace),
+           {:ok, workspace} <- authorize_workspace_route(conn, user, session, workspace_id),
            :ok <- apple_provider(attrs),
            {:ok, plan} <- plan(attrs),
            :ok <- purchasable(plan),
@@ -5052,13 +5412,13 @@ defmodule CommaWeb.Router do
 
   # The client reports a finished StoreKit transaction. The server reads it from
   # the App Store and records it; the client then finishes the transaction.
-  post "/v1/comma/workspaces/:workspace_id/billing/store/transactions" do
+  post "/v1/comma/workspaces/:workspace_id/billing/store/transactions",
+    private: %{workspace_capability: :personal_billing} do
     with_user(conn, fn user, session ->
       attrs = conn.body_params || %{}
 
       with :ok <- full_workspace_session(session),
-           {:ok, workspace} <- Comma.Workspaces.authorize(user, session, workspace_id),
-           :ok <- forbid_team_workspace_billing(workspace),
+           {:ok, workspace} <- authorize_workspace_route(conn, user, session, workspace_id),
            :ok <- apple_provider(attrs),
            {:ok, _result} = recorded <-
              BillingApple.sync_transaction(attrs["transaction_id"], &billing_owner_email/1) do
@@ -5070,11 +5430,11 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/billing/portal" do
+  post "/v1/comma/workspaces/:workspace_id/billing/portal",
+    private: %{workspace_capability: :personal_billing} do
     with_user(conn, fn user, session ->
       with :ok <- full_workspace_session(session),
-           {:ok, workspace} <- Comma.Workspaces.authorize(user, session, workspace_id),
-           :ok <- forbid_team_workspace_billing(workspace),
+           {:ok, workspace} <- authorize_workspace_route(conn, user, session, workspace_id),
            {:ok, portal} <- create_portal(workspace, user, conn.body_params || %{}) do
         send_json(conn, 201, public_billing_session(portal))
       else
@@ -5258,11 +5618,14 @@ defmodule CommaWeb.Router do
 
   defp with_task_requests(stream_context, _with, _user), do: stream_context
 
-  defp task_request_stream_domain(%{"kind" => "team", "org_id" => org_id})
-       when is_binary(org_id) and org_id != "",
-       do: {:org, org_id}
+  defp task_request_stream_domain(workspace) do
+    org_id = workspace["org_id"]
 
-  defp task_request_stream_domain(_workspace), do: :personal
+    if is_binary(org_id) and org_id != "" and
+         Capabilities.allowed?(workspace["kind"], :org_task_requests),
+       do: {:org, org_id},
+       else: :personal
+  end
 
   # The Tasks the Group's stations host, as they last reported them.
   get "/v1/comma/groups/:group_id/station-tasks" do
@@ -6517,6 +6880,42 @@ defmodule CommaWeb.Router do
 
   defp with_profile_management(conn, fun), do: with_session_management(conn, fun)
 
+  defp self_serve_team_workspace_error(conn, reason)
+       when reason in [:invalid_name, :invalid_slug, :reserved_slug],
+       do: send_error(conn, 422, reason)
+
+  defp self_serve_team_workspace_error(conn, reason)
+       when reason in [:invalid_idempotency_key, :invalid_params],
+       do: send_error(conn, 400, reason)
+
+  defp self_serve_team_workspace_error(conn, reason)
+       when reason in [:slug_taken, :idempotency_key_conflict],
+       do: send_error(conn, 409, reason)
+
+  defp self_serve_team_workspace_error(conn, :rate_limited), do: send_rate_limited(conn, 60)
+
+  defp self_serve_team_workspace_error(conn, :self_serve_org_limit_reached),
+    do: send_error(conn, 429, :self_serve_org_limit_reached)
+
+  defp self_serve_team_workspace_error(conn, reason)
+       when reason in [
+              :rate_limiter_unavailable,
+              :bft_subsystem_unavailable,
+              :team_workspace_provisioning_failed
+            ],
+       do: send_error(conn, 503, reason)
+
+  # Account refusals keep their 403; any other failure is the service's, not the caller's.
+  defp self_serve_team_workspace_error(conn, reason) do
+    case CommaWeb.TeamWorkspaceAdminAuth.http_error(reason) do
+      {403, :forbidden} when reason != :forbidden ->
+        send_error(conn, 503, :team_workspace_create_unavailable)
+
+      {status, code} ->
+        send_error(conn, status, code)
+    end
+  end
+
   defp account_deletion_error(conn, :subscription_active),
     do: send_error(conn, 409, :subscription_active)
 
@@ -6529,8 +6928,22 @@ defmodule CommaWeb.Router do
   defp account_deletion_error(conn, reason) when reason in [:forbidden, :not_found],
     do: send_error(conn, 403, :forbidden)
 
+  defp account_deletion_error(conn, :bft_subsystem_unavailable),
+    do: send_error(conn, 503, :bft_subsystem_unavailable)
+
   defp account_deletion_error(conn, _reason),
     do: send_error(conn, 503, :account_deletion_unavailable)
+
+  # The User transfers ownership or adds an owner in these Organizations first.
+  defp account_deletion_error(conn, :sole_owner_must_transfer, orgs) when is_list(orgs) do
+    send_json(conn, 409, %{
+      "error" => "sole_owner_must_transfer",
+      "orgs" =>
+        Enum.map(orgs, fn org ->
+          %{"id" => org.org_id, "name" => org.org_name, "slug" => org.org_slug}
+        end)
+    })
+  end
 
   defp account_deletion_error(conn, :rate_limited, retry_after),
     do: send_rate_limited(conn, retry_after)
@@ -6746,12 +7159,35 @@ defmodule CommaWeb.Router do
 
   defp workspace_station(_user, _session, _workspace_id, _place), do: :ok
 
+  @tenant_config_refusals ~w(
+    insufficient_role not_member not_bound inactive_bft_user guest_not_allowed
+    unverified_email inactive_account team_workspace_inactive bft_subsystem_unavailable
+  )a
+
+  defp workspace_mcp_write(conn, operation) do
+    with_user(conn, fn user, session ->
+      with :ok <- full_workspace_session(session),
+           {:ok, snapshot} <- operation.(user, session) do
+        send_json(conn, 200, snapshot)
+      else
+        {:error, reason} -> mcp_servers_error(conn, reason)
+      end
+    end)
+  end
+
   defp mcp_servers_error(conn, reason)
        when reason in [:not_found, :forbidden, :workspace_provisioning] or
               (is_tuple(reason) and elem(reason, 0) == :bad_request),
        do: comma_error(conn, reason)
 
+  defp mcp_servers_error(conn, reason) when reason in @tenant_config_refusals do
+    {status, code} = CommaWeb.TeamWorkspaceAdminAuth.http_error(reason)
+    send_error(conn, status, code)
+  end
+
   defp mcp_servers_error(conn, _reason), do: send_error(conn, 503, :plugins_unavailable)
+
+  defp etag_list(header), do: header |> String.split(",") |> Enum.map(&String.trim/1)
 
   defp comma_error(conn, :team_workspace_billing_managed_by_org),
     do: send_error(conn, 403, :team_workspace_billing_managed_by_org)
@@ -6761,6 +7197,11 @@ defmodule CommaWeb.Router do
 
   defp comma_error(conn, :model_not_user_selectable),
     do: send_error(conn, 403, :model_not_user_selectable)
+
+  # A Team Workspace chose a model its organization does not allow
+  # (`Comma.TeamModelPolicy`).
+  defp comma_error(conn, :model_not_allowed_by_org),
+    do: send_error(conn, 403, :model_not_allowed_by_org)
 
   defp comma_error(conn, :workspace_provisioning), do: send_workspace_provisioning(conn)
 
@@ -6845,6 +7286,8 @@ defmodule CommaWeb.Router do
 
   defp comma_error(conn, :stable_device_unavailable),
     do: send_error(conn, 403, :stable_device_unavailable)
+
+  defp comma_error(conn, :team_workspace_cloud_only), do: send_error(conn, 403, :forbidden)
 
   defp comma_error(conn, :station_install_unavailable),
     do: send_error(conn, 503, :station_install_unavailable)
@@ -7310,9 +7753,11 @@ defmodule CommaWeb.Router do
     )
   end
 
-  defp create_workspace_connector_token(user, session, workspace_id, attrs, station_origin) do
+  # A Connector credential connects a member's own computer: a Team Workspace
+  # never takes one (`Comma.Workspaces.team_group?/1`). Revoking stays open.
+  defp create_workspace_connector_token(conn, user, session, workspace_id, attrs, station_origin) do
     with :ok <- full_workspace_session(session),
-         {:ok, workspace} <- Comma.Workspaces.authorize(user, session, workspace_id),
+         {:ok, workspace} <- authorize_workspace_route(conn, user, session, workspace_id),
          {:ok, workspace} <- Comma.Salix.Client.impl().resolve_workspace_scope(workspace),
          {:ok, token} <-
            mint_workspace_connector(workspace, user, attrs, station_origin) do
@@ -7349,7 +7794,7 @@ defmodule CommaWeb.Router do
   defp with_router_api_keys(conn, workspace_id, status \\ 200, operation) do
     with_user(conn, fn user, session ->
       with :ok <- full_workspace_session(session),
-           {:ok, workspace} <- Comma.Workspaces.authorize(user, session, workspace_id),
+           {:ok, workspace} <- authorize_workspace_route(conn, user, session, workspace_id),
            {:ok, workspace} <- Comma.Salix.Client.impl().resolve_workspace_scope(workspace),
            {:ok, result} <- operation.(workspace, user) do
         conn
@@ -7395,10 +7840,12 @@ defmodule CommaWeb.Router do
     with_workspace_voice(conn, workspace_id, 200, operation, &public_voice_numbers/1)
   end
 
+  # A Team Workspace has no Voice Call (owner decision, 2026-12-01): every voice
+  # route answers it 403 `forbidden`, as the Signal routes do.
   defp with_workspace_voice(conn, workspace_id, status, operation, project) do
     with_user(conn, fn user, session ->
       with :ok <- full_workspace_session(session),
-           {:ok, workspace} <- Comma.Workspaces.authorize(user, session, workspace_id),
+           {:ok, workspace} <- authorize_workspace_route(conn, user, session, workspace_id),
            {:ok, workspace} <- Comma.Salix.Client.impl().resolve_workspace_scope(workspace),
            {:ok, result} <- operation.(workspace, user) do
         conn
@@ -7413,7 +7860,7 @@ defmodule CommaWeb.Router do
   defp with_workspace_signal(conn, workspace_id, operation) do
     with_user(conn, fn user, session ->
       with :ok <- full_workspace_session(session),
-           {:ok, workspace} <- Comma.Workspaces.authorize_standard(user, session, workspace_id),
+           {:ok, workspace} <- authorize_workspace_route(conn, user, session, workspace_id),
            {:ok, workspace} <- Comma.Salix.Client.impl().resolve_workspace_scope(workspace),
            {:ok, result} <- operation.(workspace, user) do
         conn
@@ -7451,7 +7898,7 @@ defmodule CommaWeb.Router do
   defp with_workspace_tailnet(conn, workspace_id, operation) do
     with_user(conn, fn user, session ->
       with :ok <- full_workspace_session(session),
-           {:ok, workspace} <- Comma.Workspaces.authorize(user, session, workspace_id),
+           {:ok, workspace} <- authorize_workspace_route(conn, user, session, workspace_id),
            {:ok, workspace} <- Comma.Salix.Client.impl().resolve_workspace_scope(workspace),
            {:ok, result} <- operation.(workspace, user) do
         conn
@@ -7600,11 +8047,13 @@ defmodule CommaWeb.Router do
   defp voice_number_attrs(attrs, fields) when is_map(attrs), do: Map.take(attrs, fields)
   defp voice_number_attrs(_attrs, _fields), do: %{}
 
+  # A member's own LLM subscriptions and API keys stay out of a Team Workspace:
+  # its models come from the organization.
   defp with_subscription_accounts(conn, workspace_id, operation) do
     with_user(conn, fn user, session ->
       with :ok <- full_workspace_session(session),
-           {:ok, workspace} <- Comma.Workspaces.authorize(user, session, workspace_id),
-           {:ok, result} <- operation.(workspace["salix_tenant_id"]) do
+           {:ok, workspace} <- authorize_workspace_route(conn, user, session, workspace_id),
+           {:ok, result} <- operation.(workspace) do
         conn
         |> put_resp_header("cache-control", "no-store")
         |> send_json(200, result || %{"deleted" => true})
@@ -7627,7 +8076,7 @@ defmodule CommaWeb.Router do
   defp with_device_secrets(conn, workspace_id, operation) do
     with_user(conn, fn user, session ->
       with :ok <- full_workspace_session(session),
-           {:ok, workspace} <- Comma.Workspaces.authorize(user, session, workspace_id),
+           {:ok, workspace} <- authorize_workspace_route(conn, user, session, workspace_id),
            {:ok, result} <- operation.(workspace["default_group_id"]) do
         conn |> put_resp_header("cache-control", "no-store") |> send_json(200, result)
       else
@@ -7635,6 +8084,15 @@ defmodule CommaWeb.Router do
         {:error, _} -> send_error(conn, 503, :unavailable)
       end
     end)
+  end
+
+  defp authorize_workspace_route(conn, user, session, workspace_id) do
+    Workspaces.authorize_capability(
+      user,
+      session,
+      workspace_id,
+      conn.private[:workspace_capability]
+    )
   end
 
   defp full_workspace_session(%{"restricted" => true}), do: {:error, :forbidden}
@@ -7742,12 +8200,12 @@ defmodule CommaWeb.Router do
     |> Map.new()
   end
 
-  defp revoke_workspace_connector_token(user, session, workspace_id, attrs) do
+  defp revoke_workspace_connector_token(conn, user, session, workspace_id, attrs) do
     token = attrs["token"]
 
     if is_binary(token) and byte_size(token) in 1..512 do
       with :ok <- full_workspace_session(session),
-           {:ok, workspace} <- Comma.Workspaces.authorize(user, session, workspace_id),
+           {:ok, workspace} <- authorize_workspace_route(conn, user, session, workspace_id),
            {:ok, workspace} <- Comma.Salix.Client.impl().resolve_workspace_scope(workspace) do
         SalixEnv.ConnectorTokens.revoke_group_connector_token(
           workspace["default_group_id"],
@@ -7760,10 +8218,12 @@ defmodule CommaWeb.Router do
     end
   end
 
-  defp register_workspace_local_file_ref(user, session, workspace_id, attrs) do
+  # A local file ref names a file on a member's own computer: a Team Workspace
+  # takes none.
+  defp register_workspace_local_file_ref(conn, user, session, workspace_id, attrs) do
     with :ok <- full_workspace_session(session),
          {:ok, registration_opts} <- local_file_registration_opts(attrs),
-         {:ok, workspace} <- Comma.Workspaces.authorize(user, session, workspace_id),
+         {:ok, workspace} <- authorize_workspace_route(conn, user, session, workspace_id),
          {:ok, workspace} <- Comma.Salix.Client.impl().resolve_workspace_scope(workspace),
          {:ok, route} <-
            SalixEnv.LocalFileRefs.register(
@@ -8341,12 +8801,13 @@ defmodule CommaWeb.Router do
     end
   end
 
-  defp forbid_team_workspace_billing(%{"kind" => "team"}),
-    do: {:error, :team_workspace_billing_managed_by_org}
+  defp billing_summary(workspace) do
+    if Capabilities.allowed?(workspace["kind"], :org_billing),
+      do: org_billing_summary(workspace),
+      else: personal_billing_summary(workspace)
+  end
 
-  defp forbid_team_workspace_billing(_workspace), do: :ok
-
-  defp billing_summary(%{"kind" => "team"} = workspace) do
+  defp org_billing_summary(workspace) do
     account_id = workspace["billing_account_id"]
     org_id = workspace["org_id"]
     now = SystemsClock.utc_now()
@@ -8357,6 +8818,7 @@ defmodule CommaWeb.Router do
                BillingCore.TeamWorkspacePools.org_billing_account_id(org_id)
              ) do
           {:ok, seats} when is_integer(seats) and seats >= 0 -> {seats, false}
+          {:ok, :self_serve} -> {0, false}
           {:error, :billing_account_not_found} -> {0, false}
           {:error, :teams_subscription_required} -> {0, false}
           {:error, :billing_unavailable} -> {nil, true}
@@ -8432,7 +8894,7 @@ defmodule CommaWeb.Router do
     }
   end
 
-  defp billing_summary(workspace) do
+  defp personal_billing_summary(workspace) do
     account_id = workspace["billing_account_id"]
     now = SystemsClock.utc_now()
 

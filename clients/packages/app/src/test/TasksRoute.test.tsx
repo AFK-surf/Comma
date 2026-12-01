@@ -1428,6 +1428,7 @@ describe("TasksRoute", () => {
         if (topic.topic === "models")
           return {
             models: [],
+            cloudTaskModels: [{ id: null }],
             profiles: [],
             agents: {
               task_model: { selection: { kind: "builtin" } },

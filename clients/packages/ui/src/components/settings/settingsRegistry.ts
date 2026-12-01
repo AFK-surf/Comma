@@ -25,7 +25,14 @@ export type SettingsCategoryIcon =
   | "permissions"
   | "models-api-keys"
   | "debug"
-  | "about";
+  | "about"
+  | "team-general"
+  | "team-members"
+  | "team-permissions"
+  | "team-security"
+  | "team-plugins"
+  | "team-mcp"
+  | "team-usage";
 
 /**
  * A second-level page opened from inside a category. While one is set, the

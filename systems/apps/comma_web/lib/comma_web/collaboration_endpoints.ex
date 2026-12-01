@@ -41,7 +41,8 @@ defmodule CommaWeb.CollaborationEndpoints do
            Collaborations.start(user, %{}, workspace_id, %{
              "people" => people,
              "content" => content,
-             "client_request_id" => key
+             "client_request_id" => key,
+             "carry_uploads" => true
            }) do
       {:ok, %{"task_id" => task["id"], "group_id" => task["group_id"]}}
     else

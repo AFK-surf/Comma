@@ -1,7 +1,7 @@
 defmodule SalixAgent.MigrationNotice do
   @moduledoc false
 
-  @version 76
+  @version 77
   @superseded_versions [
     11,
     18,
@@ -80,6 +80,10 @@ defmodule SalixAgent.MigrationNotice do
       "content" => content(version)
     }
   end
+
+  defp summary(77),
+    do:
+      "Routers may attach secondary Worker sessions (such as @reviewer) to a Task when requested or truly necessary"
 
   defp summary(76),
     do: "Information-flow control is removed: calls take no ifc declaration"
@@ -179,6 +183,10 @@ defmodule SalixAgent.MigrationNotice do
   defp summary(47), do: "Router delivery requires separate completion"
 
   defp summary(_version), do: "migration notice changed"
+
+  defp content(77),
+    do:
+      "Routers: ordinary Tasks now support multiple Worker sessions sharing one environment (up to 6 named slots) via sessions and initial_wake on im_api.internal.task.create, or adding sessions later with im_api.internal.task.add_session. Keep Tasks single-session by default; add a reviewer or specialist session only when the user asks for it or when you judge independent review is truly necessary (such as high-risk, security-sensitive, or complex changes). A multi-session Task is a group chat: leading @<slot> wakes only those participant(s), and an unaddressed message or @all wakes everyone else; when all sessions stop you are notified and actively decide whether to set ready_for_review or completed. Read the tool manual with help before calling. Not supported for Loop, Collaborative, Triage, or Scheduled Tasks. Continue silently; this notice requests no new work."
 
   defp content(76),
     do:

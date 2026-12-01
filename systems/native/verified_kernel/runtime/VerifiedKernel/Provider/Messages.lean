@@ -236,6 +236,35 @@ def settledTurn (responses : Bool) (m : Term) : List Term :=
 def settledTurns (responses : Bool) (messages : List Term) : List Term :=
   messages.flatMap (settledTurn responses)
 
+/-! ## Input that arrived during a model call
+
+An assistant record keeps `request_input_through`, the last stored id that its
+request read, and `record_input_through`, the last stored id before the record
+and the request-time input stored with it. A user or runtime message between the
+two arrived while the model call ran: the model did not see it. It is stored
+before the reply, but each request shows it after the reply. Thus the messages
+in front of the reply are the ones that its request sent, and a provider that
+binds replayed thinking to its prefix accepts that thinking. -/
+
+/-- Whether `m` arrived during the model call of the assistant record `reply`. -/
+def arrivedDuring (reply m : Term) : Bool :=
+  match field reply "request_input_through", field reply "record_input_through", field m "id" with
+  | .integer read, .integer recorded, .integer id =>
+    read < id && id ≤ recorded && member (openaiRole m) ["user", "runtime"]
+  | _, _, _ => false
+
+/-- One step of `replyOrder` on the reversed output: a reply goes in front of
+the messages that arrived during its call. -/
+def replyStep (out : List Term) (m : Term) : List Term :=
+  if openaiRole m == b "assistant" && (out.any (arrivedDuring m)) then
+    out.filter (arrivedDuring m) ++ m :: out.filter (fun x => !arrivedDuring m x)
+  else m :: out
+
+/-- Each assistant record followed by the messages that arrived during its call
+(`arrivedDuring`). Other messages keep their order. -/
+def replyOrder (messages : List Term) : List Term :=
+  (messages.foldl replyStep []).reverse
+
 def thinking (blocks : List Term) : List Term := blocks.filter (fun v => v.isMap && member (get v "type") ["thinking", "redacted_thinking"])
 
 -- Every projection reads the role as `openaiRole`, the role that pairs calls with results.

@@ -135,6 +135,7 @@ defmodule BridgeForTeamsWeb.DashboardMembers do
       else
         case Memberships.put_org_member(org.id, target_user_id, new_role, audit_opts(user)) do
           {:ok, _membership} -> :ok
+          {:error, :last_owner} -> last_owner(gettext("Can't demote the last owner."))
           {:error, _reason} -> write_failed(gettext("Couldn't update role."))
         end
       end
@@ -157,6 +158,7 @@ defmodule BridgeForTeamsWeb.DashboardMembers do
         {:ok, :converged} -> {:ok, "converged"}
         :ok -> :ok
         {:error, :not_found} -> member_not_found()
+        {:error, :last_owner} -> last_owner(gettext("Can't remove the last owner."))
         {:error, _reason} -> write_failed(gettext("Couldn't remove member."))
       end
     end
@@ -184,6 +186,9 @@ defmodule BridgeForTeamsWeb.DashboardMembers do
 
         {:error, :member_not_found} ->
           member_not_found()
+
+        {:error, reason} when reason in [:invite_rate_limited, :rate_limiter_unavailable] ->
+          invite_limit_error(reason)
 
         {:error, %Ecto.Changeset{}} ->
           {:error, 409, "comma_account_already_bound",
@@ -218,6 +223,72 @@ defmodule BridgeForTeamsWeb.DashboardMembers do
       end
     end
   end
+
+  @doc "Send a pending Team Comma Workspace invitation email again."
+  def resend_comma_invite(org, user, role, target_user_id) do
+    with :ok <-
+           authorize_write(org, user, role, "org_member.comma_invite_resent", target_user_id, %{
+             "target_user_id_configured" => present?(target_user_id)
+           }),
+         {:ok, _member_role} <- member_role(org, target_user_id) do
+      case TeamWorkspaceBindings.resend_binding_invite(org, target_user_id, audit_opts(user)) do
+        {:ok, _binding} ->
+          :ok
+
+        {:error, reason} ->
+          invite_write_error(reason, gettext("Couldn't resend the invitation."))
+      end
+    end
+  end
+
+  @doc "Withdraw a pending Team Comma Workspace invitation."
+  def revoke_comma_invite(org, user, role, target_user_id) do
+    with :ok <-
+           authorize_write(org, user, role, "org_member.comma_invite_revoked", target_user_id, %{
+             "target_user_id_configured" => present?(target_user_id)
+           }),
+         {:ok, _member_role} <- member_role(org, target_user_id) do
+      case TeamWorkspaceBindings.revoke_binding_invite(org, target_user_id, audit_opts(user)) do
+        {:ok, _binding, :pending_sync} ->
+          {:ok, "pending_sync"}
+
+        {:ok, _binding, _outcome} ->
+          {:ok, "converged"}
+
+        {:error, reason} ->
+          invite_write_error(reason, gettext("Couldn't withdraw the invitation."))
+      end
+    end
+  end
+
+  defp invite_write_error(:not_found, _message),
+    do: {:error, 404, "binding_not_found", gettext("Binding not found."), %{}}
+
+  defp invite_write_error(:not_pending, _message),
+    do:
+      {:error, 409, "invite_not_pending",
+       gettext("This member has no pending invitation. Reload the page."), %{}}
+
+  defp invite_write_error(:invite_cooldown, _message),
+    do:
+      {:error, 429, "invite_cooldown",
+       gettext("The invitation was sent recently. Wait a few minutes before you resend it."), %{}}
+
+  defp invite_write_error(reason, _message)
+       when reason in [:invite_rate_limited, :rate_limiter_unavailable],
+       do: invite_limit_error(reason)
+
+  defp invite_write_error(_reason, message), do: write_failed(message)
+
+  defp invite_limit_error(:invite_rate_limited),
+    do:
+      {:error, 429, "invite_rate_limited",
+       gettext("Too many invitations were sent from this organization. Try again later."), %{}}
+
+  defp invite_limit_error(:rate_limiter_unavailable),
+    do:
+      {:error, 503, "service_unavailable",
+       gettext("Invitations can't be sent right now. Try again later."), %{}}
 
   @doc "Update a bound org member's monthly Team Comma Workspace credit cap."
   def update_credit_cap(org, user, role, target_user_id, params) do
@@ -271,6 +342,10 @@ defmodule BridgeForTeamsWeb.DashboardMembers do
         "org_member.comma_unbound" ->
           gettext("Only organization admins can unbind Comma workspaces.")
 
+        action
+        when action in ["org_member.comma_invite_resent", "org_member.comma_invite_revoked"] ->
+          gettext("Only organization admins can manage Comma workspace invitations.")
+
         "org_member.credit_cap_updated" ->
           gettext("Only organization admins can update credit caps.")
 
@@ -294,20 +369,23 @@ defmodule BridgeForTeamsWeb.DashboardMembers do
 
   defp authorize_owner_change(_role, _member_role, _new_role), do: :ok
 
+  # Early answer for the common case; `Memberships` repeats the check under
+  # the org row lock, so a concurrent change cannot slip past it.
   defp ensure_owner_remains(org, "owner", new_role) when new_role != "owner" do
     if Memberships.count_org_owners(org.id) <= 1 do
-      message =
+      last_owner(
         if new_role,
           do: gettext("Can't demote the last owner."),
           else: gettext("Can't remove the last owner.")
-
-      {:error, 409, "last_owner", message, %{}}
+      )
     else
       :ok
     end
   end
 
   defp ensure_owner_remains(_org, _member_role, _new_role), do: :ok
+
+  defp last_owner(message), do: {:error, 409, "last_owner", message, %{}}
 
   defp member_role(org, user_id) do
     with {:ok, user_id} <- Ecto.UUID.cast(user_id),
@@ -419,6 +497,7 @@ defmodule BridgeForTeamsWeb.DashboardMembers do
       "team_workspace_id" => binding.team_workspace_id,
       "comma_email" => binding.comma_email,
       "comma_user_id" => binding.comma_user_id,
+      "invited_at" => format_iso8601(binding.bound_at),
       "cap_credits" => if(same_version?, do: usage.cap_credits, else: nil),
       "cap_is_custom" => if(same_version?, do: usage.cap_is_custom, else: false),
       "used_credits" => (usage && usage.used_credits) || 0,
@@ -426,6 +505,7 @@ defmodule BridgeForTeamsWeb.DashboardMembers do
       "effective_remaining_credits" =>
         if(same_version?, do: usage.effective_remaining_credits, else: nil)
     }
+    |> Map.merge(BridgeForTeams.TeamWorkspaceInvites.inviter_fields(loaded_inviter(binding)))
   end
 
   defp public_team_workspace(binding, usage, true) do
@@ -453,6 +533,9 @@ defmodule BridgeForTeamsWeb.DashboardMembers do
         if(same_version?, do: usage && usage.effective_remaining_credits, else: nil)
     }
   end
+
+  defp loaded_inviter(%{bound_by_user: %Ecto.Association.NotLoaded{}}), do: nil
+  defp loaded_inviter(%{bound_by_user: user}), do: user
 
   defp display_name(user, identity) do
     trimmed(user.name) || (identity && trimmed(identity.display_name)) || trimmed(user.email)

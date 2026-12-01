@@ -295,6 +295,7 @@ defmodule Comma.Workers.WorkspaceConvergence do
       "owner_user_id" => workspace.owner_user_id,
       "billing_account_id" => workspace.billing_owner_id,
       "salix_tenant_id" => workspace.salix_tenant_id,
+      "org_salix_tenant_id" => workspace.org_salix_tenant_id,
       "default_group_id" => workspace.salix_group_id,
       "router_agent_id" => workspace.salix_router_agent_id,
       "default_worker_agent_id" => workspace.salix_worker_agent_id,

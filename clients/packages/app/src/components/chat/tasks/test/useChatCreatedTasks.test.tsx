@@ -319,3 +319,107 @@ it("names a Quick Chat's Task with the Router's while the Router waits on the Qu
   expect(target?.tasks.map((task) => task.conversationId)).toEqual(["q", "t"]);
   unmount();
 });
+
+it("matches a hosted collaborative Task in an isolated group and keeps its groupId", async () => {
+  const collabMessage: ChatMessage = {
+    ...messages[0]!,
+    messageId: "collab-msg",
+    refs: [],
+    createdTasks: [
+      {
+        conversationId: "cnv_collab",
+        groupId: "grp_collab_iso",
+        title: "Plan launch",
+      },
+    ],
+  };
+  const collabList: ProductInboxListResult = {
+    activeWorkspaceId: "workspace",
+    source: "live-sync",
+    items: [
+      {
+        ...list.items[0]!,
+        id: "grp_collab_iso:cnv_collab",
+        conversationId: "cnv_collab",
+        groupId: "grp_collab_iso",
+        status: "in_progress",
+        title: "Plan launch",
+      },
+    ],
+  };
+  const core = createScriptedCore({
+    values: (topic) => (topic.topic === "tasks" ? collabList : undefined),
+  });
+  const { result, unmount } = renderHook(
+    () => useChatCreatedTasks({ groupId: "group", messages: [collabMessage] }),
+    { wrapper: ({ children }) => core.wrap(children) }
+  );
+
+  await waitFor(() =>
+    expect(result.current[0]).toMatchObject({
+      conversationId: "cnv_collab",
+      groupId: "grp_collab_iso",
+      statusBucket: "in_progress",
+      title: "Plan launch",
+    })
+  );
+  unmount();
+});
+
+it("preserves an isolated collaborative task groupId from the projected list", async () => {
+  const collabTranscript: ChatMessage[] = [
+    {
+      ...messages[0]!,
+      messageId: "msg_collab",
+      refs: [],
+      createdTasks: [
+        {
+          conversationId: "cnv_collab",
+          groupId: "grp_collab_iso",
+          title: "Check weather",
+        },
+      ],
+    },
+  ];
+  const collabList: ProductInboxListResult = {
+    activeWorkspaceId: "workspace",
+    source: "live-sync",
+    items: [
+      {
+        id: "grp_collab_iso:cnv_collab",
+        conversationId: "cnv_collab",
+        groupId: "grp_collab_iso",
+        kind: "agent_task",
+        workspaceId: "workspace",
+        workspaceName: "Workspace",
+        source: "salix.conversation",
+        status: "running",
+        title: "Check weather",
+        together: ["u_bob"],
+        updatedAt: 5,
+      },
+    ],
+  };
+  const core = createScriptedCore({
+    values: (topic) =>
+      topic.topic === "tasks"
+        ? collabList
+        : topic.topic === "taskSummaries"
+          ? { summaries: [] }
+          : undefined,
+  });
+  const { result, unmount } = renderHook(
+    () => useChatCreatedTasks({ groupId: "group", messages: collabTranscript }),
+    {
+      wrapper: ({ children }) => core.wrap(children),
+    }
+  );
+  await waitFor(() =>
+    expect(result.current[0]).toMatchObject({
+      conversationId: "cnv_collab",
+      groupId: "grp_collab_iso",
+      title: "Check weather",
+    })
+  );
+  unmount();
+});

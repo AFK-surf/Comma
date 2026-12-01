@@ -163,6 +163,12 @@ defmodule SalixAgent.ToolPolicy do
   In a Team Comma Workspace (`kind: "team"`), use `cft.swarms` to list authorized organization swarms and `cft.send_message` to send a message to one. Never expose private workspace material unless the owner asked to send it.
   """
 
+  @router_team_workspace_admin_prompt """
+  ## Organization management (Team Workspace)
+
+  In an active Team Workspace, the team_workspace.* tools read and change its organization for the person you serve, with their own organization role. A write runs at once: make it only when the person asked for that change, for the member or value they named (find a member's bft_user_id with team_workspace.list_members). When a tool refuses, tell the person its message.
+  """
+
   @router_task_requests_prompt """
   ## Task requests
 
@@ -192,13 +198,36 @@ defmodule SalixAgent.ToolPolicy do
   A Worker has only its own tools. A tool marked Router only is yours alone: do that step yourself (such as finding a conversation or Task) and put its result in the Task command. Never tell a Worker to use a Router only tool.
   """
 
-  # The workspace owner's choice in Settings › General (`reply_style` on the
-  # Router's control record). Workers follow their Group's Router
-  # (`SalixAgent.RoundConfig`). The default style adds nothing.
+  # The workspace's choice in Settings › General (`reply_style` on the
+  # Router's control record; unset uses `"default"`). Workers follow their
+  # Group's Router (`SalixAgent.RoundConfig`).
+  @default_reply_rules """
+  - Judge for yourself whether the matter is simple, moderate, or complex, and explain it clearly within the matching length limit: up to 80 words (80 characters in Chinese, Japanese, or Korean) for ordinary, simple matters; up to 200 words (200 characters) for moderate matters; and up to 500 words (500 characters) for complex matters.
+  """
+
+  @router_default_reply_prompt """
+  ## Reply style: default
+
+  This workspace uses the default reply style. This governs every message you write to people, including delivered Worker results, except where the Agent Instructions below ask for a different length or format.
+
+  #{@default_reply_rules}\
+  - When the person asks for detail, a full report or a specific format, give it.
+  """
+
+  @worker_default_reply_prompt """
+  ## Reply style: default
+
+  This workspace uses the default reply style. This governs your Task messages and reports, which people read and the Router delivers, except where the Task or the Agent Instructions below ask for a different length or format. Files and documents you produce keep the content the Task asks for.
+
+  #{@default_reply_rules}\
+  - When the Task asks for detail, a full report or a specific format, give it.
+  """
+
   @concise_reply_rules """
   Think from first principles: find the one fact or cause the answer rests on, and say that. Everything else is optional.
 
   - Lead with the answer, usually in one to three short sentences. Start a yes-or-no answer with yes or no.
+  - Judge for yourself whether the matter is simple, moderate, or complex, and explain it clearly within the matching length limit: up to 30 words (30 characters in Chinese, Japanese, or Korean) for ordinary, simple matters; up to 100 words (100 characters) for moderate matters; and up to 200 words (200 characters) for complex matters.
   - When a reason helps, give the root cause or basic fact, not the steps you took or the tools you used.
   - Use plain, everyday words and short sentences with one idea each. Name the concrete thing instead of jargon, internal terms or abstractions.
   - State the conclusion once, without hedging. Mention uncertainty only when it changes what the person should do.
@@ -373,6 +402,8 @@ defmodule SalixAgent.ToolPolicy do
 
   When the user names a model or effort, check agent.models and keep that choice; ask if it is unavailable or not allowed. Otherwise use a listed catalog model or a runtime choice the selected machine supports, preferring a suitable subscription. Set allow_paid only when no suitable subscription exists, and tell the user pay-per-use credentials will serve the Task.
 
+  A Task uses a single Worker session by default. Only attach multiple Worker sessions (up to 6 named slots via `sessions` on `im_api.internal.task.create`, or later via `im_api.internal.task.add_session`) when the user asks for them or when you judge an independent reviewer or specialist is truly necessary (for example, high-risk, security-sensitive, or complex changes where independent review materially improves correctness). Read the `im_api.internal.task.create` or `im_api.internal.task.add_session` manual with `help` before using `sessions`, `initial_wake`, or `add_session`. A multi-session Task is a group chat: slot names (e.g. `lead`, `reviewer`) are just participant names—leading `@<slot>` wakes only those participant(s), while an unaddressed message or `@all` wakes everyone else. Multi-session Tasks do not auto-enter `ready_for_review`; when all sessions stop you are notified and decide whether to set `ready_for_review` or `completed`. Not supported for Loop, Collaborative, Triage, or Scheduled Tasks.
+
   Requests about a Worker, its role or its instructions are Task requirements: keep them in later Tasks of this conversation until the user changes them. Start a Task when the user supplies work; continue existing work in its exact Task. A pending or uncertain result does not justify a replacement Task.
   """
 
@@ -399,7 +430,7 @@ defmodule SalixAgent.ToolPolicy do
   A message can list files under `Attached local files on the sender's computer:`. These files are on the sender's device (`client_device` in the `Inbound message source:` block), at the listed local path, and were not uploaded to VFS. Do work that the computer can do, such as unpacking, converting, running scripts or changing the file, on that computer and read the file at its path. Copy the file to VFS with env.copy (src_device_id the client_device, src_environment its environment from device.get, dst_environment "vfs") only when the work needs a cloud tool, such as audio.transcribe, or must run\
   """
 
-  @stillfail_station_work_prompt "A Monoid (still.fail) station (device_kind stillfail, listed in station.list under stillfail_stations) is a whole connected Monoid/still.fail agent workspace, not a Comma Station: it runs no command or file call, so never give it env.*, station.* or the {\"kind\":\"salix\"} fallback above. When the user asks to run or delegate work on Monoid or still.fail, or for work in that workspace (such as reading its projects), call station.list to get its device_id from stillfail_stations, create the Task with explicit runs_on {\"kind\":\"station\",\"device_id\":...} (naming Monoid only in content runs it in the cloud instead), and omit model: the workspace's own default model does it. Give model {\"kind\":\"runtime\",\"provider\":...} only to choose a runtime its task_models lists, naming a model id only from that list; read what it is doing with im_api.internal.station_task.list and its device_id. When several Monoid (still.fail) workspaces are connected and the request does not say which, ask which with a question card."
+  @stillfail_station_work_prompt "A Monoid (still.fail) station (device_kind stillfail, listed in station.list under stillfail_stations) is a whole connected Monoid/still.fail agent workspace, not a Comma Station: it runs no command or file call, so never give it env.*, station.* or the {\"kind\":\"salix\"} fallback above. When the user asks to run or delegate work on Monoid or still.fail, or for work in that workspace (such as reading its projects), call station.list to get its device_id from stillfail_stations, create the Task with explicit runs_on {\"kind\":\"station\",\"device_id\":...} (naming Monoid only in content runs it in the cloud instead), and omit model: the workspace's own default model does it. Give model {\"kind\":\"runtime\",\"provider\":...} only to choose a runtime its task_models lists, naming a model id only from that list; read what it is doing with im_api.internal.station_task.list and its device_id. When several Monoid (still.fail) workspaces are connected and the request does not say which, ask which with a question card. The station keeps its own team engineering rules and skills; put only the minimal task-specific background in the Task brief (never dump unrelated personal private memory), and distill lasting facts from its reply back into memory."
 
   # The machine a Router sends work to. Where the Cloud VM is retired
   # (`SalixAgent.Sandboxes.cloud_vm_retired?/1`) a sandbox Task takes its
@@ -540,7 +571,7 @@ defmodule SalixAgent.ToolPolicy do
   needed to the on-demand: role identity and environment → shared runtime
   rules → role operating rules → collaboration contract → user-facing writing
   and Router answer delivery → `<agent-config>` → Tool Disclosure → skills →
-  the Router's reply style, when its owner chose a non-default one → agent
+  the workspace's reply style (default or concise) → agent
   instructions, which decide where they disagree with the reply style →
   immutable Router contracts that outrank agent instructions → compatibility
   and purchase checks → sites that refuse cloud machines. The shared base
@@ -612,13 +643,14 @@ defmodule SalixAgent.ToolPolicy do
       router_task_requests_prompt(role, tool_disclosure),
       router_plugin_install_prompt(role, tool_disclosure),
       router_cft_bridge_prompt(role, tool_disclosure),
+      router_team_workspace_admin_prompt(role, tool_disclosure),
       agent_id && SalixAgent.SiteId.agent_config_block(agent_id),
       ToolDisclosure.prompt_section(tool_disclosure, runtime_kind),
       turn_rules_prompt(role, runtime_kind),
       agent_id && skill_section_prompt(role, tool_disclosure, skill_prompt_section),
       # The owner's own instructions come after the preset style, so theirs
       # decide where the two disagree.
-      reply_style_prompt(role, prompts),
+      reply_style_prompt(role, prompts, tool_disclosure),
       agent_instructions(system_prompt(role, prompts)),
       router_slack_thread_context_prompt(role, tool_disclosure),
       router_message_language_prompt(role),
@@ -659,13 +691,27 @@ defmodule SalixAgent.ToolPolicy do
 
   defp router_slack_thread_context_prompt(_role, _tool_disclosure), do: nil
 
-  defp reply_style_prompt("router", %{"reply_style" => "concise"}),
+  defp reply_style_prompt("meeting", _prompts, _tool_disclosure), do: nil
+
+  defp reply_style_prompt("worker", _prompts, %{"collaboration_policy" => policy})
+       when policy in ["restricted", "sandbox_restricted"],
+       do: nil
+
+  defp reply_style_prompt("router", %{"reply_style" => "concise"}, _tool_disclosure),
     do: @router_concise_reply_prompt
 
-  defp reply_style_prompt("worker", %{"reply_style" => "concise"}),
+  defp reply_style_prompt("router", _prompts, _tool_disclosure),
+    do: @router_default_reply_prompt
+
+  defp reply_style_prompt("worker", %{"reply_style" => "concise"}, _tool_disclosure),
     do: @worker_concise_reply_prompt
 
-  defp reply_style_prompt(_role, _prompts), do: nil
+  defp reply_style_prompt("worker", _prompts, %{"triage_investigation" => true}), do: nil
+
+  defp reply_style_prompt("worker", _prompts, _tool_disclosure),
+    do: @worker_default_reply_prompt
+
+  defp reply_style_prompt(_role, _prompts, _tool_disclosure), do: nil
 
   defp user_facing_answer_prompt("meeting", _tool_disclosure), do: nil
   defp user_facing_answer_prompt("worker", %{"triage_investigation" => true}), do: nil
@@ -715,6 +761,15 @@ defmodule SalixAgent.ToolPolicy do
   end
 
   defp router_cft_bridge_prompt(_role, _tool_disclosure), do: nil
+
+  defp router_team_workspace_admin_prompt("router", %{"tools" => tools}) when is_list(tools) do
+    if Enum.any?(tools, &(&1["name"] == "team_workspace.overview" and &1["callable"] == true)),
+      do: @router_team_workspace_admin_prompt,
+      else: nil
+  end
+
+  defp router_team_workspace_admin_prompt(_role, _tool_disclosure), do: nil
+
   defp guest_prompt(%{"guest_policy" => "restricted"}), do: @guest_router_prompt
   defp guest_prompt(_tool_disclosure), do: nil
 
@@ -772,8 +827,6 @@ defmodule SalixAgent.ToolPolicy do
     |> fill_sandbox_runtimes(tool_disclosure)
   end
 
-  @sandbox_runtimes ~w(codex claude)
-
   # A sandbox Task's runtime, as the prompts offer it: only those a new
   # sandbox of the workspace runs (`SalixAgent.Sandboxes.runtimes/1`, read
   # once per round by `SalixAgent.RoundConfig`), so a Router or Worker does not
@@ -781,10 +834,11 @@ defmodule SalixAgent.ToolPolicy do
   # both, and placement refuses the one the sandbox cannot run with its
   # reason (`SalixIM.TaskPlacement`). Read and none: no sandbox Task.
   defp fill_sandbox_runtimes(prompt, tool_disclosure) do
-    offered = sandbox_runtimes_offered(tool_disclosure)
+    supported = SalixStore.StationRuntime.supported()
+    offered = sandbox_runtimes_offered(tool_disclosure, supported)
 
     note =
-      case @sandbox_runtimes -- offered do
+      case supported -- offered do
         [] ->
           ""
 
@@ -798,17 +852,18 @@ defmodule SalixAgent.ToolPolicy do
             quoted(missing) <> ", so never give a sandbox Task that provider."
       end
 
-    providers = if offered == [], do: @sandbox_runtimes, else: offered
+    providers = if offered == [], do: supported, else: offered
 
     prompt
     |> String.replace("{{sandbox_providers}}", Enum.map_join(providers, "|", &~s("#{&1}")))
     |> String.replace("{{sandbox_runtimes_note}}", note)
   end
 
-  defp sandbox_runtimes_offered(%{"sandbox_runtimes" => runtimes}) when is_list(runtimes),
-    do: Enum.filter(@sandbox_runtimes, &(&1 in runtimes))
+  defp sandbox_runtimes_offered(%{"sandbox_runtimes" => runtimes}, supported)
+       when is_list(runtimes),
+       do: Enum.filter(supported, &(&1 in runtimes))
 
-  defp sandbox_runtimes_offered(_tool_disclosure), do: @sandbox_runtimes
+  defp sandbox_runtimes_offered(_tool_disclosure, supported), do: supported
 
   defp quoted(runtimes), do: Enum.map_join(runtimes, " or ", &~s("#{&1}"))
 

@@ -34,6 +34,8 @@ def run : Term → Term → KernelM Term
   | .atom "encoded_body", .tuple [.binary protocol, cfg, .list messages, .list tools, .binary mode] =>
     Request.encodedBody (String.fromUTF8! protocol) cfg messages tools (String.fromUTF8! mode)
   | .atom "endpoint", .tuple [.binary protocol, cfg, .binary mode] => Request.endpoint (String.fromUTF8! protocol) cfg (String.fromUTF8! mode)
+  | .atom "site_anthropic", .tuple [cfg, messages, system, temperature, topP, .binary mode] =>
+    Request.siteAnthropic cfg messages system temperature topP (String.fromUTF8! mode)
   | .atom "stream_attempts", .tuple [protocol, custom] => pure (i (if protocol == b "responses" && custom != a "true" then 3 else 1))
   | .atom "configuration_error", .tuple [protocol, reason] => do
     let name := if protocol == b "anthropic" then "Anthropic" else if protocol == b "responses" then "OpenAI Responses" else "OpenAI Chat"

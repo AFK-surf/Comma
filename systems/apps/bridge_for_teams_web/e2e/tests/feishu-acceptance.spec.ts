@@ -5,7 +5,7 @@ import { test, expect, type Page } from "@playwright/test";
 // /dev/login bypass. Drives the Settings API, the React Agent Swarms list and
 // the React Connections page of the new Agent Swarm.
 const EMAIL = process.env.E2E_USER_EMAIL || "e2e@example.com";
-const ORG_SLUG = "e2e";
+const ORG_SLUG = process.env.E2E_ORG_SLUG || "e2e-org";
 
 const stableAppId = (suffix: string) =>
   `cli_e2e_accept_${suffix.replace(/[^a-z0-9_]/gi, "_")}`;

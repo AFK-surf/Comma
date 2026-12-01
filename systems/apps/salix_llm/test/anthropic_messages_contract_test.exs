@@ -454,7 +454,13 @@ defmodule SalixLlm.AnthropicMessagesContractTest do
         llm(base <> "/v1/projects/p/locations/us-east5/", %{"model" => "claude-sonnet-5-5"})
 
       path = "/v1/projects/p/locations/us-east5/publishers/anthropic/models/claude-sonnet-5-5"
-      req = %{messages: [%{"role" => "user", "content" => "hi"}]}
+
+      req = %{
+        messages: [%{"role" => "user", "content" => "hi"}],
+        max_tokens: 32,
+        temperature: 0,
+        top_p: 0.9
+      }
 
       MockServer.set(text_response("site"))
       assert {:ok, _resp} = SiteProxy.complete(vertex, req)
@@ -471,14 +477,19 @@ defmodule SalixLlm.AnthropicMessagesContractTest do
 
       for {call, suffix} <- [{blocking, ":rawPredict"}, {streamed, ":streamRawPredict"}] do
         assert call.path == path <> suffix
-        assert call.body["anthropic_version"] == "vertex-2023-10-16"
-        refute Map.has_key?(call.body, "model")
         assert call.headers["authorization"] == "Bearer test-key"
+        assert call.headers["accept-encoding"] == "identity"
         refute Map.has_key?(call.headers, "x-api-key")
         refute Map.has_key?(call.headers, "anthropic-version")
       end
 
-      assert streamed.body["stream"] == true
+      assert blocking.body == %{
+               "anthropic_version" => "vertex-2023-10-16",
+               "max_tokens" => 32,
+               "messages" => [%{"role" => "user", "content" => "hi"}]
+             }
+
+      assert streamed.body == Map.put(blocking.body, "stream", true)
     end
 
     test "a Claude request drops temperature and top_p, which Claude models reject",
@@ -495,9 +506,47 @@ defmodule SalixLlm.AnthropicMessagesContractTest do
         refute Map.has_key?(body, "top_p")
       end
 
+      for model <- ["MiniMax-M2", "moonshotai/Kimi-K2.5"] do
+        MockServer.set(text_response("site"))
+        assert {:ok, _resp} = SiteProxy.complete(llm(base, %{"model" => model}), req)
+
+        assert MockServer.last().body == %{
+                 "model" => model,
+                 "max_tokens" => 4096,
+                 "messages" => [%{"role" => "user", "content" => "hi"}],
+                 "temperature" => 0,
+                 "top_p" => 0.9
+               }
+      end
+    end
+
+    test "a custom gateway URL with a Vertex model path retains the site request shape", %{
+      base: base
+    } do
       MockServer.set(text_response("site"))
-      assert {:ok, _resp} = SiteProxy.complete(llm(base, %{"model" => "MiniMax-M2"}), req)
-      assert %{"temperature" => 0, "top_p" => 0.9} = MockServer.last().body
+      path = "/publishers/anthropic/models"
+      opts = llm(String.trim_trailing(base, "/") <> path, %{"max_tokens" => 24})
+
+      req = %{
+        messages: [
+          %{"role" => "system", "content" => "brief"},
+          %{"role" => "system", "content" => "be precise"},
+          %{"role" => "tool", "content" => [%{"type" => "text", "text" => "value"}]}
+        ]
+      }
+
+      assert {:ok, _resp} = SiteProxy.complete(opts, req)
+      call = MockServer.last()
+      assert call.path == path <> "/v1/messages"
+      assert call.headers["x-api-key"] == "test-key"
+      assert call.headers["anthropic-version"] == "2023-06-01"
+
+      assert call.body == %{
+               "anthropic_version" => "vertex-2023-10-16",
+               "max_tokens" => 24,
+               "system" => "brief\n\nbe precise",
+               "messages" => [%{"role" => "user", "content" => "value"}]
+             }
     end
 
     test "an error event on an open stream ends the stream as a failure", %{base: base} do

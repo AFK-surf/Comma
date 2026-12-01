@@ -113,7 +113,7 @@ export function FeedColumnTaskChat({
     (conversationRef: ChatConversationRef) => {
       sidebarActions?.openChat(sidebarHost, {
         conversationId: conversationRef.conversationId,
-        groupId,
+        groupId: conversationRef.groupId ?? groupId,
         kind: "agent_task",
         title: conversationRef.title,
         workspaceId,

@@ -3,8 +3,8 @@ defmodule SalixMCP.Store do
   Durable MCP definition, binding and connection projection store.
   """
 
-  alias SalixMCP.Install
-  alias SalixStore.{AgentPGStore, Ids, Keys, S3}
+  alias SalixMCP.{Gateway, Install, URLPolicy}
+  alias SalixStore.{AgentPGStore, Ids, Keys, Repo, S3}
 
   @oauth_ref_secret_keys ~w(value token access_token refresh_token id_token secret client_secret password api_key authorization)
 
@@ -194,6 +194,201 @@ defmodule SalixMCP.Store do
     end
   end
 
+  @doc "Updates the first HTTP target of a tenant definition and keeps its target reference."
+  def update_remote_definition(tenant_id, mcp_id, attrs) do
+    with_tenant_definition(tenant_id, mcp_id, fn current, key ->
+      with {:ok, name} <- remote_definition_name(attrs, current),
+           {:ok, metadata} <- remote_definition_metadata(attrs, current),
+           {:ok, updated} <-
+             update_record(key, fn rec ->
+               rec
+               |> Map.put("name", name)
+               |> Map.put("server_metadata", metadata)
+               |> Map.put("updated_at", now())
+               |> Map.update("version", 1, &(int(&1, 1) + 1))
+             end),
+           :ok <- maybe_clear_bindings_for_definition_update(current, updated) do
+        {:ok, public_definition(updated)}
+      end
+    end)
+  end
+
+  defp remote_definition_name(attrs, definition) do
+    case Map.get(attrs, "name", definition["name"]) do
+      name when is_binary(name) ->
+        case String.trim(name) do
+          "" -> {:error, {:bad_request, "MCP name is required"}}
+          name -> {:ok, name}
+        end
+
+      _ ->
+        {:error, {:bad_request, "MCP name is required"}}
+    end
+  end
+
+  defp remote_definition_metadata(attrs, definition) do
+    metadata = definition["server_metadata"]
+
+    if Map.has_key?(attrs, "url") or Map.has_key?(attrs, "transport") do
+      with %{"remotes" => [remote | rest]} <- metadata,
+           url when is_binary(url) <- Map.get(attrs, "url", remote["url"]),
+           transport when transport in ["streamable-http", "sse"] <-
+             Map.get(attrs, "transport", remote["transport"]),
+           url = String.trim(url),
+           url = if(url == public_url(remote["url"]), do: remote["url"], else: url),
+           :ok <- URLPolicy.validate_public_http_url(url) do
+        remote = Map.merge(remote, %{"url" => url, "transport" => transport})
+        {:ok, Map.put(metadata, "remotes", [remote | rest])}
+      else
+        {:error, _} = error -> error
+        _ -> {:error, {:bad_request, "MCP definition must have an HTTP target and transport"}}
+      end
+    else
+      {:ok, metadata}
+    end
+  end
+
+  @doc "Binds a tenant-owned definition to a Group once, including existing bindings."
+  def bind_tenant_definition(tenant_id, group_id, mcp_id) do
+    with true <- Ids.valid_group_id_for_tenant?(group_id, tenant_id) do
+      with_tenant_definition(tenant_id, mcp_id, fn definition, _key ->
+        with {:ok, bindings} <-
+               binding_records(
+                 Keys.ctl_mcp_group_bindings_prefix(tenant_id, group_id),
+                 tenant_id,
+                 MapSet.new([mcp_id])
+               ) do
+          case bindings do
+            [binding | _] -> {:ok, public_binding_with_connection(binding)}
+            [] -> create_tenant_binding(tenant_id, group_id, definition)
+          end
+        end
+      end)
+    else
+      false -> {:error, :not_found}
+    end
+  end
+
+  defp create_tenant_binding(tenant_id, group_id, definition) do
+    case get_in(definition, ["server_metadata", "remotes"]) do
+      [%{"target_ref" => target_ref, "transport" => transport} | _]
+      when transport in ["streamable-http", "sse"] ->
+        alias_name = normalize_alias(definition["name"])
+        mcp_id = definition["mcp_id"]
+
+        alias_name =
+          case find_binding_by_alias(tenant_id, group_id, alias_name) do
+            {:ok, _} -> alias_name <> "-" <> mcp_id
+            {:error, :not_found} -> alias_name
+          end
+
+        do_create_binding(tenant_id, group_id, definition, %{
+          "alias" => alias_name,
+          "target_ref" => target_ref,
+          "placement" => "server"
+        })
+
+      _ ->
+        {:error, {:bad_request, "MCP definition does not have an HTTP target"}}
+    end
+  end
+
+  @doc "Counts distinct Groups bound to each of the listed tenant definitions."
+  def tenant_definition_binding_counts(_tenant_id, []), do: {:ok, %{}}
+
+  def tenant_definition_binding_counts(tenant_id, definitions) do
+    ids = MapSet.new(definitions, & &1["mcp_id"])
+
+    with {:ok, bindings} <- binding_records(binding_scan_prefix(tenant_id), tenant_id, ids) do
+      counts =
+        bindings
+        |> MapSet.new(&{&1["mcp_id"], &1["group_id"]})
+        |> Enum.frequencies_by(&elem(&1, 0))
+
+      {:ok, counts}
+    end
+  end
+
+  @doc "Deletes a tenant definition after clearing its Group bindings and credentials."
+  def delete_definition(tenant_id, mcp_id, disconnect) when is_function(disconnect, 3) do
+    with_tenant_definition(tenant_id, mcp_id, fn _definition, key ->
+      with {:ok, bindings} <- binding_records(binding_scan_prefix(tenant_id), tenant_id, :all),
+           {bindings, other_bindings} = Enum.split_with(bindings, &(&1["mcp_id"] == mcp_id)),
+           kept_oauth = MapSet.new(other_bindings, &oauth_ref/1),
+           {:ok, count} <- delete_definition_bindings(bindings, kept_oauth, disconnect),
+           :ok <- delete_record(key) do
+        {:ok, count}
+      end
+    end)
+  end
+
+  defp delete_definition_bindings(bindings, kept_oauth, disconnect) do
+    Enum.reduce_while(bindings, {:ok, 0}, fn binding, {:ok, count} ->
+      %{"tenant_id" => tenant_id, "group_id" => group_id, "binding_id" => binding_id} = binding
+
+      result =
+        with :ok <- disconnect_definition_binding(binding, kept_oauth, disconnect) do
+          Gateway.delete_binding(tenant_id, group_id, binding_id)
+        end
+
+      case result do
+        :ok -> {:cont, {:ok, count + 1}}
+        {:error, reason} -> {:halt, {:error, reason}}
+      end
+    end)
+  end
+
+  defp disconnect_definition_binding(binding, kept_oauth, disconnect) do
+    {group_id, oauth_id} = oauth_ref(binding)
+
+    if is_binary(oauth_id) and oauth_id != "" and
+         not MapSet.member?(kept_oauth, {group_id, oauth_id}) do
+      with :ok <- maybe_invalidate_remote_oauth_binding(binding, true, "mcp_definition_deleted") do
+        case disconnect.(binding["tenant_id"], group_id, binding["binding_id"]) do
+          {:error, :not_found} -> :ok
+          result -> result
+        end
+      end
+    else
+      :ok
+    end
+  end
+
+  defp oauth_ref(binding), do: {binding["group_id"], binding["remote_oauth_binding_id"]}
+
+  defp with_tenant_definition(tenant_id, mcp_id, fun) do
+    if is_binary(tenant_id) and tenant_id != "" and Ids.valid_mcp_definition_id?(mcp_id) do
+      key = definition_key(tenant_id, mcp_id)
+
+      with_definition_lock(key, fn ->
+        case get_record(key) do
+          {:ok, %{"tenant_id" => ^tenant_id, "mcp_id" => ^mcp_id} = definition} ->
+            fun.(definition, key)
+
+          {:ok, _} ->
+            {:error, :not_found}
+
+          {:error, _} = error ->
+            error
+        end
+      end)
+    else
+      {:error, :not_found}
+    end
+  end
+
+  # Binding creation and definition deletion must agree on the lifetime of the
+  # definition. The key includes both tenant and definition IDs.
+  defp with_definition_lock(key, fun) do
+    case Repo.transaction(fn ->
+           Repo.query!("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [key])
+           fun.()
+         end) do
+      {:ok, result} -> result
+      {:error, _} = error -> error
+    end
+  end
+
   def list_group_bindings(tenant_id, group_id, opts \\ []) do
     include_disabled = Keyword.get(opts, :include_disabled, true)
 
@@ -303,8 +498,23 @@ defmodule SalixMCP.Store do
     attrs = stringify(attrs)
 
     with :ok <- reject_public_id_input(attrs, "binding_id"),
-         {:ok, definition} <- get_definition(required!(attrs, "mcp_id"), tenant_id),
-         {:ok, target_ref} <- target_ref(definition, attrs),
+         {:ok, definition} <- get_definition(required!(attrs, "mcp_id"), tenant_id) do
+      case definition["tenant_id"] do
+        "" ->
+          do_create_binding(tenant_id, group_id, definition, attrs)
+
+        _ ->
+          with_tenant_definition(tenant_id, definition["mcp_id"], fn current, _key ->
+            do_create_binding(tenant_id, group_id, current, attrs)
+          end)
+      end
+    end
+  rescue
+    e in ArgumentError -> {:error, {:bad_request, Exception.message(e)}}
+  end
+
+  defp do_create_binding(tenant_id, group_id, definition, attrs) do
+    with {:ok, target_ref} <- target_ref(definition, attrs),
          {:ok, placement} <- placement(attrs["placement"]),
          :ok <- validate_device_runtime(placement, attrs, tenant_id, group_id),
          {:ok, oauth_binding_refs} <- normalize_oauth_binding_refs(attrs["oauth_binding_refs"]),
@@ -363,8 +573,6 @@ defmodule SalixMCP.Store do
           other
       end
     end
-  rescue
-    e in ArgumentError -> {:error, {:bad_request, Exception.message(e)}}
   end
 
   def update_binding(tenant_id, group_id, binding_id, attrs) do
@@ -1259,6 +1467,36 @@ defmodule SalixMCP.Store do
 
   defp binding_scan_prefix(""), do: Keys.ctl_tenants_prefix()
   defp binding_scan_prefix(tenant_id), do: Keys.ctl_mcp_tenant_groups_prefix(tenant_id)
+
+  defp binding_records(prefix, tenant_id, mcp_ids) do
+    with {:ok, objects} <- S3.list_all(prefix) do
+      objects
+      |> Stream.map(& &1.key)
+      |> Stream.filter(&binding_state_key?/1)
+      |> SystemsClock.async_stream(&get_record/1, max_concurrency: 4, timeout: :infinity)
+      |> Enum.reduce_while({:ok, []}, fn
+        {:ok, {:ok, %{"tenant_id" => ^tenant_id} = binding}}, {:ok, bindings} ->
+          if (mcp_ids == :all or MapSet.member?(mcp_ids, binding["mcp_id"])) and
+               !binding["deleted_at"] do
+            {:cont, {:ok, [binding | bindings]}}
+          else
+            {:cont, {:ok, bindings}}
+          end
+
+        {:ok, {:error, :not_found}}, acc ->
+          {:cont, acc}
+
+        {:ok, {:ok, _}}, acc ->
+          {:cont, acc}
+
+        {:ok, {:error, reason}}, _acc ->
+          {:halt, {:error, reason}}
+
+        {:exit, reason}, _acc ->
+          {:halt, {:error, reason}}
+      end)
+    end
+  end
 
   defp binding_state_key?(key),
     do: String.contains?(key, "/mcp/bindings/") and String.ends_with?(key, "/state.json")

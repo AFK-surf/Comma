@@ -37,7 +37,7 @@ defmodule SalixWeb.StationTaskMemoryTest do
     :ok
   end
 
-  test "assembles group router /memory/ in priority order and skips /memory/scoped/*" do
+  test "assembles group router /memory/ in priority order and skips /memory/scoped/* and /memory/episodes/*" do
     {tenant_id, group_id, agent_id} = setup_router_group("order")
 
     write_memory(agent_id, "/memory/index.md", "Index summary")
@@ -59,8 +59,9 @@ defmodule SalixWeb.StationTaskMemoryTest do
     assert snapshot =~ "### /memory/semantic/people.md\nAlice owns billing"
     assert snapshot =~ "### /memory/semantic/glossary.md\nCFT means Comma for Teams"
     assert snapshot =~ "### /memory/semantic/environments/prod.md\nProd cluster in Tokyo"
-    assert snapshot =~ "### /memory/episodes/2026-11-28.md\nNewest episode"
-    assert snapshot =~ "### /memory/episodes/2026-11-27.md\nOlder episode"
+    refute snapshot =~ "/memory/episodes/"
+    refute snapshot =~ "Newest episode"
+    refute snapshot =~ "Older episode"
     refute snapshot =~ "PRIVATE DM SECRET"
     refute snapshot =~ "/memory/scoped/"
     refute snapshot =~ "Unrelated file outside memory"
@@ -68,13 +69,9 @@ defmodule SalixWeb.StationTaskMemoryTest do
     {idx_pos, _} = :binary.match(snapshot, "### /memory/index.md")
     {user_pos, _} = :binary.match(snapshot, "### /memory/semantic/user.md")
     {env_pos, _} = :binary.match(snapshot, "### /memory/semantic/environments/prod.md")
-    {new_ep_pos, _} = :binary.match(snapshot, "### /memory/episodes/2026-11-28.md")
-    {old_ep_pos, _} = :binary.match(snapshot, "### /memory/episodes/2026-11-27.md")
 
     assert idx_pos < user_pos
     assert user_pos < env_pos
-    assert env_pos < new_ep_pos
-    assert new_ep_pos < old_ep_pos
   end
 
   test "caps snapshot at 16 KB on a valid UTF-8 boundary" do

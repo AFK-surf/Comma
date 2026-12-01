@@ -491,8 +491,231 @@ defmodule CommaWeb.RecommendationMemberSourceTest do
       "recipient" => "UMEMBER"
     }
 
-    assert [%{"kind" => "slack_thread", "replies" => 2, "owner_replied" => false}] =
+    assert [
+             %{
+               "kind" => "slack_thread",
+               "replies" => 2,
+               "owner_replied" => false,
+               "owner_in_thread" => true,
+               "starter" => "UASKER",
+               "human_participants" => ["UASKER", "UMEMBER"]
+             }
+           ] =
              CommaWeb.ProactiveEvidence.linked(ctx.workspace, "user", [source], matter)
+  end
+
+  test "slack_thread evidence reports starter, non-bot human participants, root, and owner_in_thread boundaries",
+       ctx do
+    source = Map.put(slack_source(ctx), "enabled", true)
+
+    Req.Test.stub(__MODULE__, fn conn ->
+      case conn.request_path do
+        "/api/auth.test" ->
+          Req.Test.json(conn, %{"ok" => true, "user_id" => "UMEMBER", "team_id" => "TWORKSPACE"})
+
+        "/api/conversations.replies" ->
+          case conn.query_params["ts"] do
+            "10.000001" ->
+              # Human starter + two bots only; owner never participated or got mentioned.
+              Req.Test.json(conn, %{
+                "ok" => true,
+                "has_more" => false,
+                "messages" => [
+                  %{
+                    "ts" => "10.000001",
+                    "user" => "UOWNER2",
+                    "text" => "<@UBOT1> take a look",
+                    "reply_users" => ["UBOT1", "UOWNER2", "UBOT2"]
+                  },
+                  %{
+                    "ts" => "11.000001",
+                    "user" => "UBOT1",
+                    "bot_id" => "B1",
+                    "text" => "Reviewed PR #418"
+                  },
+                  %{
+                    "ts" => "12.000001",
+                    "user" => "UBOT2",
+                    "bot_id" => "B2",
+                    "bot_profile" => %{"name" => "claude-agent"},
+                    "text" => "Applied all fixes"
+                  },
+                  %{
+                    "ts" => "13.000001",
+                    "user" => "UBOT2",
+                    "bot_id" => "B2",
+                    "text" => "CI green. Merge now?"
+                  }
+                ]
+              })
+
+            "20.000001" ->
+              # Truncated thread where owner is not in the first page: owner_in_thread stays nil (fail-open).
+              Req.Test.json(conn, %{
+                "ok" => true,
+                "has_more" => true,
+                "messages" => [
+                  %{"ts" => "20.000001", "user" => "UOWNER2", "text" => "Opening thread"},
+                  %{
+                    "ts" => "21.000001",
+                    "user" => "UBOT2",
+                    "bot_id" => "B2",
+                    "text" => "Ready to merge?"
+                  }
+                ]
+              })
+
+            "30.000001" ->
+              # Owner mentioned earlier in thread -> owner_in_thread is true even if owner never spoke.
+              Req.Test.json(conn, %{
+                "ok" => true,
+                "has_more" => false,
+                "messages" => [
+                  %{"ts" => "30.000001", "user" => "UOWNER2", "text" => "<@UMEMBER> pls check"},
+                  %{
+                    "ts" => "31.000001",
+                    "user" => "UBOT2",
+                    "bot_id" => "B2",
+                    "text" => "CI green. Merge now?"
+                  }
+                ]
+              })
+
+            "40.000001" ->
+              # Bot-only alert thread -> human_participants is empty.
+              Req.Test.json(conn, %{
+                "ok" => true,
+                "has_more" => false,
+                "messages" => [
+                  %{"ts" => "40.000001", "bot_id" => "BALERT", "text" => "Prod 500 spike"},
+                  %{
+                    "ts" => "41.000001",
+                    "subtype" => "bot_message",
+                    "text" => "Still failing after 10m"
+                  }
+                ]
+              })
+
+            "50.000001" ->
+              # Omitted middle message names owner in plain text + root broadcasts <!channel>.
+              Req.Test.json(conn, %{
+                "ok" => true,
+                "has_more" => false,
+                "messages" => [
+                  %{
+                    "ts" => "50.000001",
+                    "user" => "UOWNER2",
+                    "text" => "<!channel> release prep"
+                  },
+                  %{"ts" => "51.000001", "user" => "UOWNER2", "text" => "Alex can you review?"},
+                  %{"ts" => "52.000001", "user" => "UBOT2", "bot_id" => "B2", "text" => "Step 1"},
+                  %{"ts" => "53.000001", "user" => "UBOT2", "bot_id" => "B2", "text" => "Step 2"},
+                  %{
+                    "ts" => "54.000001",
+                    "user" => "UBOT2",
+                    "bot_id" => "B2",
+                    "text" => "Merge now?"
+                  }
+                ]
+              })
+          end
+      end
+    end)
+
+    other_thread_matter = %{
+      "url" => "https://acme.slack.com/archives/C1/p13000001?thread_ts=10.000001",
+      "recipient" => "UMEMBER",
+      "facts" => %{
+        "userNames" => %{"UOWNER2" => "Lin", "UBOT1" => "gemini-agent", "UBOT2" => "claude-agent"}
+      }
+    }
+
+    assert [
+             %{
+               "kind" => "slack_thread",
+               "replies" => 3,
+               "starter" => "Lin",
+               "human_participants" => ["Lin"],
+               "owner_in_thread" => false,
+               "owner_replied" => false,
+               "root" => %{
+                 "from" => "Lin",
+                 "ts" => "10.000001",
+                 "text" => "@gemini-agent take a look"
+               }
+             } = summary
+           ] =
+             CommaWeb.ProactiveEvidence.linked(
+               ctx.workspace,
+               "user",
+               [source],
+               other_thread_matter
+             )
+
+    refute Map.has_key?(summary, "truncated")
+
+    truncated_matter = %{
+      "url" => "https://acme.slack.com/archives/C1/p21000001?thread_ts=20.000001",
+      "recipient" => "UMEMBER"
+    }
+
+    assert [
+             %{
+               "kind" => "slack_thread",
+               "owner_in_thread" => nil,
+               "truncated" => true,
+               "human_participants" => ["UOWNER2"]
+             }
+           ] =
+             CommaWeb.ProactiveEvidence.linked(ctx.workspace, "user", [source], truncated_matter)
+
+    mentioned_matter = %{
+      "url" => "https://acme.slack.com/archives/C1/p31000001?thread_ts=30.000001",
+      "recipient" => "UMEMBER"
+    }
+
+    assert [%{"kind" => "slack_thread", "owner_in_thread" => true}] =
+             CommaWeb.ProactiveEvidence.linked(ctx.workspace, "user", [source], mentioned_matter)
+
+    bot_only_matter = %{
+      "url" => "https://acme.slack.com/archives/C1/p41000001?thread_ts=40.000001",
+      "recipient" => "UMEMBER"
+    }
+
+    assert [
+             %{
+               "kind" => "slack_thread",
+               "owner_in_thread" => false,
+               "human_participants" => []
+             }
+           ] = CommaWeb.ProactiveEvidence.linked(ctx.workspace, "user", [source], bot_only_matter)
+
+    middle_named_matter = %{
+      "url" => "https://acme.slack.com/archives/C1/p54000001?thread_ts=50.000001",
+      "recipient" => "UMEMBER"
+    }
+
+    assert [
+             %{
+               "kind" => "slack_thread",
+               "owner_in_thread" => false,
+               "has_broadcast" => true,
+               "owner_named" => true
+             } = middle_summary
+           ] =
+             CommaWeb.ProactiveEvidence.linked(
+               ctx.workspace,
+               "user",
+               [source],
+               middle_named_matter,
+               owner_named?: &String.contains?(&1, "Alex")
+             )
+
+    # Confirm the middle message itself was omitted from root/latest yet flags survived.
+    refute Enum.any?(
+             [middle_summary["root"] | middle_summary["latest"]],
+             &(is_map(&1) and String.contains?(&1["text"] || "", "Alex"))
+           )
   end
 
   test "Slack generic reads bound responses and report provider errors", ctx do

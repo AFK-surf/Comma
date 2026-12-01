@@ -226,6 +226,9 @@ export const memberTeamWorkspaceSchema = z.object({
   team_workspace_id: nullableText.optional().default(null),
   comma_email: nullableText.optional().default(null),
   comma_user_id: nullableText.optional().default(null),
+  invited_at: nullableText.optional().default(null),
+  invited_by_name: nullableText.optional().default(null),
+  invited_by_email: nullableText.optional().default(null),
   cap_credits: nullableNonNegInt,
   cap_is_custom: z.boolean().optional().default(false),
   used_credits: nullableNonNegInt,
@@ -4052,6 +4055,8 @@ export interface BftApi {
   removeMember(org: string, userId: string): Promise<BftMembers>;
   bindMemberComma(org: string, userId: string, commaEmail: string): Promise<BftMembers>;
   unbindMemberComma(org: string, userId: string): Promise<BftMembers>;
+  resendMemberCommaInvite(org: string, userId: string): Promise<BftMembers>;
+  revokeMemberCommaInvite(org: string, userId: string): Promise<BftMembers>;
   updateMemberCreditCap(
     org: string,
     userId: string,
@@ -5257,6 +5262,14 @@ export function createBftApi(options: BftApiOptions = {}): BftApi {
       }),
     unbindMemberComma: (org, userId) =>
       send("DELETE", `${membersPath(org, userId)}/comma-binding`, membersSchema),
+    resendMemberCommaInvite: (org, userId) =>
+      send(
+        "POST",
+        `${membersPath(org, userId)}/comma-binding/invite/resend`,
+        membersSchema
+      ),
+    revokeMemberCommaInvite: (org, userId) =>
+      send("DELETE", `${membersPath(org, userId)}/comma-binding/invite`, membersSchema),
     updateMemberCreditCap: (org, userId, input) =>
       send("PATCH", `${membersPath(org, userId)}/credit-cap`, membersSchema, input),
     runners: (org, cursor, signal) =>

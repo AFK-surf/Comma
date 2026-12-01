@@ -13,10 +13,10 @@ defmodule Comma.Accounts.Sessions do
   @default_ttl_seconds 30 * 24 * 60 * 60
   @pairing_methods AuthSession.pairing_methods()
   @last_seen_interval_seconds 5 * 60
-  # A desktop App reports use at most this often while its user is at the
-  # computer; the owner counts as present for twice that long.
+  # A desktop App reports use at most once a minute while its user is at the
+  # computer; the owner counts as present for three minutes after a report.
   @active_interval_seconds 60
-  @present_seconds 10 * 60
+  @present_seconds 3 * 60
   @default_page_limit 50
   @max_page_limit 100
 
@@ -214,7 +214,7 @@ defmodule Comma.Accounts.Sessions do
 
   def touch_active(_session, _opts), do: {:error, :not_desktop_app}
 
-  @doc "Whether the user used a signed-in desktop App in the last ten minutes."
+  @doc "Whether the user used a signed-in desktop App in the last three minutes."
   def present?(user_id, opts \\ []) when is_binary(user_id) do
     target_repo = Keyword.get(opts, :repo, Repo)
     now = Keyword.get(opts, :now, SystemsClock.utc_now())

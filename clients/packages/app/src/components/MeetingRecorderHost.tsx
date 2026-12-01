@@ -14,7 +14,7 @@ import { useRecordingFileActions } from "./useRecordingFileActions";
 export function MeetingRecorderHost({
   containment,
 }: { containment?: HTMLElement | null | undefined } = {}) {
-  const { state, action, error } = useMeetingRecorder();
+  const { state, action, startManual, error } = useMeetingRecorder();
   const { showSaved } = useRecordingFileActions();
   const messages = useCommaMessages();
   const call = useCall();
@@ -54,8 +54,15 @@ export function MeetingRecorderHost({
   useEffect(() => {
     if (visible && issue) toast.error(issue, { id: "meeting-recorder-action" });
   }, [issue, visible]);
+  const active = state.phase === "recording" || state.phase === "paused";
+  const canStart =
+    state.capture.available &&
+    (state.phase === "idle" || state.phase === "detected" || state.phase === "error") &&
+    state.capture.status !== "recording" &&
+    state.capture.status !== "paused" &&
+    state.capture.status !== "finalizing";
   useApplicationMenu(
-    state.phase === "recording" || state.phase === "paused"
+    active
       ? [
           {
             id: "record-pause",
@@ -69,7 +76,13 @@ export function MeetingRecorderHost({
           },
           { id: "record-stop", enabled: true, run: () => action("stop") },
         ]
-      : []
+      : [
+          {
+            id: "record-start",
+            enabled: canStart,
+            run: startManual,
+          },
+        ]
   );
   if (state.phase !== "recording" && state.phase !== "paused") return null;
   return (

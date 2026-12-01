@@ -93,7 +93,13 @@ defmodule CommaWeb.OpenThreads do
 
   defp owned(profile) do
     with {:ok, %{"status" => "active"} = user} <- Comma.Accounts.get_user(profile.user_id),
-         {:ok, workspace} <- Comma.Workspaces.authorize_standard(user, %{}, profile.workspace_id),
+         {:ok, workspace} <-
+           Comma.Workspaces.authorize_capability(
+             user,
+             %{},
+             profile.workspace_id,
+             :personal_recommendations
+           ),
          true <- workspace["owner_user_id"] == profile.user_id,
          do: {:ok, workspace},
          else: (_ -> :error)

@@ -8,11 +8,16 @@ defmodule SalixAgent.LLM.Error do
   """
 
   @preview_bytes 4096
+  @subscription_accounts_unavailable "subscription accounts unavailable"
+  @long_provider_retry_ms 60_000
 
   alias SalixVerifiedKernel.Provider, as: Kernel
 
   def http(provider, status, body),
     do: Kernel.call(:error, {:http, provider, {status, error_data(body)}})
+
+  def subscription_accounts_unavailable(provider),
+    do: http(provider, 503, @subscription_accounts_unavailable)
 
   def transport(provider, reason),
     do: Kernel.call(:error, {:transport, provider, preview(reason)})
@@ -122,6 +127,64 @@ defmodule SalixAgent.LLM.Error do
   end
 
   defp exhausted_account_stop(result, _reason), do: result
+
+  @doc "Return an account-level failure reason and its optional retry delay."
+  @spec account_provider_error(map()) :: {:ok, String.t(), pos_integer() | nil} | :none
+  def account_provider_error(%{"error_class" => "billing_unavailable"} = meta) do
+    reason = to_string(meta["reason"] || "billing_unavailable")
+    {:ok, reason, provider_retry_after_ms(meta)}
+  end
+
+  def account_provider_error(%{} = meta) do
+    status = meta["status"] || meta[:status]
+    body = (meta["body"] || meta[:body] || "") |> to_string() |> String.downcase()
+    retry_after_ms = provider_retry_after_ms(meta)
+
+    cond do
+      status == 429 and is_integer(retry_after_ms) and retry_after_ms >= @long_provider_retry_ms ->
+        {:ok, "rate_limited", retry_after_ms}
+
+      status in [401, 402, 403, 404] ->
+        {:ok, "http_#{status}", nil}
+
+      status == 503 and String.contains?(body, @subscription_accounts_unavailable) ->
+        cond do
+          is_nil(retry_after_ms) ->
+            {:ok, "subscription_accounts_unavailable", nil}
+
+          is_integer(retry_after_ms) and retry_after_ms >= @long_provider_retry_ms ->
+            {:ok, "subscription_accounts_cooling", retry_after_ms}
+
+          true ->
+            :none
+        end
+
+      provider_quota_exhausted?(meta) ->
+        {:ok, "provider_quota_exhausted", nil}
+
+      true ->
+        :none
+    end
+  end
+
+  defp provider_retry_after_ms(meta) when is_map(meta) do
+    cond do
+      is_integer(meta["retry_after_ms"]) and meta["retry_after_ms"] > 0 ->
+        meta["retry_after_ms"]
+
+      is_integer(meta[:retry_after_ms]) and meta[:retry_after_ms] > 0 ->
+        meta[:retry_after_ms]
+
+      is_integer(get_in(meta, ["funding", "reset_at"])) ->
+        diff =
+          get_in(meta, ["funding", "reset_at"]) * 1000 - SystemsClock.system_time(:millisecond)
+
+        if diff > 0, do: diff, else: nil
+
+      true ->
+        nil
+    end
+  end
 
   @spec preview(term()) :: String.t()
   def preview(value) when is_binary(value), do: truncate_utf8(value, @preview_bytes)

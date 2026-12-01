@@ -1,10 +1,10 @@
-import type { VoiceCallValue, VoiceValue } from "@comma/core/contract";
+import type { VoiceCallValue, VoiceValue, WorkspacesValue } from "@comma/core/contract";
 import { defaultCommaClientSettings } from "@comma/native-bridge";
 import { installNativeBridgeMock } from "@comma/test-utils/native-bridge";
 import { createScriptedCore } from "@comma/test-utils/scripted-core";
 import { uiClock } from "@comma/ui/clock";
 import { Toaster, toast } from "@comma/ui/components/toast";
-import { fireEvent, render, screen, waitFor } from "@comma/test-utils/render";
+import { act, fireEvent, render, screen, waitFor } from "@comma/test-utils/render";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
 import { CallAudio } from "../components/voice/callAudio";
@@ -38,7 +38,14 @@ function open({
   platform = "electron" as "electron" | "web",
   call = { phase: "idle" } as Partial<VoiceCallValue>,
   callReady = true,
+  workspaces = {
+    status: "ready",
+    activeWorkspaceId: workspace,
+    workspaces: [{ id: workspace, groupId: "grp_call", name: "Own", kind: "standard" }],
+  } as WorkspacesValue,
+  home = workspace,
 } = {}) {
+  let currentWorkspaces = workspaces;
   installNativeBridgeMock({ platform });
   let current: VoiceCallValue = {
     available: true,
@@ -50,30 +57,32 @@ function open({
   };
   const made: [string, unknown][] = [];
   const core = createScriptedCore({
-    values: (topic): VoiceCallValue | VoiceValue | undefined =>
-      topic.topic === "voiceCall"
-        ? current
-        : topic.topic === "voice"
-          ? {
-              workspace,
-              integration: {
-                // No phone line: the desktop's call does not need one.
-                lines: [],
-                numbers: [],
-                readiness: { ready: false, reason: "no_platform_lines" },
-                call_readiness: callReady
-                  ? { ready: true, reason: null }
-                  : { ready: false, reason: "disabled" },
-                sessions_url: "wss://salix.example/s",
-                readiness_url: "https://salix.example/r",
-                preferences: { voice: null, custom_voice: null, router_calls: true },
-                voices: [],
-              },
-              keys: [],
-              integrationError: false,
-              keysError: false,
-            }
-          : undefined,
+    values: (topic): VoiceCallValue | VoiceValue | WorkspacesValue | undefined =>
+      topic.topic === "workspaces"
+        ? currentWorkspaces
+        : topic.topic === "voiceCall"
+          ? current
+          : topic.topic === "voice"
+            ? {
+                workspace,
+                integration: {
+                  // No phone line: the desktop's call does not need one.
+                  lines: [],
+                  numbers: [],
+                  readiness: { ready: false, reason: "no_platform_lines" },
+                  call_readiness: callReady
+                    ? { ready: true, reason: null }
+                    : { ready: false, reason: "disabled" },
+                  sessions_url: "wss://salix.example/s",
+                  readiness_url: "https://salix.example/r",
+                  preferences: { voice: null, custom_voice: null, router_calls: true },
+                  voices: [],
+                },
+                keys: [],
+                integrationError: false,
+                keysError: false,
+              }
+            : undefined,
     calls: (name, params) => {
       made.push([name, params]);
       if (name === "voiceCall.start")
@@ -92,7 +101,7 @@ function open({
       <CommaWebClientSettingsProvider
         initialSettings={{ ...defaultCommaClientSettings, voiceLabsEnabled: labs }}
       >
-        <HomeCallControl workspaceId={workspace} />
+        <HomeCallControl workspaceId={home} />
         <DesktopCallAudio />
         <LabsOff />
       </CommaWebClientSettingsProvider>
@@ -101,6 +110,10 @@ function open({
   return {
     user,
     called: (name: string) => made.filter(([n]) => n === name).map(([, p]) => p),
+    workspaces: (next: WorkspacesValue) => {
+      currentWorkspaces = next;
+      core.changed("workspaces");
+    },
     answer: (next: Partial<VoiceCallValue>) => {
       current = { ...current, ...next };
       core.changed("voiceCall");
@@ -131,6 +144,40 @@ it("calls the Router, shows the card while it rings and talks, and leaves nothin
   expect(t.called("voiceCall.end")).toEqual([{}]);
   await waitFor(() => expect(screen.queryByTestId("voice-call-card")).toBeNull());
   expect(screen.getByRole("button", { name: "Call" })).toBeInTheDocument();
+});
+
+it("offers no call in a team workspace, and a personal call keeps its own workspace on its card when the app switches", async () => {
+  const team = {
+    id: "wsp_team",
+    groupId: "grp_team",
+    name: "Team",
+    kind: "team" as const,
+    orgName: "Acme",
+  };
+  const workspaces: WorkspacesValue = {
+    status: "ready",
+    activeWorkspaceId: team.id,
+    workspaces: [
+      { id: workspace, groupId: "grp_call", name: "Own", kind: "standard" },
+      team,
+    ],
+  };
+  // Home of the team workspace: no button, and no voice settings are read for it.
+  open({ workspaces, home: team.id });
+  expect(screen.queryByTestId("voice-call-start")).toBeNull();
+  document.body.replaceChildren();
+
+  // Home of the person's own workspace: the button says where the call goes before it starts.
+  const t = open({ workspaces: { ...workspaces, activeWorkspaceId: workspace } });
+  await t.user.click(await screen.findByRole("button", { name: "Personal · Call" }));
+  expect(t.called("voiceCall.start")).toEqual([{ workspace }]);
+  expect(await screen.findByTestId("voice-call-workspace")).toHaveTextContent(
+    "Personal"
+  );
+  // The app now works in the team workspace; the call is still the person's own.
+  await act(async () => t.workspaces({ ...workspaces, activeWorkspaceId: team.id }));
+  expect(screen.getByTestId("voice-call-workspace")).toHaveTextContent("Personal");
+  expect(screen.getByTestId("voice-call-status")).toHaveTextContent("Calling…");
 });
 
 it("offers no call without voice labs, off the desktop, or while voice is off on the server", async () => {

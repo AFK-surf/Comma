@@ -1,3 +1,4 @@
+import { getWorkspaceCapabilities } from "@comma/core/contract";
 import { useBrowserSettingsCategory } from "./chat/useBrowserSettingsCategory";
 import { useAirDropNameSetting } from "./useAirDropNameSetting";
 import { useProactiveSetting } from "./recommendations/useProactiveSetting";
@@ -120,12 +121,18 @@ import {
   sameGlobalShortcut,
 } from "./shortcuts/globalShortcutConflict";
 import {
+  useActiveWorkspace,
   useActiveWorkspaceId,
-  useIsTeamWorkspace,
   usePeopleEnabled,
   useWorkspacePreference,
+  useWorkspaces,
 } from "./activeWorkspace";
 import { useUsageBillingCategory } from "./billing/useUsageBillingCategory";
+import {
+  isTeamSettingsCategory,
+  unavailableWorkspaceSetting,
+  useTeamWorkspaceSettingsGroup,
+} from "./team-settings/useTeamWorkspaceSettings";
 import {
   openNativePlatformExternalUrl,
   openNativePlatformExternalUrlFromUserAction,
@@ -257,7 +264,24 @@ export function AppSettingsRoute({
   }, [linkedCategoryId]);
   const m = useCommaMessages();
   const clientSettings = useCommaClientSettings();
-  const isTeamWorkspace = useIsTeamWorkspace();
+  const activeWorkspace = useActiveWorkspace();
+  const workspacesList = useWorkspaces();
+  const isTeamWorkspace = activeWorkspace?.workspace?.kind === "team";
+  const workspaceGrants = getWorkspaceCapabilities(activeWorkspace?.workspace ?? {});
+  const personalChannels = workspaceGrants.has("personalChannels");
+  const personalRecommendations = workspaceGrants.has("personalRecommendations");
+  const hasMultipleWorkspaces =
+    isTeamWorkspace ||
+    (workspacesList?.status === "ready" && workspacesList.workspaces.length >= 2);
+  const workspaceScopeName = isTeamWorkspace
+    ? activeWorkspace?.workspace?.orgName ||
+      activeWorkspace?.workspace?.name ||
+      m.workspace_team_badge()
+    : m.workspace_personal_label();
+  const withWorkspaceScopeNote = (base: string) =>
+    hasMultipleWorkspaces
+      ? `${base} ${m.settings_workspace_scope_note({ name: workspaceScopeName })}`
+      : base;
   const effectivePeopleEnabled = usePeopleEnabled();
   const clientSettingsPending = useCommaClientSettingsPending();
   // Keyed by every view, so a new rail page cannot ship without its option.
@@ -277,12 +301,26 @@ export function AppSettingsRoute({
   const guest = auth.isGuest === true;
   // Every category reader below keys off this id, so a guest never loads the
   // account-wide categories it cannot open.
+  // A Team Workspace has none of the personal-machine and personal-billing pages: a link to one lands on its place in
+  // the Team group. Outside a Team Workspace, the Team group's pages fall back to General.
+  const unavailableSetting = unavailableWorkspaceSetting(
+    selectedCategoryId,
+    workspaceGrants
+  );
   const activeCategoryId =
     guest && !guestSettingsCategoryIds.has(selectedCategoryId)
       ? "general"
-      : selectedCategoryId === "compute-node"
-        ? "devices"
-        : selectedCategoryId;
+      : (unavailableSetting ??
+        (!workspaceGrants.has("orgSettings") &&
+        isTeamSettingsCategory(selectedCategoryId)
+          ? "general"
+          : selectedCategoryId === "compute-node"
+            ? "devices"
+            : selectedCategoryId));
+  const teamSettingsGroup = useTeamWorkspaceSettingsGroup({
+    activeCategoryId,
+    openCategory: setActiveCategoryId,
+  });
   const [guestDiscardOpen, setGuestDiscardOpen] = useState(false);
   const [guestSignUpPending, setGuestSignUpPending] = useState(false);
   const beginGuestSignUp = () => {
@@ -318,7 +356,7 @@ export function AppSettingsRoute({
     activeCategoryId === "archived-tasks"
   );
   const sharedTasksCategory = useSharedTasksCategory(
-    activeCategoryId === "shared-tasks"
+    activeCategoryId === "shared-tasks" && workspaceGrants.has("publicShares")
   );
   // `&invite=<token>` with the task-requests category: an invite link someone gave the person.
   const linkedInvite = useLinkedSettingsParam("invite");
@@ -347,7 +385,9 @@ export function AppSettingsRoute({
   const usageBillingCategory = useUsageBillingCategory(
     activeCategoryId === "usage-billing"
   );
-  const proactive = useProactiveSetting(activeCategoryId === "recommendations");
+  const proactive = useProactiveSetting(
+    activeCategoryId === "recommendations" && personalRecommendations
+  );
   const locationSharing = useLocationSharing(activeCategoryId === "privacy" && !guest);
   // The account's profile as the core keeps it, read while Profile shows.
   const { value: profileShown } = useTopic(
@@ -371,7 +411,9 @@ export function AppSettingsRoute({
   const recommendationPreference = useWorkspacePreference();
   const recommendationLocale = useCommaI18n().locale;
   const { value: recommendationShown } = useTopic(
-    activeCategoryId === "recommendations" && recommendationPreference !== undefined
+    activeCategoryId === "recommendations" &&
+      personalRecommendations &&
+      recommendationPreference !== undefined
       ? {
           topic: "recommendations",
           workspace: recommendationPreference,
@@ -397,7 +439,7 @@ export function AppSettingsRoute({
   // A team workspace has no personal IM channels (the server refuses them there): only Linear, bound to that workspace.
   const call = useCall();
   const channelsShown = activeCategoryId === "channels";
-  const personalChannelsEnabled = channelsShown && !isTeamWorkspace;
+  const personalChannelsEnabled = channelsShown && personalChannels;
   const activeWorkspaceId = useActiveWorkspaceId();
   const { value: telegram } = useTopic(
     personalChannelsEnabled ? { topic: "telegram" } : null
@@ -412,8 +454,8 @@ export function AppSettingsRoute({
       enteredChannels.current = true;
       captureCommaChannelsOpened();
     }
-    if (!isTeamWorkspace) void call("telegram.refresh", {}).catch(() => undefined);
-  }, [activeCategoryId, call, isTeamWorkspace]);
+    if (personalChannels) void call("telegram.refresh", {}).catch(() => undefined);
+  }, [activeCategoryId, call, personalChannels]);
   const telegramWorkspaceId = telegram?.workspace ?? undefined;
   const telegramIntegration = telegram?.state ?? undefined;
   const telegramAttempt = telegram?.attempt ?? undefined;
@@ -436,7 +478,7 @@ export function AppSettingsRoute({
   // Shown only where the server has Comma's LINE account set up.
   const lineItem = useLineIntegration(telegramWorkspaceId, personalChannelsEnabled);
   const tailscaleCategory = useTailscaleCategory(activeCategoryId === "tailscale");
-  const channelsOverlay = isTeamWorkspace ? (
+  const channelsOverlay = !personalChannels ? (
     (linearChannel.overlay ?? null)
   ) : signalChannel.overlay || linearChannel.overlay ? (
     <>
@@ -1151,7 +1193,7 @@ export function AppSettingsRoute({
   // Agents learn this tree from the comma-settings product skill
   // (resources/salix-system-files/skills/comma-settings): keep it in step
   // when a category or setting is added, moved or removed.
-  const accountRegistry = createSettingsRegistry({
+  const baseRegistry = createSettingsRegistry({
     groups: [
       {
         id: "preferences",
@@ -1172,7 +1214,7 @@ export function AppSettingsRoute({
                     title: m.settings_reply_style(),
                     description: replyStyle.error
                       ? m.settings_reply_style_failed()
-                      : m.settings_reply_style_description(),
+                      : withWorkspaceScopeNote(m.settings_reply_style_description()),
                     keywords: ["tone", "style", "concise", "语气", "风格", "简洁"],
                     control: {
                       type: "dropdown",
@@ -1202,9 +1244,11 @@ export function AppSettingsRoute({
                     description:
                       instructions.failure === "load"
                         ? m.settings_system_prompt_load_failed()
-                        : instructions.content
-                          ? m.settings_system_prompt_set()
-                          : m.settings_system_prompt_description(),
+                        : withWorkspaceScopeNote(
+                            instructions.content
+                              ? m.settings_system_prompt_set()
+                              : m.settings_system_prompt_description()
+                          ),
                     keywords: [
                       "system prompt",
                       "instructions",
@@ -1542,7 +1586,9 @@ export function AppSettingsRoute({
                           description:
                             locationSharing.denied && !systemLocationDenied
                               ? m.settings_share_location_denied()
-                              : m.settings_share_location_description(),
+                              : withWorkspaceScopeNote(
+                                  m.settings_share_location_description()
+                                ),
                           keywords: ["location", "nearby", "位置", "定位", "附近"],
                           control: systemLocationDenied
                             ? {
@@ -2355,7 +2401,8 @@ export function AppSettingsRoute({
                   },
                   // Proactive messages judge the member's own items, so they
                   // need "Only matters involving me". Only the workspace owner has them.
-                  ...(isTeamWorkspace || proactive.setting.kind === "owner-only"
+                  ...(!personalRecommendations ||
+                  proactive.setting.kind === "owner-only"
                     ? []
                     : [
                         {
@@ -2521,7 +2568,7 @@ export function AppSettingsRoute({
             id: "channels",
             icon: "channels" as const,
             label: m.settings_channels(),
-            keywords: isTeamWorkspace
+            keywords: !personalChannels
               ? ["linear", "消息"]
               : [
                   "telegram",
@@ -2538,7 +2585,7 @@ export function AppSettingsRoute({
             ...(channelsOverlay ? { overlay: channelsOverlay } : {}),
             sections: [
               // A team workspace keeps Linear alone: personal IM stays in Personal.
-              ...(isTeamWorkspace
+              ...(!personalChannels
                 ? []
                 : ([
                     {
@@ -2783,6 +2830,68 @@ export function AppSettingsRoute({
       },
     ],
   });
+  const visibleBaseGroups = baseRegistry.groups
+    .map((group) => ({
+      ...group,
+      categories: group.categories.filter(
+        (category) =>
+          unavailableWorkspaceSetting(category.id, workspaceGrants) === undefined
+      ),
+    }))
+    .filter((group) => group.categories.length > 0);
+  const workspaceScopedCategoryIds = new Set([
+    "usage-billing",
+    "models",
+    "channels",
+    "recommendations",
+    "meeting",
+    "browser",
+    "labels",
+    "condensed-workspace",
+    "voice",
+    "archived-tasks",
+    "shared-tasks",
+    "task-requests",
+    "apps",
+    "inbound-api",
+    "devices",
+    "tailscale",
+  ]);
+  const accountRegistry = hasMultipleWorkspaces
+    ? (() => {
+        const all = visibleBaseGroups.flatMap((group) => group.categories);
+        return createSettingsRegistry({
+          groups: [
+            ...(teamSettingsGroup ? [teamSettingsGroup] : []),
+            {
+              // Keep the base group ids so sidebar items like General and Channels do not
+              // unmount mid-click when the workspace topic resolves after Settings opens.
+              id: "preferences",
+              label: m.settings_group_account_general(),
+              categories: all.filter(
+                (category) => !workspaceScopedCategoryIds.has(category.id)
+              ),
+            },
+            {
+              id: "work",
+              label: m.settings_group_current_workspace({
+                name: workspaceScopeName,
+              }),
+              categories: all.filter((category) =>
+                workspaceScopedCategoryIds.has(category.id)
+              ),
+            },
+          ],
+        });
+      })()
+    : isTeamWorkspace
+      ? createSettingsRegistry({
+          groups: [
+            ...(teamSettingsGroup ? [teamSettingsGroup] : []),
+            ...visibleBaseGroups,
+          ],
+        })
+      : baseRegistry;
   // A guest account has no profile to edit: it can sign up or be discarded.
   const guestAccountItems: SettingsPanelItem[] = [
     {

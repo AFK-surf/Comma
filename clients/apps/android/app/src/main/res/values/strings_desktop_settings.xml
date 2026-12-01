@@ -266,6 +266,10 @@
     <string name="ds_requests_decline_reason">原因（可选）</string>
     <string name="ds_requests_decline_title">拒绝此请求？</string>
     <string name="ds_requests_declined">已拒绝</string>
+    <string name="ds_requests_declined_by">%1$s 拒绝了你的请求</string>
+    <string name="ds_requests_declined_by_someone">对方拒绝了你的请求</string>
+    <string name="ds_requests_declined_by_you">你已拒绝此请求</string>
+    <string name="ds_requests_declined_detail">未创建任务。</string>
     <string name="ds_requests_delete">删除</string>
     <string name="ds_requests_delete_description">将从你所有设备的列表中移除，不会影响对方的任务。</string>
     <string name="ds_requests_delete_request">删除请求</string>

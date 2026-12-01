@@ -61,6 +61,10 @@ export default async function AskComma(
       toast.style = Toast.Style.Failure;
       toast.title = "Choose a Workspace first";
       await launchCommand({ name: "switch-workspace", type: LaunchType.UserInitiated });
+    } else if (outcome.kind === "workspace_lost") {
+      toast.style = Toast.Style.Failure;
+      toast.title = `${outcome.workspace.orgName || outcome.workspace.name} is no longer available`;
+      toast.message = "Nothing was sent. Run Switch Workspace to choose where to send.";
     } else if (outcome.kind === "too_long") {
       toast.style = Toast.Style.Failure;
       toast.title = "That is too long to hand to Comma";

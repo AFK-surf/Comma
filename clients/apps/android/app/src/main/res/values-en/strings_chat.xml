@@ -90,4 +90,11 @@
     <string name="chat_request_plugin_added">Added %1$s</string>
     <string name="chat_request_plugin_declined">You did not add %1$s</string>
     <string name="chat_suggestions">Suggested replies</string>
+    <string name="share_image_action">Share as image</string>
+    <string name="share_image_title">Share as Image</string>
+    <string name="share_image_preview">Share image with QR codes to download for iOS (left) and Android (right)</string>
+    <string name="share_image_share">Share</string>
+    <string name="share_image_save_failed">Couldn\'t save share image</string>
+    <string name="share_image_share_failed">Couldn\'t share this image</string>
+    <string name="share_image_too_long">Selection is too long to share as an image (max %1$d characters)</string>
 </resources>

@@ -15,32 +15,46 @@ defmodule BridgeForTeams.Memberships do
   """
   import Ecto.Query
 
-  alias BridgeForTeams.{Observability, Repo, StationMembers}
+  alias BridgeForTeams.{Observability, Repo, StationMembers, TeamWorkspaceProjection}
   alias BridgeForTeams.Schema.{OrgMembership, OrgSsoIdentity, Project, ProjectMembership}
 
   @org_rank %{"owner" => 3, "admin" => 2, "member" => 1}
   @project_rank %{"admin" => 2, "user" => 1}
 
-  @doc "Add or update a user's org membership/role."
+  @doc """
+  Add or update a user's org membership/role. Refuses `:last_owner` when the
+  change would demote the org's only owner (checked under the org row lock).
+  """
   @spec put_org_member(Ecto.UUID.t(), Ecto.UUID.t(), String.t(), keyword()) ::
           {:ok, OrgMembership.t()} | {:error, Ecto.Changeset.t() | atom()}
   def put_org_member(org_id, user_id, role, opts \\ []) do
     Repo.transaction(fn ->
       org =
         Repo.one!(
-          from o in BridgeForTeams.Schema.Organization, where: o.id == ^org_id, lock: "FOR UPDATE"
+          from(o in BridgeForTeams.Schema.Organization,
+            where: o.id == ^org_id,
+            lock: "FOR UPDATE"
+          )
         )
 
       existing = Repo.get_by(OrgMembership, org_id: org_id, user_id: user_id)
 
       with :ok <- available_seat(org, existing),
-           {:ok, membership} <- do_put_org_member(org_id, user_id, role, opts) do
+           :ok <- ensure_owner_kept(org_id, existing, role),
+           {:ok, membership} <- do_put_org_member(org_id, user_id, role, opts),
+           :ok <- TeamWorkspaceProjection.after_member_role_change(existing, membership) do
         membership
       else
         {:error, reason} -> Repo.rollback(reason)
       end
     end)
   end
+
+  defp ensure_owner_kept(org_id, %OrgMembership{role: "owner"}, role) when role != "owner" do
+    if count_org_owners(org_id) <= 1, do: {:error, :last_owner}, else: :ok
+  end
+
+  defp ensure_owner_kept(_org_id, _existing, _role), do: :ok
 
   defp available_seat(_org, %OrgMembership{}), do: :ok
 
@@ -323,42 +337,30 @@ defmodule BridgeForTeams.Memberships do
     |> Repo.one()
   end
 
-  @doc "Remove an org membership."
+  @doc """
+  Remove an org membership.
+
+  The removal locks the organization row first and refuses `:last_owner`
+  when the member is the org's only owner, so two concurrent removals or
+  self-leaves cannot leave the org without an owner. It suspends the
+  member's Team Comma Workspace binding (`binding_version` bump and durable
+  `TeamWorkspaceSync` row) and revokes their station credentials in the same
+  transaction, then settles the suspension online after commit.
+  """
   @spec remove_org_member(Ecto.UUID.t(), Ecto.UUID.t(), keyword()) ::
           :ok | {:ok, :converged | :pending_sync} | {:error, term()}
   def remove_org_member(org_id, user_id, opts \\ []) do
     case Repo.transaction(fn ->
-           remove_result =
-             if audit_enabled?(opts) do
-               remove_org_member_with_audit(org_id, user_id, opts)
-             else
-               delete_org_member(org_id, user_id)
-             end
-
-           with :ok <- remove_result,
-                {:ok, cascade_sync} <-
-                  BridgeForTeams.TeamWorkspaceBindings.cascade_suspend_in_tx(
-                    org_id,
-                    user_id,
-                    opts
-                  ) do
-             revocations =
-               StationMembers.revoke_removed(StationMembers.org_groups(org_id), user_id)
-
-             {revocations, cascade_sync}
-           else
+           case remove_org_member_in_tx(org_id, user_id, opts) do
+             {:ok, removal} -> removal
              {:error, reason} -> Repo.rollback(reason)
            end
          end) do
-      {:ok, {revocations, cascade_sync}} ->
-        SalixStore.Stations.Events.publish(revocations)
-        sync_result = BridgeForTeams.TeamWorkspaceBindings.settle_cascade_suspend(cascade_sync)
+      {:ok, removal} ->
+        sync_result = settle_org_member_removal(removal)
 
         if Keyword.get(opts, :return_sync_status, false) do
-          case sync_result do
-            {:pending_sync, _reason} -> {:ok, :pending_sync}
-            _ -> {:ok, :converged}
-          end
+          {:ok, sync_result}
         else
           :ok
         end
@@ -366,6 +368,73 @@ defmodule BridgeForTeams.Memberships do
       {:error, reason} ->
         {:error, reason}
     end
+  end
+
+  @doc """
+  The transactional part of `remove_org_member/3`, for a caller that already
+  holds a transaction (it opens a nested one). Pass the result to
+  `settle_org_member_removal/1` after the outer transaction commits.
+
+  Returns `{:error, :not_found}` or `{:error, :last_owner}` without writing.
+  """
+  @spec remove_org_member_in_tx(Ecto.UUID.t(), Ecto.UUID.t(), keyword()) ::
+          {:ok, map()} | {:error, term()}
+  def remove_org_member_in_tx(org_id, user_id, opts \\ []) do
+    Repo.transaction(fn ->
+      lock_org!(org_id)
+
+      remove_result =
+        with :ok <-
+               ensure_owner_kept(
+                 org_id,
+                 Repo.get_by(OrgMembership, org_id: org_id, user_id: user_id),
+                 nil
+               ) do
+          if audit_enabled?(opts) do
+            remove_org_member_with_audit(org_id, user_id, opts)
+          else
+            delete_org_member(org_id, user_id)
+          end
+        end
+
+      with :ok <- remove_result,
+           {:ok, cascade_sync} <-
+             BridgeForTeams.TeamWorkspaceBindings.cascade_suspend_in_tx(org_id, user_id, opts) do
+        %{
+          revocations: StationMembers.revoke_removed(StationMembers.org_groups(org_id), user_id),
+          cascade_sync: cascade_sync
+        }
+      else
+        {:error, reason} -> Repo.rollback(reason)
+      end
+    end)
+  end
+
+  @doc """
+  Post-commit work of a removal: tell stations about revoked credentials and
+  settle the Team Workspace suspension online (the outbox row retries it).
+  """
+  @spec settle_org_member_removal(map()) :: :converged | :pending_sync
+  def settle_org_member_removal(%{revocations: revocations, cascade_sync: cascade_sync}) do
+    SalixStore.Stations.Events.publish(revocations)
+
+    case BridgeForTeams.TeamWorkspaceBindings.settle_cascade_suspend(cascade_sync) do
+      {:pending_sync, _reason} -> :pending_sync
+      _ -> :converged
+    end
+  end
+
+  # Serializes every membership write that can change who owns the org
+  # (`put_org_member/4` takes the same lock).
+  defp lock_org!(org_id) do
+    from(o in BridgeForTeams.Schema.Organization,
+      where: o.id == ^org_id,
+      select: o.id,
+      lock: "FOR UPDATE"
+    )
+    |> Repo.one()
+
+    :ok
   end
 
   # A removed member's station credentials are checked offline for up to 30
@@ -485,7 +554,11 @@ defmodule BridgeForTeams.Memberships do
             result: result,
             reason_class: failure_reason_class(reason),
             request_id: Keyword.get(opts, :request_id, SystemsRuntime.Proc.uuid()),
-            metadata: member_attempt_metadata(project, target_user_id, reason, extra),
+            metadata:
+              Map.merge(
+                member_attempt_metadata(project, target_user_id, reason, extra),
+                caller_audit_metadata(opts)
+              ),
             redacted_diff: Keyword.get(extra, :redacted_diff, %{})
           })
 
@@ -653,9 +726,17 @@ defmodule BridgeForTeams.Memberships do
       resource_label: Keyword.fetch!(extra, :resource_label),
       result: "ok",
       request_id: Keyword.get(opts, :request_id, SystemsRuntime.Proc.uuid()),
-      metadata: Keyword.get(extra, :metadata, %{}),
+      metadata: Map.merge(Keyword.get(extra, :metadata, %{}), caller_audit_metadata(opts)),
       redacted_diff: Keyword.get(extra, :redacted_diff, %{})
     }
+  end
+
+  # Caller facts stamped on every row, e.g. `TeamWorkspaceAdminAuth.audit_opts/1`.
+  defp caller_audit_metadata(opts) do
+    case Keyword.get(opts, :audit_metadata) do
+      %{} = metadata -> metadata
+      _ -> %{}
+    end
   end
 
   defp member_metadata(user_id, old_role, new_role) do

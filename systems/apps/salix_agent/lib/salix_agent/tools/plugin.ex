@@ -58,15 +58,19 @@ defmodule SalixAgent.Tools.Plugin do
     end
   end
 
+  # A Group definition is the Group's own. A Tenant definition is shared by
+  # every Group of the Tenant: creating or changing one is a Tenant-level write
+  # (`SalixAgent.TenantConfigWrites`).
   def definition_create(args, ctx) do
-    with {:ok, scope} <- scope(ctx),
-         {:ok, definition} <-
-           SalixAgent.PluginStore.create_definition(
-             scope.tenant_id,
-             scope.group_id,
-             stringify(args)
-           ) do
-      Jason.encode!(%{"definition" => definition})
+    args = stringify(args)
+
+    with {:ok, scope} <- scope(ctx) do
+      tenant_write(args["owner_scope"] == "tenant", ctx, scope, "plugin_definition_create", fn ->
+        case SalixAgent.PluginStore.create_definition(scope.tenant_id, scope.group_id, args) do
+          {:ok, definition} -> Jason.encode!(%{"definition" => definition})
+          {:error, reason} -> raise error(reason)
+        end
+      end)
     else
       {:error, reason} -> raise error(reason)
     end
@@ -75,15 +79,18 @@ defmodule SalixAgent.Tools.Plugin do
   def definition_update(args, ctx) do
     with {:ok, scope} <- scope(ctx),
          plugin_id <- required(args, "plugin_id"),
-         attrs <- Map.delete(stringify(args), "plugin_id"),
-         {:ok, definition} <-
-           SalixAgent.PluginStore.update_definition(
-             scope.tenant_id,
-             scope.group_id,
-             plugin_id,
-             attrs
-           ) do
-      Jason.encode!(%{"definition" => definition})
+         attrs <- Map.delete(stringify(args), "plugin_id") do
+      tenant_write(tenant_owned?(scope, plugin_id), ctx, scope, "plugin_definition_update", fn ->
+        case SalixAgent.PluginStore.update_definition(
+               scope.tenant_id,
+               scope.group_id,
+               plugin_id,
+               attrs
+             ) do
+          {:ok, definition} -> Jason.encode!(%{"definition" => definition})
+          {:error, reason} -> raise error(reason)
+        end
+      end)
     else
       {:error, reason} -> raise error(reason)
     end
@@ -92,12 +99,35 @@ defmodule SalixAgent.Tools.Plugin do
   def refs_put(args, ctx) do
     with {:ok, scope} <- scope(ctx),
          plugin_id <- required(args, "plugin_id"),
-         attrs <- Map.delete(stringify(args), "plugin_id"),
-         {:ok, definition} <-
-           SalixAgent.PluginStore.put_refs(scope.tenant_id, scope.group_id, plugin_id, attrs) do
-      Jason.encode!(%{"definition" => definition})
+         attrs <- Map.delete(stringify(args), "plugin_id") do
+      tenant_write(tenant_owned?(scope, plugin_id), ctx, scope, "plugin_refs_put", fn ->
+        case SalixAgent.PluginStore.put_refs(scope.tenant_id, scope.group_id, plugin_id, attrs) do
+          {:ok, definition} -> Jason.encode!(%{"definition" => definition})
+          {:error, reason} -> raise error(reason)
+        end
+      end)
     else
       {:error, reason} -> raise error(reason)
+    end
+  end
+
+  defp tenant_write(false, _ctx, _scope, _operation, write), do: write.()
+
+  defp tenant_write(true, ctx, scope, operation, write) do
+    ctx
+    |> Map.put(:tenant_id, scope.tenant_id)
+    |> Map.put(:group_id, scope.group_id)
+    |> SalixAgent.TenantConfigWrites.guard(operation, write)
+  end
+
+  # Whether the update may reach a Tenant definition. Only the Group's own
+  # definition, or none at all (the store refuses that), skips the check; an
+  # unreadable catalog does not.
+  defp tenant_owned?(scope, plugin_id) do
+    case SalixAgent.PluginStore.get_definition(scope.tenant_id, scope.group_id, plugin_id) do
+      {:ok, %{"owner_scope" => "group", "group_id" => group_id}} -> group_id != scope.group_id
+      {:error, :not_found} -> false
+      _tenant_system_or_unknown -> true
     end
   end
 

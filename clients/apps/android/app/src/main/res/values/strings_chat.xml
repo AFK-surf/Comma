@@ -90,4 +90,12 @@
     <string name="chat_request_plugin_added">已添加 %1$s</string>
     <string name="chat_request_plugin_declined">你没有添加 %1$s</string>
     <string name="chat_suggestions">建议回复</string>
+    <!-- A selection in a message as a picture: the toolbar's action, its sheet and what the sheet reports. -->
+    <string name="share_image_action">分享为图片</string>
+    <string name="share_image_title">分享为图片</string>
+    <string name="share_image_preview">分享图片，含下载 iOS 版（左）和 Android 版（右）的二维码</string>
+    <string name="share_image_share">分享</string>
+    <string name="share_image_save_failed">无法保存分享图</string>
+    <string name="share_image_share_failed">无法分享这张图片</string>
+    <string name="share_image_too_long">选中内容过长，单张分享图最多支持 %1$d 字</string>
 </resources>

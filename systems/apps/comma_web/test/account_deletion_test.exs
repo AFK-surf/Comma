@@ -10,7 +10,14 @@ defmodule CommaWeb.AccountDeletionTest do
   setup do
     unless SystemsRuntime.Proc.whereis(BillingCore.Repo), do: start_supervised!(BillingCore.Repo)
     billing_owner = Ecto.Adapters.SQL.Sandbox.start_owner!(BillingCore.Repo, shared: true)
-    on_exit(fn -> Ecto.Adapters.SQL.Sandbox.stop_owner(billing_owner) end)
+
+    on_exit(fn ->
+      Ecto.Adapters.SQL.Sandbox.stop_owner(billing_owner)
+
+      if SystemsRuntime.Proc.whereis(BillingCore.Repo),
+        do: Ecto.Adapters.SQL.Sandbox.mode(BillingCore.Repo, :auto)
+    end)
+
     previous = SystemsRuntime.fetch_env!(:comma_core, :auth)
     prefix = "deletion-#{SystemsRuntime.Proc.unique_integer([:positive])}"
     url = System.get_env("COMMA_TEST_REDIS_URL", "redis://127.0.0.1:6379/0")
@@ -221,6 +228,73 @@ defmodule CommaWeb.AccountDeletionTest do
 
     assert {:ok, %ExternalOperation{status: "succeeded"}} =
              Comma.Workers.AccountDeletion.run(operation.operation_id)
+  end
+
+  defmodule SoleOwnerBridge do
+    @moduledoc false
+    def answer(result), do: Process.put({__MODULE__, :result}, result)
+    def sole_owner_orgs_for_comma_user(_comma_user_id), do: Process.get({__MODULE__, :result})
+  end
+
+  test "the only owner of a CFT organization deletes the account after another owner joins",
+       ctx do
+    previous = SystemsRuntime.get_env(:comma_core, :cft_bridge_mod)
+    SystemsRuntime.put_env(:comma_core, :cft_bridge_mod, SoleOwnerBridge)
+
+    on_exit(fn ->
+      if previous,
+        do: SystemsRuntime.put_env(:comma_core, :cft_bridge_mod, previous),
+        else: SystemsRuntime.delete_env(:comma_core, :cft_bridge_mod)
+    end)
+
+    code_path = "/v1/comma/me/account-deletion/code"
+
+    # Without a Team Workspace the account owns no organization: CFT is not asked.
+    SoleOwnerBridge.answer({:error, :bft_subsystem_unavailable})
+    assert call(:post, code_path, %{}, ctx.token).status == 200
+
+    {:ok, team} =
+      Comma.TeamWorkspaces.provision_for_member(%{
+        org_id: "org_sole_#{ctx.prefix}",
+        org_name: "Sole Corp",
+        org_salix_tenant_id: SalixStore.Ids.new_tenant_id(),
+        bft_user_id: "bft_sole_#{ctx.prefix}",
+        comma_user_id: ctx.user["id"],
+        binding_id: "bnd_sole_#{ctx.prefix}",
+        binding_version: 1
+      })
+
+    from(w in Workspace, where: w.id == ^team["id"]) |> Repo.update_all(set: [status: "active"])
+
+    # With one, an unreachable CFT fails closed.
+    unavailable = call(:post, code_path, %{}, ctx.token)
+    assert unavailable.status == 503
+    assert json(unavailable)["error"] == "bft_subsystem_unavailable"
+
+    org = %{org_id: "org_sole_#{ctx.prefix}", org_name: "Sole Corp", org_slug: "sole-corp"}
+    SoleOwnerBridge.answer({:ok, [org]})
+    blocked = call(:post, code_path, %{}, ctx.token)
+    assert blocked.status == 409
+
+    assert json(blocked) == %{
+             "error" => "sole_owner_must_transfer",
+             "orgs" => [%{"id" => org.org_id, "name" => "Sole Corp", "slug" => "sole-corp"}]
+           }
+
+    # A code mailed before the User became the sole owner does not confirm either.
+    SoleOwnerBridge.answer({:ok, []})
+    challenge = call(:post, code_path, %{}, ctx.token) |> json()
+    confirm = %{"challenge_id" => challenge["challenge_id"], "code" => challenge["code"]}
+
+    SoleOwnerBridge.answer({:ok, [org]})
+    refused = call(:post, "/v1/comma/me/account-deletion", confirm, ctx.token)
+    assert refused.status == 409
+    assert json(refused)["error"] == "sole_owner_must_transfer"
+    assert is_nil(Repo.get!(User, ctx.user["id"]).deletion_scheduled_at)
+
+    SoleOwnerBridge.answer({:ok, []})
+    assert call(:post, "/v1/comma/me/account-deletion", confirm, ctx.token).status == 200
+    assert %DateTime{} = Repo.get!(User, ctx.user["id"]).deletion_scheduled_at
   end
 
   test "signing in again within the seven days takes the deletion back", ctx do

@@ -1,12 +1,15 @@
 import AppKit
 
-/// Quick Chat's two buttons under the words: close and send. Their panel
-/// takes clicks but never the keyboard and never activates Comma, so the app
-/// in front stays in front and Return and Esc keep working.
+/// Quick Chat's two buttons under the words: close and send. With several
+/// workspaces, the workspace the words go to sits left of them as a capsule; a
+/// click on it chooses the next. Their panel takes clicks but never the
+/// keyboard and never activates Comma, so the app in front stays in front and
+/// Return and Esc keep working.
 @MainActor
 final class QuickChatControls {
     var onClose: (() -> Void)?
     var onSend: (() -> Void)?
+    var onTarget: (() -> Void)?
 
     private static let size: CGFloat = 32
     private static let gap: CGFloat = 12
@@ -14,15 +17,18 @@ final class QuickChatControls {
     private let panel = ControlPanel()
     private let close = IconButton(symbol: "xmark", style: .secondary)
     private let send = IconButton(symbol: "arrow.up", style: .primary)
+    private let target = TargetCapsule()
+    /// Where the buttons are centered while shown, in screen coordinates.
+    private var center: CGPoint?
 
     init() {
         let content = panel.contentView!
-        for (index, button) in [close, send].enumerated() {
-            button.frame = CGRect(x: CGFloat(index) * (Self.size + Self.gap), y: 0, width: Self.size, height: Self.size)
-            content.addSubview(button)
-        }
+        for button in [close, send] { content.addSubview(button) }
+        content.addSubview(target)
+        target.isHidden = true
         close.action = { [weak self] in self?.onClose?() }
         send.action = { [weak self] in self?.onSend?() }
+        target.action = { [weak self] in self?.onTarget?() }
     }
 
     func configure(close closeLabel: String, send sendLabel: String) {
@@ -30,17 +36,42 @@ final class QuickChatControls {
         send.setAccessibilityLabel(sendLabel)
     }
 
+    /// The workspace the words go to; nil shows none (one workspace).
+    func setTarget(_ label: String?) {
+        target.label = label
+        target.isHidden = label == nil
+        if let center { place(at: center) }
+    }
+
     /// `center` is in screen coordinates.
     func show(at center: CGPoint, canSend: Bool) {
-        let width = Self.size * 2 + Self.gap
-        panel.setFrame(
-            CGRect(x: (center.x - width / 2).rounded(), y: (center.y - Self.size / 2).rounded(),
-                   width: width, height: Self.size),
-            display: false
-        )
+        self.center = center
+        place(at: center)
         setCanSend(canSend)
         panel.alphaValue = 1
         panel.orderFrontRegardless()
+    }
+
+    /// The buttons stay centered at `center`; the capsule, when shown, extends the panel to their left.
+    private func place(at center: CGPoint) {
+        let buttons = Self.size * 2 + Self.gap
+        let capsule = target.isHidden ? 0 : target.fittingWidth + Self.gap
+        panel.setFrame(
+            CGRect(x: (center.x - buttons / 2 - capsule).rounded(), y: (center.y - Self.size / 2).rounded(),
+                   width: buttons + capsule, height: Self.size),
+            display: false
+        )
+        if !target.isHidden {
+            target.frame = CGRect(
+                x: 0, y: (Self.size - TargetCapsule.height) / 2,
+                width: target.fittingWidth, height: TargetCapsule.height
+            )
+        }
+        for (index, button) in [close, send].enumerated() {
+            button.frame = CGRect(
+                x: capsule + CGFloat(index) * (Self.size + Self.gap), y: 0, width: Self.size, height: Self.size
+            )
+        }
     }
 
     func setCanSend(_ canSend: Bool) {
@@ -49,7 +80,104 @@ final class QuickChatControls {
 
     /// Once the words leave, the buttons go at once: they are done.
     func hide() {
+        center = nil
         panel.orderOut(nil)
+    }
+}
+
+/// The workspace Quick Chat sends to: its name in a dark glass capsule, like
+/// the close button. A click chooses the next workspace.
+private final class TargetCapsule: NSView {
+    static let height: CGFloat = 24
+    private static let padding: CGFloat = 12
+    private static let maximumWidth: CGFloat = 180
+
+    var action: (() -> Void)?
+    var label: String? {
+        didSet {
+            text.string = attributed
+            setAccessibilityLabel(label)
+            needsLayout = true
+        }
+    }
+
+    private let face = CALayer()
+    private let text = CATextLayer()
+    private var hovered = false
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        layer!.addSublayer(face)
+        face.borderWidth = 0.5
+        face.borderColor = NSColor.white.withAlphaComponent(0.14).cgColor
+        text.truncationMode = .end
+        text.alignmentMode = .center
+        face.addSublayer(text)
+        addTrackingArea(NSTrackingArea(
+            rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self
+        ))
+        update()
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    private var attributed: NSAttributedString {
+        NSAttributedString(string: label ?? "", attributes: [
+            .font: NSFont.systemFont(ofSize: 12, weight: .medium),
+            .foregroundColor: NSColor.white.withAlphaComponent(0.86),
+        ])
+    }
+
+    var fittingWidth: CGFloat {
+        min(Self.maximumWidth, (attributed.size().width + Self.padding * 2).rounded(.up))
+    }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        face.frame = bounds
+        face.cornerRadius = bounds.height / 2
+        let lineHeight = attributed.size().height.rounded(.up)
+        text.frame = CGRect(
+            x: Self.padding, y: ((bounds.height - lineHeight) / 2).rounded(),
+            width: max(0, bounds.width - Self.padding * 2), height: lineHeight
+        )
+        text.contentsScale = window?.backingScaleFactor ?? 2
+        CATransaction.commit()
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func mouseEntered(with event: NSEvent) {
+        hovered = true
+        update()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        hovered = false
+        update()
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        if bounds.contains(convert(event.locationInWindow, from: nil)) { action?() }
+    }
+
+    override func isAccessibilityElement() -> Bool { true }
+    override func accessibilityRole() -> NSAccessibility.Role? { .button }
+    override func accessibilityPerformPress() -> Bool {
+        action?()
+        return true
+    }
+
+    private func update() {
+        CATransaction.begin()
+        CATransaction.setAnimationDuration(0.12)
+        face.backgroundColor = NSColor.black.withAlphaComponent(hovered ? 0.44 : 0.32).cgColor
+        CATransaction.commit()
     }
 }
 

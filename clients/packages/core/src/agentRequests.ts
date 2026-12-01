@@ -4,7 +4,7 @@
 // request on the server, when the provider's callback verifies it.
 //
 // `agentLocationRequests` is what an open phone or computer answers on its own: the pending location requests the person's own
-// messages led to, in every Group, without their coordinates.
+// messages led to, filtered to Groups whose workspace has location sharing enabled, without their coordinates.
 //
 // Bounds: one stream per shown Conversation (an `agentRequests` topic while a surface shows it) and one for
 // `agentLocationRequests` while the app is open, each opened again after 1 s, 5 s, then every 30 s while it fails; a
@@ -287,6 +287,15 @@ export class AgentRequests {
   readonly #state = new Map<string, AgentRequestsValue>();
   #own: AgentLocationRequestsValue = { requests: [] };
   #accountKey: string | null = null;
+  /** Set by Core to filter `agentLocationRequests` to workspaces with sharing enabled. */
+  locationAllowed: ((groupId: string) => boolean) | null = null;
+
+  invalidateLocationRequests(): void {
+    const { store } = this.#ctx.kernel;
+    for (const topic of store.liveTopics()) {
+      if (topic.topic === "agentLocationRequests") store.invalidate(topic);
+    }
+  }
 
   constructor(ctx: Ctx) {
     this.#ctx = ctx;
@@ -308,7 +317,15 @@ export class AgentRequests {
     kernel.source("agentLocationRequests", {
       start: (topic) => this.#live.run(topic, this.#followOwn()),
       stop: (topic) => this.#live.stop(topic),
-      compute: (): Value => ({ ok: this.#own }),
+      compute: (): Value => ({
+        ok: this.locationAllowed
+          ? {
+              requests: this.#own.requests.filter((request) =>
+                this.locationAllowed!(request.group)
+              ),
+            }
+          : this.#own,
+      }),
     });
     // Another account sees none of this one's requests.
     ctx.session.onChange(() => {

@@ -1,4 +1,4 @@
-import { useCall, useTopic } from "@comma/core-client";
+import { useCall, useTopic, useTopicSelect } from "@comma/core-client";
 import { useCommaMessages } from "@comma/i18n/react";
 import { Button } from "@comma/ui/components/Button";
 import { useNavigate, useParams, useSearch } from "@tanstack/react-router";
@@ -204,18 +204,46 @@ export function ConversationRoute() {
   // whatever this device kept of it.
   // Its own Group, from the workspace the app already follows (no subscription of its own); a route of another of the
   // account's workspaces is never taken for someone else's.
+  // A Collaborative Task the account hosts runs in its own isolated Group too (`own.groupId !== groupId`), so a Task
+  // outside the workspace's home Group is only considered left/removed when it is neither an active membership nor a
+  // Collaborative Task hosted in this workspace.
   const active = useActiveWorkspace()?.workspace;
   const own = active && active.id === workspaceId ? active : undefined;
   const elsewhere = own !== undefined && groupId !== "" && own.groupId !== groupId;
-  // Only a Task of another Group reads the account's memberships.
+  // Only a Task outside the workspace's home Group reads the account's memberships.
   const memberships = useTopic(elsewhere ? { topic: "collaborations" } : null).value
     ?.items;
+  const isMember =
+    memberships != null &&
+    memberships.some(
+      (item) => item.status === "active" && item.task.id === conversationId
+    );
+  // A hosted Collaborative Task's isolated Group (including any sandbox child
+  // Tasks created inside it) appears under this workspace in the account's own
+  // Tasks list; fall back to `taskMembers` for archived or not-yet-listed Tasks.
+  const isHostedGroup = useTopicSelect(
+    elsewhere && !isMember ? { topic: "tasks", workspace: "" } : null,
+    (value) =>
+      value?.items.some(
+        (item) => item.workspaceId === workspaceId && item.groupId === groupId
+      ) ?? false
+  );
+  const hostedMembers = useTopic(
+    elsewhere &&
+      memberships != null &&
+      !isMember &&
+      !isHostedGroup &&
+      conversationId !== ""
+      ? { topic: "taskMembers", workspace: workspaceId, task: conversationId }
+      : null
+  ).value?.members;
   const outside =
     elsewhere &&
     memberships != null &&
-    !memberships.some(
-      (item) => item.status === "active" && item.task.id === conversationId
-    );
+    !isMember &&
+    !isHostedGroup &&
+    hostedMembers != null &&
+    hostedMembers.length === 0;
   if (outside) return <NotInTask />;
 
   return (

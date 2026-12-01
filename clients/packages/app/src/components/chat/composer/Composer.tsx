@@ -385,11 +385,6 @@ export const Composer = memo(function Composer({
     showVoiceButton
       ? [
           {
-            id: "record-start",
-            enabled: voiceCaptureActive && !audioCapture.recording,
-            run: handleVoicePress,
-          },
-          {
             id: "record-stop",
             enabled: voiceOwned && audioCapture.recording && !audioCapture.pending,
             run: handleVoiceConfirm,

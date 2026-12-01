@@ -5,37 +5,85 @@ defmodule CommaWeb.AgentManagement do
   New Workers follow the platform model, or take the catalog model the Router
   chose. Internal Workers take the Workspace's VM settings. Existing Workers
   keep their choice. A Task's Worker Session can take its own catalog model, or
-  a runtime model when the Task runs on a station.
+  a runtime model when the Task runs on a station. A Team Workspace takes and
+  runs only the models its organization allows (`Comma.TeamModelPolicy`).
   """
   @behaviour SalixAgent.AgentManagement.Ports
 
+  alias Comma.TeamModelPolicy
+
   defdelegate project_id(scope), to: Salix.Bindings.AgentManagement
 
-  # Only a BridgeForTeams org has a default Task model above its Groups; a
+  # A BridgeForTeams org has a default Task model above its Groups, and so
+  # has the org of a Team Workspace (`Comma.TeamModelPolicy`). A standard
   # Workspace's Group has its own (Settings > Models) or none.
-  defdelegate default_task_model(scope), to: Salix.Bindings.AgentManagement
+  def default_task_model(scope) do
+    case team_policy(scope) do
+      {:ok, policy} -> {:ok, TeamModelPolicy.default_for(policy, "worker")}
+      :not_team -> Salix.Bindings.AgentManagement.default_task_model(scope)
+      {:error, _reason} = error -> error
+    end
+  end
+
+  # A Team Workspace runs only the models its org allows
+  # (`Comma.TeamModelPolicy.govern/3`), whatever an Agent or a Session chose
+  # before the org changed its policy. Other Groups run their choice.
+  def govern_model(scope, choice, context) do
+    case team_policy(scope) do
+      {:ok, policy} ->
+        with {:ok, governed} <- TeamModelPolicy.govern(policy, choice, context),
+             do: {:ok, execution_choice(governed, context)}
+
+      :not_team ->
+        {:ok, choice}
+
+      {:error, _reason} = error ->
+        error
+    end
+  end
+
+  # Route Team catalog choices through platform credentials after policy
+  # checks. The stored choice and its display keep the catalog model.
+  defp execution_choice(%{"kind" => "catalog"} = choice, %{purpose: :execution}) do
+    if SalixAgent.ModelChoice.platform?(choice) do
+      choice
+    else
+      choice
+      |> Map.take(~w(model reasoning_effort))
+      |> Map.merge(%{"kind" => "platform", "tier" => "worker"})
+    end
+  end
+
+  defp execution_choice(choice, _context), do: choice
 
   def internal_worker(scope, model, create) do
     case workspace_for(scope) do
-      {:ok, _workspace} -> workspace_worker(scope, model, create)
-      :other_product -> Salix.Bindings.AgentManagement.internal_worker(scope, model, create)
-      error -> error
+      {:ok, workspace} ->
+        with :ok <- TeamModelPolicy.check(workspace, model),
+             do: workspace_worker(scope, model, create)
+
+      :other_product ->
+        Salix.Bindings.AgentManagement.internal_worker(scope, model, create)
+
+      error ->
+        error
     end
   end
 
   def session_model(scope, choice) do
     case workspace_for(scope) do
       # An internal Session runs a catalog choice or the platform model; a
-      # Session on a station runs a runtime choice.
-      {:ok, _workspace} ->
+      # Session on a station runs a runtime choice. A Team Workspace's
+      # choice must be one its org allows.
+      {:ok, workspace} ->
         kinds =
           if scope[:runs_on],
             do: ["runtime"],
             else: ["catalog", "platform"]
 
-        if choice["kind"] in kinds,
-          do: SalixAgent.ModelChoice.choose(choice, scope.tenant_id),
-          else: {:error, :invalid_model_configuration}
+        with true <- choice["kind"] in kinds || {:error, :invalid_model_configuration},
+             {:ok, choice} <- task_choice(workspace, choice),
+             do: SalixAgent.ModelChoice.choose(choice, scope.tenant_id)
 
       :other_product ->
         Salix.Bindings.AgentManagement.session_model(scope, choice)
@@ -45,12 +93,36 @@ defmodule CommaWeb.AgentManagement do
     end
   end
 
-  # A Comma Workspace has no model governance: its Router may choose every model.
+  defp task_choice(%{"kind" => "team"} = workspace, %{"kind" => "catalog"} = choice) do
+    with {:ok, choice} <-
+           if(Map.keys(choice) -- ~w(kind model reasoning_effort) == [],
+             do: TeamModelPolicy.task_choice(workspace["org_model_policy"], choice),
+             else: {:ok, choice}
+           ),
+         :ok <- TeamModelPolicy.check(workspace, choice),
+         {:ok, _, _, _} <- SalixAgent.AccountPool.platform_key(choice["model"]) do
+      {:ok, choice}
+    end
+  end
+
+  defp task_choice(workspace, choice) do
+    with :ok <- TeamModelPolicy.check(workspace, choice), do: {:ok, choice}
+  end
+
+  # A standard Workspace has no model governance: its Router may choose every
+  # model. A Team Workspace's Router may choose only those its org allows.
   def model_filter(scope) do
     case workspace_for(scope) do
-      {:ok, _workspace} -> SalixAgent.AgentManagement.Ports.no_model_filter()
-      :other_product -> Salix.Bindings.AgentManagement.model_filter(scope)
-      error -> error
+      {:ok, workspace} ->
+        if TeamModelPolicy.team?(workspace),
+          do: {:ok, TeamModelPolicy.model_filter(workspace["org_model_policy"])},
+          else: SalixAgent.AgentManagement.Ports.no_model_filter()
+
+      :other_product ->
+        Salix.Bindings.AgentManagement.model_filter(scope)
+
+      error ->
+        error
     end
   end
 
@@ -103,6 +175,35 @@ defmodule CommaWeb.AgentManagement do
         _ ->
           :other_product
       end
+    end
+  end
+
+  # Every round asks for its Group's policy, so only a Team Workspace's Group
+  # (billed to its member account, `BillingCore.TeamWorkspacePools`) reads
+  # the Workspace row. A Group that is gone has no policy to apply.
+  defp team_policy(scope) do
+    case group_for(scope) do
+      {:ok,
+       %{
+         "billing_owner" => %{
+           "surface" => "comma",
+           "product_owner_type" => "workspace",
+           "product_owner_id" => id,
+           "billing_account_id" => account
+         }
+       }} ->
+        if BillingCore.TeamWorkspacePools.team_workspace_account?(account),
+          do: TeamModelPolicy.for_workspace(id, scope.tenant_id),
+          else: :not_team
+
+      {:ok, _group} ->
+        :not_team
+
+      {:error, :not_found} ->
+        :not_team
+
+      {:error, _reason} = error ->
+        error
     end
   end
 

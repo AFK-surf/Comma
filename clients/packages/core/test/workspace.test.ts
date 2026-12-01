@@ -1,6 +1,6 @@
 import { CoreClient, topicKey, type Topic } from "@comma/core-kernel/client";
 import { describe, expect, it } from "vitest";
-import type { ResolvedWorkspace } from "../src/contract.ts";
+import type { ResolvedWorkspace, WorkspacesValue } from "../src/contract.ts";
 import {
   FakeHost,
   inProcessOpener,
@@ -97,6 +97,60 @@ describe("the workspace a surface works in", () => {
   });
 });
 
+describe("a Team Workspace's org", () => {
+  it("carries the org's slug, icon URL and role, and nothing on a workspace from an older server", async () => {
+    const t = setup();
+    const icon = "/v1/comma/workspaces/ws_team/org-icon?v=abc";
+    t.api.on("GET", LIST, {
+      data: [
+        {
+          ...ws("ws_team"),
+          kind: "team",
+          org_id: "org_1",
+          org_name: "Acme",
+          org_slug: "acme",
+          org_icon_url: icon,
+          org_icon_hash: "abc",
+          org_role: "admin",
+          org_status: "active",
+        },
+        {
+          ...ws("mine"),
+          kind: "standard",
+          org_slug: null,
+          org_icon_url: null,
+          org_role: null,
+        },
+        ws("old"),
+      ],
+    });
+    const team = t.watch({ topic: "workspace", prefer: "ws_team" });
+    const mine = t.watch({ topic: "workspace", prefer: "mine" });
+    const old = t.watch({ topic: "workspace", prefer: "old" });
+    await t.time.pass(100);
+    expect(team().workspace).toEqual({
+      id: "ws_team",
+      groupId: "grp_ws_team",
+      name: "ws_team",
+      kind: "team",
+      orgId: "org_1",
+      orgName: "Acme",
+      orgSlug: "acme",
+      orgIconUrl: icon,
+      orgIconHash: "abc",
+      orgRole: "admin",
+      orgStatus: "active",
+    });
+    expect(mine().workspace).toEqual({
+      id: "mine",
+      groupId: "grp_mine",
+      name: "mine",
+      kind: "standard",
+    });
+    expect(old().workspace).toEqual({ id: "old", groupId: "grp_old", name: "old" });
+  });
+});
+
 describe("the workspace the app works in", () => {
   it("is the selected one on every surface that prefers none, until the account signs out", async () => {
     const t = setup();
@@ -134,6 +188,64 @@ describe("the workspace the app works in", () => {
     t.watch({ topic: "workspace", prefer: "a" });
     await t.time.pass(100);
     expect(active().workspace?.id).toBe("a");
+  });
+
+  it("falls back to no other workspace when the selected team workspace is revoked, until one is selected", async () => {
+    const t = setup();
+    const team = { ...ws("team"), kind: "team", org_id: "org", org_name: "Acme" };
+    t.api.on("GET", LIST, { data: [ws("own"), team] });
+    const active = t.watch({ topic: "workspace" });
+    const list = t.watch({ topic: "workspaces" }) as unknown as () => WorkspacesValue;
+    await t.time.pass(100);
+    await t.client.call("workspace.select", { workspace: "team" });
+    await t.time.pass(100);
+    expect(active().workspace?.id).toBe("team");
+
+    // The person left the organization: the next read no longer has it.
+    t.api.on("GET", LIST, { data: [ws("own")] });
+    await t.client.call("workspace.refresh", {});
+    await t.time.pass(100);
+    const lost = {
+      id: "team",
+      groupId: "grp_team",
+      name: "team",
+      kind: "team",
+      orgId: "org",
+      orgName: "Acme",
+    };
+    expect(active()).toEqual({
+      status: "ready",
+      workspace: null,
+      selected: true,
+      lost,
+    });
+    expect(list()).toMatchObject({ activeWorkspaceId: null, lost });
+    // A surface that prefers a workspace the account has still works in it.
+    const own = t.watch({ topic: "workspace", prefer: "own" });
+    await t.time.pass(100);
+    expect(own().workspace?.id).toBe("own");
+    const message = await t.client
+      .call("quickChat.sendMessage", {
+        client_request_id: "0b8f2c4e-4f1a-4c6d-9b7e-2a1d3c5e7f90",
+        text: "the plan",
+      })
+      .catch((error: { code: string }) => error);
+    expect(message).toMatchObject({ code: "workspace_lost" });
+    expect(t.api.requests.filter((r) => r.method === "POST")).toEqual([]);
+
+    // Kept with the account: a later read keeps saying so.
+    await t.client.call("workspace.refresh", {});
+    await t.time.pass(100);
+    expect(active().lost?.id).toBe("team");
+
+    await t.client.call("workspace.select", { workspace: "own" });
+    await t.time.pass(100);
+    expect(active()).toEqual({
+      status: "ready",
+      workspace: { id: "own", groupId: "grp_own", name: "own" },
+      selected: true,
+    });
+    expect(list().lost).toBeUndefined();
   });
 
   it("refuses selecting a workspace absent from the active list", async () => {

@@ -106,6 +106,8 @@ describe("team workspaces core contracts", () => {
           org_name: "Acme",
           comma_email: "maya@acme.test",
           status: "pending_acceptance",
+          invited_by_name: "Olivia Owner",
+          invited_by_email: "olivia@acme.test",
         },
       ],
     });
@@ -120,6 +122,10 @@ describe("team workspaces core contracts", () => {
     });
     await t.time.pass(100);
     expect(invs()?.invitations).toHaveLength(1);
+    expect(invs()?.invitations[0]).toMatchObject({
+      invitedByName: "Olivia Owner",
+      invitedByEmail: "olivia@acme.test",
+    });
 
     await expect(
       t.client.call("teamWorkspaceInvitations.accept", {

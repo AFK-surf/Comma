@@ -1,12 +1,12 @@
 import type {
   CodingRepo,
-  ModelsValue,
   PluginStation,
-  ShownProfile,
+  SandboxTaskRun,
   StationProfile,
   TaskRequestRun,
   TaskRequestTarget,
 } from "@comma/core/contract";
+import { SANDBOX_TASK_RUNTIMES } from "@comma/core/contract";
 import { useCall, useTopic } from "@comma/core-client";
 import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
 import { Dialog, DialogPanel, dialogComposeShell } from "@comma/ui/components/dialog";
@@ -61,7 +61,7 @@ import {
 } from "./newTaskChoice";
 import { useTaskAttachments } from "./useTaskAttachments";
 import { RequestPersonAvatar } from "../RequestPersonAvatar";
-import { usePeopleEnabled } from "../../activeWorkspace";
+import { useWorkspaceCapabilityInScope, usePeopleEnabled } from "../../activeWorkspace";
 import { startFailure } from "../../people/startFailure";
 import {
   taskCreateBillingFailure,
@@ -94,45 +94,15 @@ const SANDBOX = "sandbox";
  * deployment has Task sandboxes (`task_place.sandboxes` of the models topic), where the Cloud VM is retired.
  */
 const PLAIN_SANDBOX = "plain_sandbox";
-const SANDBOX_RUNTIMES = ["codex", "claude"] as const;
+const defaultSandboxRuns: SandboxTaskRun[] = SANDBOX_TASK_RUNTIMES.map((runtime) => ({
+  runtime,
+}));
 /** A cloud model's key in the model menu: Comma's built-in one, or a catalog model by its id. */
 const BUILTIN_MODEL_KEY = "builtin";
 const cloudModelKey = (model: { id: string | null }) =>
   model.id === null ? BUILTIN_MODEL_KEY : `model:${model.id}`;
-type SandboxRuntime = (typeof SANDBOX_RUNTIMES)[number];
-type SandboxProfile = ShownProfile;
-type SandboxRun = {
-  runtime: SandboxRuntime;
-  profile: SandboxProfile | null;
-  model: string | null;
-};
-
-const sandboxRunKey = (run: SandboxRun) =>
-  `${run.runtime}\t${run.profile?.id ?? ""}\t${run.model ?? ""}`;
-
-/**
- * What a sandbox may run: for each usable Codex or Claude subscription, the runtime's default and the catalog models
- * that subscription serves. A runtime with no such subscription is offered on its default where the accounts Salix
- * lends a sandbox run it (`task_place.sandbox_runtimes`): an Anthropic API key runs Claude, the platform's model
- * Codex. A server that does not list them limits none.
- */
-function sandboxRunsOf(shown: ModelsValue | undefined): SandboxRun[] {
-  const usable = (shown?.profiles ?? []).filter((p) => p.subscription && p.usable);
-  const lent = shown?.agents?.task_place.sandbox_runtimes;
-  return SANDBOX_RUNTIMES.flatMap((runtime): SandboxRun[] => {
-    const profiles = usable.filter((p) => p.source === runtime);
-    if (profiles.length === 0)
-      return lent && !lent.includes(runtime)
-        ? []
-        : [{ runtime, profile: null, model: null }];
-    return profiles.flatMap((profile) => [
-      { runtime, profile, model: null },
-      ...(shown?.models ?? [])
-        .filter((m) => m.serving.includes(profile.id))
-        .map((m) => ({ runtime, profile, model: m.id })),
-    ]);
-  });
-}
+const sandboxRunKey = (run: SandboxTaskRun) =>
+  `${run.runtime}\t${run.accountId ?? ""}\t${run.model ?? ""}`;
 
 const repoKey = (repo: CodingRepo) => `${repo.owner}/${repo.name}`;
 
@@ -383,7 +353,15 @@ export function NewStationTaskDialog({
   const messages = useCommaMessages();
   const call = useCall();
   const navigate = useNavigate();
-  const stationsTopic = useTopic({ topic: "stations", workspace });
+  // A Team Workspace runs only in its cloud: no computer or station of the person's is a place for its Tasks, and
+  // they are not read for it. Undefined while the workspace's kind is not known: nothing is chosen until it is.
+  const localComputers = useWorkspaceCapabilityInScope("localComputers", {
+    workspaceId: workspace,
+  });
+  const localMachines = localComputers === true;
+  const stationsTopic = useTopic(
+    localMachines ? { topic: "stations", workspace } : null
+  );
   const stations = useMemo(
     () => stationsTopic.value?.stations ?? [],
     [stationsTopic.value?.stations]
@@ -489,6 +467,7 @@ export function NewStationTaskDialog({
   // workspace when still available), or the cloud with none; it stays chosen until the person chooses another (none
   // known when they cannot be read). Before then nothing is chosen and nothing goes up.
   const known =
+    localComputers === false ||
     (stationsTopic.value !== undefined && !stationsTopic.value.loading) ||
     !!stationsTopic.error;
   const firstReached = reached[0]?.id ?? SALIX;
@@ -497,7 +476,7 @@ export function NewStationTaskDialog({
   const inPlainSandbox = chosen === PLAIN_SANDBOX;
   const inAnySandbox = inSandbox || inPlainSandbox;
   const stillfailTopic = useTopic(
-    asking || together || request
+    asking || together || request || !localMachines
       ? null
       : { topic: "pluginStations", workspace, plugin: "stillfail" }
   );
@@ -506,6 +485,7 @@ export function NewStationTaskDialog({
     [stillfailTopic.value?.stations]
   );
   const stillfailKnown =
+    localComputers === false ||
     (stillfailTopic.value !== undefined &&
       (stillfailTopic.value.stations !== null ||
         stillfailTopic.value.error !== null)) ||
@@ -537,7 +517,7 @@ export function NewStationTaskDialog({
   const [repo, setRepo] = useState<string>();
   const [branches, setBranches] = useState<string[] | null>(null);
   const [base, setBase] = useState<string>();
-  const sandboxRuns = useMemo(() => sandboxRunsOf(shownModels), [shownModels]);
+  const sandboxRuns = shownModels?.sandboxTaskRuns ?? defaultSandboxRuns;
   const [sandboxRun, setSandboxRun] = useState<string>();
   const chosenSandboxRun =
     sandboxRuns.find((r) => sandboxRunKey(r) === sandboxRun) ?? sandboxRuns[0];
@@ -545,7 +525,7 @@ export function NewStationTaskDialog({
   const noSandboxRun =
     inAnySandbox && !!shownModels?.catalog && sandboxRuns.length === 0;
   const sandboxProfileCount = new Set(
-    sandboxRuns.flatMap((r) => (r.profile ? [r.profile.id] : []))
+    sandboxRuns.flatMap((r) => (r.accountId ? [r.accountId] : []))
   ).size;
   const chosenRepo = repos?.find((r) => repoKey(r) === repo) ?? repos?.[0];
   useEffect(() => {
@@ -588,24 +568,7 @@ export function NewStationTaskDialog({
       live = false;
     };
   }, [call, chosenRepo, inSandbox, request, workspace]);
-  // The cloud's models: the workspace's default Task model first, then those of the catalog a profile serves. Comma's
-  // built-in model (id null), where the workspace chose it, goes as no model, which the server runs with it.
-  const cloudModels = useMemo(() => {
-    const served: { id: string | null; name: string; vendor: string }[] = (
-      shownModels?.models ?? []
-    ).filter((m) => m.serving.length > 0);
-    const selection = shownModels?.agents?.task_model.selection;
-    const preferred = selection?.kind === "catalog" ? selection.model : undefined;
-    const builtin =
-      selection?.kind === "builtin"
-        ? [{ id: null, name: messages.station_task_builtin_model(), vendor: "comma" }]
-        : [];
-    return [
-      ...builtin,
-      ...served.filter((m) => m.id === preferred),
-      ...served.filter((m) => m.id !== preferred),
-    ];
-  }, [messages, shownModels]);
+  const cloudModels = shownModels?.cloudTaskModels ?? [];
   const [cloudModel, setCloudModel] = useState<string>();
   const chosenCloudModel =
     cloudModels.find((m) => cloudModelKey(m) === cloudModel) ?? cloudModels[0];
@@ -841,22 +804,20 @@ export function NewStationTaskDialog({
         id: sandboxRunKey(r),
         // Its default model goes by the runtime's name.
         label:
-          r.model !== null
-            ? (shownModels?.models?.find((m) => m.id === r.model)?.name ?? r.model)
-            : r.runtime === "codex"
-              ? messages.coding_runtime_codex()
-              : messages.coding_runtime_claude(),
+          r.modelName ??
+          r.model ??
+          (r.runtime === "codex"
+            ? messages.coding_runtime_codex()
+            : messages.coding_runtime_claude()),
         leading: <ModelVendorIcon vendor={VENDORS[r.runtime]!} />,
         // The subscription it runs on, where the workspace has more than one.
-        ...(sandboxProfileCount > 1 && r.profile
-          ? { subtitle: r.profile.name ?? r.profile.email ?? r.profile.source }
-          : {}),
+        ...(sandboxProfileCount > 1 && r.accountId ? { subtitle: r.accountName } : {}),
       }))
     : inCloud
       ? cloudModels.map((m) => ({
           id: cloudModelKey(m),
-          label: m.name,
-          leading: <ModelVendorIcon vendor={m.vendor} />,
+          label: m.id === null ? messages.station_task_builtin_model() : m.name,
+          leading: <ModelVendorIcon vendor={m.id === null ? "comma" : m.vendor} />,
         }))
       : inStillfail
         ? stillfailRuns.map((r) =>
@@ -1044,15 +1005,17 @@ export function NewStationTaskDialog({
               },
               provider: chosenSandboxRun.runtime,
               ...(chosenSandboxRun.model ? { model: chosenSandboxRun.model } : {}),
-              ...(chosenSandboxRun.profile
-                ? { accountId: chosenSandboxRun.profile.id }
+              ...(chosenSandboxRun.accountId
+                ? { accountId: chosenSandboxRun.accountId }
                 : {}),
             }
           : inCloud
             ? chosenCloudModel
               ? {
                   kind: "cloud",
-                  ...(chosenCloudModel.id ? { model: chosenCloudModel.id } : {}),
+                  ...(chosenCloudModel.id !== null || chosenCloudModel.explicit
+                    ? { model: chosenCloudModel.id }
+                    : {}),
                 }
               : undefined
             : chosenRun && chosen !== undefined
@@ -1109,20 +1072,23 @@ export function NewStationTaskDialog({
             provider: chosenSandboxRun.runtime,
             ...(chosenSandboxRun.model ? { model: chosenSandboxRun.model } : {}),
           },
-          ...(chosenSandboxRun.profile
-            ? { accountId: chosenSandboxRun.profile.id }
+          ...(chosenSandboxRun.accountId
+            ? { accountId: chosenSandboxRun.accountId }
             : {}),
         });
         created({ conversationId: made.taskId, groupId: made.groupId });
         return;
       }
       if (inCloud) {
+        const model = chosenCloudModel!;
         const made = await call("chat.startTask", {
           workspaceId: workspace,
           key,
-          ...(chosenCloudModel!.id === null
-            ? {}
-            : { model: { id: chosenCloudModel!.id, name: chosenCloudModel!.name } }),
+          ...(model.id === null
+            ? model.explicit
+              ? { model: null }
+              : {}
+            : { model: { id: model.id, name: model.name } }),
           text: body,
           ...(uploads.length > 0
             ? { uploads: uploads.map(({ name, path }) => ({ name, path })) }

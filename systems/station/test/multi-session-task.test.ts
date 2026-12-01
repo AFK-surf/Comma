@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { Coding, CodingRefused, type Repo } from "../src/tasks/coding.ts";
+import { codingInstructions } from "../src/agents/instructions.ts";
 import { newSessionAtomic } from "../src/sessions/lifecycle.ts";
 import { Tasks } from "../src/tasks/tasks.ts";
 import { threadHistory } from "../src/sessions/conversations.ts";
@@ -2952,4 +2953,205 @@ test("R24 P1: Station rejects join:true when existing slot session has conflicti
     await tasksTc.end();
     await rigTc.close();
   }
+});
+
+
+test("end-to-end coding group chat: shared local git objects, isolated secondary instructions, and all_done peer handoffs settle cleanly idle", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "coding-e2e-groupchat-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  // 1. Bare remote repository with main branch.
+  const remote = join(dir, "remote.git");
+  mkdirSync(remote);
+  git(remote, ["init", "--bare", "-b", "main"]);
+
+  const seed = join(dir, "seed");
+  mkdirSync(seed);
+  git(seed, ["init", "-b", "main"]);
+  writeFileSync(join(seed, "app.txt"), "v1\n");
+  git(seed, ["add", "app.txt"]);
+  git(seed, ["commit", "-m", "initial"]);
+  git(seed, ["remote", "add", "origin", remote]);
+  git(seed, ["push", "-u", "origin", "main"]);
+
+  const b = new Rig();
+  t.after(() => b.close());
+  const coding = new Coding({ reposDir: join(dir, "repos"), remote: () => remote });
+  b.hub.coding = coding;
+  const posted: Json[] = [];
+  const tasks = new Tasks(b.hub, () => null);
+  b.hub.setTasks(tasks);
+  tasks.attachHost("salix", async (req: Json): Promise<Json> => {
+    if (req.method === "task.post") {
+      posted.push(req);
+      return { seq: 10 + posted.length };
+    }
+    return {};
+  });
+
+  const primaryRepo: Repo = { owner: "org", name: "app", base_ref: "main", branch: "comma/e2e-flow" };
+  const secRepo: Repo = {
+    owner: "org",
+    name: "app",
+    base_ref: "main",
+    branch: "comma-sessions/e2e-flow/reviewer",
+    isolated: true,
+    primary_branch: "comma/e2e-flow",
+  };
+
+  // Verify codingInstructions differentiates primary vs isolated secondary worktrees.
+  const leadInst = codingInstructions(primaryRepo.owner, primaryRepo.name, primaryRepo.branch);
+  const revInst = codingInstructions(secRepo.owner, secRepo.name, secRepo.branch, undefined, {
+    isolated: secRepo.isolated,
+    primaryBranch: secRepo.primary_branch,
+    baseRef: secRepo.base_ref,
+  });
+  assert.ok(leadInst.includes("push comma/e2e-flow"), "primary instructions describe pushing primary branch");
+  assert.ok(revInst.includes("comma/e2e-flow"), "isolated instructions name primary_branch");
+  assert.ok(revInst.includes("Do not push comma-sessions/e2e-flow/reviewer"), "isolated instructions forbid pushing isolated branch");
+
+  const lead = await tasks.handle("salix", {
+    method: "task.invite",
+    task: "cnv_e2e_gc",
+    slot: "lead",
+    start: { requester: "usr_alice", person: "usr_alice", runtime: "claude", slot: "lead", is_primary: true, repo: primaryRepo },
+  });
+  const reviewer = await tasks.handle("salix", {
+    method: "task.invite",
+    task: "cnv_e2e_gc",
+    slot: "reviewer",
+    join: true,
+    start: { requester: "usr_alice", person: "usr_alice", runtime: "claude", slot: "reviewer", is_primary: false, repo: secRepo },
+  });
+
+  const leadWs = b.store.getSession(lead.session)!.workspace;
+  const revWs = b.store.getSession(reviewer.session)!.workspace;
+  await b.hub.coding.checkout(lead.session, leadWs, primaryRepo);
+  await b.hub.coding.checkout(reviewer.session, revWs, secRepo);
+
+  const roster = [
+    { slot: "lead", is_primary: true, role: "Implement changes" },
+    { slot: "reviewer", is_primary: false, role: "Review changes" },
+  ];
+
+  // 2. Deliver initial delegation to @lead only.
+  await tasks.handle("salix", {
+    method: "task.put",
+    task: "cnv_e2e_gc",
+    through: 1,
+    roster,
+    messages: [
+      {
+        seq: 1,
+        id: "m1",
+        author: { kind: "person", id: "usr_alice" },
+        text: "Update app.txt to v2 and have @reviewer verify.",
+        declared: null,
+        at: 1,
+        deliver_to_slots: ["lead"],
+      },
+    ],
+  });
+  await settle();
+  assert.equal(promptsOf(b, reviewer.session).length, 0);
+
+  // @lead commits locally on primary branch and hands off to @reviewer with kind="all_done".
+  writeFileSync(join(leadWs, "app.txt"), "v2\n");
+  git(leadWs, ["add", "app.txt"]);
+  git(leadWs, ["commit", "-m", "update app to v2"]);
+
+  const completeLatest = (sessionKey: string) => {
+    const opened = b.claude.sessions.filter((s) => s.options.route === sessionKey).at(-1);
+    assert.ok(opened, `expected opened agent session for ${sessionKey}`);
+    opened.complete();
+  };
+
+  await b.call(lead.session, "chat_post", {
+    to: lead.thread,
+    text: "@reviewer Committed v2 on comma/e2e-flow, please check.",
+    kind: "all_done",
+    done: "Committed v2 on comma/e2e-flow and handed off to @reviewer",
+  });
+  completeLatest(lead.session);
+  await settle();
+  assert.equal(posted.length, 1);
+  assert.equal(posted[0]!.declared, "all_done");
+  assert.equal(promptsOf(b, lead.session).length, 1, "lead turn ended cleanly with all_done (no nudge)");
+
+  // 3. Deliver @lead's handoff to @reviewer.
+  await tasks.handle("salix", {
+    method: "task.put",
+    task: "cnv_e2e_gc",
+    through: 2,
+    roster,
+    messages: [
+      {
+        seq: 2,
+        id: "m2",
+        author: { kind: "agent", id: "agt_lead", session: lead.session },
+        text: "@reviewer Committed v2 on comma/e2e-flow, please check.",
+        declared: "all_done",
+        at: 2,
+        deliver_to_slots: ["reviewer"],
+      },
+    ],
+  });
+  await settle();
+  assert.ok(heard(b, reviewer.session, "Committed v2 on comma/e2e-flow"));
+
+  // @reviewer inspects @lead's committed diff directly via shared local git objects (without lead pushing yet!).
+  const diffOut = git(revWs, ["diff", "main...comma/e2e-flow"]);
+  assert.ok(diffOut.includes("+v2"), "secondary isolated worktree sees primary's local commits via shared git object store");
+
+  await b.call(reviewer.session, "chat_post", {
+    to: reviewer.thread,
+    text: "@lead LGTM, diff verified.",
+    kind: "all_done",
+    done: "Reviewed comma/e2e-flow diff and approved",
+  });
+  completeLatest(reviewer.session);
+  await settle();
+  assert.equal(promptsOf(b, reviewer.session).length, 1, "reviewer turn ended cleanly with all_done (no nudge)");
+
+  // 4. Deliver @reviewer's approval to @lead; @lead pushes primary branch and sends final unaddressed all_done.
+  await tasks.handle("salix", {
+    method: "task.put",
+    task: "cnv_e2e_gc",
+    through: 3,
+    roster,
+    messages: [
+      {
+        seq: 3,
+        id: "m3",
+        author: { kind: "agent", id: "agt_rev", session: reviewer.session },
+        text: "@lead LGTM, diff verified.",
+        declared: "all_done",
+        at: 3,
+        deliver_to_slots: ["lead"],
+      },
+    ],
+  });
+  await settle();
+  assert.ok(heard(b, lead.session, "LGTM, diff verified."));
+
+  await coding.push(leadWs);
+  await b.call(lead.session, "chat_post", {
+    to: lead.thread,
+    text: "Updated app.txt to v2, reviewed by @reviewer, and pushed comma/e2e-flow.",
+    kind: "all_done",
+    done: "Pushed comma/e2e-flow after @reviewer approval",
+  });
+  completeLatest(lead.session);
+  await settle();
+
+  // 5. Both sessions must be cleanly idle with 0 pending and clean git standing (ready for ready_for_review settlement).
+  const status = await tasks.handle("salix", { method: "task.status", task: "cnv_e2e_gc", all: true });
+  assert.equal(status.state, "idle");
+  assert.equal(status.pending, 0);
+  const bySlot = Object.fromEntries((status.slots as Json[]).map((s: Json) => [s.slot, s]));
+  assert.equal(bySlot.lead?.state, "idle");
+  assert.equal(bySlot.reviewer?.state, "idle");
+
+  const leadStanding = await coding.standing(leadWs);
+  assert.deepEqual(leadStanding, { dirty: false, unpushed: false });
 });

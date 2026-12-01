@@ -32,6 +32,13 @@ defmodule BridgeForTeams.Comma.TeamWorkspaceAdapter do
 
   def suspend_member_workspace(_params), do: {:error, :invalid_suspend_params}
 
+  @impl true
+  def apply_org_projection(%{org_id: org_id} = params) when is_binary(org_id) do
+    call(:apply_org_projection, [params], hint: org_id)
+  end
+
+  def apply_org_projection(_params), do: {:error, :invalid_org_projection}
+
   defp call(fun, args, opts) do
     target_mod =
       SystemsRuntime.get_env(

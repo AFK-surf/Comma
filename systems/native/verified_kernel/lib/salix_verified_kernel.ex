@@ -473,6 +473,7 @@ defmodule SalixVerifiedKernel do
     :queue_id,
     :raised,
     :reason,
+    :record_input_through,
     :reduce,
     :repair_outcome,
     :repeated_tool_result_cap,

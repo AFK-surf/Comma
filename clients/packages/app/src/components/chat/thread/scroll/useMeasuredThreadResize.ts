@@ -46,7 +46,7 @@ export function useMeasuredThreadResize({
       }
 
       const geometry = readThreadGeometry(viewport);
-      const geometryKey = `${geometry.viewportClientHeight}:${geometry.threadScrollHeight}:${geometry.latestTurnScrollHeight}`;
+      const geometryKey = `${viewport.clientWidth}:${geometry.viewportClientHeight}:${geometry.threadScrollHeight}:${geometry.latestTurnScrollHeight}`;
       if (measuredResizeGeometryRef.current !== geometryKey) {
         measuredResizeGeometryRef.current = geometryKey;
         updateScrollEnabled("anchor-latest", geometry);

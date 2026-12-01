@@ -64,6 +64,9 @@ defmodule SalixAgent.Tools.MCPManagementTest do
   setup do
     previous_provider = SystemsRuntime.get_env(:salix_agent, :mcp_provider_mod)
     previous_request_store = SystemsRuntime.get_env(:salix_agent, :capability_request_store_mod)
+    previous_writes = SystemsRuntime.get_env(:salix_agent, :tenant_config_writes_adapter_mod)
+    # The stub Agent belongs to no Comma Workspace: Salix alone decides here.
+    SystemsRuntime.delete_env(:salix_agent, :tenant_config_writes_adapter_mod)
 
     Provider.set_owner(SystemsRuntime.Proc.self())
     SystemsRuntime.put_env(:salix_agent, :mcp_provider_mod, Provider)
@@ -78,6 +81,7 @@ defmodule SalixAgent.Tools.MCPManagementTest do
       Provider.clear_owner()
       restore_env(:mcp_provider_mod, previous_provider)
       restore_env(:capability_request_store_mod, previous_request_store)
+      restore_env(:tenant_config_writes_adapter_mod, previous_writes)
     end)
 
     :ok

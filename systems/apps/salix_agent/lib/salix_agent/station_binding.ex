@@ -35,6 +35,7 @@ defmodule SalixAgent.StationBinding do
 
   @providers ~w(codex claude)
   @cloud_vm_retired_message "the Group's Cloud VM is retired here: bind the Worker with runs_on {kind: sandbox}"
+  @team_workspace_message "a Team Workspace runs only in the cloud, never on a member's computer or the Cloud VM: bind the Worker with runs_on {kind: sandbox}"
 
   @retired_external_message "external Workers are retired; create a Worker bound to a station instead: " <>
                               "station_binding {runs_on: {kind: station, device_id} | {kind: cloud_vm}, " <>
@@ -86,19 +87,28 @@ defmodule SalixAgent.StationBinding do
   sandbox instead.
   """
   @spec runs_on(term(), String.t() | nil) :: {:ok, map()} | {:error, term()}
-  def runs_on(%{"kind" => "cloud_vm"} = runs_on, group_id) when map_size(runs_on) == 1 do
-    if SalixAgent.Sandboxes.cloud_vm_retired?(group_id),
-      do: {:error, {:bad_request, @cloud_vm_retired_message}},
-      else: {:ok, %{"kind" => "cloud_vm"}}
+  def runs_on(%{"kind" => kind} = runs_on, group_id) when kind in ["station", "cloud_vm"] do
+    # A Team Workspace runs only in the cloud (`SalixAgent.TeamWorkspace`).
+    if SalixAgent.TeamWorkspace.cloud_only?(group_id),
+      do: {:error, {:bad_request, @team_workspace_message}},
+      else: machine_runs_on(runs_on, group_id)
   end
 
   def runs_on(%{"kind" => "sandbox"} = runs_on, _group_id) when map_size(runs_on) == 1,
     do: {:ok, %{"kind" => "sandbox"}}
 
+  def runs_on(_runs_on, _group_id), do: invalid_runs_on()
+
+  defp machine_runs_on(%{"kind" => "cloud_vm"} = runs_on, group_id) when map_size(runs_on) == 1 do
+    if SalixAgent.Sandboxes.cloud_vm_retired?(group_id),
+      do: {:error, {:bad_request, @cloud_vm_retired_message}},
+      else: {:ok, %{"kind" => "cloud_vm"}}
+  end
+
   # A Group VM is a station only on its Agent VMM Host; on Cloudflare it is
   # the Cloud VM, which the station form must not reach past its retirement.
-  def runs_on(%{"kind" => "station", "device_id" => device_id} = runs_on, group_id)
-      when map_size(runs_on) == 2 and is_binary(device_id) do
+  defp machine_runs_on(%{"kind" => "station", "device_id" => device_id} = runs_on, group_id)
+       when map_size(runs_on) == 2 and is_binary(device_id) do
     device_id = String.trim(device_id)
 
     cond do
@@ -119,7 +129,9 @@ defmodule SalixAgent.StationBinding do
     end
   end
 
-  def runs_on(_runs_on, _group_id),
+  defp machine_runs_on(_runs_on, _group_id), do: invalid_runs_on()
+
+  defp invalid_runs_on,
     do:
       {:error,
        {:bad_request,

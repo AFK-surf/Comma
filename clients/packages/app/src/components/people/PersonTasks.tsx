@@ -37,6 +37,7 @@ import { CommaAuthContext } from "../auth-context";
 import { formatCompactRelative } from "../inbox/InboxGroup";
 import { sentStatusLabel } from "../inbox/TaskRequestInbox";
 import { openTaskTarget } from "../tasks/openTaskTarget";
+import { taskSequenceEntry, type TaskSequenceEntry } from "../tasks/taskSequence";
 import { useWorkspaceTasks } from "../tasks/useWorkspaceTasks";
 import { AvatarStack, type Face } from "./AvatarStack";
 
@@ -66,7 +67,10 @@ type Row = {
   word?: string | undefined;
   /** Action offered in the row's menu (delete a decided sent request, withdraw a waiting one, or decline). */
   action?: RowAction | undefined;
-  open: () => void;
+  /** The Task conversation this row opens, when it opens one (used for next/previous task stepping). */
+  taskEntry?: TaskSequenceEntry | undefined;
+  /** Non-task navigation fallback (pending invites, sent/unaccepted requests). */
+  open?: (() => void) | undefined;
 };
 
 const FOLDED_DONE = 5;
@@ -178,14 +182,11 @@ export function PersonTasks({ person }: { person: TaskRequestContact }) {
               )}
             />
           ),
-          open: () =>
-            void navigate(
-              openTaskTarget({
-                conversationId: task.conversationId,
-                groupId: task.groupId,
-                workspaceId: task.workspaceId,
-              })
-            ),
+          taskEntry: taskSequenceEntry({
+            conversationId: task.conversationId,
+            groupId: task.groupId,
+            workspaceId: task.workspaceId,
+          }),
         })
       ),
     // Tasks together they, or a third person, host with both of them.
@@ -232,17 +233,16 @@ export function PersonTasks({ person }: { person: TaskRequestContact }) {
               )}
             />
           ),
-          open: () =>
-            item.status === "invited"
-              ? void navigate({ to: "/inbox" })
-              : void navigate(
-                  openTaskTarget({
-                    conversationId: item.task.id,
-                    groupId: item.task.group_id,
-                    // Opened in the account's own Workspace: only the Task itself is the host's.
-                    workspaceId: own ?? item.task.workspace_id,
-                  })
-                ),
+          ...(item.status === "invited"
+            ? { open: () => void navigate({ to: "/inbox" }) }
+            : {
+                taskEntry: taskSequenceEntry({
+                  conversationId: item.task.id,
+                  groupId: item.task.group_id,
+                  // Opened in the account's own Workspace: only the Task itself is the host's.
+                  workspaceId: own ?? item.task.workspace_id,
+                }),
+              }),
         })
       ),
     // What they asked of the account's Comma.
@@ -279,19 +279,21 @@ export function PersonTasks({ person }: { person: TaskRequestContact }) {
                     }).catch(requestFailed),
                 }
               : undefined,
-          open: () =>
-            request.task?.group_id && own
-              ? void navigate(
-                  openTaskTarget({
-                    conversationId: request.task.id,
-                    groupId: request.task.group_id,
-                    workspaceId: own,
-                  })
-                )
-              : void navigate({
-                  params: { requestId: request.id },
-                  to: "/inbox/request/$requestId",
+          ...(request.task?.group_id && own
+            ? {
+                taskEntry: taskSequenceEntry({
+                  conversationId: request.task.id,
+                  groupId: request.task.group_id,
+                  workspaceId: own,
                 }),
+              }
+            : {
+                open: () =>
+                  void navigate({
+                    params: { requestId: request.id },
+                    to: "/inbox/request/$requestId",
+                  }),
+              }),
         };
       }),
     // What the account asked of their Comma.
@@ -383,7 +385,48 @@ export function PersonTasks({ person }: { person: TaskRequestContact }) {
     ),
   ].filter((group) => group.rows.length > 0);
 
-  const line = (row: Row) => <PersonTaskRow key={row.key} locale={locale} row={row} />;
+  const orderedGroups = groups.map((group) => {
+    // Ended ones stay out of the way once there are many.
+    const open =
+      folds[group.id] ??
+      !(["done", "cancelled"].includes(group.id) && group.rows.length > FOLDED_DONE);
+    return {
+      ...group,
+      open,
+      sortedRows: group.rows.toSorted(byTime),
+    };
+  });
+
+  const seenTaskIds = new Set<string>();
+  const taskSequence: TaskSequenceEntry[] = [];
+  for (const group of orderedGroups) {
+    if (!group.open) continue;
+    for (const row of group.sortedRows) {
+      if (!row.taskEntry || seenTaskIds.has(row.taskEntry.conversationId)) continue;
+      seenTaskIds.add(row.taskEntry.conversationId);
+      taskSequence.push(row.taskEntry);
+    }
+  }
+
+  const openRow = (row: Row) => {
+    if (row.taskEntry) {
+      void navigate({
+        ...openTaskTarget(row.taskEntry),
+        ...(taskSequence.length > 0 ? { state: { taskSequence } } : {}),
+      });
+      return;
+    }
+    row.open?.();
+  };
+
+  const line = (row: Row) => (
+    <PersonTaskRow
+      key={row.key}
+      locale={locale}
+      onOpen={() => openRow(row)}
+      row={row}
+    />
+  );
 
   return (
     <section className="flex flex-col gap-sm" data-testid="person-tasks">
@@ -424,13 +467,8 @@ export function PersonTasks({ person }: { person: TaskRequestContact }) {
           </fieldset>
         ) : null}
       </div>
-      {groups.map((group) => {
-        // Ended ones stay out of the way once there are many.
-        const open =
-          folds[group.id] ??
-          !(
-            ["done", "cancelled"].includes(group.id) && group.rows.length > FOLDED_DONE
-          );
+      {orderedGroups.map((group) => {
+        const { open, sortedRows } = group;
         return (
           <div className="flex flex-col" key={group.id}>
             {/* The group's header is a row like its Tasks: its status icon over theirs, its name over their titles. */}
@@ -457,7 +495,7 @@ export function PersonTasks({ person }: { person: TaskRequestContact }) {
               }
               titleIdentity={group.id}
             />
-            {open ? group.rows.toSorted(byTime).map(line) : null}
+            {open ? sortedRows.map(line) : null}
           </div>
         );
       })}
@@ -480,7 +518,15 @@ const actionIcon = (kind: RowAction["kind"]) => {
  * One row of a person's Tasks: opens the Task or request, and for actionable requests offers delete/withdraw/decline
  * via both right-click context menu and a quiet hover/focus menu button in the tail slot.
  */
-function PersonTaskRow({ locale, row }: { locale: CommaLocale; row: Row }) {
+function PersonTaskRow({
+  locale,
+  onOpen,
+  row,
+}: {
+  locale: CommaLocale;
+  onOpen: () => void;
+  row: Row;
+}) {
   const m = useCommaMessages();
   const [menuOpen, setMenuOpen] = useState(false);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
@@ -532,7 +578,7 @@ function PersonTaskRow({ locale, row }: { locale: CommaLocale; row: Row }) {
         )
       }
       layout="sidebar"
-      onClick={row.open}
+      onClick={onOpen}
       selected={menuOpen}
       tail={
         // A word (waiting, declined) is a state, not a time: a quiet pill, apart from the times beside it.

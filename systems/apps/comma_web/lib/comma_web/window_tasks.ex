@@ -8,7 +8,8 @@ defmodule CommaWeb.WindowTasks do
       uploads `text` names (`(workspace file: /uploads/…)`, put in the Router's
       VFS by the window, as the composer's are) are shared into it first.
       Without `runs_on`, the Task runs in Comma's cloud on `model` (`{id,
-      effort?}`) or the Workspace's Task model. With `runs_on: {kind: "station",
+      effort?}`) or the Workspace's Task model. A Team Workspace can choose
+      the built-in model explicitly with `{kind: "platform"}`. With `runs_on: {kind: "station",
       device_id}` naming a connected Monoid (`stillfail`) station of this
       Workspace's Group, the Task runs there on the workspace's default model or
       on `model: {kind: "runtime", provider, model?}`. Answers `{task_id,
@@ -35,7 +36,7 @@ defmodule CommaWeb.WindowTasks do
       with {:ok, text} <- text(body["text"]),
            {:ok, request_id} <- request_id(body["client_request_id"]),
            {:ok, runs_on} <- runs_on(body["runs_on"]),
-           {:ok, model} <- model(body["model"], runs_on),
+           {:ok, model} <- model(body["model"], runs_on, workspace.kind),
            group = workspace.salix_group_id,
            :ok <- check_stillfail_station(workspace.salix_tenant_id, group, runs_on),
            {:ok, router} <- router(group),
@@ -124,27 +125,34 @@ defmodule CommaWeb.WindowTasks do
   defp runs_on(_runs_on),
     do: {:error, {:bad_request, "runs_on must name a station device_id"}}
 
-  defp model(nil, _runs_on), do: {:ok, %{}}
+  defp model(nil, _runs_on, _kind), do: {:ok, %{}}
 
-  defp model(%{"id" => id} = model, nil) when is_binary(id) and byte_size(id) in 1..256 do
-    case model["effort"] do
-      nil ->
-        {:ok, %{model: id}}
+  defp model(%{"kind" => "platform"} = model, nil, "team") when map_size(model) == 1,
+    do: {:ok, %{model_choice: %{"kind" => "platform", "tier" => "worker"}}}
 
-      effort when is_binary(effort) and byte_size(effort) in 1..32 ->
-        {:ok, %{model: id, effort: effort}}
+  defp model(%{"id" => id} = model, nil, kind) when is_binary(id) and byte_size(id) in 1..256 do
+    effort = model["effort"]
 
-      _effort ->
-        {:error, {:bad_request, "model effort must be a name"}}
+    if is_nil(effort) or (is_binary(effort) and byte_size(effort) in 1..32) do
+      choice = %{"kind" => "catalog", "model" => id} |> put_present("reasoning_effort", effort)
+      choice = if kind == "team", do: choice, else: Map.put(choice, "allow_paid", true)
+      {:ok, %{model_choice: choice}}
+    else
+      {:error, {:bad_request, "model effort must be a name"}}
     end
   end
 
-  defp model(_model, nil), do: {:error, {:bad_request, "model must name a catalog model id"}}
+  defp model(_model, nil, _kind),
+    do: {:error, {:bad_request, "model must name a catalog model id"}}
 
-  defp model(%{"id" => _}, %{"kind" => "station"}),
+  defp model(%{"id" => _}, %{"kind" => "station"}, _kind),
     do: {:error, {:bad_request, "station runs_on does not accept a catalog model"}}
 
-  defp model(%{"kind" => "runtime", "provider" => provider} = choice, %{"kind" => "station"})
+  defp model(
+         %{"kind" => "runtime", "provider" => provider} = choice,
+         %{"kind" => "station"},
+         _kind
+       )
        when map_size(choice) == 2 and is_binary(provider) do
     provider = String.trim(provider)
 
@@ -155,7 +163,8 @@ defmodule CommaWeb.WindowTasks do
 
   defp model(
          %{"kind" => "runtime", "provider" => provider, "model" => model_id} = choice,
-         %{"kind" => "station"}
+         %{"kind" => "station"},
+         _kind
        )
        when map_size(choice) == 3 and is_binary(provider) and is_binary(model_id) do
     provider = String.trim(provider)
@@ -168,7 +177,7 @@ defmodule CommaWeb.WindowTasks do
     end
   end
 
-  defp model(_model, %{"kind" => "station"}),
+  defp model(_model, %{"kind" => "station"}, _kind),
     do: {:error, {:bad_request, "model must be omitted or of kind runtime"}}
 
   defp check_stillfail_station(_tenant, _group, nil), do: :ok
@@ -235,6 +244,9 @@ defmodule CommaWeb.WindowTasks do
     {status, body} = CommaWeb.BillingErrors.task_model_selection_response(message)
     json(conn, status, body)
   end
+
+  defp error(conn, {:error, {:model, :model_not_allowed_by_org}}),
+    do: json(conn, 403, %{error: "model_not_allowed_by_org"})
 
   # A refusal is final: the window says why, and another try is another Task.
   # Anything else may pass when the same request comes again, and may even have

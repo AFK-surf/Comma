@@ -699,7 +699,7 @@ defmodule BridgeForTeamsWeb.Dashboard.Cft100SeatsContractTest do
       refute Map.has_key?(res_b1, :after_commit_dispatch)
 
       assert {:ok, org_b} = Orgs.get_org(id_b)
-      assert org_b.slug == "team-" <> id_b
+      assert org_b.slug == "team-" <> String.replace(id_b, "-", "")
 
       settle_receive({:postmark_sent, mail_b})
       assert mail_b["To"] == "buyer-b@example.com"
@@ -725,7 +725,7 @@ defmodule BridgeForTeamsWeb.Dashboard.Cft100SeatsContractTest do
                "in_order_b"
              )
 
-      # Short org name (< 3 chars) "AI" falls back to "team-" <> id
+      # Short org name (< 3 chars) "AI" falls back to "team-" <> hex id
       {id_short, _} = start_stripe_checkout(build_conn(), "AI", "buyer-short@example.com")
       script_stripe_payment(id_short, "in_short", "sub_short")
 
@@ -739,7 +739,7 @@ defmodule BridgeForTeamsWeb.Dashboard.Cft100SeatsContractTest do
                )
 
       assert {:ok, org_short} = Orgs.get_org(id_short)
-      assert org_short.slug == "team-" <> id_short
+      assert org_short.slug == "team-" <> String.replace(id_short, "-", "")
       settle_receive({:postmark_sent, _})
 
       assert Enum.count(MockPostmark.requests(), &(&1["To"] == "buyer-a@example.com")) == 1

@@ -58,6 +58,9 @@ export interface AirDropOfferPresentation {
   requestId: string;
   senderName?: string | undefined;
   surfaceId?: string | undefined;
+  /** The name of the chat's workspace, while the account has several. */
+  workspaceLabel?: string | undefined;
+  workspaceKind?: "standard" | "guest" | "team" | undefined;
 }
 
 interface Entry {
@@ -279,6 +282,10 @@ export class AirDropReception implements AirDropReceptionProvider {
         ...(offer.senderName ? { senderName: displayName(offer.senderName, 160) } : {}),
         ...(offer.surfaceId ? { surfaceId: offer.surfaceId } : {}),
         unattachedCount: 0,
+        ...(offer.workspaceLabel
+          ? { workspaceLabel: displayName(offer.workspaceLabel, 256) }
+          : {}),
+        ...(offer.workspaceKind ? { workspaceKind: offer.workspaceKind } : {}),
       },
     };
     this.#entries.set(offer.requestId, entry);
@@ -412,6 +419,12 @@ export class AirDropReception implements AirDropReceptionProvider {
     const locale = { locale: current };
     const sender = transfer.senderName ?? messages.airdrop_unknown_sender({}, locale);
     const chat = transfer.chatTitle ?? "";
+    const destination = transfer.workspaceLabel
+      ? messages.airdrop_chat_destination_workspace(
+          { chat, workspace: transfer.workspaceLabel },
+          locale
+        )
+      : messages.airdrop_chat_destination({ chat }, locale);
     const counted = (count: number) => ({
       count,
       formattedCount: formatNumber(count, current),
@@ -422,7 +435,7 @@ export class AirDropReception implements AirDropReceptionProvider {
     const copy =
       transfer.phase === "offer"
         ? {
-            subtitle: messages.airdrop_chat_destination({ chat }, locale),
+            subtitle: destination,
             title: several
               ? messages.airdrop_offer_files_title(
                   { ...counted(transfer.files.length), sender },
@@ -432,7 +445,7 @@ export class AirDropReception implements AirDropReceptionProvider {
           }
         : transfer.phase === "receiving"
           ? {
-              subtitle: messages.airdrop_chat_destination({ chat }, locale),
+              subtitle: destination,
               title: several
                 ? messages.airdrop_receiving_files_title(
                     { ...counted(transfer.files.length), sender },
@@ -467,9 +480,11 @@ export class AirDropReception implements AirDropReceptionProvider {
                     ? messages.airdrop_failed_no_chat({}, locale)
                     : transfer.failure === "directory"
                       ? messages.airdrop_failed_directory({}, locale)
-                      : transfer.failure === "attach"
-                        ? messages.airdrop_failed_attach({}, locale)
-                        : messages.airdrop_failed_transfer({}, locale),
+                      : transfer.failure === "workspace"
+                        ? messages.airdrop_failed_workspace({}, locale)
+                        : transfer.failure === "attach"
+                          ? messages.airdrop_failed_attach({}, locale)
+                          : messages.airdrop_failed_transfer({}, locale),
                 title: messages.airdrop_failed_title({}, locale),
               };
     return {

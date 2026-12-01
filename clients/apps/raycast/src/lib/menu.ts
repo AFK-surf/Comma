@@ -26,7 +26,8 @@ export async function menuState(
     const read = await inWorkspace(store, client, (workspace) =>
       client.tasks(workspace.groupId)
     );
-    if (!read) return { kind: "choose_workspace", email };
+    // A team Workspace that went away is chosen again by the person, not replaced.
+    if (!read || "lost" in read) return { kind: "choose_workspace", email };
     return {
       kind: "ready",
       email,

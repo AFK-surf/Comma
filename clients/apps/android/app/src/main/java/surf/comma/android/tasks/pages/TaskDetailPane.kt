@@ -64,7 +64,10 @@ internal class TaskDetailPane(
     sheet: Boolean = false,
 ) {
     val view = TaskDetailView(activity, sheet)
-    val timeline = ChatTimelineView(activity).apply { clipToPadding = false }
+    val timeline = ChatTimelineView(activity).apply {
+        clipToPadding = false
+        shareTitle = { view.title.text?.toString().orEmpty() }
+    }
     /** Back to the latest message, centred over the list's foot once the reader has scrolled a screen up. */
     private val scrollToLatest = ScrollToLatestButton(activity, glassUnder = false)
     private val strings = TaskStrings(activity)

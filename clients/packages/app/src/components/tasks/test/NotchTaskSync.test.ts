@@ -1,7 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
+import type { ProductInboxItem, WorkspacesValue } from "@comma/core/contract";
 import {
+  backgroundWorkspaces,
   handleNotchTaskOpen,
+  runningListItems,
+  withWorkspaceLabels,
   notchStepFeedTasks,
+  toNotchCollaborativeTaskItems,
   toNotchLoopTaskItems,
   toNotchTaskItems,
   withWorkerSteps,
@@ -9,11 +14,12 @@ import {
 import type { TaskViewModel } from "../useWorkspaceTasks";
 
 describe("toNotchTaskItems", () => {
-  it("projects only in-progress tasks into the native Notch contract", () => {
+  it("projects only in-progress one-shot tasks into the native Notch contract", () => {
     expect(
       toNotchTaskItems(
         [
           task("running", "in_progress", 20),
+          { ...task("collab", "in_progress", 25), together: ["u1", "u2"] },
           task("review", "needs_review", 10),
           task("done", "done", 5),
         ],
@@ -105,10 +111,33 @@ describe("toNotchTaskItems", () => {
     ]);
   });
 
-  it("closes the Notch, focuses Comma, and opens the selected task chat", () => {
+  it("never lists a Collaborative Task, and follows active Collaborative Tasks and Loops newest-first after running Tasks for Task cards", () => {
+    const all = [
+      task("one-shot", "in_progress", 5),
+      { ...task("collab-old", "in_progress", 10), together: ["u1", "u2"] },
+      { ...task("loop-new", "loops", 40), loop: loop("active") },
+      { ...task("collab-new", "in_progress", 50), together: ["u1", "u3"] },
+      { ...task("collab-done", "done", 60), together: ["u1", "u4"] },
+    ];
+    const running = toNotchTaskItems(all, "In progress");
+    const collaborative = toNotchCollaborativeTaskItems(all, "In progress");
+    const loops = toNotchLoopTaskItems(all, "In progress");
+
+    expect(running.map((item) => item.id)).toEqual(["one-shot"]);
+    expect(collaborative.map((item) => item.id)).toEqual(["collab-new", "collab-old"]);
+    expect(
+      notchStepFeedTasks(running, [...collaborative, ...loops]).map((item) => item.id)
+    ).toEqual(["one-shot", "collab-new"]);
+  });
+
+  it("closes the Notch, focuses Comma, works in the task's workspace, and opens its chat", () => {
+    const done: string[] = [];
     const close = vi.fn();
     const focusMainWindow = vi.fn();
-    const navigate = vi.fn();
+    const selectWorkspace = vi.fn((workspace: string) =>
+      done.push(`select ${workspace}`)
+    );
+    const navigate = vi.fn(() => done.push("navigate"));
     const tasks = toNotchTaskItems([task("running", "in_progress", 20)], "In progress");
 
     expect(
@@ -118,12 +147,13 @@ describe("toNotchTaskItems", () => {
           type: "action",
         },
         tasks,
-        { close, focusMainWindow, navigate }
+        { close, focusMainWindow, navigate, selectWorkspace }
       )
     ).toBe(true);
     expect(close).toHaveBeenCalledOnce();
     expect(focusMainWindow).toHaveBeenCalledOnce();
     expect(navigate).toHaveBeenCalledWith(tasks[0]);
+    expect(done).toEqual(["select workspace-1", "navigate"]);
   });
 
   it("ignores task actions that do not identify a current Notch task", () => {
@@ -131,6 +161,7 @@ describe("toNotchTaskItems", () => {
       close: vi.fn(),
       focusMainWindow: vi.fn(),
       navigate: vi.fn(),
+      selectWorkspace: vi.fn(),
     };
 
     expect(
@@ -148,6 +179,88 @@ describe("toNotchTaskItems", () => {
     expect(actions.navigate).not.toHaveBeenCalled();
   });
 });
+
+const label = (workspace: string, text: string) => `${workspace} · ${text}`;
+
+describe("the Notch with several workspaces", () => {
+  const value: WorkspacesValue = {
+    status: "ready",
+    activeWorkspaceId: "workspace-1",
+    workspaces: [
+      { id: "workspace-1", groupId: "group-1", name: "Ada", kind: "standard" },
+      {
+        id: "workspace-2",
+        groupId: "group-2",
+        name: "Team",
+        kind: "team",
+        orgName: "Acme",
+      },
+    ],
+  };
+
+  it("follows the other workspaces' Task lists only while the account has several", () => {
+    expect(backgroundWorkspaces(value, "workspace-1")).toEqual(["workspace-2"]);
+    expect(
+      backgroundWorkspaces(
+        { ...value, workspaces: value.workspaces.slice(0, 1) },
+        "workspace-1"
+      )
+    ).toEqual([]);
+    expect(backgroundWorkspaces(value, undefined)).toEqual([]);
+  });
+
+  it("lists another workspace's running one-shot Tasks under its name", () => {
+    const others = runningListItems(
+      {
+        source: "live-sync",
+        items: [
+          inboxItem("team-running", "in_progress", 30),
+          inboxItem("team-done", "done", 40),
+          {
+            ...inboxItem("team-collaborative", "in_progress", 50),
+            together: ["u1", "u2"],
+          },
+        ],
+      },
+      "In progress"
+    );
+    expect(others.map((item) => item.id)).toEqual(["team-running"]);
+    const own = toNotchTaskItems([task("running", "in_progress", 20)], "In progress");
+    expect(
+      withWorkspaceLabels([...own, ...others], value, "Personal", label).map(
+        (item) => item.subtitle
+      )
+    ).toEqual(["Personal · In progress", "Acme · In progress"]);
+    expect(
+      withWorkspaceLabels(
+        own,
+        { ...value, workspaces: value.workspaces.slice(0, 1) },
+        "Personal",
+        label
+      )
+    ).toBe(own);
+  });
+});
+
+function inboxItem(
+  id: string,
+  statusBucket: "in_progress" | "done",
+  updatedAt: number
+): ProductInboxItem {
+  return {
+    conversationId: `conversation-${id}`,
+    groupId: "group-2",
+    id,
+    kind: "agent_task",
+    source: "salix.conversation",
+    status: "active",
+    statusBucket,
+    title: `Task ${id}`,
+    updatedAt,
+    workspaceId: "workspace-2",
+    workspaceName: "Team",
+  };
+}
 
 function loop(state: "active" | "paused" | "pending") {
   return { state, startedAt: 1, wakeCount: 1 };

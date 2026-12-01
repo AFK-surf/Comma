@@ -109,12 +109,20 @@ defmodule SalixAgent.AgentControlTest do
       config.system_prompt
     end
 
+    assert worker_prompt.() =~ "## Reply style: default"
     refute worker_prompt.() =~ "## Reply style: concise"
 
     assert {:ok, _} =
              SalixAgent.AgentControl.configure(router_id, %{"reply_style" => "concise"})
 
     assert worker_prompt.() =~ "## Reply style: concise"
+    refute worker_prompt.() =~ "## Reply style: default"
+
+    assert {:ok, _} =
+             SalixAgent.AgentControl.configure(router_id, %{"reply_style" => "default"})
+
+    assert worker_prompt.() =~ "## Reply style: default"
+    refute worker_prompt.() =~ "## Reply style: concise"
   end
 
   test "a conditional write checks the record it replaces, also after a write lands in between" do

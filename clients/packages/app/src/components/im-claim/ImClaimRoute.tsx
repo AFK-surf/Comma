@@ -32,6 +32,7 @@ type RedeemState =
       provider: ImGuestProvider;
       alreadyRedeemed: boolean;
       importStatus: string | null;
+      returnUrl: string | null;
     }
   | {
       status: "failed";
@@ -47,8 +48,12 @@ function providerDisplayName(
     : messages.im_claim_provider_telegram();
 }
 
-function providerReturnUrl(provider: ImGuestProvider): string {
-  return provider === "imessage" ? "sms:" : "https://t.me/";
+function resolveReturnUrl(
+  provider: ImGuestProvider,
+  returnUrl: string | null
+): string | null {
+  if (returnUrl) return returnUrl;
+  return provider === "telegram" ? "https://t.me/" : null;
 }
 
 /**
@@ -59,7 +64,13 @@ function providerReturnUrl(provider: ImGuestProvider): string {
  * copy once authenticated, and hands all redemption + bounded retry work to
  * `@comma/core`.
  */
-export function ImClaimRoute({ token }: { token: string }) {
+export function ImClaimRoute({
+  token,
+  openReturnUrl = (url) => window.location.assign(url),
+}: {
+  token: string;
+  openReturnUrl?: (url: string) => void;
+}) {
   const messages = useCommaMessages();
   const call = useCall();
   const navigate = useNavigate();
@@ -183,6 +194,7 @@ export function ImClaimRoute({ token }: { token: string }) {
             provider: result.provider,
             alreadyRedeemed: result.alreadyRedeemed,
             importStatus: result.importStatus,
+            returnUrl: result.returnUrl,
           });
           return;
         }
@@ -229,6 +241,7 @@ export function ImClaimRoute({ token }: { token: string }) {
   if (redeem.status === "connected") {
     const providerLabel = providerDisplayName(redeem.provider, messages);
     const importDone = redeem.importStatus === "completed";
+    const returnTarget = resolveReturnUrl(redeem.provider, redeem.returnUrl);
     return (
       <main className="im-claim-shell" data-testid="im-claim-success">
         <section className="im-claim-card">
@@ -253,17 +266,19 @@ export function ImClaimRoute({ token }: { token: string }) {
             </output>
           ) : null}
           <div className="im-claim-actions">
+            {returnTarget ? (
+              <Button
+                className="im-claim-action-button"
+                onPress={() => {
+                  openReturnUrl(returnTarget);
+                }}
+              >
+                {messages.im_claim_return_provider({ provider: providerLabel })}
+              </Button>
+            ) : null}
             <Button
               className="im-claim-action-button"
-              onPress={() => {
-                window.location.assign(providerReturnUrl(redeem.provider));
-              }}
-            >
-              {messages.im_claim_return_provider({ provider: providerLabel })}
-            </Button>
-            <Button
-              className="im-claim-action-button"
-              hierarchy="secondary-gray"
+              hierarchy={returnTarget ? "secondary-gray" : "primary"}
               onPress={openComma}
             >
               {messages.im_claim_open_comma()}

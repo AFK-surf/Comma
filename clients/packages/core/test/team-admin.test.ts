@@ -1,0 +1,347 @@
+import { CoreClient, topicKey, type Topic } from "@comma/core-kernel/client";
+import { describe, expect, it } from "vitest";
+import type { TeamAdminMembersValue, TeamAdminValue } from "../src/contract.ts";
+import {
+  FakeHost,
+  inProcessOpener,
+  json,
+  offline,
+  signedIn,
+  startTestCore,
+} from "../src/testing/index.ts";
+
+const ADMIN = "/v1/comma/workspaces/ws_team/team-admin";
+
+function overview(
+  role: "owner" | "admin" | "member" = "owner",
+  patch: { name?: string; slug?: string; soleOwner?: boolean } = {}
+) {
+  const admin = role !== "member";
+  return {
+    workspace_id: "ws_team",
+    general: {
+      org_id: "org_1",
+      name: patch.name ?? "Acme",
+      slug: patch.slug ?? "acme",
+      status: "active",
+      default_locale: "en",
+      has_icon: false,
+      icon_hash: null,
+      icon_etag: null,
+      my_role: role,
+      member_count: 3,
+      owner_count: 1,
+      admin_count: 1,
+      billing_tier: "managed",
+      billing_available: true,
+      subscription_active: true,
+      seat_limit: 10,
+      cft_dashboard_url: "https://teams.example.com/login?o=acme",
+    },
+    seats: {
+      seat_consumption_rule: "org_membership",
+      purchased_seats: 10,
+      directory_member_count: 3,
+      occupied_seats: 3,
+      remaining_seats: 7,
+      over_purchased_seats: false,
+      active_bindings_count: 2,
+      pending_bindings_count: 1,
+    },
+    permissions: {
+      my_role: role,
+      capabilities: {
+        can_update_org: admin,
+        can_manage_members: admin,
+        can_manage_models: admin,
+        can_leave_org: !(patch.soleOwner ?? false),
+        is_sole_owner: patch.soleOwner ?? false,
+      },
+      model_policy: admin
+        ? { allowed_models: [], default_router_model: null, default_task_model: null }
+        : null,
+      department_count: admin ? 0 : null,
+      search_grant_count: admin ? 0 : null,
+    },
+    security: admin
+      ? {
+          sso_enabled: false,
+          provider: null,
+          allowed_domains: [],
+          default_role: null,
+          client_secret_configured: false,
+          last_verified_at: null,
+          cft_security_url: "https://teams.example.com/login?o=acme&sso",
+        }
+      : { sso_enabled: false },
+    usage: {
+      billing_tier: "managed",
+      upgrade_placeholder: false,
+      payer_label_kind: "company_pool",
+      available: true,
+      pool: {
+        status: "active",
+        period_start: "2026-12-01T00:00:00Z",
+        period_end: "2027-01-01T00:00:00Z",
+      },
+      me: {
+        status: "active",
+        cap_credits: 20_000_000,
+        cap_is_custom: false,
+        monthly_used_credits: 5_000_000,
+        remaining_credits: 15_000_000,
+        effective_remaining_credits: 15_000_000,
+      },
+      exhaustion_state: "none",
+    },
+    plugins: { available: true, catalog_count: 4, installed_count: 1, installed: [] },
+    skills: { available: true, count: 2 },
+    mcp: {
+      available: true,
+      count: 0,
+      by_status: { connected: 0, needs_authorization: 0, failed: 0 },
+      servers: [],
+    },
+  };
+}
+
+function setup() {
+  const host = new FakeHost();
+  host.api.on("GET", "/v1/comma/workspaces", {
+    data: [
+      { id: "ws_personal", group_id: "g_p", name: "Personal", kind: "standard" },
+      { id: "ws_team", group_id: "g_t", name: "Acme", kind: "team", org_name: "Acme" },
+    ],
+  });
+  const core = startTestCore(host);
+  const client = new CoreClient(inProcessOpener(core, host), {
+    schedule: () => undefined,
+  });
+  const values = new Map<string, unknown>();
+  const watch = <T>(topic: Topic) => {
+    const k = topicKey(topic);
+    client.subscribe(
+      topic,
+      (v) => values.set(k, v),
+      () => undefined
+    );
+    return () => values.get(k) as T;
+  };
+  core.observeSession(signedIn());
+  return { host, client, time: host.time!, api: host.api, watch };
+}
+
+describe("team workspace admin", () => {
+  it("shows the overview as the server shaped it, and keeps it with the code of a failed read", async () => {
+    const t = setup();
+    let up = true;
+    t.api.on("GET", `${ADMIN}/overview`, () =>
+      up
+        ? json(200, overview("member"))
+        : json(503, { error: "bft_subsystem_unavailable" })
+    );
+    const shown = t.watch<TeamAdminValue>({ topic: "teamAdmin", workspace: "ws_team" });
+    await t.time.pass(100);
+    expect(shown()).toMatchObject({
+      status: "ready",
+      error: null,
+      overview: {
+        general: { name: "Acme", my_role: "member" },
+        permissions: { model_policy: null, capabilities: { can_update_org: false } },
+      },
+    });
+    up = false;
+    await t.client.call("teamAdmin.refresh", { workspace: "ws_team" });
+    await t.time.pass(100);
+    expect(shown()).toMatchObject({
+      status: "ready",
+      error: "bft_subsystem_unavailable",
+      overview: { general: { name: "Acme" } },
+    });
+  });
+
+  it("says why it cannot show a workspace it was never allowed to read", async () => {
+    const t = setup();
+    t.api.on("GET", `${ADMIN}/overview`, () =>
+      json(403, { error: "not_team_workspace" })
+    );
+    const shown = t.watch<TeamAdminValue>({ topic: "teamAdmin", workspace: "ws_team" });
+    await t.time.pass(100);
+    expect(shown()).toMatchObject({
+      status: "error",
+      overview: null,
+      error: "not_team_workspace",
+    });
+  });
+
+  it("saves only the org fields given, in the server's names, then reads the overview again", async () => {
+    const t = setup();
+    let current = overview("owner");
+    t.api.on("GET", `${ADMIN}/overview`, () => json(200, current));
+    t.api.on("PATCH", `${ADMIN}/general`, (request) => {
+      const body = request.body as { name: string; slug: string };
+      current = overview("owner", { name: body.name, slug: body.slug });
+      return json(200, {
+        org_id: "org_1",
+        name: body.name,
+        slug: body.slug,
+        default_locale: "zh_Hans",
+        has_icon: false,
+        icon_hash: null,
+        team_projection_version: 4,
+      });
+    });
+    const shown = t.watch<TeamAdminValue>({ topic: "teamAdmin", workspace: "ws_team" });
+    await t.time.pass(100);
+    const saved = t.client.call("teamAdmin.updateGeneral", {
+      workspace: "ws_team",
+      name: " Acme Labs ",
+      slug: "Acme-Labs",
+      defaultLocale: "zh_Hans",
+    });
+    await t.time.pass(100);
+    expect(await saved).toMatchObject({ name: "Acme Labs", slug: "acme-labs" });
+    expect(t.api.seen("PATCH", `${ADMIN}/general`)[0]!.body).toEqual({
+      name: "Acme Labs",
+      slug: "acme-labs",
+      default_locale: "zh_Hans",
+    });
+    expect(shown().overview?.general).toMatchObject({
+      name: "Acme Labs",
+      slug: "acme-labs",
+    });
+  });
+
+  it("answers a refused value with the server's code and reads what is true now", async () => {
+    const t = setup();
+    t.api.on("GET", `${ADMIN}/overview`, () => json(200, overview("owner")));
+    t.api.on("PATCH", `${ADMIN}/general`, () =>
+      json(409, { error: "slug_taken", fields: { slug: ["has already been taken"] } })
+    );
+    t.watch<TeamAdminValue>({ topic: "teamAdmin", workspace: "ws_team" });
+    await t.time.pass(100);
+    const reads = t.api.seen("GET", `${ADMIN}/overview`).length;
+    const saved = t.client
+      .call("teamAdmin.updateGeneral", { workspace: "ws_team", slug: "globex" })
+      .then(
+        () => undefined,
+        (error: unknown) => error
+      );
+    await t.time.pass(100);
+    expect(await saved).toMatchObject({ code: "slug_taken", status: 409 });
+    expect(t.api.seen("GET", `${ADMIN}/overview`).length).toBe(reads + 1);
+  });
+
+  it("checks a slug through the account's availability route", async () => {
+    const t = setup();
+    t.api.on("GET", "/v1/comma/me/team-workspaces/slug-availability", (request) => {
+      const slug = new URLSearchParams(request.path.split("?")[1]).get("slug");
+      return json(200, { slug, available: false, reason: "reserved" });
+    });
+    const answer = t.client.call("teamAdmin.checkSlug", { slug: "admin" });
+    await t.time.pass(100);
+    expect(await answer).toEqual({
+      slug: "admin",
+      available: false,
+      reason: "reserved",
+    });
+  });
+
+  it("leaves the org, then reads the workspace list again; the only owner is told to hand over first", async () => {
+    const t = setup();
+    let sole = true;
+    t.api.on("POST", "/v1/comma/workspaces/ws_team/leave", () =>
+      sole
+        ? json(409, { error: "sole_owner_must_transfer" })
+        : json(200, {
+            status: "left",
+            org_id: "org_1",
+            workspace_id: "ws_team",
+            binding_version: 3,
+            sync: "converged",
+          })
+    );
+    t.watch({ topic: "workspaces" });
+    await t.time.pass(100);
+    const refused = t.client.call("teamAdmin.leave", { workspace: "ws_team" }).then(
+      () => undefined,
+      (error: unknown) => error
+    );
+    await t.time.pass(100);
+    expect(await refused).toMatchObject({ code: "sole_owner_must_transfer" });
+    sole = false;
+    const lists = t.api.seen("GET", "/v1/comma/workspaces").length;
+    const left = t.client.call("teamAdmin.leave", { workspace: "ws_team" });
+    await t.time.pass(100);
+    expect(await left).toMatchObject({ status: "left", workspace_id: "ws_team" });
+    expect(t.api.seen("GET", "/v1/comma/workspaces").length).toBeGreaterThan(lists);
+  });
+
+  it("reads a member page and reads it again after a member write", async () => {
+    const t = setup();
+    let role = "member";
+    t.api.on("GET", `${ADMIN}/members`, () =>
+      json(200, {
+        view: "admin",
+        members: [
+          {
+            bft_user_id: "u_lin",
+            name: "Lin",
+            email: "lin@example.com",
+            role: "owner",
+            joined_at: "2026-11-01T00:00:00Z",
+            is_self: true,
+          },
+          {
+            bft_user_id: "u_ada",
+            name: "Ada",
+            email: "ada@example.com",
+            role,
+            joined_at: "2026-11-02T00:00:00Z",
+            is_self: false,
+          },
+        ],
+        total: 2,
+        limit: 20,
+        offset: 0,
+        next_offset: null,
+        query: null,
+      })
+    );
+    t.api.on("PATCH", `${ADMIN}/members/u_ada/role`, (request) => {
+      role = (request.body as { role: string }).role;
+      return json(200, { member: { bft_user_id: "u_ada", role } });
+    });
+    const page = t.watch<TeamAdminMembersValue>({
+      topic: "teamAdminMembers",
+      workspace: "ws_team",
+      limit: "20",
+    });
+    await t.time.pass(100);
+    expect(t.api.seen("GET", `${ADMIN}/members`)[0]!.path).toContain("limit=20");
+    expect(page().page?.members.map((m) => m.role)).toEqual(["owner", "member"]);
+    const changed = t.client.call("teamAdmin.updateMemberRole", {
+      workspace: "ws_team",
+      bftUserId: "u_ada",
+      role: "admin",
+    });
+    await t.time.pass(100);
+    await changed;
+    expect(page().page?.members.map((m) => m.role)).toEqual(["owner", "admin"]);
+  });
+
+  it("keeps the last overview while the server cannot be reached", async () => {
+    const t = setup();
+    let up = true;
+    t.api.on("GET", `${ADMIN}/overview`, () =>
+      up ? json(200, overview()) : offline()
+    );
+    const shown = t.watch<TeamAdminValue>({ topic: "teamAdmin", workspace: "ws_team" });
+    await t.time.pass(100);
+    up = false;
+    await t.client.call("teamAdmin.refresh", { workspace: "ws_team" });
+    await t.time.pass(100);
+    expect(shown().overview?.general.name).toBe("Acme");
+    expect(shown().error).not.toBeNull();
+  });
+});

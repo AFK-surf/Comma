@@ -1495,8 +1495,20 @@ test("audio and video speed controls keep stable, responsive geometry", async ({
     }, mediaCase.compactWidth);
     const compactProgressBox = await progress.boundingBox();
     expect(compactProgressBox).not.toBeNull();
-    expect(compactProgressBox!.width).toBeLessThan(tokens.containerXxs / 5);
     expect(compactProgressBox!.width).toBeGreaterThanOrEqual(tokens.spacing6xl / 2);
+    // The compact timeline takes the room the other controls leave: past the
+    // last control only the bar's own padding remains.
+    const trailing = await mediaCase.player.evaluate((element) => {
+      const controls = element.querySelector(".chat-panel-media-controls")!;
+      const shown = [...controls.children].filter(
+        (child) => child.getBoundingClientRect().width > 0
+      );
+      const last = Math.max(
+        ...shown.map((child) => child.getBoundingClientRect().right)
+      );
+      return controls.getBoundingClientRect().right - last;
+    });
+    expect(trailing).toBeLessThanOrEqual(tokens.spacing6xl / 4);
   }
 });
 

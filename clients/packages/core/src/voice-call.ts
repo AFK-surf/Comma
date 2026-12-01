@@ -1,18 +1,24 @@
+import { getWorkspaceCapabilities } from "./workspace-capabilities.ts";
 // The desktop's voice call to the Router (Settings › Debug › Voice labs): `voiceCall.start` makes a voice key for the
 // call (one hour, deleted when the call ends), Main opens the `comma.voice.v1` socket with it
 // (docs/messaging-voice.md#websocket-voice-api), and the call is `calling` until Salix answers `session.started`, then
 // `connected` until the socket closes. The call's audio goes between Main's socket and the window's speaker and
 // microphone; only the socket's text messages come here. A host without the socket (the web) makes no calls.
 //
-// Bounds: one call at a time; one key request and one delete per call.
-import { CoreError, type Value } from "@comma/core-kernel";
+// A team workspace has no calls (product decision, zanwei.guo, 2026-12-01): `voiceCall.start` refuses one of a team
+// workspace, or of one the account does not have, before any request (`forbidden`, `not_found`).
+//
+// Bounds: one call at a time; one key request and one delete per call; at most one workspace list read per call.
+import { CoreError, Priority, type Value } from "@comma/core-kernel";
 import { DateTime, Effect } from "effect";
 import { z } from "zod";
 import { route } from "./api.ts";
 import { voiceKeyCreatedSchema } from "./comma/schemas.ts";
 import type { VoiceCallValue } from "./contract.ts";
 import type { Ctx } from "./ctx.ts";
+import type { Account } from "./account.ts";
 import type { VoiceCallPorts, VoiceCallSocketEvent } from "./host.ts";
+import type { Workspaces } from "./workspaces.ts";
 
 const keysPath = (ws: string) => route`/v1/comma/workspaces/${ws}/voice-api-keys`;
 
@@ -67,9 +73,12 @@ export class VoiceCall {
   /** Monotonic counter for unexpected call endings reported in `lastEnd`. */
   #endSeq = 0;
 
-  constructor(ctx: Ctx, ports: VoiceCallPorts) {
+  readonly #workspaces: Workspaces;
+
+  constructor(ctx: Ctx, ports: VoiceCallPorts, workspaces: Workspaces) {
     this.#ctx = ctx;
     this.#ports = ports;
+    this.#workspaces = workspaces;
     ctx.kernel.source("voiceCall", {
       start() {},
       stop() {},
@@ -137,6 +146,7 @@ export class VoiceCall {
       DateTime.makeUnsafe(ctx.now() + KEY_LIFETIME_MS)
     );
     return ctx.session.account().pipe(
+      Effect.tap((account) => this.#callable(account, workspace)),
       Effect.flatMap((account) =>
         ctx.api.request(account, "POST", keysPath(workspace), voiceKeyCreatedSchema, {
           name: "Desktop call",
@@ -165,6 +175,21 @@ export class VoiceCall {
       ),
       Effect.as(null)
     );
+  }
+
+  /** Whether `workspace` takes calls: the account has it, and it is not a team workspace. */
+  #callable(account: Account, workspace: string): Effect.Effect<void, CoreError> {
+    return Effect.gen({ self: this }, function* () {
+      if (!this.#workspaces.list(account))
+        yield* this.#workspaces.refresh(Priority.asked).pipe(Effect.ignore);
+      const found = this.#workspaces.list(account)?.find((w) => w.id === workspace);
+      if (!found)
+        return yield* Effect.fail(new CoreError("not_found", "No such workspace."));
+      if (!getWorkspaceCapabilities(found).has("voice"))
+        return yield* Effect.fail(
+          new CoreError("forbidden", "Team workspaces have no calls.")
+        );
+    });
   }
 
   #on(event: VoiceCallSocketEvent): void {

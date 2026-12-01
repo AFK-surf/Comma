@@ -64,6 +64,18 @@ defmodule Comma.Data.Workspace do
     field(:bft_user_id, :string)
     field(:binding_id, :string)
     field(:binding_version, :integer, default: 0)
+    # Org projection from CFT (`Comma.TeamWorkspaces.apply_org_projection/1`),
+    # fenced by the monotonic `org_projection_version` (org fields) and
+    # `org_role_version` (member role). `org_icon_hash` is a cache key for the
+    # org icon, never the icon bytes. `org_role` is a UI display projection
+    # only: never use it to authorize an organization management write.
+    field(:org_slug, :string)
+    field(:org_icon_hash, :string)
+    field(:org_status, :string)
+    field(:org_model_policy, :map)
+    field(:org_role, :string)
+    field(:org_projection_version, :integer, default: 0)
+    field(:org_role_version, :integer, default: 0)
     field(:billing_owner_id, :string)
     field(:name, :string)
     field(:vm, :map)
@@ -106,6 +118,13 @@ defmodule Comma.Data.Workspace do
       :bft_user_id,
       :binding_id,
       :binding_version,
+      :org_slug,
+      :org_icon_hash,
+      :org_status,
+      :org_model_policy,
+      :org_role,
+      :org_projection_version,
+      :org_role_version,
       :billing_owner_id,
       :name,
       :vm,

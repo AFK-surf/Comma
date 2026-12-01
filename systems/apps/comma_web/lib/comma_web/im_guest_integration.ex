@@ -11,7 +11,7 @@ defmodule CommaWeb.IMGuestIntegration do
   alias Comma.Auth.OneTimeCredentials
   alias Comma.{IMessageLinks, IMGuest, TelegramLinks, WorkspaceBootstrap, Workspaces}
   alias CommaWeb.TelegramBot
-  alias SalixIM.{PhotonIMessage, ProviderConnects}
+  alias SalixIM.{IMessageRelay, PhotonIMessage, ProviderConnects}
 
   @public_prefix "/v1/comma/public/im-guest/"
   @turnstile_action "im_guest_telegram_entry"
@@ -293,7 +293,8 @@ defmodule CommaWeb.IMGuestIntegration do
                  "workspace_id" => workspace["id"],
                  "import" => import_view,
                  "link" => link_view,
-                 "already_redeemed" => false
+                 "already_redeemed" => false,
+                 "return_url" => provider_return_url(peer)
                }}
 
             {:error, reason} ->
@@ -770,7 +771,39 @@ defmodule CommaWeb.IMGuestIntegration do
       "workspace_id" => workspace_id,
       "import" => import_view,
       "link" => link_view,
-      "already_redeemed" => true
+      "already_redeemed" => true,
+      "return_url" => provider_return_url(peer)
     }
   end
+
+  defp provider_return_url(%{provider: "telegram"}) do
+    case TelegramBot.bot_username() do
+      username when is_binary(username) and username != "" -> "https://t.me/#{username}"
+      _ -> nil
+    end
+  end
+
+  defp provider_return_url(%{provider: "imessage", peer_id: peer_id, transport: transport}) do
+    line =
+      cond do
+        transport != "relay" and PhotonIMessage.configured?() ->
+          case PhotonIMessage.dedicated_line_for(peer_id) do
+            {:ok, %{"line_handle" => handle}} when is_binary(handle) and handle != "" -> handle
+            _ -> nil
+          end
+
+        IMessageRelay.configured?() ->
+          IMessageRelay.shared_handle()
+
+        true ->
+          nil
+      end
+
+    case PhotonIMessage.normalize_handle(line) do
+      normalized when is_binary(normalized) and normalized != "" -> "sms:" <> normalized
+      _ -> nil
+    end
+  end
+
+  defp provider_return_url(_peer), do: nil
 end

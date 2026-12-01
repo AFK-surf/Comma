@@ -3,7 +3,17 @@ defmodule BridgeForTeams.PaidSignup do
 
   require Logger
 
-  alias BridgeForTeams.{Accounts, Memberships, Observability, Orgs, Repo, TeamsMail, TeamsPricing}
+  alias BridgeForTeams.{
+    Accounts,
+    Memberships,
+    Observability,
+    OrgSlug,
+    Orgs,
+    Repo,
+    TeamsMail,
+    TeamsPricing
+  }
+
   alias BridgeForTeams.M2square.{Config, FX, Orders, Payer, Pricing, QuoteToken, Signing}
   alias BridgeForTeams.Schema.{Organization, OrgMembership}
   alias BillingCommerce.{Subscriptions, PaidCycles}
@@ -349,6 +359,7 @@ defmodule BridgeForTeams.PaidSignup do
   defp managed_account(account) do
     case BillingCore.TeamsAccess.check(account) do
       {:ok, :unmanaged} -> {:error, :teams_unmanaged_account}
+      {:ok, :self_serve} -> {:error, :teams_self_serve_account}
       {:ok, seats} when is_integer(seats) -> :ok
       {:error, :teams_subscription_required} -> :ok
       {:error, _} = error -> error
@@ -901,7 +912,7 @@ defmodule BridgeForTeams.PaidSignup do
 
     if is_integer(seats) and seats >= 100 and seats <= 2_147_483_647 and
          byte_size(email) <= 254 and Regex.match?(~r/\A[^\s@]+@[^\s@]+\.[^\s@]+\z/, email) and
-         byte_size(org_name) in 1..200 and byte_size(name) <= 200 do
+         OrgSlug.validate_name(org_name) == :ok and byte_size(name) <= 200 do
       {:ok, %{"email" => email, "org_name" => org_name, "name" => name}, seats}
     else
       {:error, :invalid_teams_signup}
@@ -2265,7 +2276,7 @@ defmodule BridgeForTeams.PaidSignup do
         {:ok, org}
 
       {:error, :not_found} when is_map(signup) ->
-        candidates = slug_candidates(signup["org_name"], org_id)
+        candidates = OrgSlug.candidates(signup["org_name"], org_id)
 
         Enum.reduce_while(candidates, {:error, :teams_slug_exhausted}, fn slug, _acc ->
           case Repo.transaction(fn ->
@@ -2311,45 +2322,6 @@ defmodule BridgeForTeams.PaidSignup do
         {:error, :teams_signup_owner_conflict}
     end
   end
-
-  defp slug_candidates(org_name, org_id) do
-    short8 = org_id |> String.replace("-", "") |> String.slice(0, 8)
-    base = slugify_org_name(org_name)
-
-    primary =
-      if base != "" do
-        [base, "#{base}-#{short8}", "team-" <> org_id]
-      else
-        ["team-" <> org_id]
-      end
-
-    random_suffixes =
-      for _ <- 1..3 do
-        suffix = Base.encode16(SystemsRuntime.Proc.random_bytes(3), case: :lower)
-        if base != "", do: "#{base}-#{suffix}", else: "team-#{short8}-#{suffix}"
-      end
-
-    Enum.uniq(primary ++ random_suffixes)
-  end
-
-  @reserved_org_slugs ~w(
-    login signup auth orgs dashboard v1 live ready health locale logout
-    dev admin api billing onboarding settings members cli
-  )
-
-  defp slugify_org_name(name) when is_binary(name) do
-    slug =
-      name
-      |> String.downcase()
-      |> String.replace(~r/[^a-z0-9]+/u, "-")
-      |> String.trim("-")
-      |> String.slice(0, 40)
-      |> String.trim("-")
-
-    if byte_size(slug) < 3 or slug in @reserved_org_slugs, do: "", else: slug
-  end
-
-  defp slugify_org_name(_), do: ""
 
   defp slug_unique_conflict?(%Ecto.Changeset{errors: errors}) do
     Enum.any?(errors, fn
@@ -2822,7 +2794,7 @@ defmodule BridgeForTeams.PaidSignup do
     name = text(attrs["name"])
 
     if byte_size(email) <= 254 and Regex.match?(~r/\A[^\s@]+@[^\s@]+\.[^\s@]+\z/, email) and
-         byte_size(org_name) in 1..200 and byte_size(name) <= 200 do
+         OrgSlug.validate_name(org_name) == :ok and byte_size(name) <= 200 do
       {:ok, %{"email" => email, "org_name" => org_name, "name" => name}}
     else
       {:error, :invalid_teams_signup}

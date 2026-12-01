@@ -133,14 +133,17 @@ defmodule CommaWeb.LineIntegrationTest do
   end
 
   test "settings claim -> link message -> private chat and group mention reach the Router -> disconnect",
-       %{workspace: workspace, session: session} do
+       %{user: user, workspace: workspace, session: session} do
     path = path(workspace)
     state = api(session, :get, path) |> json(200)
     assert state["configured"] and state["link"] == nil
     assert state["add_friend_url"] == "https://line.me/R/ti/p/%40comma"
 
     claim = api(session, :post, path <> "/connect", %{}) |> json(201)
-    assert claim["message_url"] == "https://line.me/R/oaMessage/%40comma/?link%20" <> claim["code"]
+
+    assert claim["message_url"] ==
+             "https://line.me/R/oaMessage/%40comma/?link%20" <> claim["code"]
+
     assert (api(session, :get, path) |> json(200))["pending_claim"]["code"] == claim["code"]
 
     # Someone without the code gets the guide, not the Router.
@@ -175,9 +178,31 @@ defmodule CommaWeb.LineIntegrationTest do
     origin = message["agent_input"][:trusted_origin]
     assert origin["provider"] == "line"
     assert origin["provider_context"]["chat_id"] == "user:" <> @alice
+    refute Map.has_key?(message, "platform_message")
+
+    assert {:ok, owner_id} =
+             CommaWeb.ProactiveDelivery.principal_owner(group_id, connect_id, @alice)
+
+    assert owner_id == user["id"]
+
+    assert [
+             %{
+               "provider" => "line",
+               "tool" => "im_api.line.send_message",
+               "connect_id" => ^connect_id,
+               "chat_id" => "user:" <> @alice,
+               "ready" => true
+             }
+           ] = CommaWeb.ProactiveDelivery.personal_targets(workspace, user["id"])
+
+    assert CommaWeb.ProactiveDelivery.personal_targets(workspace, "other-user") == []
 
     mention =
-      text_event("m4", "@Comma 幫我整理", %{"type" => "group", "groupId" => @group, "userId" => @alice})
+      text_event("m4", "@Comma 幫我整理", %{
+        "type" => "group",
+        "groupId" => @group,
+        "userId" => @alice
+      })
       |> put_in(["message", "mention"], %{"mentionees" => [%{"type" => "user", "isSelf" => true}]})
 
     bob_mention =
@@ -197,6 +222,11 @@ defmodule CommaWeb.LineIntegrationTest do
 
     assert {:error, :not_found} =
              ProviderConnects.get_active_connect_by_id(group_id, connect_id, "line")
+
+    assert CommaWeb.ProactiveDelivery.personal_targets(workspace, user["id"]) == []
+
+    assert {:error, :comma_owner_authority_required} =
+             CommaWeb.ProactiveDelivery.principal_owner(group_id, connect_id, @alice)
 
     assert :ok = webhook([text_event("m6", "still there?", private(@alice))])
     assert router_inputs(group_id, "im_provider:line:#{connect_id}:m6") == []
@@ -229,7 +259,9 @@ defmodule CommaWeb.LineIntegrationTest do
   end
 
   defp webhook(events) do
-    body = Jason.encode!(%{"destination" => "Ubot0123456789abcdef0123456789ab", "events" => events})
+    body =
+      Jason.encode!(%{"destination" => "Ubot0123456789abcdef0123456789ab", "events" => events})
+
     signature = :hmac |> :crypto.mac(:sha256, @secret, body) |> Base.encode64()
 
     conn =

@@ -107,4 +107,77 @@ describe("useActivityFocus", () => {
     ]);
     unmount();
   });
+
+  it("subscribes taskWorkers to an isolated collaborative task's own groupId instead of Home", async () => {
+    const shown: Record<string, unknown>[] = [];
+    const core = createScriptedCore({
+      values: (topic) => {
+        if (topic.topic === "tasks") {
+          return {
+            items: [
+              {
+                conversationId: "cnv_collab",
+                groupId: "grp_collab_iso",
+                kind: "agent_task",
+                status: "active",
+                statusBucket: "in_progress",
+                title: "Shared weather check",
+                together: [{ id: "usr_a", name: "User A", status: "invited" }],
+                updatedAt: 20,
+                workspaceId: "wsp_1",
+              },
+            ],
+            workspaces: [{ id: "wsp_1", group_id: "group", name: "Personal" }],
+          };
+        }
+        if (topic.topic === "taskSummaries") {
+          return { summaries: [] };
+        }
+        if (topic.topic === "taskWorkers" && topic.group === "grp_collab_iso") {
+          return { cnv_collab: worker };
+        }
+        return undefined;
+      },
+      onSubscribe: (topic) => shown.push(topic),
+    });
+
+    const { result, unmount } = renderHook(
+      () =>
+        useActivityFocus({
+          enabled: true,
+          groupId: "group",
+          messages: [
+            {
+              createdAt: 10,
+              createdTasks: [
+                {
+                  conversationId: "cnv_collab",
+                  groupId: "grp_collab_iso",
+                  title: "Shared weather check",
+                },
+              ],
+              messageId: "msg_1",
+              role: "assistant",
+              text: "Started collaboration",
+            } as never,
+          ],
+          participantStatus: undefined,
+        }),
+      { wrapper: ({ children }: { children: ReactNode }) => core.wrap(children) }
+    );
+
+    await waitFor(() =>
+      expect(result.current?.tasks).toEqual([
+        expect.objectContaining({
+          conversationId: "cnv_collab",
+          groupId: "grp_collab_iso",
+          worker,
+        }),
+      ])
+    );
+    expect(shown.filter((topic) => topic.topic === "taskWorkers")).toEqual([
+      { topic: "taskWorkers", group: "grp_collab_iso", ids: "cnv_collab" },
+    ]);
+    unmount();
+  });
 });

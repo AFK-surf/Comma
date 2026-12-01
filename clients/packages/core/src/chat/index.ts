@@ -228,8 +228,8 @@ export class Chat {
   hosted: HostedConversations | undefined;
   /** Told a Task's facts (status, title, version) each time a chat's read of its conversation changes them. */
   onTaskRead: ((task: TaskSummary) => void) | undefined;
-  /** This device's position for the next message sent, while the person shares it (`locationSharing`). */
-  clientLocation: (() => ClientLocation | undefined) | undefined;
+  /** This device's position for the next message sent to `groupId`, while the workspace shares it (`locationSharing`). */
+  clientLocation: ((groupId: string) => ClientLocation | undefined) | undefined;
 
   /**
    * What the coordinator answers a call with, as the call's effect: its error as the core's. Work it starts runs in
@@ -734,7 +734,9 @@ export class Chat {
         if (!account) throw new StaleChatSessionError();
         const isCurrent = () => !account.closed && ctx.session.current() === account;
         return {
-          api: createChatApi(ctx, account, env, () => this.clientLocation?.()),
+          api: createChatApi(ctx, account, env, (groupId) =>
+            this.clientLocation?.(groupId)
+          ),
           session: account.lease,
           isCurrent,
           assertCurrent: () => {
@@ -1038,6 +1040,7 @@ export class Chat {
             key: z.string().min(8).max(128),
             model: z
               .object({ id: z.string().min(1), name: z.string().min(1) })
+              .nullable()
               .optional(),
             stillfail: z
               .object({
@@ -1055,7 +1058,7 @@ export class Chat {
               .max(MAX_ATTACHMENTS_PER_MESSAGE)
               .optional(),
           })
-          .refine((i) => !(i.stillfail && i.model), {
+          .refine((i) => !(i.stillfail && i.model !== undefined), {
             message: "stillfail and cloud model cannot both be set",
           })
           .refine((i) => i.text !== "" || (i.uploads?.length ?? 0) > 0, {
@@ -1088,9 +1091,11 @@ export class Chat {
                             }
                           : {}),
                       }
-                    : i.model
-                      ? { model: { id: i.model.id } }
-                      : {}),
+                    : i.model === null
+                      ? { model: { kind: "platform" } }
+                      : i.model
+                        ? { model: { id: i.model.id } }
+                        : {}),
                 }
               )
             ),

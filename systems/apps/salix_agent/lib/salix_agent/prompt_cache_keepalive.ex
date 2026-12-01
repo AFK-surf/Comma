@@ -1,7 +1,6 @@
 defmodule SalixAgent.PromptCacheKeepalive do
   @moduledoc """
-  Per-session idle KV-cache keepalive for short-TTL implicit-caching models
-  (such as `gemini-4-*`).
+  Per-session idle KV-cache keepalive for short-TTL implicit-caching models.
 
   Owned in memory by `SalixAgent.InternalSessionActor`. Router sessions arm
   keepalive after both `:final` and `{:async_tools_started, _}` rounds; worker
@@ -9,8 +8,8 @@ defmodule SalixAgent.PromptCacheKeepalive do
   stop as soon as the round reaches `:final` so completed one-shot workers do
   not keep pinging.
 
-  When eligible (`gemini-4-*` with `>= min_prompt_tokens` and within
-  `max_request_bytes`), this helper arms a single `SystemsClock` timer
+  When the model is eligible and the request meets `min_prompt_tokens`
+  and `max_request_bytes`, this helper arms a single `SystemsClock` timer
   (`interval_ms`, default 285 s / 4m45s). While the session stays idle (or
   waiting on async tools), it dispatches an out-of-band, non-polluting
   `SalixAgent.LLM.complete/4` call reusing the exact previous wire prefix with
@@ -30,7 +29,7 @@ defmodule SalixAgent.PromptCacheKeepalive do
 
   require Logger
 
-  alias SalixAgent.{Control, LLM, OwnershipCell}
+  alias SalixAgent.{Control, LLM, ModelCatalog, OwnershipCell}
 
   @default_interval_ms 285_000
   @default_max_pings 10
@@ -38,7 +37,6 @@ defmodule SalixAgent.PromptCacheKeepalive do
   @default_ping_timeout_ms 30_000
   @default_max_request_bytes 2_000_000
   @default_max_concurrent_pings 32
-  @default_model_prefixes ["gemini-4-"]
   @concurrency_table __MODULE__.InFlight
 
   @stripped_top_level_keys MapSet.new([
@@ -162,7 +160,8 @@ defmodule SalixAgent.PromptCacheKeepalive do
          true <- cfg.max_pings > 0 and cfg.interval_ms > 0,
          :ok <- OwnershipCell.check(agent_id),
          llm_opts when is_map(llm_opts) or is_list(llm_opts) <- pending[:llm_opts],
-         true <- eligible_model?(llm_opts, cfg.model_prefixes),
+         model = opt(llm_opts, :model) || opt(llm_opts, :catalog_model),
+         true <- ModelCatalog.implicit_prompt_cache_keepalive?(model, cfg.model_prefixes),
          true <- eligible_protocol?(llm_opts, response),
          prompt_tokens when is_integer(prompt_tokens) and prompt_tokens >= cfg.min_prompt_tokens <-
            extract_prompt_tokens(response),
@@ -331,26 +330,6 @@ defmodule SalixAgent.PromptCacheKeepalive do
   def build_ping_request(_request_input, _specs), do: :skip
 
   @doc false
-  @spec eligible_model?(map() | keyword(), [String.t()]) :: boolean()
-  def eligible_model?(llm_opts, prefixes) when is_list(prefixes) do
-    case opt(llm_opts, :model) || opt(llm_opts, :catalog_model) do
-      model when is_binary(model) ->
-        normalized = normalize_model_name(model)
-
-        normalized != "" and
-          Enum.any?(prefixes, fn prefix ->
-            is_binary(prefix) and prefix != "" and
-              String.starts_with?(normalized, String.downcase(prefix))
-          end)
-
-      _ ->
-        false
-    end
-  end
-
-  def eligible_model?(_llm_opts, _prefixes), do: false
-
-  @doc false
   @spec build_ping_llm_opts(map() | keyword(), map() | nil, pos_integer()) :: map() | keyword()
   def build_ping_llm_opts(llm_opts, meter_ctx, ping_timeout_ms \\ @default_ping_timeout_ms) do
     billing_context =
@@ -379,7 +358,7 @@ defmodule SalixAgent.PromptCacheKeepalive do
       |> put_opt(:max_tokens, 1)
       |> put_opt(:transport_retry, false)
       |> put_opt(:receive_timeout, ping_timeout_ms)
-      |> put_opt(:exclude_protocols, ["anthropic"])
+      |> put_opt(:exclude_protocols, ModelCatalog.prompt_cache_keepalive_excluded_protocols())
       |> put_opt(:entrypoint, "cache_keepalive")
       |> put_opt(:actor_type, "system")
       |> put_opt(:model_purpose, model_purpose)
@@ -451,7 +430,8 @@ defmodule SalixAgent.PromptCacheKeepalive do
     opts_protocol = opt(llm_opts, :protocol)
     meta = response_meta(response)
     resp_protocol = meta["protocol"] || meta[:protocol]
-    opts_protocol != "anthropic" and resp_protocol != "anthropic"
+    excluded = ModelCatalog.prompt_cache_keepalive_excluded_protocols()
+    opts_protocol not in excluded and resp_protocol not in excluded
   end
 
   defp within_byte_budget?({:encoded_provider_request, _protocol, body_json}, _tools, max_bytes)
@@ -723,74 +703,25 @@ defmodule SalixAgent.PromptCacheKeepalive do
 
   defp response_meta(_), do: %{}
 
-  defp normalize_model_name(model) do
-    model
-    |> String.trim()
-    |> String.downcase()
-    |> String.split("/")
-    |> List.last()
-    |> Kernel.||("")
-  end
-
   defp config do
-    raw = SystemsRuntime.get_env(:salix_agent, :prompt_cache_keepalive, [])
+    opts =
+      case SystemsRuntime.get_env(:salix_agent, :prompt_cache_keepalive, []) do
+        enabled when is_boolean(enabled) -> [enabled: enabled]
+        opts when is_list(opts) or is_map(opts) -> opts
+        _ -> []
+      end
 
-    case raw do
-      false ->
-        %{
-          enabled: false,
-          interval_ms: @default_interval_ms,
-          max_pings: @default_max_pings,
-          min_prompt_tokens: @default_min_prompt_tokens,
-          ping_timeout_ms: @default_ping_timeout_ms,
-          max_request_bytes: @default_max_request_bytes,
-          max_concurrent_pings: @default_max_concurrent_pings,
-          model_prefixes: @default_model_prefixes
-        }
-
-      true ->
-        %{
-          enabled: true,
-          interval_ms: @default_interval_ms,
-          max_pings: @default_max_pings,
-          min_prompt_tokens: @default_min_prompt_tokens,
-          ping_timeout_ms: @default_ping_timeout_ms,
-          max_request_bytes: @default_max_request_bytes,
-          max_concurrent_pings: @default_max_concurrent_pings,
-          model_prefixes: @default_model_prefixes
-        }
-
-      opts when is_list(opts) or is_map(opts) ->
-        %{
-          enabled: opt(opts, :enabled) != false,
-          interval_ms: positive_int(opt(opts, :interval_ms), @default_interval_ms),
-          max_pings: non_neg_int(opt(opts, :max_pings), @default_max_pings),
-          min_prompt_tokens:
-            non_neg_int(opt(opts, :min_prompt_tokens), @default_min_prompt_tokens),
-          ping_timeout_ms: positive_int(opt(opts, :ping_timeout_ms), @default_ping_timeout_ms),
-          max_request_bytes:
-            positive_int(opt(opts, :max_request_bytes), @default_max_request_bytes),
-          max_concurrent_pings:
-            positive_int(opt(opts, :max_concurrent_pings), @default_max_concurrent_pings),
-          model_prefixes:
-            case opt(opts, :model_prefixes) do
-              list when is_list(list) -> list
-              _ -> @default_model_prefixes
-            end
-        }
-
-      _ ->
-        %{
-          enabled: true,
-          interval_ms: @default_interval_ms,
-          max_pings: @default_max_pings,
-          min_prompt_tokens: @default_min_prompt_tokens,
-          ping_timeout_ms: @default_ping_timeout_ms,
-          max_request_bytes: @default_max_request_bytes,
-          max_concurrent_pings: @default_max_concurrent_pings,
-          model_prefixes: @default_model_prefixes
-        }
-    end
+    %{
+      enabled: opt(opts, :enabled) != false,
+      interval_ms: positive_int(opt(opts, :interval_ms), @default_interval_ms),
+      max_pings: non_neg_int(opt(opts, :max_pings), @default_max_pings),
+      min_prompt_tokens: non_neg_int(opt(opts, :min_prompt_tokens), @default_min_prompt_tokens),
+      ping_timeout_ms: positive_int(opt(opts, :ping_timeout_ms), @default_ping_timeout_ms),
+      max_request_bytes: positive_int(opt(opts, :max_request_bytes), @default_max_request_bytes),
+      max_concurrent_pings:
+        positive_int(opt(opts, :max_concurrent_pings), @default_max_concurrent_pings),
+      model_prefixes: opt(opts, :model_prefixes)
+    }
   end
 
   defp positive_int(v, _default) when is_integer(v) and v > 0, do: v

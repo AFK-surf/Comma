@@ -257,7 +257,7 @@ defmodule SalixIM.Provider.Manuals do
           "safety" => "write",
           "roles" => ["router", "worker"],
           "description" =>
-            "Create one distinct durable Task. Put its objective and context in content. Omit agent_id and model for the configured defaults. Always give runs_on: {kind: sandbox} with repo for code changes to a GitHub repository; its terminal_url, also in internal.task.list, opens the sandbox's terminal for a Workspace member signed in to it with Comma, so give it to a user who asks to work in the sandbox. Give {kind: default} for the configured place, or another place for an explicit machine choice. Continue, clarify or correct existing work in its exact Task instead of creating another. A new Task has no other Conversation history, so content must be self-contained. A plain one-shot Task may be completed by its Router after verified delivery, with no remaining work or human decision. For work that repeats, pass loop once. Do not use schedule for new work or create a separate Schedule or Loop for the Router. The server binds source provenance and request identity. A pending or uncertain result does not authorize a replacement Task. Reports arrive as Messages in the returned Task. For a Slack source, use the task_reply_source supplied with Task messages when returning results. Do not invent or overwrite it. Select existing label_ids from the supplied catalog. A human Slack, Feishu, Lark or QQ source receives a Task card automatically, except for a Task marked own_work. Read task_card.status and do not publish again when it is queued. If publication failed, call the source provider's post_task_card for the returned conversation_id. Propose missing labels together through internal.label.propose after creation. Label approval does not block the work. A Worker creates child Tasks from within its own Task: content, title, runs_on {kind: sandbox} (with repo for a repository) or {kind: salix} (omitted: sandbox with repo, salix without), model, files, dedup_key and report_to only; one Task per piece of work, a sandbox Task taking one of the Group's few sandboxes and costing credits. The new Task's parent is the conversation the Worker's Task came from. With report_to router (the default) the Group's Router takes its result and tells the requester there, and the Worker says in its report which Task it created; with report_to parent_task the Router is not told and a child_task_report Message comes back into the Worker's Task when the child Task is in review or ends. A Task that a Worker created creates no Task.",
+            "Create one distinct durable Task. Put its objective and context in content. Omit agent_id and model for the configured defaults. Always give runs_on: {kind: sandbox} with repo for code changes to a GitHub repository; its terminal_url, also in internal.task.list, opens the sandbox's terminal for a Workspace member signed in to it with Comma, so give it to a user who asks to work in the sandbox. Give {kind: default} for the configured place, or another place for an explicit machine choice. Continue, clarify or correct existing work in its exact Task instead of creating another. A new Task has no other Conversation history, so content must be self-contained. A plain one-shot Task may be completed by its Router after verified delivery, with no remaining work or human decision. For work that repeats, pass loop once. Do not use schedule for new work or create a separate Schedule or Loop for the Router. The server binds source provenance and request identity. A pending or uncertain result does not authorize a replacement Task. Reports arrive as Messages in the returned Task. For a Slack source, use the task_reply_source supplied with Task messages when returning results. Do not invent or overwrite it. Select existing label_ids from the supplied catalog. A human Slack, Feishu, Lark or QQ source receives a Task card automatically, except for a Task marked own_work. Read task_card.status and do not publish again when it is queued. If publication failed, call the source provider's post_task_card for the returned conversation_id. Propose missing labels together through internal.label.propose after creation. Label approval does not block the work. Routers may optionally pass sessions (1 to 6 worker sessions sharing the Task environment) and initial_wake for ordinary multi-session Tasks. A Worker creates child Tasks from within its own Task: content, title, runs_on {kind: sandbox} (with repo for a repository) or {kind: salix} (omitted: sandbox with repo, salix without), model, files, dedup_key and report_to only; one Task per piece of work, a sandbox Task taking one of the Group's few sandboxes and costing credits. The new Task's parent is the conversation the Worker's Task came from. With report_to router (the default) the Group's Router takes its result and tells the requester there, and the Worker says in its report which Task it created; with report_to parent_task the Router is not told and a child_task_report Message comes back into the Worker's Task when the child Task is in review or ends. A Task that a Worker created creates no Task.",
           # runs_on is required of a Router (`SalixIM.Provider.Internal` refuses
           # its create without one); a Worker may leave it out.
           "required_params" => ["content"],
@@ -331,22 +331,10 @@ defmodule SalixIM.Provider.Manuals do
                 "description" =>
                   "Omit it: Workers are retired, and the Group's own Task agent takes every new Task."
               },
-              "model" => %{
-                "type" => "object",
-                "additionalProperties" => false,
-                "required" => ["kind"],
-                "description" =>
-                  "Optional model for this Task. Omit it to use the configured default. Use kind catalog with a model from agent.models, or kind platform with tier worker when listed. Use kind runtime with provider codex or claude for machine work. Omit its model to use that runtime's default. A named runtime model must appear in the machine's task_models; for a Monoid (still.fail) station (device_kind stillfail) omit model to run its workspace's own default model, or name a runtime it lists (with no model ids it runs that runtime's default). Choose reasoning_effort from the model's supported efforts. Prefer a suitable subscription. Set allow_paid only when none exists and tell the user that pay-per-use credentials will serve the Task. profile_id pins an authorized profile. A refused model choice remains unfinished work.",
-                "properties" => %{
-                  "kind" => %{"type" => "string", "enum" => ["catalog", "runtime", "platform"]},
-                  "tier" => %{"type" => "string", "enum" => ["worker"]},
-                  "provider" => %{"type" => "string", "enum" => ["codex", "claude"]},
-                  "model" => %{"type" => "string", "minLength" => 1, "maxLength" => 256},
-                  "reasoning_effort" => %{"type" => "string", "minLength" => 1, "maxLength" => 32},
-                  "allow_paid" => %{"type" => "boolean"},
-                  "profile_id" => %{"type" => "string", "minLength" => 1}
-                }
-              },
+              "model" =>
+                task_model_schema(
+                  "Optional model for this Task. Omit it to use the configured default. Use kind catalog with a model from agent.models, or kind platform with tier worker when listed. Use kind runtime with provider codex or claude for machine work. Omit its model to use that runtime's default. A named runtime model must appear in the machine's task_models; for a Monoid (still.fail) station (device_kind stillfail) omit model to run its workspace's own default model, or name a runtime it lists (with no model ids it runs that runtime's default). Choose reasoning_effort from the model's supported efforts. Prefer a suitable subscription. Set allow_paid only when none exists and tell the user that pay-per-use credentials will serve the Task. profile_id pins an authorized profile. A refused model choice remains unfinished work."
+                ),
               "runs_on" => %{
                 "type" => "object",
                 "additionalProperties" => false,
@@ -412,6 +400,60 @@ defmodule SalixIM.Provider.Manuals do
                 "items" => %{"type" => "string", "minLength" => 1},
                 "description" =>
                   "Optional list of VFS file paths to attach to the Task's initial message so a sandbox or station downloads them into its workspace before running. For a Collaborative Task's Worker, every path must be under /task/."
+              },
+              "sessions" => %{
+                "type" => "array",
+                "minItems" => 1,
+                "maxItems" => SalixIM.TaskSessionSlots.max_task_worker_sessions(),
+                "description" =>
+                  "Router only. Optional worker sessions sharing this Task's environment (1 to 6; omit by default for a single worker session). Use multiple sessions only when the user asks for them or independent review/specialization is clearly necessary (for example, primary slot lead plus secondary slot reviewer). One session is primary (the entry with primary: true, or the first entry if omitted); its slot defaults to lead. Every secondary session requires a unique slot matching ^[a-z0-9][a-z0-9_-]{0,31}$ (not all, router, delegator, or lead) and wakes when addressed by leading @slot (or @all from a human/Router) or when initial_wake is all or wake_on_create is true. Do not pass a conflicting top-level model when the primary session specifies model. Not supported for Loop, Collaborative, Triage, or Scheduled Tasks.",
+                "items" => %{
+                  "type" => "object",
+                  "additionalProperties" => false,
+                  "properties" => %{
+                    "slot" => %{
+                      "type" => "string",
+                      "minLength" => 1,
+                      "maxLength" => 32,
+                      "pattern" => "^[a-z0-9][a-z0-9_-]{0,31}$",
+                      "description" =>
+                        "Session slot key used for leading @slot addressing (for example, lead or reviewer). Optional on the primary session (defaults to lead); required and unique on every secondary session. Reserved names all, router, and delegator are disallowed (and lead is reserved for primary)."
+                    },
+                    "label" => %{
+                      "type" => "string",
+                      "minLength" => 1,
+                      "maxLength" => 120,
+                      "description" =>
+                        "Optional human-readable display label for this worker session (for example, Lead or Reviewer)."
+                    },
+                    "model" =>
+                      task_model_schema(
+                        "Optional model for this worker session. Omit to use the configured default for this Task's place. On the primary session, omit top-level model or pass the identical object."
+                      ),
+                    "role" => %{
+                      "type" => "string",
+                      "minLength" => 1,
+                      "description" =>
+                        "Optional role instructions delivered to this worker session describing its responsibilities and how it collaborates with other @slot sessions."
+                    },
+                    "primary" => %{
+                      "type" => "boolean",
+                      "description" =>
+                        "At most one session may set primary: true; if none sets it, the first entry is primary."
+                    },
+                    "wake_on_create" => %{
+                      "type" => "boolean",
+                      "description" =>
+                        "If true, wake this secondary session on Task creation even when initial_wake is primary."
+                    }
+                  }
+                }
+              },
+              "initial_wake" => %{
+                "type" => "string",
+                "enum" => SalixIM.TaskSessionSlots.initial_wakes(),
+                "description" =>
+                  "Router only, for multi-session Tasks. Which worker sessions wake on Task creation: primary (default, waking only primary and sessions with wake_on_create: true) or all (wake every session immediately)."
               },
               "loop" => task_loop_schema(),
               "schedule" =>
@@ -516,6 +558,75 @@ defmodule SalixIM.Provider.Manuals do
             "live_version" => "The published version, or null before publication.",
             "latest_version" => "The newest deployed version, or null before the first deploy.",
             "status" => "active, or disabled (the app runs for nobody)."
+          }
+        },
+        %{
+          "name" => "internal.task.add_session",
+          "safety" => "write",
+          "roles" => ["router"],
+          "description" =>
+            "Add a secondary worker session (such as reviewer) to an existing active or ready_for_review Task, sharing the Task's environment (up to 6 worker sessions total). Use only when the user asks to add another worker/reviewer or when an independent reviewer or specialist is clearly necessary. The secondary session requires a unique slot matching ^[a-z0-9][a-z0-9_-]{0,31}$ (not all, router, delegator, or lead) and wakes when addressed by leading @slot, by @all, or by any unaddressed group-chat message, or immediately if message is supplied as a targeted kickoff. Not supported for Loop, Collaborative, Triage, Scheduled, or legacy Workflow Tasks.",
+          "required_params" => ["conversation_id", "slot"],
+          "example_params" => %{
+            "connect_id" => "internal",
+            "conversation_id" => "exact Task conversation_id",
+            "slot" => "reviewer",
+            "label" => "Reviewer",
+            "role" =>
+              "Independently review changes, tests, and edge cases; reply to @lead with concrete findings.",
+            "message" => "Review @lead's changes once ready."
+          },
+          "input_schema" => %{
+            "type" => "object",
+            "additionalProperties" => false,
+            "properties" => %{
+              "conversation_id" => %{
+                "type" => "string",
+                "minLength" => 1,
+                "description" => "Existing group-local Task conversation id."
+              },
+              "slot" => %{
+                "type" => "string",
+                "minLength" => 1,
+                "maxLength" => 32,
+                "pattern" => "^[a-z0-9][a-z0-9_-]{0,31}$",
+                "description" =>
+                  "Unique secondary session slot key used for leading @slot addressing (for example, reviewer). Must not be reserved (all, router, delegator, lead)."
+              },
+              "label" => %{
+                "type" => "string",
+                "minLength" => 1,
+                "maxLength" => 120,
+                "description" =>
+                  "Optional human-readable display label for this worker session (for example, Reviewer)."
+              },
+              "model" =>
+                task_model_schema(
+                  "Optional model for the added worker session. Omit to use the configured default for this Task's place."
+                ),
+              "role" => %{
+                "type" => "string",
+                "minLength" => 1,
+                "description" =>
+                  "Optional role instructions delivered to this worker session describing its responsibilities and how it collaborates with other @slot sessions."
+              },
+              "message" => %{
+                "type" => "string",
+                "minLength" => 1,
+                "description" =>
+                  "Optional targeted kickoff message sent to the newly added session immediately after joining."
+              }
+            },
+            "required" => ["conversation_id", "slot"]
+          },
+          "returns" => %{
+            "added" => "true once the secondary worker session is added to the Task.",
+            "conversation_id" => "The Task's conversation_id.",
+            "participant_id" => "Participant id of the added worker session.",
+            "slot" => "The secondary session's @slot addressing key.",
+            "label" => "Optional display label if provided.",
+            "kickoff_message_id" =>
+              "Message id of the targeted kickoff message when message was supplied."
           }
         },
         %{
@@ -1213,7 +1324,7 @@ defmodule SalixIM.Provider.Manuals do
           "name" => "internal.send_message",
           "safety" => "write",
           "description" =>
-            "Send one visible message to an internal Comma group conversation. Continue existing work by sending the complete follow-up to the exact Task instead of creating a replacement. Task Messages never change Task lifecycle. Routers use internal.update_conversation for Conversation status. Supply mentions only for an intentionally targeted Message. For a single visible reply, call this API once; the system supplies a stable idempotency key for the tool call. Only pass request_id when intentionally retrying the exact same visible reply, and do not copy request IDs from incoming messages. A Worker records each key step it finishes as a milestone: {\"type\":\"milestone\",\"title\":\"Wrote the invite for Bob\"}. The app lists a Task's milestones as its Activity. Write one short line in the user's language that names an outcome: one milestone per item for a few items, one per batch for many (about eight per request at most), never one per tool call or for reporting back, and none for a Loop run that changed nothing. Send milestones in the same response as other tool calls or in the report, never in a response of their own. A Message may carry several. A Message with only milestones notifies no Participant; one with text reaches the Router, so add text only to report results.",
+            "Send one visible message to an internal Comma group conversation. Continue existing work by sending the complete follow-up to the exact Task instead of creating a replacement. Task Messages never change Task lifecycle. Routers use internal.update_conversation for Conversation status. Supply mentions only for an intentionally targeted Message. For a single visible reply, call this API once; the system supplies a stable idempotency key for the tool call. Only pass request_id when intentionally retrying the exact same visible reply, and do not copy request IDs from incoming messages. A Worker records each key step it finishes as a milestone: {\"type\":\"milestone\",\"title\":\"Wrote the invite for Bob\"}. The app lists a Task's milestones as its Activity. Write one short line in the user's language that names an outcome: one milestone per item for a few items, one per batch for many (about eight per request at most), never one per tool call or for reporting back, and none for a Loop run that changed nothing. Send milestones in the same response as other tool calls or in the report, never in a response of their own. A Message may carry several. A Message with only milestones notifies no Participant; one with text reaches the Router, so add text only to report results. In a multi-session Task, start content with @slot (such as @lead or @reviewer) to wake specific participant(s), or start with @all (or leave unaddressed) to wake every other participant in the Task.",
           "required_params" => ["conversation_id", "content"],
           "parameters" => %{
             "conversation_id" => "Required internal Comma group conversation ID.",
@@ -1301,6 +1412,24 @@ defmodule SalixIM.Provider.Manuals do
       ]
     }
     |> Map.update!("apis", &(&1 ++ SalixIM.Provider.Apps.manual()))
+  end
+
+  defp task_model_schema(description) do
+    %{
+      "type" => "object",
+      "additionalProperties" => false,
+      "required" => ["kind"],
+      "description" => description,
+      "properties" => %{
+        "kind" => %{"type" => "string", "enum" => ["catalog", "runtime", "platform"]},
+        "tier" => %{"type" => "string", "enum" => ["worker"]},
+        "provider" => %{"type" => "string", "enum" => ["codex", "claude"]},
+        "model" => %{"type" => "string", "minLength" => 1, "maxLength" => 256},
+        "reasoning_effort" => %{"type" => "string", "minLength" => 1, "maxLength" => 32},
+        "allow_paid" => %{"type" => "boolean"},
+        "profile_id" => %{"type" => "string", "minLength" => 1}
+      }
+    }
   end
 
   defp task_loop_schema do

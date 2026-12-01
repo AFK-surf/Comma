@@ -59,7 +59,7 @@ export default function SearchTasks() {
       const read = await inWorkspace(store, client, (workspace) =>
         client.tasks(workspace.groupId, workspace.id === shown ? cursor : undefined)
       );
-      if (!read) return setState({ kind: "choose_workspace" });
+      if (!read || "lost" in read) return setState({ kind: "choose_workspace" });
       const { workspace, value: page } = read;
       listed.current = workspace.id;
       setState((before) => ({

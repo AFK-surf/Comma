@@ -823,6 +823,71 @@ defmodule SalixWeb.PluginSystemE2ETest do
     refute disclosed?(disclosure, missing_tool)
   end
 
+  test "core-internal-im runtime projection discloses im_api.internal.task.add_session to Routers only",
+       %{tenant_id: tenant_id} do
+    group_id = Ids.new_group_id(tenant_id)
+
+    assert {:ok, %{"group_id" => ^group_id}} =
+             Groups.create_preallocated(
+               %{"name" => "Multi-session plugin group"},
+               tenant_id,
+               group_id
+             )
+
+    router_id = Ids.new_agent_id(group_id)
+    worker_id = Ids.new_agent_id(group_id)
+
+    assert {:ok, _} =
+             SalixAgent.Control.create_preallocated(
+               %{"group_id" => group_id, "role" => "router", "name" => "Router"},
+               tenant_id,
+               router_id
+             )
+
+    assert {:ok, _} =
+             SalixAgent.Control.create_preallocated(
+               %{"group_id" => group_id, "role" => "worker", "name" => "Worker"},
+               tenant_id,
+               worker_id
+             )
+
+    assert {:ok, projection} =
+             Plugins.runtime_projection(%{"tenant_id" => tenant_id, "group_id" => group_id})
+
+    assert "im_api.internal.task.add_session" in projection["allowed_tools"]
+
+    router_disclosure =
+      SalixAgent.ToolDisclosure.materialize("router", :internal, %{
+        agent_id: router_id,
+        tenant_id: tenant_id,
+        group_id: group_id,
+        plugin_projection: projection
+      })
+
+    assert disclosed?(router_disclosure, "im_api.internal.task.add_session")
+
+    worker_disclosure =
+      SalixAgent.ToolDisclosure.materialize("worker", :internal, %{
+        agent_id: worker_id,
+        tenant_id: tenant_id,
+        group_id: group_id,
+        plugin_projection: projection
+      })
+
+    refute disclosed?(worker_disclosure, "im_api.internal.task.add_session")
+
+    guest_disclosure =
+      SalixAgent.ToolDisclosure.materialize("router", :internal, %{
+        agent_id: router_id,
+        tenant_id: tenant_id,
+        group_id: group_id,
+        guest_policy: :restricted,
+        plugin_projection: projection
+      })
+
+    refute disclosed?(guest_disclosure, "im_api.internal.task.add_session")
+  end
+
   defp authed_conn(tenant_id) do
     build_conn()
     |> Plug.Test.init_test_session(%{"admin_authed" => true, "current_tenant" => tenant_id})

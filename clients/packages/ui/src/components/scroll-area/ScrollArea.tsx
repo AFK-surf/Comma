@@ -126,9 +126,15 @@ export interface ScrollAreaProps extends Omit<
    */
   onViewportResize?: () => (() => void) | void;
   /**
+   * Also notify `onContentResize` while an OS window resize is in progress.
+   * By default a vertical area waits until the resize settles. Use this when
+   * wrapping content reflows live and scroll anchoring must follow each frame.
+   */
+  notifyContentResizeDuringWindowResize?: boolean;
+  /**
    * Also notify `onViewportResize` while an OS window resize is in progress.
    * By default a vertical area waits until the resize settles. Use this when
-   * the callback places pointer targets: they must follow the new size.
+   * the callback places pointer targets or anchors scroll position per frame.
    */
   notifyViewportResizeDuringWindowResize?: boolean;
 }
@@ -159,7 +165,7 @@ interface NormalizedScrollbar {
   minThumbSize: number;
 }
 
-type ResizeCallback = () => void;
+type ResizeCallback = () => (() => void) | void;
 
 const resizeSubscriptions = new Map<Element, Set<ResizeCallback>>();
 /**
@@ -307,7 +313,16 @@ function observeElementResize(element: Element, callback: ResizeCallback) {
         );
       }
 
-      pendingCallbacks.forEach((pendingCallback) => pendingCallback());
+      const pendingWrites: (() => void)[] = [];
+      pendingCallbacks.forEach((pendingCallback) => {
+        const write = pendingCallback();
+        if (typeof write === "function") {
+          pendingWrites.push(write);
+        }
+      });
+      for (const write of pendingWrites) {
+        write();
+      }
     });
   }
 
@@ -501,6 +516,7 @@ export const ScrollArea = forwardRef<HTMLDivElement, ScrollAreaProps>(
       onMetricsChange,
       onContentResize,
       onViewportResize,
+      notifyContentResizeDuringWindowResize = false,
       notifyViewportResizeDuringWindowResize = false,
       onPointerEnter,
       style,
@@ -893,21 +909,43 @@ export const ScrollArea = forwardRef<HTMLDivElement, ScrollAreaProps>(
       ) {
         pendingViewportResizeRef.current = true;
         metricsMeasurePendingRef.current = true;
-        return;
+        return undefined;
       }
 
-      pendingViewportResizeRef.current = true;
       const viewport = viewportRef.current;
       const requiresMetrics =
         orientation !== "vertical" ||
         !viewport ||
         viewport.clientHeight !== viewportBlockSizeRef.current ||
         viewport.scrollHeight !== viewportScrollSizeRef.current;
+      // ResizeObserver runs after layout and before paint of the same frame.
+      // Delivering an opted-in viewport notification here lets scroll anchoring
+      // and pointer targets land in that frame instead of trailing by one
+      // animation frame (including on the first resize frame before window
+      // resize fires, or when a sibling pane/composer resizes the viewport).
+      if (notifyViewportResizeDuringWindowResize) {
+        if (viewport) {
+          viewportBlockSizeRef.current = viewport.clientHeight;
+        }
+        pendingViewportResizeRef.current = false;
+        const write = onViewportResizeRef.current?.();
+        if (requiresMetrics) {
+          scheduleMeasure(true);
+        }
+        return write;
+      }
+
+      pendingViewportResizeRef.current = true;
       scheduleMeasure(requiresMetrics);
+      return undefined;
     }, [notifyViewportResizeDuringWindowResize, orientation, scheduleMeasure]);
 
     const scheduleContentMeasure = useCallback(() => {
-      if (orientation === "vertical" && windowResizingRef.current) {
+      if (
+        orientation === "vertical" &&
+        windowResizingRef.current &&
+        !notifyContentResizeDuringWindowResize
+      ) {
         metricsMeasurePendingRef.current = true;
         return;
       }
@@ -926,7 +964,7 @@ export const ScrollArea = forwardRef<HTMLDivElement, ScrollAreaProps>(
 
       contentScrollSizeRef.current = scrollSize;
       scheduleMeasure();
-    }, [orientation, scheduleMeasure]);
+    }, [notifyContentResizeDuringWindowResize, orientation, scheduleMeasure]);
 
     const markScrolling = useCallback(() => {
       const viewport = viewportRef.current;
@@ -1269,12 +1307,16 @@ export const ScrollArea = forwardRef<HTMLDivElement, ScrollAreaProps>(
     });
     const hasContentResizeCallback = Boolean(onContentResize);
     const notifyContentResize = useCallback(() => {
-      if (orientation === "vertical" && windowResizingRef.current) {
+      if (
+        orientation === "vertical" &&
+        windowResizingRef.current &&
+        !notifyContentResizeDuringWindowResize
+      ) {
         pendingContentResizeNotificationRef.current = true;
         return;
       }
       onContentResizeRef.current?.();
-    }, [orientation]);
+    }, [notifyContentResizeDuringWindowResize, orientation]);
 
     useEffect(() => {
       if (!hasContentResizeCallback) {
@@ -1310,10 +1352,13 @@ export const ScrollArea = forwardRef<HTMLDivElement, ScrollAreaProps>(
         return undefined;
       }
 
-      window.addEventListener("resize", scheduleViewportMeasure);
+      const handleFallbackResize = () => {
+        scheduleViewportMeasure()?.();
+      };
+      window.addEventListener("resize", handleFallbackResize);
 
       return () => {
-        window.removeEventListener("resize", scheduleViewportMeasure);
+        window.removeEventListener("resize", handleFallbackResize);
       };
     }, [hasViewportResizeCallback, observeResize, scheduleViewportMeasure]);
 
@@ -1363,7 +1408,11 @@ export const ScrollArea = forwardRef<HTMLDivElement, ScrollAreaProps>(
               "--scroll-area-resize-content-inline-size"
             );
           }
-          scheduleViewportMeasure();
+          if (!notifyViewportResizeDuringWindowResize) {
+            scheduleViewportMeasure()?.();
+          } else if (metricsMeasurePendingRef.current) {
+            scheduleMeasure(true);
+          }
           if (pendingContentResizeNotificationRef.current) {
             pendingContentResizeNotificationRef.current = false;
             onContentResizeRef.current?.();
@@ -1391,7 +1440,9 @@ export const ScrollArea = forwardRef<HTMLDivElement, ScrollAreaProps>(
     }, [
       freezeContentInlineSizeOnWindowResize,
       maskConfig.enabled,
+      notifyViewportResizeDuringWindowResize,
       orientation,
+      scheduleMeasure,
       scheduleViewportMeasure,
     ]);
 

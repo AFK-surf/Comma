@@ -1,7 +1,6 @@
 import { PageLoading } from "@comma/ui/components/PageLoading";
 import { useCommaMessages } from "@comma/i18n/react";
 import { Button } from "@comma/ui/components/Button";
-import { Dialog } from "@comma/ui/components/dialog";
 import {
   PluginCatalog,
   PluginDetail,
@@ -24,6 +23,7 @@ import {
 import { BLENDER_PLUGIN_ID, BlenderDetail, useBlender } from "./Blender";
 import { MCP_SERVER_KEYWORDS, McpServers } from "./McpServers";
 import { PluginBrandArtwork } from "./PluginBrandArtwork";
+import { PluginColabUninstallDialog } from "./PluginColabUninstallDialog";
 import { usePluginInstall } from "./pluginInstall";
 import { PluginPersonalSources, withMcpGrants } from "./PluginPersonalSources";
 import { PluginStations } from "./PluginStations";
@@ -33,10 +33,6 @@ import { SkillDetailPage } from "./SkillDetailPage";
 import { usePluginPersonalSources } from "./usePluginPersonalSources";
 import { useSelectWorkspace, useWorkspacePreference } from "../activeWorkspace";
 import { useWorkspaceSkillsState } from "../chat/useWorkspaceSkills";
-import { openNativePlatformExternalUrl } from "../../nativePlatformActions";
-
-/** Where a person revokes the Google access granted to Google Colab. */
-const GOOGLE_PERMISSIONS_URL = "https://myaccount.google.com/permissions";
 
 export function PluginsRoute() {
   const installation = usePluginInstall();
@@ -217,52 +213,15 @@ export function PluginsRoute() {
         />
       ) : null}
       {confirmUninstallColab ? (
-        <Dialog
-          isOpen
-          onOpenChange={(open) => {
-            if (!open) setConfirmUninstallColab(false);
-          }}
-          title={messages.plugins_colab_uninstall_title()}
-          actions={[
-            {
-              label: messages.plugins_personal_source_cancel(),
-              hierarchy: "secondary-gray",
-              onPress: () => setConfirmUninstallColab(false),
-            },
-            {
-              label: messages.plugins_uninstall(),
-              hierarchy: "destructive",
-              onPress: () => {
-                setConfirmUninstallColab(false);
-                void call("plugin.uninstall", {
-                  plugin: "google-colab",
-                  workspace: state.workspace,
-                }).catch(() => undefined);
-              },
-            },
-          ]}
-        >
-          <div className="flex w-full flex-col gap-md">
-            <p className="m-0 text-sm text-primary">
-              {messages.plugins_colab_uninstall_description()}
-            </p>
-            <div className="flex flex-col gap-xs border-t border-secondary pt-md">
-              <p className="m-0 text-xs text-tertiary">
-                {messages.plugins_colab_uninstall_revoke_hint()}
-              </p>
-              <Button
-                className="w-fit"
-                hierarchy="link-color"
-                onPress={() =>
-                  void openNativePlatformExternalUrl(GOOGLE_PERMISSIONS_URL)
-                }
-                size="sm"
-              >
-                {messages.plugins_colab_uninstall_revoke_link()}
-              </Button>
-            </div>
-          </div>
-        </Dialog>
+        <PluginColabUninstallDialog
+          onClose={() => setConfirmUninstallColab(false)}
+          onUninstall={() =>
+            void call("plugin.uninstall", {
+              plugin: "google-colab",
+              workspace: state.workspace,
+            }).catch(() => undefined)
+          }
+        />
       ) : null}
     </>
   );

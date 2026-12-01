@@ -70,6 +70,7 @@ describe("IM guest Magic Link claims", () => {
         provider: "telegram",
         workspace_id: "ws_123",
         already_redeemed: false,
+        return_url: "https://t.me/CommaTestBot",
         import: { import_id: "gim_1", status: "queued" },
         link: { connection_id: "conn_1" },
       })
@@ -86,6 +87,7 @@ describe("IM guest Magic Link claims", () => {
       workspaceId: "ws_123",
       alreadyRedeemed: false,
       importStatus: "queued",
+      returnUrl: "https://t.me/CommaTestBot",
     });
     expect(t.api.seen("POST", REDEEM).at(-1)!.body).toEqual({
       token: "cimc_ok_123",
@@ -121,6 +123,7 @@ describe("IM guest Magic Link claims", () => {
       workspaceId: "ws_ready",
       alreadyRedeemed: false,
       importStatus: "running",
+      returnUrl: null,
     });
   });
 
@@ -147,6 +150,7 @@ describe("IM guest Magic Link claims", () => {
           provider: "imessage",
           workspace_id: "ws_1",
           already_redeemed: false,
+          return_url: "sms:+14156054351",
           import: { status: "queued" },
         });
       }
@@ -173,6 +177,7 @@ describe("IM guest Magic Link claims", () => {
       workspaceId: "ws_1",
       alreadyRedeemed: false,
       importStatus: "queued",
+      returnUrl: "sms:+14156054351",
     });
   });
 
@@ -187,6 +192,7 @@ describe("IM guest Magic Link claims", () => {
         provider: "telegram",
         workspace_id: "ws_1",
         already_redeemed: true,
+        return_url: "javascript:alert(1)",
         import: { status: "completed" },
       });
     });
@@ -207,6 +213,7 @@ describe("IM guest Magic Link claims", () => {
       workspaceId: "ws_1",
       alreadyRedeemed: true,
       importStatus: "completed",
+      returnUrl: null,
     });
   });
 

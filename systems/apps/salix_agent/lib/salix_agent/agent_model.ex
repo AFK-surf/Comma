@@ -15,19 +15,73 @@ defmodule SalixAgent.AgentModel do
   """
 
   alias SalixAgent.{Control, ModelChoice, PlatformModels}
+  alias SalixAgent.AgentManagement.Ports
 
-  @typedoc "`:pinned` for the Agent's own choice, `:platform_default` when it follows its role."
-  @type source :: :pinned | :platform_default
+  @typedoc """
+  `:pinned` for the Agent's own choice, `:platform_default` when it follows
+  its role, `:org_policy` when the product's model policy replaced either
+  (`SalixAgent.AgentManagement.Ports.govern_model/3`).
+  """
+  @type source :: :pinned | :platform_default | :org_policy
 
   @role_tiers %{"router" => "router", "worker" => "worker", "meeting" => "summary"}
 
-  @doc "The model choice of an Agent record and where it came from."
+  @doc """
+  The model choice of an Agent record and where it came from, under the
+  product's model policy of the Agent's Group
+  (`SalixAgent.AgentManagement.Ports.govern_model/3`).
+  """
   @spec choice(map()) :: {:ok, map(), source()} | {:error, term()}
   def choice(rec) when is_map(rec) do
+    governed_choice(rec, :selection)
+  end
+
+  defp governed_choice(rec, purpose) do
+    with {:ok, choice, source} <- own_choice(rec),
+         do: govern(rec, choice, source, purpose)
+  end
+
+  defp own_choice(rec) do
     if ModelChoice.value?(rec["model"]),
       do: {:ok, rec["model"], :pinned},
       else: platform_default(rec["role"])
   end
+
+  defp govern(rec, choice, source, purpose) do
+    context = %{role: rec["role"], source: source, purpose: purpose}
+
+    case Ports.govern_model(scope(rec), choice, context) do
+      {:ok, ^choice} ->
+        {:ok, choice, source}
+
+      {:ok, nil} ->
+        with {:ok, platform, _} <- platform_default(rec["role"]), do: {:ok, platform, :org_policy}
+
+      {:ok, governed} ->
+        {:ok, governed, :org_policy}
+
+      {:error, _reason} = error ->
+        error
+    end
+  end
+
+  @doc """
+  A Session's own model choice under the product's model policy of the
+  Agent's Group (`SalixAgent.AgentManagement.Ports.govern_model/3`): the
+  choice to run, which may be the platform model of the Agent's role.
+  """
+  @spec session_choice(map(), map()) :: {:ok, map()} | {:error, term()}
+  def session_choice(model, rec) when is_map(model) and is_map(rec) do
+    context = %{role: rec["role"], source: :session, purpose: :execution}
+
+    case Ports.govern_model(scope(rec), model, context) do
+      {:ok, nil} -> with {:ok, platform, _} <- platform_default(rec["role"]), do: {:ok, platform}
+      {:ok, governed} -> {:ok, governed}
+      {:error, _reason} = error -> error
+    end
+  end
+
+  defp scope(rec), do: %{tenant_id: rec["tenant_id"], group_id: rec["group_id"]}
 
   @doc """
   The platform model a role follows, or `{:error, :platform_model_unconfigured}`
@@ -77,7 +131,7 @@ defmodule SalixAgent.AgentModel do
   """
   @spec resolve_llm(map()) :: {:ok, term()} | {:error, term()}
   def resolve_llm(rec) when is_map(rec) do
-    with {:ok, choice, _source} <- choice(rec),
+    with {:ok, choice, _source} <- governed_choice(rec, :execution),
          {:ok, llm} <- ModelChoice.resolve_llm(choice, rec["tenant_id"]),
          do: {:ok, with_handover(llm, rec)}
   end

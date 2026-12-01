@@ -370,6 +370,7 @@ defmodule BridgeForTeamsWeb.DashboardAPIMeetingsTest do
   describe "access" do
     test "members get the non-member 404 and cannot write",
          %{org: org, user: user, project: project} do
+      {:ok, _} = Memberships.put_org_member(org.id, user_fixture().id, "owner")
       {:ok, _} = Memberships.put_org_member(org.id, user.id, "member")
       member = log_in_user(build_conn(), user)
 

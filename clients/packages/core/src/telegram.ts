@@ -1,3 +1,4 @@
+import { getWorkspaceCapabilities } from "./workspace-capabilities.ts";
 // Telegram in Settings › Channels: the account's one workspace's connection, its official login (the UI opens the
 // address this answers; the core then reads the connection every 1.5 s until a new link shows) and its disconnect.
 // What is under way is the core's, not a page's: leaving Channels does not stop a login, and coming back shows it.
@@ -169,7 +170,11 @@ export class Telegram {
     environment: string
   ): Effect.Effect<{ authorizationUrl: string }, CoreError> {
     return Effect.suspend(() => {
-      if (this.#workspaces.resolve("").workspace?.kind === "team") {
+      if (
+        !getWorkspaceCapabilities(this.#workspaces.resolve("").workspace ?? {}).has(
+          "personalChannels"
+        )
+      ) {
         return Effect.fail(
           new CoreError("forbidden", "Telegram is unavailable in team workspaces.")
         );
@@ -266,7 +271,11 @@ export class Telegram {
 
   #disconnect(): Effect.Effect<null, CoreError> {
     return Effect.suspend(() => {
-      if (this.#workspaces.resolve("").workspace?.kind === "team") {
+      if (
+        !getWorkspaceCapabilities(this.#workspaces.resolve("").workspace ?? {}).has(
+          "personalChannels"
+        )
+      ) {
         return Effect.fail(
           new CoreError("forbidden", "Telegram is unavailable in team workspaces.")
         );

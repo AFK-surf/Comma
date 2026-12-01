@@ -6,7 +6,7 @@ import { utf8 } from "@comma/core-kernel";
 import * as messages from "@comma/i18n/messages";
 import { describe, expect, it } from "vitest";
 import type { MeetingRecorderValue } from "../src/contract.ts";
-import type { MeetingPresenceMeeting } from "../src/host.ts";
+import type { MeetingCaptureState, MeetingPresenceMeeting } from "../src/host.ts";
 import { MEETING_JOURNAL_KEY } from "../src/meeting/tasks.ts";
 import {
   FakeHost,
@@ -91,6 +91,11 @@ function taskServer(host: FakeHost) {
       commands.push(`${received} rejected`);
       return json(409, { error: "meeting_closed" });
     }
+    // Mirrors systems/apps/salix_im/lib/salix_im/desktop_meeting.ex:32-33.
+    if (command.action === "dismiss" && task.meeting.phase !== "awaiting_recording") {
+      commands.push(`${received} rejected`);
+      return json(409, { error: "A recorded meeting cannot be dismissed" });
+    }
     commands.push(received);
     const phase =
       command.action === "finalize"
@@ -114,11 +119,15 @@ function taskServer(host: FakeHost) {
 function setup(
   options: {
     initial?: MeetingPresenceMeeting[];
+    /** Initial capture event sent at launch (`null` omits it so tests can send presence before capture). */
+    initialCapture?: { state: MeetingCaptureState; meetingKey?: string } | null;
     /** Whether the detector can see meetings at launch. */
     available?: boolean;
     auto?: boolean;
     host?: FakeHost;
     main?: FakeMeetingMain;
+    /** Omit initial sign-in so tests can replay Main's startup events before the vault sign-in finishes. */
+    lateSignIn?: boolean;
   } = {}
 ) {
   const host = options.host ?? new FakeHost();
@@ -135,7 +144,7 @@ function setup(
     (v) => (value = v as MeetingRecorderValue),
     () => undefined
   );
-  core.observeSession(signedIn("alice"));
+  if (!options.lateSignIn) core.observeSession(signedIn("alice"));
   const preferences = {
     meetingStartRecording: options.auto ? ("auto" as const) : ("reminder" as const),
     meetingHideRecorder: false,
@@ -143,7 +152,14 @@ function setup(
   };
   main.emit({ kind: "preferences", preferences });
   main.emit({ kind: "clientVisible", visible: true });
-  main.emit({ kind: "capture", state: { ...capture, status: "idle" } });
+  if (options.initialCapture !== null) {
+    const cap = options.initialCapture ?? { state: { ...capture, status: "idle" } };
+    main.emit({
+      kind: "capture",
+      state: cap.state,
+      ...(cap.meetingKey ? { meetingKey: cap.meetingKey } : {}),
+    });
+  }
   let revision = 1;
   const present = (meetings: MeetingPresenceMeeting[]) =>
     main.emit({
@@ -973,6 +989,516 @@ describe("the meeting Task lane", () => {
     expect(t.state().saved).toMatchObject({ archive: "done" });
     expect(t.main.seen("write")).toHaveLength(3);
     expect(t.journal()[0]).not.toHaveProperty("archiveFailureShown");
+  });
+});
+
+async function startManual(t: ReturnType<typeof setup>) {
+  const call = t.client.call("meetingRecorder.startManual", {
+    generation: t.state().generation,
+  });
+  await t.time.pass(100);
+  return call;
+}
+
+async function restartWithActiveManual(
+  first: ReturnType<typeof setup>,
+  key: string,
+  options: { presenceBeforeCapture?: boolean } = {}
+) {
+  first.core.close();
+  const main = new FakeMeetingMain();
+  const host = new FakeHost({ storage: first.host.storage });
+  host.randomBytes(new Uint8Array(64));
+  const again = setup({
+    host,
+    main,
+    initial: [],
+    initialCapture: options.presenceBeforeCapture
+      ? null
+      : { state: { ...capture, status: "recording" }, meetingKey: key },
+  });
+  for (const [id, task] of first.server.tasks) again.server.tasks.set(id, task);
+  if (options.presenceBeforeCapture) {
+    await again.settle();
+    main.emit({
+      kind: "capture",
+      meetingKey: key,
+      state: { ...capture, status: "recording" },
+    });
+  }
+  await again.settle();
+  return again;
+}
+
+describe("manual recording start (startManual)", () => {
+  it("starts a manual recording when idle, stays alive across presence updates, and finalizes to a Meeting Task without recovery prompt", async () => {
+    const t = setup({ initial: [] });
+    await t.settle();
+    expect(t.state().phase).toBe("idle");
+    expect(t.state().meeting).toBeNull();
+
+    const startCall = t.client.call("meetingRecorder.startManual", {
+      generation: t.state().generation,
+    });
+    await t.time.pass(100);
+    await startCall;
+
+    const manual = t.state().meeting;
+    expect(manual).not.toBeNull();
+    expect(manual!.kind).toBe("manual");
+    expect(manual!.key).toMatch(/^manual:/);
+    expect(t.state().phase).toBe("recording");
+    expect(t.main.seen("start")).toHaveLength(1);
+
+    // Presence snapshots with no active meetings must NOT auto-stop a manual recording.
+    t.present([]);
+    await t.time.pass(10_000);
+    expect(t.state().phase).toBe("recording");
+    expect(t.main.seen("stop")).toHaveLength(0);
+
+    // Pause, resume, then stop and save.
+    await t.act("pause", manual!.key);
+    expect(t.state().phase).toBe("paused");
+    await t.act("resume", manual!.key);
+    expect(t.state().phase).toBe("recording");
+    await t.act("stop", manual!.key);
+    await t.settle(1_000);
+
+    expect(t.state().phase).toBe("idle");
+    expect(t.state().meeting).toBeNull();
+    expect(t.state().saved).toMatchObject({
+      summary: "queued",
+      task: { taskId: "task-0" },
+    });
+    expect([...t.server.tasks.values()][0]?.meeting.name).toMatch(/^Meeting · /);
+    expect(t.main.seen("recover")).toHaveLength(0);
+
+    // Starting a second manual recording never triggers a recovery dialog.
+    const startedAgain = t.client.call("meetingRecorder.startManual", {
+      generation: t.state().generation,
+    });
+    await t.time.pass(100);
+    await startedAgain;
+    expect(t.state().phase).toBe("recording");
+    expect(t.main.seen("recover")).toHaveLength(0);
+  });
+
+  it("starts the currently detected meeting instead of creating a separate manual session", async () => {
+    const t = setup();
+    await t.settle();
+    expect(t.state().phase).toBe("detected");
+    expect(t.state().meeting?.key).toBe(meeting.key);
+
+    const startCall = t.client.call("meetingRecorder.startManual", {
+      generation: t.state().generation,
+    });
+    await t.time.pass(100);
+    await startCall;
+
+    expect(t.state().phase).toBe("recording");
+    expect(t.state().meeting?.key).toBe(meeting.key);
+    expect(t.state().meeting?.kind).toBe("native");
+  });
+
+  it("reattaches an active manual recording after a core restart", async () => {
+    const t = setup({ initial: [] });
+    await t.settle();
+    t.main.emit({
+      kind: "capture",
+      meetingKey: "manual:1700000000000:1",
+      state: { ...capture, status: "recording" },
+    });
+    await t.time.pass(100);
+    expect(t.state().phase).toBe("recording");
+    expect(t.state().meeting).toMatchObject({
+      key: "manual:1700000000000:1",
+      kind: "manual",
+    });
+    // Still does not auto-stop on empty presence.
+    t.present([]);
+    await t.time.pass(10_000);
+    expect(t.state().phase).toBe("recording");
+  });
+
+  it("fails cleanly with unavailable when audio capture is unavailable", async () => {
+    const t = setup({ initial: [] });
+    t.main.emit({
+      kind: "capture",
+      state: {
+        ...capture,
+        available: false,
+        status: "unavailable",
+        reason: "Audio capture requires macOS 14.4+.",
+      },
+    });
+    await t.settle();
+    const call = t.client.call("meetingRecorder.startManual", {
+      generation: t.state().generation,
+    });
+    const rejection = call.then(
+      () => null,
+      (error: unknown) => error
+    );
+    await t.time.pass(100);
+    const error = await rejection;
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toMatch(/macOS 14.4/);
+  });
+
+  it("finalizes the original Task when a manual recording adopted after a core restart stops", async () => {
+    const first = setup({ initial: [] });
+    await first.settle();
+    await startManual(first);
+    const key = first.state().meeting!.key;
+    const again = await restartWithActiveManual(first, key);
+    expect(again.state().phase).toBe("recording");
+    await again.act("stop", key);
+    await again.settle(60_000);
+    expect(again.server.commands).toEqual(["task-0 finalize v2"]);
+    expect(again.state().saved).toMatchObject({
+      summary: "queued",
+      task: { taskId: "task-0" },
+    });
+  });
+
+  it("keeps one Task when a manual recording adopted after a core restart is paused, resumed and stopped (even if presence arrives before capture)", async () => {
+    const first = setup({ initial: [] });
+    await first.settle();
+    await startManual(first);
+    const key = first.state().meeting!.key;
+    const again = await restartWithActiveManual(first, key, {
+      presenceBeforeCapture: true,
+    });
+    await again.act("pause", key);
+    await again.act("resume", key);
+    await again.act("stop", key);
+    await again.settle(60_000);
+    expect([...again.server.tasks.values()].map((t) => t.task_id)).toEqual(["task-0"]);
+    expect(again.server.tasks.values().next().value?.meeting.phase).toBe("processing");
+  });
+
+  it("does not leave the Task of a failed manual start open when the person starts again", async () => {
+    const t = setup({ initial: [] });
+    await t.settle();
+    t.main.on("start", () => ({
+      failure: { kind: "failed", reason: "Recorder window unavailable" },
+    }));
+    await startManual(t);
+    expect(t.state().phase).toBe("error");
+    t.main.on("start", () => (t.main.capture = { ...capture, status: "recording" }));
+    await startManual(t);
+    expect(t.state().phase).toBe("recording");
+    await t.act("stop", t.state().meeting!.key);
+    t.present([]);
+    await t.settle(60_000);
+    expect(
+      [...t.server.tasks.values()].map((task) => [task.task_id, task.meeting.phase])
+    ).toEqual([
+      ["task-0", "dismissed"],
+      ["task-1", "processing"],
+    ]);
+  });
+
+  it("settles orphaned manual Tasks after an app restart without an active capture", async () => {
+    // 1. Mid-recording crash/quit → discarded on relaunch.
+    const recordingRun = setup({ initial: [] });
+    await recordingRun.settle();
+    await startManual(recordingRun);
+    expect(recordingRun.state().phase).toBe("recording");
+    recordingRun.core.close();
+
+    const relaunched = setup({
+      host: new FakeHost({ storage: recordingRun.host.storage }),
+      main: new FakeMeetingMain(),
+      initial: [],
+    });
+    for (const [id, task] of recordingRun.server.tasks)
+      relaunched.server.tasks.set(id, task);
+    await relaunched.settle();
+    expect(relaunched.server.commands).toEqual(["task-0 discard v2"]);
+    expect(relaunched.server.tasks.values().next().value?.meeting.phase).toBe(
+      "discarded"
+    );
+
+    // 2. Failed start followed by quit → dismissed on relaunch.
+    const failedRun = setup({ initial: [] });
+    await failedRun.settle();
+    failedRun.main.on("start", () => ({
+      failure: { kind: "failed", reason: "Recorder window unavailable" },
+    }));
+    await startManual(failedRun);
+    expect(failedRun.state().phase).toBe("error");
+    failedRun.core.close();
+
+    const relaunchedFailed = setup({
+      host: new FakeHost({ storage: failedRun.host.storage }),
+      main: new FakeMeetingMain(),
+      initial: [],
+    });
+    for (const [id, task] of failedRun.server.tasks)
+      relaunchedFailed.server.tasks.set(id, task);
+    await relaunchedFailed.settle();
+    expect(relaunchedFailed.server.commands).toEqual(["task-0 dismiss v1"]);
+  });
+
+  it("ignores startManual when capture is owned externally, busy, or generation is stale, and cleans up on discard or account switch", async () => {
+    const t = setup({ initial: [] });
+    await t.settle();
+
+    // External capture (e.g. Composer voiceOwned recording) blocks startManual.
+    t.main.emit({ kind: "capture", state: { ...capture, status: "recording" } });
+    await t.settle();
+    await startManual(t);
+    expect(t.state().phase).toBe("idle");
+    expect(t.main.seen("start")).toHaveLength(0);
+    expect(t.server.commands).toEqual([]);
+
+    // Back to idle, stale generation is a no-op.
+    t.main.emit({ kind: "capture", state: { ...capture, status: "idle" } });
+    await t.settle();
+    const stale = t.client.call("meetingRecorder.startManual", {
+      generation: t.state().generation + 99,
+    });
+    await t.time.pass(100);
+    await stale;
+    expect(t.state().phase).toBe("idle");
+    expect(t.main.seen("start")).toHaveLength(0);
+
+    // Discard transitions cleanly back to idle and allows starting again.
+    await startManual(t);
+    const firstKey = t.state().meeting!.key;
+    expect(t.state().phase).toBe("recording");
+    await t.act("discard", firstKey);
+    await t.settle();
+    expect(t.state().phase).toBe("idle");
+    expect(t.state().meeting).toBeNull();
+    expect(t.server.commands).toEqual([
+      "enter task-0",
+      "task-0 recording v1",
+      "task-0 discard v2",
+    ]);
+
+    // Account switch mid-recording cancels capture and settles Alice's orphaned manual Task on return.
+    await startManual(t);
+    expect(t.state().phase).toBe("recording");
+    t.core.observeSession(signedIn("bob"));
+    await t.settle();
+    expect(t.state().phase).toBe("idle");
+    expect(t.main.seen("cancel")).toHaveLength(2);
+    t.core.observeSession(signedIn("alice"));
+    await t.settle();
+    expect(t.server.commands).toContain("task-1 discard v2");
+  });
+
+  it("adopts a live manual recording and preserves its Task when Main replays events before vault sign-in (recording and paused)", async () => {
+    const relaunchBeforeSignIn = (
+      first: ReturnType<typeof setup>,
+      key: string,
+      status: "recording" | "paused"
+    ) => {
+      first.core.close();
+      const main = new FakeMeetingMain();
+      main.capture = { ...capture, status };
+      const host = new FakeHost({ storage: first.host.storage });
+      host.randomBytes(new Uint8Array(64));
+      const again = setup({
+        host,
+        main,
+        initial: [],
+        lateSignIn: true,
+        initialCapture: { state: { ...capture, status }, meetingKey: key },
+      });
+      for (const [id, task] of first.server.tasks) again.server.tasks.set(id, task);
+      return again;
+    };
+
+    // 1. Recording: capture + presence arrive before sign-in, then a level report and stop.
+    const rec = setup({ initial: [] });
+    await rec.settle();
+    await startManual(rec);
+    const recKey = rec.state().meeting!.key;
+    const recAgain = relaunchBeforeSignIn(rec, recKey, "recording");
+    await recAgain.settle();
+    recAgain.core.observeSession(signedIn("alice"));
+    await recAgain.settle();
+    expect(recAgain.state().phase).toBe("recording");
+    expect(recAgain.state().meeting?.key).toBe(recKey);
+    recAgain.main.emit({
+      kind: "capture",
+      meetingKey: recKey,
+      state: { ...capture, status: "recording", revision: 2 },
+    });
+    await recAgain.settle();
+    await recAgain.act("stop", recKey);
+    await recAgain.settle(60_000);
+    expect(
+      [...recAgain.server.tasks.values()].map((t) => [t.task_id, t.meeting.phase])
+    ).toEqual([["task-0", "processing"]]);
+
+    // 2. Paused: no level reports follow; sign-in alone must adopt and preserve the paused Task.
+    const paused = setup({ initial: [] });
+    await paused.settle();
+    await startManual(paused);
+    const pausedKey = paused.state().meeting!.key;
+    await paused.act("pause", pausedKey);
+    const pausedAgain = relaunchBeforeSignIn(paused, pausedKey, "paused");
+    await pausedAgain.settle();
+    pausedAgain.core.observeSession(signedIn("alice"));
+    await pausedAgain.settle(60_000);
+    expect(pausedAgain.state().phase).toBe("paused");
+    expect(pausedAgain.state().meeting?.key).toBe(pausedKey);
+    expect(
+      [...pausedAgain.server.tasks.values()].map((t) => [t.task_id, t.meeting.phase])
+    ).toEqual([["task-0", "paused"]]);
+    await pausedAgain.act("stop", pausedKey);
+    await pausedAgain.settle(60_000);
+    expect(
+      [...pausedAgain.server.tasks.values()].map((t) => [t.task_id, t.meeting.phase])
+    ).toEqual([["task-0", "processing"]]);
+  });
+
+  it("discards (rather than 409-dismissing) a recorded Task when retrying or dismissing after a failed stop", async () => {
+    const t = setup({ initial: [] });
+    await t.settle();
+    await startManual(t);
+    const firstKey = t.state().meeting!.key;
+    t.main.on("stop", () => {
+      t.main.capture = { ...capture, status: "idle" };
+      t.main.emit({ kind: "capture", state: t.main.capture });
+      return { status: "unavailable", reason: "The recording captured no audio." };
+    });
+    await t.act("stop", firstKey);
+    expect(t.state().phase).toBe("error");
+
+    t.main.on("stop", () => {
+      t.main.capture = { ...capture, status: "idle" };
+      t.main.emit({ kind: "capture", state: t.main.capture });
+      return { status: "ready", recording, sourcePath: "/drive/recording/meeting.m4a" };
+    });
+    await startManual(t);
+    expect(t.state().phase).toBe("recording");
+    await t.act("stop", t.state().meeting!.key);
+    t.present([]);
+    await t.settle(60_000);
+    t.core.observeSession(signedIn("alice", { generation: 2 }));
+    t.present([]);
+    await t.settle(60_000);
+    expect(t.server.commands.filter((c) => c.includes("rejected"))).toEqual([]);
+    expect(
+      [...t.server.tasks.values()].map((x) => [x.task_id, x.meeting.phase])
+    ).toEqual([
+      ["task-0", "discarded"],
+      ["task-1", "processing"],
+    ]);
+
+    // Dismissing the error banner directly after a failed stop also sends discard instead of 409 dismiss.
+    const d = setup({ initial: [] });
+    await d.settle();
+    await startManual(d);
+    const key = d.state().meeting!.key;
+    d.main.on("stop", () => {
+      d.main.capture = { ...capture, status: "idle" };
+      d.main.emit({ kind: "capture", state: d.main.capture });
+      return { status: "unavailable", reason: "The recording captured no audio." };
+    });
+    await d.act("stop", key);
+    expect(d.state().phase).toBe("error");
+    await d.act("dismiss", key);
+    await d.settle();
+    expect(d.state().phase).toBe("idle");
+    expect(d.server.commands.filter((c) => c.includes("rejected"))).toEqual([]);
+    expect(
+      [...d.server.tasks.values()].map((x) => [x.task_id, x.meeting.phase])
+    ).toEqual([["task-0", "discarded"]]);
+  });
+
+  it("settles orphaned manual Tasks on relaunch even when meeting presence detection is unavailable", async () => {
+    const run = setup({ initial: [] });
+    await run.settle();
+    await startManual(run);
+    run.core.close();
+
+    const relaunched = setup({
+      host: new FakeHost({ storage: run.host.storage }),
+      main: new FakeMeetingMain(),
+      initial: [],
+      available: false,
+    });
+    for (const [id, task] of run.server.tasks) relaunched.server.tasks.set(id, task);
+    await relaunched.settle(60_000);
+    expect(relaunched.server.commands).toEqual(["task-0 discard v2"]);
+    expect(relaunched.server.tasks.values().next().value?.meeting.phase).toBe(
+      "discarded"
+    );
+  });
+
+  it("does not adopt a previous account's capture during direct account switch (in-flight level report or late start answer)", async () => {
+    // 1. In-flight level report arrives before cancel drains.
+    const t = setup({ initial: [] });
+    await t.settle();
+    await startManual(t);
+    const key = t.state().meeting!.key;
+    const releaseCancel = t.main.hold("cancel");
+    t.core.observeSession(signedIn("bob"));
+    t.main.emit({
+      kind: "capture",
+      meetingKey: key,
+      state: { ...capture, status: "recording", revision: 5 },
+    });
+    await t.settle();
+    expect(t.state().phase).toBe("idle");
+    releaseCancel();
+    await t.settle(60_000);
+    expect(t.server.commands.filter((c) => c.startsWith("enter"))).toEqual([
+      "enter task-0",
+    ]);
+
+    // 2. Manual start answers after switching directly to another account.
+    const late = setup({ initial: [] });
+    await late.settle();
+    const releaseStart = late.main.hold("start");
+    const call = late.client.call("meetingRecorder.startManual", {
+      generation: late.state().generation,
+    });
+    await late.time.pass(50);
+    const lateKey = late.state().meeting!.key;
+    late.main.emit({
+      kind: "capture",
+      meetingKey: lateKey,
+      state: { ...capture, status: "recording", revision: 3 },
+    });
+    await late.settle();
+    const releaseLateCancel = late.main.hold("cancel");
+    late.core.observeSession(signedIn("bob"));
+    await late.settle();
+    releaseStart();
+    await late.settle();
+    await call.catch(() => undefined);
+    late.present([]);
+    await late.settle();
+    expect(late.state().phase).toBe("idle");
+    releaseLateCancel();
+    await late.settle(60_000);
+    expect(late.server.commands.filter((c) => c.startsWith("enter"))).toEqual([
+      "enter task-0",
+    ]);
+  });
+
+  it("keeps the active manual key when stop fails while Main is still capturing", async () => {
+    const t = setup({ initial: [] });
+    await t.settle();
+    await startManual(t);
+    const key = t.state().meeting!.key;
+    // Simulate a stop failure (e.g. lease/owner mismatch) that leaves capture recording in Main.
+    t.main.on("stop", () => ({
+      failure: { kind: "failed", reason: "Capture owner mismatch" },
+    }));
+    await t.act("stop", key);
+    expect(t.state().phase).toBe("error");
+    // A presence settle before the next level report must not discard the still-live Task.
+    t.present([]);
+    await t.settle();
+    expect(t.server.tasks.values().next().value?.meeting.phase).toBe("recording");
   });
 });
 

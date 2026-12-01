@@ -250,23 +250,16 @@ class NewTaskForm(private val calls: WorkspaceCalls, private val labels: Labels)
                     else listed.map { CodingRun(runtime, id, it, "$name · $it") }
                 }
             }
-            val profiles = modelsValue?.objects("profiles").orEmpty()
-            // A runtime with no subscription of its own runs on the accounts Salix lends a sandbox: offered only where
-            // they run it. A server that does not list them limits none.
-            val lent = modelsValue?.optJSONObject("agents")?.optJSONObject("task_place")?.optJSONArray("sandbox_runtimes")
-                ?.let { strings(it) }
-            return listOf("codex", "claude").flatMap { runtime ->
-                val usable = profiles.filter { it.optBoolean("subscription") && it.optBoolean("usable") && it.text("source") == runtime }
-                if (usable.isEmpty()) {
-                    if (lent != null && runtime !in lent) return@flatMap emptyList()
-                    return@flatMap listOf(CodingRun(runtime, null, null, if (runtime == "codex") "Codex" else "Claude Code"))
-                }
-                usable.flatMap { profile ->
-                    val id = profile.text("id") ?: return@flatMap emptyList()
-                    val account = profile.text("name") ?: profile.text("email") ?: runtime
-                    listOf(CodingRun(runtime, id, null, "$account · ${labels.defaultModel}")) +
-                        models.filter { id in it.serving }.map { CodingRun(runtime, id, it.id, "$account · ${it.name}") }
-                }
+            val shown = modelsValue
+            if (shown?.optJSONArray("sandboxTaskRuns") == null) {
+                return listOf(CodingRun("codex", null, null, "Codex"), CodingRun("claude", null, null, "Claude Code"))
+            }
+            return shown.objects("sandboxTaskRuns").mapNotNull { run ->
+                val runtime = run.text("runtime") ?: return@mapNotNull null
+                val account = run.text("accountName")
+                val label = account?.let { "$it · ${run.text("modelName") ?: labels.defaultModel}" }
+                    ?: if (runtime == "codex") "Codex" else "Claude Code"
+                CodingRun(runtime, run.text("accountId"), run.text("model"), label)
             }
         }
     val run: CodingRun? get() = runs.firstOrNull { it.id == runId } ?: runs.firstOrNull()

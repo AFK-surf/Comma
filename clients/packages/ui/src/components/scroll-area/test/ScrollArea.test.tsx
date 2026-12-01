@@ -274,10 +274,63 @@ describe("ScrollArea", () => {
         resizeObserver!
       );
     });
+    // Opted-in viewport notifications land inside the resize observer batch
+    // (before paint of the resized frame) and do not fire a second time on flush.
+    expect(follows).toHaveBeenCalledOnce();
+    expect(waits).not.toHaveBeenCalled();
+
     await flushAnimationFrames();
 
     expect(follows).toHaveBeenCalledOnce();
     expect(waits).not.toHaveBeenCalled();
+  });
+
+  it("notifies a content resize during a window resize only when asked", () => {
+    let resizeCallback: ResizeObserverCallback | undefined;
+    let resizeObserver: ResizeObserver | undefined;
+    class MockResizeObserver {
+      readonly observe = vi.fn();
+      readonly unobserve = vi.fn();
+      readonly disconnect = vi.fn();
+      constructor(callback: ResizeObserverCallback) {
+        resizeCallback = callback;
+        resizeObserver = this as unknown as ResizeObserver;
+      }
+    }
+    vi.stubGlobal("ResizeObserver", MockResizeObserver);
+    const waits = vi.fn();
+    const follows = vi.fn();
+    const { container } = render(
+      <>
+        <ScrollArea onContentResize={waits}>
+          <div>Deferred content</div>
+        </ScrollArea>
+        <ScrollArea onContentResize={follows} notifyContentResizeDuringWindowResize>
+          <div>Live transcript</div>
+        </ScrollArea>
+      </>
+    );
+    const contents = [
+      ...container.querySelectorAll<HTMLElement>('[data-slot="scroll-area-content"]'),
+    ];
+    waits.mockClear();
+    follows.mockClear();
+
+    fireEvent(window, new Event("resize"));
+    act(() => {
+      resizeCallback?.(
+        contents.map((target) => ({ target }) as unknown as ResizeObserverEntry),
+        resizeObserver!
+      );
+    });
+
+    expect(follows).toHaveBeenCalledOnce();
+    expect(waits).not.toHaveBeenCalled();
+
+    act(() => vi.advanceTimersByTime(120));
+
+    expect(follows).toHaveBeenCalledOnce();
+    expect(waits).toHaveBeenCalledOnce();
   });
 
   it("leaves a wheel over a vertical area to the browser", () => {

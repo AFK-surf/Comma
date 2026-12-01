@@ -333,8 +333,11 @@ defmodule CommaWeb.TelegramIntegration do
           IMGuestIntegration.guest_welcome_message("telegram", identity["language_code"])
         )
 
-      {:ok, _bound} ->
-        best_effort_message(identity["id"], TelegramCommands.help(identity["language_code"]))
+      {:ok, %{workspace: workspace}} ->
+        best_effort_message(
+          identity["id"],
+          TelegramCommands.bound_help(identity["language_code"], workspace["name"])
+        )
 
       {:error, :telegram_not_linked} ->
         cond do

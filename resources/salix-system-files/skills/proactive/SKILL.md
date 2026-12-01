@@ -57,7 +57,13 @@ user asked to be told. A production system, job or monitor that is the
 user's duty and has stopped working counts as users affected now; a blocked
 development workflow, such as a stuck CI run or a pull request that cannot
 merge, waits for the briefing. A notice about the user's own account, device or money
-is judged by its cost.
+is not a routine report: judge an unrecognized sign-in or sign-in attempt, a new credential,
+an unexpected password or security-setting change, or an unexpected request or notice adding
+the user as another account's recovery contact or recovery email by its account-takeover
+risk rather than a multi-day link or request expiration window; judge a failed or declined
+payment needing an updated payment method as interrupt when service is already disrupted or
+will lapse before the next briefing or within three days, and briefing when a longer grace
+period remains (routine succeeded receipts and credit-covered invoices stay briefing).
 
 A handoff may carry `continues`: the earlier matter this one is a later step
 of or new evidence about, with its level and your decision and reason then.
@@ -65,8 +71,9 @@ Write the reminder with it: say what is new since the earlier one.
 
 A handoff carries `linked`: what the matter's links said when Comma screened
 it, such as a GitHub Actions run's conclusion and attempt, a pull request's
-state, the last messages of the Slack thread, or, for a message posted
-straight in a channel, the channel's first messages in the hour after it
+state, the Slack thread's starter, non-bot human participants, `owner_in_thread`,
+opening message (when longer than the tail) and last messages, or, for a message
+posted straight in a channel, the channel's first messages in the hour after it
 (`slack_channel_after`). `owner_replied` true means the user spoke in that
 thread or channel after the message. The screening already weighed `linked`.
 A handoff may instead carry `linked_after_screening`: Comma read those links
@@ -94,7 +101,9 @@ reply, using the handoff's key:
   the same text to each `personal_targets` entry that is `ready`, with exactly
   its `tool`, `connect_id` and `chat_id` (if any). When `app_active` is true,
   the user is at the computer with the App open and its notifications on, so
-  the App shows the reply; send it nowhere else.
+  the App shows the reply; send it nowhere else (for non-code, non-signal
+  reminders, Comma automatically forwards that exact Home reply to ready
+  `personal_targets` if it stays unread after three minutes).
   One `notify` covers every channel. Do not retry a personal target that
   fails; the Home reply stays.
 - `quiet` with a short `reason` and `reason_kind` `new_evidence` when

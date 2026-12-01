@@ -334,7 +334,7 @@ defmodule CommaWeb.ProactiveCheckTest do
     # Empty subscription pool 503 -> provider_unavailable; short cooling (<60s) stays retryable; long cooling (>=60s) snoozes
     assert {:error, {:provider_unavailable, "subscription_accounts_unavailable", nil}} =
              RecommendationRenderer.content(
-               {:error, %{"status" => 503, "body" => "subscription accounts unavailable"}}
+               SalixAgent.LLM.Error.http("openai_chat", 503, "subscription accounts unavailable")
              )
 
     assert {:error, {:model_error, "retryable_provider_error"}} =
@@ -348,13 +348,13 @@ defmodule CommaWeb.ProactiveCheckTest do
                 }}
              )
 
-    assert {:error, {:provider_unavailable, "subscription_accounts_cooling", 120_000}} =
+    assert {:error, {:provider_unavailable, "subscription_accounts_cooling", 60_000}} =
              RecommendationRenderer.content(
                {:error,
                 %{
-                  "status" => 503,
-                  "body" => "subscription accounts unavailable",
-                  "retry_after_ms" => 120_000
+                  status: 503,
+                  body: "Subscription accounts unavailable",
+                  retry_after_ms: 60_000
                 }}
              )
 
@@ -621,6 +621,9 @@ defmodule CommaWeb.ProactiveCheckTest do
     assert projected["title"] == "@peng check #comma-ios"
     assert projected["excerpt"] == "@peng comma 新的 tf 更新了，见 #comma-ios"
     assert projected["facts"] == %{"channelName" => "comma-ios"}
+    assert projected["recipientName"] == "peng"
+    refute Map.has_key?(projected, "mentionedOthers")
+    refute Map.has_key?(projected, "addressedToOthersOnly")
 
     answer = %{
       "id" => "i1",
@@ -683,6 +686,413 @@ defmodule CommaWeb.ProactiveCheckTest do
                "first" => [%{"from" => "catsjuice", "text" => "@peng ping in #comma-ios"}]
              }
            ] = read
+  end
+
+  test "ProactiveCheck blocks named interrupts on watched-channel Slack posts addressed only to others and normalizes settled assessment" do
+    url = "https://afk-ai.slack.com/archives/C0BAJ7A71H8/p1796097687987809"
+
+    identity = %{
+      "name" => "Peng Xiao",
+      "email" => "pengxiao@cue.surf",
+      "accounts" => [
+        %{"toolkit" => "slack", "userId" => "U09KNU8QD1V", "name" => "pengxiao"},
+        %{"toolkit" => "github", "login" => "pengx17"}
+      ]
+    }
+
+    matter = %{
+      "id" => "i-other",
+      "toolkit" => "slack",
+      "url" => url,
+      "relationship" => "posted_where_your_work_is",
+      "recipient" => "U09KNU8QD1V",
+      "title" => "收到 <@U09L4CPK3BL>，去掉这种竖条均衡器声波，备选 4 个方向你点一个",
+      "excerpt" => "收到 <@U09L4CPK3BL>，去掉这种竖条均衡器声波，备选 4 个方向你点一个",
+      "facts" => %{
+        "channelName" => "comma-app",
+        "userNames" => %{"U09L4CPK3BL" => "zanwei.guo"}
+      }
+    }
+
+    input = ProactiveCheck.attention_input([matter], [], [], @now, [], nil, identity)
+    assert input["memberIdentity"] == identity
+    %{"candidates" => [projected]} = input
+    assert projected["title"] =~ "@zanwei.guo"
+    assert projected["recipient"] == "U09KNU8QD1V"
+    assert projected["recipientName"] == "pengxiao"
+    assert projected["mentionedOthers"] == ["@zanwei.guo (U09L4CPK3BL)"]
+    assert projected["addressedToOthersOnly"] == true
+
+    misattributed_answer = %{
+      "id" => "i-other",
+      "decision" => "interrupt",
+      "role" => "act",
+      "link" => "named",
+      "cost" => "gemini-monoid waits for you to pick one of four options",
+      "message" => "gemini-monoid 在 #comma-app 等你拍板。"
+    }
+
+    assert {:ok, {:settle, "briefing", settled}} =
+             ProactiveCheck.decide(misattributed_answer, matter, @now, [],
+               member_identity: identity
+             )
+
+    assert settled["role"] == "reference"
+    assert settled["link"] == "watch"
+    refute settled["reason"] =~ "等你拍板"
+
+    # Humanizing another user's ID whose display name matches this member must not bypass the veto.
+    same_name_other =
+      matter
+      |> Map.put("title", "收到 <@U09L4CPK3BL|Peng Xiao>，请看下这个 PR")
+      |> Map.put("excerpt", "收到 <@U09L4CPK3BL|Peng Xiao>，请看下这个 PR")
+
+    assert {:ok, {:settle, "briefing", _}} =
+             ProactiveCheck.decide(misattributed_answer, same_name_other, @now, [],
+               member_identity: identity
+             )
+
+    # Lowercase common English words ("will deploy") must not match a capitalized first name ("Will").
+    will_identity = %{
+      "name" => "Will Smith",
+      "email" => "wsmith@cue.surf",
+      "accounts" => [%{"toolkit" => "slack", "userId" => "U09KNU8QD1V"}]
+    }
+
+    lowercase_word =
+      matter
+      |> Map.put("title", "Hey <@U09L4CPK3BL>, this will deploy tonight")
+      |> Map.put("excerpt", "Hey <@U09L4CPK3BL>, this will deploy tonight")
+
+    assert {:ok, {:settle, "briefing", _}} =
+             ProactiveCheck.decide(misattributed_answer, lowercase_word, @now, [],
+               member_identity: will_identity
+             )
+  end
+
+  test "ProactiveCheck preserves portrait, text-named, subteam, unknown-identity, and ProactiveMatters-grouped matters" do
+    thread_url = "https://afk-ai.slack.com/archives/C0BAJ7A71H8/p1796097687987809"
+
+    identity = %{
+      "name" => "Peng Xiao",
+      "email" => "pengxiao@cue.surf",
+      "accounts" => [
+        %{"toolkit" => "slack", "userId" => "U09KNU8QD1V", "name" => "pengxiao"},
+        %{"toolkit" => "github", "login" => "pengx17"}
+      ]
+    }
+
+    matter = %{
+      "id" => "i-other",
+      "toolkit" => "slack",
+      "url" => thread_url,
+      "relationship" => "posted_where_your_work_is",
+      "recipient" => "U09KNU8QD1V",
+      "title" => "收到 <@U09L4CPK3BL>，去掉这种竖条均衡器声波",
+      "excerpt" => "收到 <@U09L4CPK3BL>，去掉这种竖条均衡器声波",
+      "facts" => %{
+        "channelName" => "comma-app",
+        "userNames" => %{"U09L4CPK3BL" => "zanwei.guo"}
+      }
+    }
+
+    named_answer = %{
+      "id" => "i-other",
+      "decision" => "interrupt",
+      "role" => "act",
+      "link" => "named",
+      "cost" => "Needs a decision now",
+      "message" => "请到 #comma-app 拍板。"
+    }
+
+    # Portrait-linked incidents in the same watched channel still route.
+    assert {:ok, {:handoff, _item, _msg}} =
+             ProactiveCheck.decide(Map.put(named_answer, "link", "portrait"), matter, @now, [],
+               member_identity: identity
+             )
+
+    # Capitalized standalone first name ("Peng") clears addressedToOthersOnly and routes.
+    named_in_text = Map.put(matter, "excerpt", "收到 <@U09L4CPK3BL>，这个得 Peng 一起拍板")
+
+    %{"candidates" => [named_projected]} =
+      ProactiveCheck.attention_input([named_in_text], [], [], @now, [], nil, identity)
+
+    refute Map.has_key?(named_projected, "addressedToOthersOnly")
+
+    assert {:ok, {:handoff, _item, _msg}} =
+             ProactiveCheck.decide(named_answer, named_in_text, @now, [],
+               member_identity: identity
+             )
+
+    # Slack user-group mentions (`<!subteam^...>`) fail safe and route.
+    subteam_msg =
+      matter
+      |> Map.put("title", "<@U09L4CPK3BL> <!subteam^S12345|@backend> 线上告警需要处理")
+      |> Map.put("excerpt", "<@U09L4CPK3BL> <!subteam^S12345|@backend> 线上告警需要处理")
+
+    %{"candidates" => [subteam_projected]} =
+      ProactiveCheck.attention_input([subteam_msg], [], [], @now, [], nil, identity)
+
+    refute Map.has_key?(subteam_projected, "addressedToOthersOnly")
+
+    assert {:ok, {:handoff, _item, _msg}} =
+             ProactiveCheck.decide(named_answer, subteam_msg, @now, [], member_identity: identity)
+
+    # Unavailable identity or missing Slack recipient fails safe without tightening the veto.
+    assert {:ok, {:handoff, _item, _msg}} =
+             ProactiveCheck.decide(named_answer, matter, @now, [], member_identity: nil)
+
+    no_recipient = Map.delete(matter, "recipient")
+    identity_no_slack = %{"name" => "Peng Xiao", "email" => "pengxiao@cue.surf"}
+
+    assert {:ok, {:handoff, _item, _msg}} =
+             ProactiveCheck.decide(named_answer, no_recipient, @now, [],
+               member_identity: identity_no_slack
+             )
+
+    # Real ProactiveMatters.group/1 grouping: an earlier message mentioning the recipient
+    # prevents a newer reply addressed only to someone else from vetoing the whole matter.
+    earlier_item = %{
+      "id" => "i-earlier",
+      "toolkit" => "slack",
+      "url" => thread_url <> "?thread_ts=1796097687.987809&cid=C0BAJ7A71H8",
+      "relationship" => "mentioned_you",
+      "recipient" => "U09KNU8QD1V",
+      "title" => "<@U09KNU8QD1V> 这个问题需要你拍板",
+      "excerpt" => "<@U09KNU8QD1V> 这个问题需要你拍板",
+      "facts" => %{"ts" => "1796097687.987809"}
+    }
+
+    newer_item = %{
+      "id" => "i-newer",
+      "toolkit" => "slack",
+      "url" =>
+        "https://afk-ai.slack.com/archives/C0BAJ7A71H8/p1796097700000100?thread_ts=1796097687.987809&cid=C0BAJ7A71H8",
+      "relationship" => "posted_where_your_work_is",
+      "recipient" => "U09KNU8QD1V",
+      "title" => "收到 <@U09L4CPK3BL>，我先改掉声波样式",
+      "excerpt" => "收到 <@U09L4CPK3BL>，我先改掉声波样式",
+      "facts" => %{"ts" => "1796097700.000100", "userNames" => %{"U09L4CPK3BL" => "zanwei.guo"}}
+    }
+
+    [grouped_matter] = CommaWeb.ProactiveMatters.group([earlier_item, newer_item])
+    assert grouped_matter["id"] == "i-newer"
+
+    %{"candidates" => [grouped_projected]} =
+      ProactiveCheck.attention_input([grouped_matter], [], [], @now, [], nil, identity)
+
+    refute Map.has_key?(grouped_projected, "addressedToOthersOnly")
+
+    grouped_answer = Map.put(named_answer, "id", "i-newer")
+
+    assert {:ok, {:handoff, _item, _msg}} =
+             ProactiveCheck.decide(grouped_answer, grouped_matter, @now, [],
+               member_identity: identity
+             )
+  end
+
+  test "ProactiveCheck flags and settles uninvolved watched-channel Slack thread replies while preserving valid escalations" do
+    identity = %{
+      "name" => "Alex Chen",
+      "email" => "alex@acme.example",
+      "accounts" => [
+        %{"toolkit" => "slack", "userId" => "U01SELF001", "name" => "alexchen"}
+      ]
+    }
+
+    thread_link = %{
+      "kind" => "slack_thread",
+      "channel" => "#acme-app",
+      "replies" => 12,
+      "starter" => "Lin",
+      "human_participants" => ["Lin"],
+      "owner_in_thread" => false,
+      "owner_replied" => false,
+      "root" => %{
+        "from" => "Lin",
+        "ts" => "1796025321.928149",
+        "text" => "@claude-agent look at this"
+      },
+      "latest" => [
+        %{
+          "from" => "claude-agent",
+          "ts" => "1796103755.497439",
+          "text" => "PR #418 CI green. Merge now?"
+        }
+      ]
+    }
+
+    matter = %{
+      "id" => "i-other-thread",
+      "toolkit" => "slack",
+      "url" => "https://acme.slack.com/archives/C1/p1796103755497439?thread_ts=1796025321.928149",
+      "relationship" => "posted_where_your_work_is",
+      "recipient" => "U01SELF001",
+      "title" => "PR #418 CI green (head 0f14060). Merge now?",
+      "excerpt" =>
+        "PR #418 addressed all 5 review items and CI is green (head 0f14060). Customer is chasing this fix. Merge now?",
+      "facts" => %{"channelName" => "acme-app"},
+      "linked" => [thread_link]
+    }
+
+    %{"candidates" => [projected]} =
+      ProactiveCheck.attention_input([matter], [], [], @now, [], nil, identity)
+
+    assert projected["uninvolvedOtherThread"] == true
+
+    # Both portrait-linked and named-linked interrupt/ask answers are downgraded to briefing.
+    for {decision, link} <- [
+          {"interrupt", "portrait"},
+          {"interrupt", "named"},
+          {"ask", "portrait"}
+        ] do
+      answer = %{
+        "id" => "i-other-thread",
+        "decision" => decision,
+        "role" => "act",
+        "link" => link,
+        "cost" => "Release waits on merge",
+        "message" => "claude-agent 在 #acme-app 问你 PR #418 现在能不能合并。"
+      }
+
+      assert {:ok, {:settle, "briefing", settled}} =
+               ProactiveCheck.decide(answer, matter, @now, [], member_identity: identity)
+
+      assert settled["role"] == "reference"
+      assert settled["link"] == "watch"
+      assert settled["reason"] =~ "other participant"
+    end
+
+    # Signal decisions remain allowed.
+    signal_answer = %{
+      "id" => "i-other-thread",
+      "decision" => "signal",
+      "role" => "reference",
+      "link" => "portrait",
+      "cost" => "",
+      "message" => "PR #418 is ready to merge in #acme-app."
+    }
+
+    assert {:ok, {:handoff, _item, _msg}} =
+             ProactiveCheck.decide(signal_answer, matter, @now, [], member_identity: identity)
+
+    # Home-tracked continuity (`continues` or `link: "conversation"`) still routes.
+    home_matters = [
+      %{
+        "id" => "m1",
+        "key" => "pr-418",
+        "subject" => "PR #418 release",
+        "urgency" => "high",
+        "decision" => "notify",
+        "reason" => "Tracking PR #418",
+        "changedAt" => "2026-12-01T04:00:00Z"
+      }
+    ]
+
+    continued_answer = %{
+      "id" => "i-other-thread",
+      "continues" => "m1",
+      "decision" => "interrupt",
+      "role" => "act",
+      "link" => "portrait",
+      "cost" => "Tracked PR is ready",
+      "message" => "PR #418 is ready to merge."
+    }
+
+    assert {:ok, {:handoff, _item, _msg}} =
+             ProactiveCheck.decide(continued_answer, matter, @now, home_matters,
+               member_identity: identity
+             )
+
+    conv_answer = %{
+      "id" => "i-other-thread",
+      "decision" => "interrupt",
+      "role" => "act",
+      "link" => "conversation",
+      "cost" => "Owner asked about PR #418 in Home",
+      "message" => "PR #418 is ready to merge."
+    }
+
+    assert {:ok, {:handoff, _item, _msg}} =
+             ProactiveCheck.decide(conv_answer, matter, @now, [], member_identity: identity)
+
+    interrupt_answer = %{
+      "id" => "i-other-thread",
+      "decision" => "interrupt",
+      "role" => "act",
+      "link" => "portrait",
+      "cost" => "Needs action now",
+      "message" => "PR #418 needs attention."
+    }
+
+    # Unclaimed bot-only alert thread (`human_participants: []`) is not vetoed.
+    bot_only = Map.put(matter, "linked", [Map.put(thread_link, "human_participants", [])])
+
+    assert {:ok, {:handoff, _item, _msg}} =
+             ProactiveCheck.decide(interrupt_answer, bot_only, @now, [],
+               member_identity: identity
+             )
+
+    # Truncated thread (`owner_in_thread: nil`) fails open.
+    truncated =
+      Map.put(matter, "linked", [
+        Map.merge(thread_link, %{"owner_in_thread" => nil, "truncated" => true})
+      ])
+
+    assert {:ok, {:handoff, _item, _msg}} =
+             ProactiveCheck.decide(interrupt_answer, truncated, @now, [],
+               member_identity: identity
+             )
+
+    # Thread where owner participated (`owner_in_thread: true`) routes normally.
+    owner_in = Map.put(matter, "linked", [Map.put(thread_link, "owner_in_thread", true)])
+
+    assert {:ok, {:handoff, _item, _msg}} =
+             ProactiveCheck.decide(interrupt_answer, owner_in, @now, [],
+               member_identity: identity
+             )
+
+    # Naming the member in the thread root or message clears the veto.
+    named_in_root =
+      Map.put(matter, "linked", [
+        put_in(thread_link, ["root", "text"], "Alex can you review PR #418?")
+      ])
+
+    assert {:ok, {:handoff, _item, _msg}} =
+             ProactiveCheck.decide(interrupt_answer, named_in_root, @now, [],
+               member_identity: identity
+             )
+
+    # Thread-wide omitted middle-message name or root/middle broadcast preserves escalation.
+    named_in_omitted_middle =
+      Map.put(matter, "linked", [Map.put(thread_link, "owner_named", true)])
+
+    assert {:ok, {:handoff, _item, _msg}} =
+             ProactiveCheck.decide(interrupt_answer, named_in_omitted_middle, @now, [],
+               member_identity: identity
+             )
+
+    broadcast_in_thread =
+      Map.put(matter, "linked", [Map.put(thread_link, "has_broadcast", true)])
+
+    assert {:ok, {:handoff, _item, _msg}} =
+             ProactiveCheck.decide(interrupt_answer, broadcast_in_thread, @now, [],
+               member_identity: identity
+             )
+
+    broadcast_in_root_text =
+      Map.put(matter, "linked", [
+        put_in(thread_link, ["root", "text"], "<!channel> PR #418 needs review")
+      ])
+
+    assert {:ok, {:handoff, _item, _msg}} =
+             ProactiveCheck.decide(interrupt_answer, broadcast_in_root_text, @now, [],
+               member_identity: identity
+             )
+
+    # Missing member identity fails open.
+    assert {:ok, {:handoff, _item, _msg}} =
+             ProactiveCheck.decide(interrupt_answer, matter, @now, [], member_identity: nil)
   end
 
   defp candidate(toolkit, facts) do

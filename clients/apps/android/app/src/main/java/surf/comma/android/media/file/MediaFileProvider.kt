@@ -9,6 +9,7 @@ import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
 import surf.comma.android.BuildConfig
+import surf.comma.android.chat.share.ShareImageSheet
 import surf.comma.android.core.CoreGraph
 import surf.comma.android.media.FileKinds
 import java.io.File
@@ -16,8 +17,9 @@ import java.io.FileNotFoundException
 
 /**
  * Hands downloaded attachments, read-only, to the app a file is opened with, one granted URI per file. It serves only
- * the client core's downloads, which FileProvider's paths cannot name (they are in the no-backup directory), and in a
- * debug build the media demo's samples. The video player plays only what it serves ([serves]).
+ * the client core's downloads, which FileProvider's paths cannot name (they are in the no-backup directory), the share
+ * card handed to the share sheet, and in a debug build the media demo's samples. The video player plays only what it
+ * serves ([serves]).
  */
 class MediaFileProvider : ContentProvider() {
     override fun onCreate() = true
@@ -68,6 +70,7 @@ class MediaFileProvider : ContentProvider() {
         /** The directories it serves, by the name their URIs start with. */
         private fun roots(context: Context): Map<String, File> = buildMap {
             put("downloads", CoreGraph.downloads(context))
+            put("share", ShareImageSheet.directory(context))
             if (BuildConfig.DEBUG) put("demo", File(context.cacheDir, "media-demo"))
         }
 

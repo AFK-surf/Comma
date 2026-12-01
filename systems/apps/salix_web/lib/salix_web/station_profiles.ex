@@ -52,14 +52,9 @@ defmodule SalixWeb.StationProfiles do
   account is lent to the sandbox (respecting a pinned `account_id`).
   """
   def sandbox_codex_platform?(tenant, account_id \\ nil) do
-    with {:ok, _tier} <- SalixWeb.StationLLM.tier(),
-         {:ok, accounts} <- SubscriptionStore.station_accounts(tenant) do
-      lent =
-        if is_binary(account_id),
-          do: Enum.filter(accounts, &(&1["id"] == account_id)),
-          else: accounts
-
-      not Enum.any?(lent, &(runtime(&1) == "codex"))
+    with {:ok, %{"station_runtime" => "codex"}} <- SalixWeb.StationLLM.tier(),
+         {:ok, accounts} <- SubscriptionStore.station_accounts(tenant, account_id) do
+      not Enum.any?(accounts, &(runtime(&1) == "codex"))
     else
       _ -> false
     end
@@ -97,17 +92,10 @@ defmodule SalixWeb.StationProfiles do
 
   # The authorization snapshot owns the account restriction. Never re-read a
   # stable Device here: a later generation may have a different account.
-  defp accounts(tenant, owner) do
-    with {:ok, accounts} <- SubscriptionStore.station_accounts(tenant) do
-      case owner do
-        %{"owner" => "coding_task", "account_id" => id} when is_binary(id) ->
-          {:ok, Enum.filter(accounts, &(&1["id"] == id))}
+  defp accounts(tenant, %{"owner" => "coding_task", "account_id" => id}),
+    do: SubscriptionStore.station_accounts(tenant, id)
 
-        _ ->
-          {:ok, accounts}
-      end
-    end
-  end
+  defp accounts(tenant, _owner), do: SubscriptionStore.station_accounts(tenant)
 
   @doc "Sends the station of `connection` the profiles it uses."
   def push(%{connector_run_id: run} = connection) do
@@ -175,7 +163,7 @@ defmodule SalixWeb.StationProfiles do
   defp platform(%{owner_user_id: _member}), do: []
 
   defp platform(%{tenant_id: tenant} = connection) do
-    with {:ok, template} <- SalixWeb.StationLLM.tier(),
+    with {:ok, %{"station_runtime" => runtime} = template} <- SalixWeb.StationLLM.tier(),
          {:ok, token} <-
            SalixWeb.StationLLM.token(connection) do
       name = template["name"]
@@ -190,13 +178,13 @@ defmodule SalixWeb.StationProfiles do
           "name" => name,
           "profile" => %{
             "name" => name,
-            "runtime" => "codex",
+            "runtime" => runtime,
             "credential" => "api_key",
             "source" => "custom",
             "endpoint" =>
               String.trim_trailing(SalixWeb.Application.public_base_url(), "/") <>
                 SalixWeb.StationLLM.base_path(),
-            "protocol" => "responses",
+            "protocol" => template["provider_config"]["protocol"],
             "model" => template["model"],
             "models" => [template["model"]],
             "key" => token

@@ -471,6 +471,34 @@ it("a sandbox Task without a repository shows its sandbox and terminal, and no r
   expect(environment.getByTestId("task-panel-coding-terminal")).toBeTruthy();
 });
 
+it.each([
+  ["starting", /^Getting the sandbox ready…$/],
+  ["ended", /^The session has ended\.$/],
+  ["stopped", /^Shut down while idle\. Reply to continue\.$/],
+  ["lost", /^The session stopped\. Reply to start it again\.$/],
+])(
+  "says a sandbox Task without a repository is %s, with no repository or branch",
+  async (state, hint) => {
+    const core = panelCore(() => null);
+    render(
+      core.wrap(
+        <TaskDetailsPanel
+          activityWorking={false}
+          coding={{ workspaceId: "w1", taskId: "cnv_1" }}
+          conversation={conversation}
+          groupId="grp_1"
+          labeled={false}
+          open
+          run={{ ...run(state), place: { kind: "sandbox", state } }}
+        />
+      )
+    );
+    await flush();
+
+    expect(screen.getByTestId("task-panel-sandbox-hint")).toHaveTextContent(hint);
+  }
+);
+
 it("says what to do when the sandbox is gone, and still makes the pull request of the branch it pushed", async () => {
   const core = panelCore((name) => {
     if (name === "coding.changes") return changes("github");

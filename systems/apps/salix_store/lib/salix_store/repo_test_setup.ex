@@ -61,7 +61,7 @@ defmodule SalixStore.RepoTestSetup do
       )
 
       Repo.query!(
-        "TRUNCATE runtime_subscription_bindings, meeting_calendar_settings, triage_record_body_sizes, subscription_accounts, subscription_oauth_attempts"
+        "TRUNCATE runtime_subscription_bindings, meeting_calendar_settings, triage_record_body_sizes, subscription_accounts, subscription_oauth_attempts, organization_drive_files"
       )
 
       Repo.query!(

@@ -22,6 +22,8 @@ defmodule Comma.TeamWorkspacesTest do
     Workspaces
   }
 
+  alias SalixStore.Ids
+
   setup do
     :ok = Ecto.Adapters.SQL.Sandbox.checkout(BillingCore.Repo)
     Ecto.Adapters.SQL.Sandbox.mode(BillingCore.Repo, {:shared, self()})
@@ -65,14 +67,16 @@ defmodule Comma.TeamWorkspacesTest do
   test "provision_for_member, list_for_user ordering (standard always first), and bootstrap isolation" do
     user = create_user!("team_order")
     org_b = unique("org_b")
+    org_b_tenant = Ids.new_tenant_id()
     org_a = unique("org_a")
+    org_a_tenant = Ids.new_tenant_id()
 
     # Provision Team B BEFORE personal standard workspace to verify bootstrap & ordering
     assert {:ok, team_b} =
              TeamWorkspaces.provision_for_member(%{
                org_id: org_b,
                org_name: "Zeta Corp",
-               org_salix_tenant_id: "tnt_#{org_b}",
+               org_salix_tenant_id: org_b_tenant,
                bft_user_id: "bft_#{user["id"]}",
                comma_user_id: user["id"],
                binding_id: "bnd_b",
@@ -105,7 +109,7 @@ defmodule Comma.TeamWorkspacesTest do
              TeamWorkspaces.provision_for_member(%{
                org_id: org_a,
                org_name: "Alpha Inc",
-               org_salix_tenant_id: nil,
+               org_salix_tenant_id: org_a_tenant,
                bft_user_id: "bft_#{user["id"]}",
                comma_user_id: user["id"],
                binding_id: "bnd_a",
@@ -131,6 +135,7 @@ defmodule Comma.TeamWorkspacesTest do
   test "pre-provision suspension watermark prevents stale replay resurrection" do
     user = create_user!("watermark")
     org_id = unique("org_wm")
+    org_tenant_id = Ids.new_tenant_id()
     bft_uid = unique("bft_wm")
 
     # Suspension at version 2 arrives BEFORE any provision
@@ -151,6 +156,7 @@ defmodule Comma.TeamWorkspacesTest do
              TeamWorkspaces.provision_for_member(%{
                org_id: org_id,
                org_name: "Acme",
+               org_salix_tenant_id: org_tenant_id,
                bft_user_id: bft_uid,
                comma_user_id: user["id"],
                binding_id: "bnd_wm",
@@ -161,6 +167,7 @@ defmodule Comma.TeamWorkspacesTest do
              TeamWorkspaces.provision_for_member(%{
                org_id: org_id,
                org_name: "Acme",
+               org_salix_tenant_id: org_tenant_id,
                bft_user_id: bft_uid,
                comma_user_id: user["id"],
                binding_id: "bnd_wm",
@@ -172,6 +179,7 @@ defmodule Comma.TeamWorkspacesTest do
              TeamWorkspaces.provision_for_member(%{
                org_id: org_id,
                org_name: "Acme",
+               org_salix_tenant_id: org_tenant_id,
                bft_user_id: bft_uid,
                comma_user_id: user["id"],
                binding_id: "bnd_wm",
@@ -186,11 +194,13 @@ defmodule Comma.TeamWorkspacesTest do
     bob = create_user!("bob")
     carol = create_user!("carol")
     org_id = unique("org_susp")
+    org_tenant_id = Ids.new_tenant_id()
 
     {:ok, ws_a} =
       TeamWorkspaces.provision_for_member(%{
         org_id: org_id,
         org_name: "Corp",
+        org_salix_tenant_id: org_tenant_id,
         bft_user_id: "bft_alice",
         comma_user_id: alice["id"],
         binding_id: "bnd_a",
@@ -201,6 +211,7 @@ defmodule Comma.TeamWorkspacesTest do
       TeamWorkspaces.provision_for_member(%{
         org_id: org_id,
         org_name: "Corp",
+        org_salix_tenant_id: org_tenant_id,
         bft_user_id: "bft_bob",
         comma_user_id: bob["id"],
         binding_id: "bnd_b",
@@ -211,6 +222,7 @@ defmodule Comma.TeamWorkspacesTest do
       TeamWorkspaces.provision_for_member(%{
         org_id: org_id,
         org_name: "Corp",
+        org_salix_tenant_id: org_tenant_id,
         bft_user_id: "bft_carol",
         comma_user_id: carol["id"],
         binding_id: "bnd_c",
@@ -298,6 +310,7 @@ defmodule Comma.TeamWorkspacesTest do
     user = create_user!("acct_del")
     colleague = create_user!("acct_colleague")
     org_id = unique("org_del")
+    org_tenant_id = Ids.new_tenant_id()
 
     {:ok, boot} = WorkspaceBootstrap.ensure_default(user["id"])
     personal_ws_id = boot["workspace"]["id"]
@@ -307,6 +320,7 @@ defmodule Comma.TeamWorkspacesTest do
       TeamWorkspaces.provision_for_member(%{
         org_id: org_id,
         org_name: "Safe Corp",
+        org_salix_tenant_id: org_tenant_id,
         bft_user_id: "bft_del",
         comma_user_id: user["id"],
         binding_id: "bnd_del",
@@ -352,6 +366,7 @@ defmodule Comma.TeamWorkspacesTest do
     alice = create_user!("iso_alice")
     bob = create_user!("iso_bob")
     org_id = unique("org_iso")
+    org_tenant_id = Ids.new_tenant_id()
 
     {:ok, boot_a} = WorkspaceBootstrap.ensure_default(alice["id"])
     personal_a = activate_workspace!(boot_a["workspace"]["id"])
@@ -360,6 +375,7 @@ defmodule Comma.TeamWorkspacesTest do
       TeamWorkspaces.provision_for_member(%{
         org_id: org_id,
         org_name: "Iso Corp",
+        org_salix_tenant_id: org_tenant_id,
         bft_user_id: "bft_iso_a",
         comma_user_id: alice["id"],
         binding_id: "bnd_iso_a",
@@ -370,6 +386,7 @@ defmodule Comma.TeamWorkspacesTest do
       TeamWorkspaces.provision_for_member(%{
         org_id: org_id,
         org_name: "Iso Corp",
+        org_salix_tenant_id: org_tenant_id,
         bft_user_id: "bft_iso_b",
         comma_user_id: bob["id"],
         binding_id: "bnd_iso_b",
@@ -425,12 +442,14 @@ defmodule Comma.TeamWorkspacesTest do
     old_user = create_user!("rebind_old")
     new_user = create_user!("rebind_new")
     org_id = unique("org_rebind")
+    org_tenant_id = Ids.new_tenant_id()
     bft_uid = unique("bft_rebind")
 
     {:ok, old_ws} =
       TeamWorkspaces.provision_member_workspace(%{
         org_id: org_id,
         org_name: "Rebind Corp",
+        org_salix_tenant_id: org_tenant_id,
         bft_user_id: bft_uid,
         comma_user_id: old_user["id"],
         binding_id: "bnd_rebind_1",
@@ -444,6 +463,7 @@ defmodule Comma.TeamWorkspacesTest do
       TeamWorkspaces.provision_member_workspace(%{
         org_id: org_id,
         org_name: "Rebind Corp",
+        org_salix_tenant_id: org_tenant_id,
         bft_user_id: bft_uid,
         comma_user_id: new_user["id"],
         binding_id: "bnd_rebind_2",
@@ -501,6 +521,7 @@ defmodule Comma.TeamWorkspacesTest do
   test "concurrent first-write suspend(v3) vs provision(v2) converges to v3 suspend without resurrecting workspace" do
     user = create_user!("concurrent_wm")
     org_id = unique("org_conc")
+    org_tenant_id = Ids.new_tenant_id()
     bft_uid = unique("bft_conc")
 
     t_suspend =
@@ -519,6 +540,7 @@ defmodule Comma.TeamWorkspacesTest do
         TeamWorkspaces.provision_member_workspace(%{
           org_id: org_id,
           org_name: "Conc Corp",
+          org_salix_tenant_id: org_tenant_id,
           bft_user_id: bft_uid,
           comma_user_id: user["id"],
           binding_id: "bnd_conc_2",
@@ -553,11 +575,13 @@ defmodule Comma.TeamWorkspacesTest do
   test "same Comma user bound to different bft_user_id in same org gets independent workspace without mutating old seat" do
     user = create_user!("multi_bft")
     org_id = unique("org_multi_bft")
+    org_tenant_id = Ids.new_tenant_id()
 
     {:ok, ws1} =
       TeamWorkspaces.provision_member_workspace(%{
         org_id: org_id,
         org_name: "Multi BFT Corp",
+        org_salix_tenant_id: org_tenant_id,
         bft_user_id: "bft_first",
         comma_user_id: user["id"],
         binding_id: "bnd_mb_1",
@@ -577,6 +601,7 @@ defmodule Comma.TeamWorkspacesTest do
       TeamWorkspaces.provision_member_workspace(%{
         org_id: org_id,
         org_name: "Multi BFT Corp",
+        org_salix_tenant_id: org_tenant_id,
         bft_user_id: "bft_second",
         comma_user_id: user["id"],
         binding_id: "bnd_mb_2",
@@ -591,12 +616,14 @@ defmodule Comma.TeamWorkspacesTest do
   test "NotifyBftAccountDeleted fails closed when CftBridge is unconfigured and suspends Billing cap on confirmation" do
     user = create_user!("del_cap")
     org_id = unique("org_del_cap")
+    org_tenant_id = Ids.new_tenant_id()
     bft_uid = unique("bft_del_cap")
 
     {:ok, ws} =
       TeamWorkspaces.provision_member_workspace(%{
         org_id: org_id,
         org_name: "Del Cap Corp",
+        org_salix_tenant_id: org_tenant_id,
         bft_user_id: bft_uid,
         comma_user_id: user["id"],
         binding_id: "bnd_dc_1",
@@ -647,11 +674,13 @@ defmodule Comma.TeamWorkspacesTest do
     alice = create_user!("iso_a")
     bob = create_user!("iso_b")
     org_id = unique("org_iso")
+    org_tenant_id = Ids.new_tenant_id()
 
     {:ok, team_a} =
       TeamWorkspaces.provision_for_member(%{
         org_id: org_id,
         org_name: "Iso Corp",
+        org_salix_tenant_id: org_tenant_id,
         bft_user_id: "bft_iso_a",
         comma_user_id: alice["id"],
         binding_id: "bnd_iso_a",
@@ -662,6 +691,7 @@ defmodule Comma.TeamWorkspacesTest do
       TeamWorkspaces.provision_for_member(%{
         org_id: org_id,
         org_name: "Iso Corp",
+        org_salix_tenant_id: org_tenant_id,
         bft_user_id: "bft_iso_b",
         comma_user_id: bob["id"],
         binding_id: "bnd_iso_b",
@@ -708,11 +738,13 @@ defmodule Comma.TeamWorkspacesTest do
   test "MiniApps forbids put_link, reset_link, and resolve_link on real %Workspace{kind: team} struct" do
     alice = create_user!("mini_link")
     org_id = unique("org_mini")
+    org_tenant_id = Ids.new_tenant_id()
 
     {:ok, team_ws} =
       TeamWorkspaces.provision_for_member(%{
         org_id: org_id,
         org_name: "Mini Corp",
+        org_salix_tenant_id: org_tenant_id,
         bft_user_id: "bft_mini_a",
         comma_user_id: alice["id"],
         binding_id: "bnd_mini_a",
@@ -830,12 +862,14 @@ defmodule Comma.TeamWorkspacesTest do
     # 2. Same-version suspend replay rejects nil target_workspace_id when watermark named a workspace
     user = create_user!("r4_reactivate")
     org_id = unique("org_r4")
+    org_tenant_id = Ids.new_tenant_id()
     bft_uid = unique("bft_r4")
 
     {:ok, ws} =
       TeamWorkspaces.provision_for_member(%{
         org_id: org_id,
         org_name: "R4 Corp",
+        org_salix_tenant_id: org_tenant_id,
         bft_user_id: bft_uid,
         comma_user_id: user["id"],
         binding_id: "bnd_r4_1",
@@ -869,6 +903,7 @@ defmodule Comma.TeamWorkspacesTest do
       TeamWorkspaces.provision_for_member(%{
         org_id: org_id,
         org_name: "R4 Corp",
+        org_salix_tenant_id: org_tenant_id,
         bft_user_id: bft_uid,
         comma_user_id: user["id"],
         binding_id: "bnd_r4_3",
@@ -890,12 +925,14 @@ defmodule Comma.TeamWorkspacesTest do
     # 1. Workspace with "succeeded" convergence op reactivates directly to "active" without gen-2 op
     user = create_user!("r5_conv")
     org_id = unique("org_r5_conv")
+    org_tenant_id = Ids.new_tenant_id()
     bft_uid = unique("bft_r5_conv")
 
     {:ok, ws} =
       TeamWorkspaces.provision_for_member(%{
         org_id: org_id,
         org_name: "R5 Conv Corp",
+        org_salix_tenant_id: org_tenant_id,
         bft_user_id: bft_uid,
         comma_user_id: user["id"],
         binding_id: "bnd_r5_1",
@@ -961,6 +998,7 @@ defmodule Comma.TeamWorkspacesTest do
       TeamWorkspaces.provision_for_member(%{
         org_id: org_id,
         org_name: "R5 Conv Corp",
+        org_salix_tenant_id: org_tenant_id,
         bft_user_id: bft_uid,
         comma_user_id: user["id"],
         binding_id: "bnd_r5_3",
@@ -1061,6 +1099,7 @@ defmodule Comma.TeamWorkspacesTest do
     user_a = create_user!("r6_hist_a")
     user_b = create_user!("r6_hist_b")
     org_id = unique("org_r6_hist")
+    org_tenant_id = Ids.new_tenant_id()
     bft_uid = unique("bft_r6_hist")
 
     # Provision historical seat A at v1, then rebind to seat B at v2 (which suspends A), then suspend B at v3
@@ -1068,6 +1107,7 @@ defmodule Comma.TeamWorkspacesTest do
       TeamWorkspaces.provision_for_member(%{
         org_id: org_id,
         org_name: "R6 Hist Corp",
+        org_salix_tenant_id: org_tenant_id,
         bft_user_id: bft_uid,
         comma_user_id: user_a["id"],
         binding_id: "bnd_r6_same",
@@ -1078,6 +1118,7 @@ defmodule Comma.TeamWorkspacesTest do
       TeamWorkspaces.provision_for_member(%{
         org_id: org_id,
         org_name: "R6 Hist Corp",
+        org_salix_tenant_id: org_tenant_id,
         bft_user_id: bft_uid,
         comma_user_id: user_b["id"],
         binding_id: "bnd_r6_same",
@@ -1179,12 +1220,14 @@ defmodule Comma.TeamWorkspacesTest do
 
     user = create_user!("r7_stat")
     org_id = unique("org_r7_stat")
+    org_tenant_id = Ids.new_tenant_id()
     bft_uid = unique("bft_r7_stat")
 
     {:ok, ws} =
       TeamWorkspaces.provision_for_member(%{
         org_id: org_id,
         org_name: "R7 Station Corp",
+        org_salix_tenant_id: org_tenant_id,
         bft_user_id: bft_uid,
         comma_user_id: user["id"],
         binding_id: "bnd_r7_1",
@@ -1314,12 +1357,14 @@ defmodule Comma.TeamWorkspacesTest do
 
     user = create_user!("r9_same_sec")
     org_id = unique("org_r9_sec")
+    org_tenant_id = Ids.new_tenant_id()
     bft_uid = unique("bft_r9_sec")
 
     {:ok, ws} =
       TeamWorkspaces.provision_for_member(%{
         org_id: org_id,
         org_name: "R9 SameSec Corp",
+        org_salix_tenant_id: org_tenant_id,
         bft_user_id: bft_uid,
         comma_user_id: user["id"],
         binding_id: "bnd_r9_1",
@@ -1361,6 +1406,7 @@ defmodule Comma.TeamWorkspacesTest do
       TeamWorkspaces.provision_for_member(%{
         org_id: org_id,
         org_name: "R9 SameSec Corp",
+        org_salix_tenant_id: org_tenant_id,
         bft_user_id: bft_uid,
         comma_user_id: user["id"],
         binding_id: "bnd_r9_3",
@@ -1411,6 +1457,7 @@ defmodule Comma.TeamWorkspacesTest do
 
     parent = SystemsRuntime.Proc.self()
     org_id = unique("org_r10_conc")
+    org_tenant_id = Ids.new_tenant_id()
     bft_uid = unique("bft_r10_conc")
     device = String.duplicate("c3", 32)
     now = SystemsClock.system_time(:second)
@@ -1423,6 +1470,7 @@ defmodule Comma.TeamWorkspacesTest do
         TeamWorkspaces.provision_for_member(%{
           org_id: org_id,
           org_name: "R10 Conc Corp",
+          org_salix_tenant_id: org_tenant_id,
           bft_user_id: bft_uid,
           comma_user_id: user["id"],
           binding_id: "bnd_r10_1",
@@ -1587,6 +1635,7 @@ defmodule Comma.TeamWorkspacesTest do
     user = create_user!("r11_sched")
     {:ok, session} = Comma.Accounts.create_session(user["id"], [])
     org_id = unique("org_r11")
+    org_tenant_id = Ids.new_tenant_id()
     bft_uid = unique("bft_r11")
     device = String.duplicate("d4", 32)
 
@@ -1594,6 +1643,7 @@ defmodule Comma.TeamWorkspacesTest do
       TeamWorkspaces.provision_for_member(%{
         org_id: org_id,
         org_name: "R11 Corp",
+        org_salix_tenant_id: org_tenant_id,
         bft_user_id: bft_uid,
         comma_user_id: user["id"],
         binding_id: "bnd_r11_1",
@@ -1617,6 +1667,7 @@ defmodule Comma.TeamWorkspacesTest do
       TeamWorkspaces.provision_for_member(%{
         org_id: org_id,
         org_name: "R11 Corp",
+        org_salix_tenant_id: org_tenant_id,
         bft_user_id: bft_uid,
         comma_user_id: user["id"],
         binding_id: "bnd_r11_3",
@@ -1628,7 +1679,14 @@ defmodule Comma.TeamWorkspacesTest do
     {:ok, reactivated_cred} =
       Comma.Stations.issue_credential(user, session, ws_rec.id, %{"device" => device})
 
-    # 2. Confirm AccountDeletion.schedule/2 in the SAME second via real production code flow
+    # 2. Confirm AccountDeletion.schedule/2 in the SAME second via real production code flow.
+    #    The User has a live Team Workspace, so deletion asks CFT whether they are a sole owner.
+    defmodule NoSoleOwnerBridge do
+      def sole_owner_orgs_for_comma_user(_comma_user_id), do: {:ok, []}
+    end
+
+    SystemsRuntime.put_env(:comma_core, :cft_bridge_mod, NoSoleOwnerBridge)
+
     {:ok, %{"challenge_id" => challenge_id, "code" => code}} =
       AccountDeletion.request_code(user["id"], %{})
 

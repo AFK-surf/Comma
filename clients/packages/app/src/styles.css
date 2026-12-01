@@ -7948,6 +7948,21 @@ button.comma-chat-attachment-pill:hover {
   box-shadow: inset 0 0 0 1px var(--color-border-error);
 }
 
+/* A task request that was declined never became a live Task: step the sent
+   bubble down from the active brand fill to a quiet neutral surface so it no
+   longer reads as an in-flight message. */
+.comma-chat-message-declined .comma-chat-user-bubble {
+  --comma-chat-user-bubble-background: var(--color-bg-tertiary);
+  --comma-chat-user-bubble-foreground: var(--color-text-secondary);
+  box-shadow: inset 0 0 0 var(--border-width-default) var(--color-border-primary);
+}
+
+/* Two-line notice under a declined request bubble: pin the 20px icon to the
+   title line instead of centering it across the title and detail. */
+.comma-task-request-declined-notice {
+  align-items: flex-start;
+}
+
 /* The frame is the shared chat notice card (`.comma-chat-notice-card`); the row
    only adds how it attaches to the message above it and how it arrives. A
    widget that failed to show attaches to its text answer the same way. */

@@ -67,7 +67,7 @@ export function createTaskSearch(deps: TaskSearchDeps): TaskSearch {
           client.search(workspace.groupId, query)
         );
         if (turn !== asked) return;
-        if (!read) return deps.onChooseWorkspace();
+        if (!read || "lost" in read) return deps.onChooseWorkspace();
         deps.onChange({
           query,
           loading: false,

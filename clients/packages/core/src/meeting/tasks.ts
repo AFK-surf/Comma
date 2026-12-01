@@ -66,6 +66,13 @@ import { meetingCommand } from "./ports.ts";
 /** Where the journal is kept on the device. */
 export const MEETING_JOURNAL_KEY = "meeting-tasks";
 
+/** Key prefix shared by manually started recordings (no OS meeting detector presence). */
+export const MANUAL_KEY_PREFIX = "manual:";
+
+export function isManualMeetingKey(key: string): boolean {
+  return key.startsWith(MANUAL_KEY_PREFIX);
+}
+
 export const meetingTaskReceiptSchema = lazySchema(() =>
   z.object({
     group_id: z.string(),
@@ -226,8 +233,14 @@ type Command =
   | { kind: "checkpoint"; job: MeetingOutputJob; reply: Reply<void> }
   /** An archive worker ended its job. */
   | { kind: "archived"; job: MeetingOutputJob; end: MeetingOutputEnd }
-  /** The meetings present now: unrecorded Tasks of meetings no longer present are dismissed. */
-  | { kind: "settle"; meetings: readonly MeetingPresenceMeeting[] };
+  /** The meetings present now: stale unrecorded or orphaned manual Tasks are closed. */
+  | {
+      kind: "settle";
+      meetings: readonly MeetingPresenceMeeting[];
+      presenceAvailable: boolean;
+      captureKnown: boolean;
+      liveManualKey: string | undefined;
+    };
 
 /** The Task the server saved for `entry`, and the workspace that opens it. */
 function taskReference(entry: Entry): MeetingTaskReference | undefined {
@@ -243,6 +256,17 @@ function taskReference(entry: Entry): MeetingTaskReference | undefined {
 function closedWithoutAudio(entry: Entry): boolean {
   const phase = entry.receipt?.meeting.phase;
   return !entry.final && (phase === "dismissed" || phase === "discarded");
+}
+
+/** How an unfinalized meeting is closed without audio: unrecorded ones are dismissed, recorded ones discarded. */
+function closeAction(entry: Entry): "dismiss" | "discard" {
+  const phase = entry.receipt?.meeting.phase;
+  return entry.action === "recording" ||
+    entry.action === "paused" ||
+    phase === "recording" ||
+    phase === "paused"
+    ? "discard"
+    : "dismiss";
 }
 
 /**
@@ -261,7 +285,8 @@ function meetingTitle(
     hour: "numeric",
     minute: "2-digit",
   });
-  return meeting.kind === "browser" && !meeting.browserTabId
+  return (meeting.kind === "browser" && !meeting.browserTabId) ||
+    meeting.kind === "manual"
     ? messages.meeting_task_title({ time }, { locale })
     : messages.meeting_task_title_app({ app: meeting.name, time }, { locale });
 }
@@ -383,9 +408,22 @@ export class MeetingTasks {
    * The meetings present now. A Task entered for a meeting that ended unrecorded while nothing saw it end (Comma
    * quit, the Mac slept, the recorder showed an error, the account changed) is dismissed, so it does not stay in
    * progress. One left by a restart while its app still holds a meeting stays, for the continuity question.
+   * Manual recordings that are no longer live are dismissed (if unrecorded) or discarded (if interrupted mid-capture).
    */
-  settle(meetings: readonly MeetingPresenceMeeting[]): void {
-    if (!this.#closed) Queue.offerUnsafe(this.#commands, { kind: "settle", meetings });
+  settle(options: {
+    meetings: readonly MeetingPresenceMeeting[];
+    presenceAvailable: boolean;
+    captureKnown: boolean;
+    liveManualKey?: string | undefined;
+  }): void {
+    if (!this.#closed)
+      Queue.offerUnsafe(this.#commands, {
+        kind: "settle",
+        meetings: options.meetings,
+        presenceAvailable: options.presenceAvailable,
+        captureKnown: options.captureKnown,
+        liveManualKey: options.liveManualKey,
+      });
   }
 
   close(): void {
@@ -506,7 +544,12 @@ export class MeetingTasks {
           })
         );
       case "settle":
-        return this.#settle(command.meetings);
+        return this.#settle(
+          command.meetings,
+          command.presenceAvailable,
+          command.captureKnown,
+          command.liveManualKey
+        );
       case "archived":
         return Effect.gen({ self: this }, function* () {
           const { job, end } = command;
@@ -554,20 +597,37 @@ export class MeetingTasks {
       const account = this.account()!;
       // A restarted detector cannot prove continuity. Ask before reusing its old Task.
       // A replaced occurrence keeps its live presence key, which proves continuity.
+      // A restarted core adopting a live manual capture keeps its unique `manual:<now>:<seq>` key,
+      // which proves continuity without asking.
       const owned = new Set(this.#current.values());
-      const prior = replaced
-        ? undefined
-        : this.#entries.find(
-            (e) =>
-              e.account === account &&
-              e.app === meeting.name &&
-              !e.final &&
-              !closedWithoutAudio(e) &&
-              e.action !== "dismiss" &&
-              e.action !== "discard" &&
-              !owned.has(e.entry.occurrence_id)
-          );
-      let entry: Entry | undefined;
+      const exactManual =
+        !replaced && meeting.kind === "manual"
+          ? this.#entries.find(
+              (e) =>
+                e.account === account &&
+                e.key === meeting.key &&
+                !e.final &&
+                !closedWithoutAudio(e) &&
+                e.action !== "dismiss" &&
+                e.action !== "discard" &&
+                !owned.has(e.entry.occurrence_id)
+            )
+          : undefined;
+      const prior =
+        replaced || meeting.kind === "manual"
+          ? undefined
+          : this.#entries.find(
+              (e) =>
+                e.account === account &&
+                !isManualMeetingKey(e.key) &&
+                e.app === meeting.name &&
+                !e.final &&
+                !closedWithoutAudio(e) &&
+                e.action !== "dismiss" &&
+                e.action !== "discard" &&
+                !owned.has(e.entry.occurrence_id)
+            );
+      let entry: Entry | undefined = exactManual;
       if (prior) {
         // Main asks whether this is the app's previous meeting.
         const answer = yield* meetingCommand(this.#ports, "recover", {
@@ -660,7 +720,7 @@ export class MeetingTasks {
         if (action === "dismiss" || action === "discard") return null;
         entry = yield* this.#enter(meeting, entry);
       }
-      entry.action = action;
+      entry.action = action === "dismiss" ? closeAction(entry) : action;
       entry.version++;
       yield* this.#persist();
       this.#show(entry, "pending");
@@ -749,28 +809,45 @@ export class MeetingTasks {
     });
   }
 
-  #settle(meetings: readonly MeetingPresenceMeeting[]): Effect.Effect<void> {
+  #settle(
+    meetings: readonly MeetingPresenceMeeting[],
+    presenceAvailable: boolean,
+    captureKnown: boolean,
+    liveManualKey: string | undefined
+  ): Effect.Effect<void> {
     return Effect.gen({ self: this }, function* () {
       if (this.#ready()) return;
       const account = this.account();
       const owned = new Set(this.#current.values());
-      const stale = this.#entries.filter(
-        (e) =>
-          e.account === account &&
+      const stale: { entry: Entry; action: "dismiss" | "discard" }[] = [];
+      for (const e of this.#entries) {
+        if (e.account !== account || e.final || closedWithoutAudio(e)) continue;
+        if (isManualMeetingKey(e.key)) {
+          if (e.action === "dismiss" || e.action === "discard") continue;
+          const action = closeAction(e);
+          if (!captureKnown && action === "discard") continue;
+          if (liveManualKey === e.key) continue;
+          stale.push({ entry: e, action });
+          continue;
+        }
+        if (
+          presenceAvailable &&
           !e.action &&
-          !closedWithoutAudio(e) &&
           !meetings.some(
             (m) =>
               m.key === e.key || (m.name === e.app && !owned.has(e.entry.occurrence_id))
           )
-      );
+        ) {
+          stale.push({ entry: e, action: "dismiss" });
+        }
+      }
       if (stale.length === 0) return;
-      for (const entry of stale) {
-        entry.action = "dismiss";
+      for (const { entry, action } of stale) {
+        entry.action = action;
         entry.version++;
       }
       yield* this.#persist();
-      for (const entry of stale) yield* this.#syncQuietly(entry);
+      for (const { entry } of stale) yield* this.#syncQuietly(entry);
     }).pipe(Effect.ignore);
   }
 

@@ -1031,7 +1031,7 @@ export const ChatPanelMediaPlayer = ({
           {formatMediaTime(controller.currentTime)}
         </time>
         <span
-          className="chat-panel-media-progress-root @max-xxs:min-w-3xl @max-xxs:max-w-6xl"
+          className="chat-panel-media-progress-root @max-xxs:min-w-3xl"
           ref={progressRootElementRef}
           style={progressStyle}
         >

@@ -212,6 +212,8 @@ android {
             it.systemProperty("robolectric.dependency.dir", rootProject.layout.buildDirectory.dir("robolectric").get().asFile.path)
             // Background work runs where it is started (surf.comma.android.ui.Background).
             it.systemProperty("comma.background", "inline")
+            // 1,300+ Robolectric tests outgrew Gradle's default 512 MB test worker heap.
+            it.maxHeapSize = "1536m"
         }
     }
 }

@@ -94,7 +94,8 @@ defmodule SalixAgent.TaskPlace do
     do: write(tenant_id, group_id, fn _group, _current -> nil end)
 
   def put(tenant_id, group_id, place) do
-    with {:ok, value} <- normalize(place, group_id) do
+    with {:ok, value} <- normalize(place, group_id),
+         :ok <- cloud_place(value, group_id) do
       write(tenant_id, group_id, fn group, _current ->
         cond do
           value == @cloud_vm and SalixAgent.Sandboxes.cloud_vm_retired?(group) ->
@@ -112,6 +113,16 @@ defmodule SalixAgent.TaskPlace do
       end)
     end
   end
+
+  # A Team Workspace runs only in the cloud (`SalixAgent.TeamWorkspace`): its
+  # default place is Salix or a sandbox.
+  defp cloud_place(%{"kind" => kind}, group_id) when kind in ["station", "cloud_vm"] do
+    if SalixAgent.TeamWorkspace.cloud_only?(group_id),
+      do: {:error, :team_workspace_cloud_only},
+      else: :ok
+  end
+
+  defp cloud_place(_value, _group_id), do: :ok
 
   @doc """
   Store `value`, already a stored place, only while the Group has set none:

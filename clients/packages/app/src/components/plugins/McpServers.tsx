@@ -2,6 +2,7 @@ import { useCall, useTopic, type McpServer } from "@comma/core-client";
 import { useCommaMessages } from "@comma/i18n/react";
 import { Button } from "@comma/ui/components/Button";
 import { Dialog } from "@comma/ui/components/dialog";
+import { Dropdown } from "@comma/ui/components/dropdown";
 import { CubeIcon } from "@comma/ui/components/icons";
 import { InputField } from "@comma/ui/components/input";
 import { PluginDetailSection, PluginListItem } from "@comma/ui/components/plugins";
@@ -128,22 +129,25 @@ export function McpServers({ workspace }: { workspace: string }) {
   );
 }
 
-function AddMcpServerDialog({
+export function AddMcpServerDialog({
   onClose,
   workspace,
+  organization,
 }: {
   onClose(): void;
   workspace: string;
+  organization?: {
+    title: string;
+    description: string;
+    errorMessage(reason: unknown): string | undefined;
+  };
 }) {
   const call = useCall();
   const messages = useCommaMessages();
-  const [url, setUrl] = useState("");
-  const [name, setName] = useState("");
-  const [pending, setPending] = useState(false);
-  const [error, setError] = useState<string>();
-
-  const failure = (code: unknown) => {
-    switch (code) {
+  const failure = (reason: unknown) => {
+    const custom = organization?.errorMessage(reason);
+    if (custom) return custom;
+    switch ((reason as { code?: unknown } | null)?.code) {
       case "invalid_mcp_url":
         return messages.plugins_mcp_error_invalid_url();
       case "mcp_server_exists":
@@ -157,21 +161,66 @@ function AddMcpServerDialog({
     }
   };
 
+  return (
+    <McpServerFormDialog
+      title={organization?.title ?? messages.plugins_mcp_add()}
+      description={organization?.description ?? messages.plugins_mcp_add_description()}
+      submitLabel={organization?.title ?? messages.plugins_mcp_connect()}
+      pendingLabel={messages.plugins_mcp_connecting()}
+      onClose={onClose}
+      onSave={async ({ name, url }) => {
+        const answer = await call("mcpServer.add", {
+          workspace,
+          url,
+          ...(name ? { name } : {}),
+        });
+        if (answer.authorizationUrl)
+          await openNativePlatformExternalUrl(answer.authorizationUrl);
+      }}
+      errorMessage={failure}
+    />
+  );
+}
+
+type McpServerFields = { name: string; url: string; transport: string };
+
+export function McpServerFormDialog({
+  title,
+  description,
+  initial,
+  nameLabel,
+  transportLabel,
+  submitLabel,
+  pendingLabel,
+  onClose,
+  onSave,
+  errorMessage,
+}: {
+  title: string;
+  description?: string;
+  initial?: McpServerFields;
+  nameLabel?: string;
+  transportLabel?: string;
+  submitLabel: string;
+  pendingLabel: string;
+  onClose(): void;
+  onSave(fields: McpServerFields): Promise<unknown>;
+  errorMessage(reason: unknown): string;
+}) {
+  const messages = useCommaMessages();
+  const [url, setUrl] = useState(initial?.url ?? "");
+  const [name, setName] = useState(initial?.name ?? "");
+  const [transport, setTransport] = useState(initial?.transport ?? "");
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState<string>();
+
   const submit = () => {
     setPending(true);
     setError(undefined);
-    void call("mcpServer.add", {
-      workspace,
-      url: url.trim(),
-      ...(name.trim() ? { name: name.trim() } : {}),
-    })
-      .then(async (answer) => {
-        if (answer.authorizationUrl)
-          await openNativePlatformExternalUrl(answer.authorizationUrl);
-        onClose();
-      })
-      .catch((reason: { code?: unknown }) => {
-        setError(failure(reason.code));
+    void onSave({ url: url.trim(), name: name.trim(), transport })
+      .then(onClose)
+      .catch((reason: unknown) => {
+        setError(errorMessage(reason));
         setPending(false);
       });
   };
@@ -183,8 +232,8 @@ function AddMcpServerDialog({
       onOpenChange={(open) => {
         if (!open && !pending) onClose();
       }}
-      title={messages.plugins_mcp_add()}
-      description={messages.plugins_mcp_add_description()}
+      title={title}
+      {...(description ? { description } : {})}
       actions={[
         {
           label: messages.plugins_personal_source_cancel(),
@@ -193,11 +242,12 @@ function AddMcpServerDialog({
           onPress: onClose,
         },
         {
-          label: pending
-            ? messages.plugins_mcp_connecting()
-            : messages.plugins_mcp_connect(),
+          label: pending ? pendingLabel : submitLabel,
           hierarchy: "primary",
-          disabled: pending || url.trim() === "",
+          disabled:
+            pending ||
+            url.trim() === "" ||
+            (initial !== undefined && name.trim() === ""),
           onPress: submit,
         },
       ]}
@@ -217,10 +267,24 @@ function AddMcpServerDialog({
           autoComplete="off"
           className="w-full"
           disabled={pending}
-          label={messages.plugins_mcp_name()}
+          label={nameLabel ?? messages.plugins_mcp_name()}
           onChange={(event) => setName(event.target.value)}
           value={name}
         />
+        {transportLabel ? (
+          <Dropdown
+            ariaLabel={transportLabel}
+            label={transportLabel}
+            className="w-full"
+            disabled={pending}
+            value={transport}
+            onChange={setTransport}
+            items={[
+              { id: "streamable-http", label: "Streamable HTTP" },
+              { id: "sse", label: "SSE" },
+            ]}
+          />
+        ) : null}
         {error ? (
           <p className="m-0 text-sm text-error-primary" role="alert">
             {error}

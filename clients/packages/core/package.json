@@ -7,6 +7,7 @@
     ".": "./src/index.ts",
     "./contract": "./src/contract.ts",
     "./task-loop-filter": "./src/task-loop-filter.ts",
+    "./team-workspace-slug": "./src/team-workspace-slug.ts",
     "./node": "./src/hosts/node.ts",
     "./utility-protocol": "./src/hosts/utility-protocol.ts",
     "./web": "./src/hosts/web.ts",

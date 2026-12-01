@@ -4470,6 +4470,7 @@ defmodule CommaWeb.ProactiveMailTest do
 
     [_prefix, json] = String.split(content, "\n", parts: 2)
     payload = Jason.decode!(json)
+    assert payload["account_id"] == "slack"
     assert payload["decision"] == "signal"
     assert payload["research"] == research
     assert payload["execution"] == execution

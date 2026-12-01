@@ -63,6 +63,36 @@ function setup() {
 }
 
 describe("a desktop call to the Router", () => {
+  it("starts no call in a team workspace, nor in one the account does not have, before any request", async () => {
+    const t = setup();
+    t.host.api.on("GET", "/v1/comma/workspaces", {
+      data: [
+        { id: "wsp_1", group_id: "grp_1", name: "Main", kind: "standard" },
+        {
+          id: "wsp_team",
+          group_id: "grp_team",
+          name: "Team",
+          kind: "team",
+          org_name: "Acme",
+        },
+      ],
+    });
+    await t.time.pass(100);
+    for (const [workspace, code] of [
+      ["wsp_team", "forbidden"],
+      ["wsp_gone", "not_found"],
+    ] as const) {
+      const started = expect(
+        t.client.call("voiceCall.start", { workspace })
+      ).rejects.toMatchObject({ code });
+      await t.time.pass(100);
+      await started;
+      expect(t.call()).toMatchObject({ phase: "idle", workspace: null });
+    }
+    expect(t.host.api.requests.filter((r) => r.method === "POST")).toEqual([]);
+    expect(t.ops).toEqual([]);
+  });
+
   it("dials with a key of its own, talks once Salix answers, and deletes the key when hung up", async () => {
     const t = setup();
     await t.time.pass(100);

@@ -206,7 +206,8 @@ export class MeetingRecorderMain implements MeetingRecorderWindowProvider {
             handler: () =>
               deps.capture.start(input, {
                 platform:
-                  meeting.kind === "browser" && !meeting.browserTabId
+                  (meeting.kind === "browser" && !meeting.browserTabId) ||
+                  meeting.kind === "manual"
                     ? "Meeting"
                     : meeting.name,
                 archiveAtMs,

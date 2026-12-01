@@ -159,6 +159,10 @@ it("makes the Task in Comma's cloud when no machine is reached, with a model of 
                   serving: ["p2"],
                 },
               ],
+              cloudTaskModels: [
+                { id: "claude-opus-5-5", name: "Claude Opus 5.5", vendor: "anthropic" },
+                { id: "gpt-5.5", name: "GPT 5.5", vendor: "openai" },
+              ],
               agents: {
                 workspace_id: "w1",
                 agents: { router: {} },
@@ -237,6 +241,7 @@ it("makes a cloud Task with Comma's built-in model, sent as no model, where no p
           ? {
               ...workspaceModels,
               models: [],
+              cloudTaskModels: [{ id: null }],
               agents: {
                 workspace_id: "w1",
                 agents: { router: {} },
@@ -281,6 +286,10 @@ it('sends a catalog model whose id is "default" as that model, not as the built-
                   efforts: [],
                   serving: ["p1"],
                 },
+              ],
+              cloudTaskModels: [
+                { id: null },
+                { id: "default", name: "My endpoint", vendor: "openai" },
               ],
               agents: {
                 workspace_id: "w1",
@@ -332,9 +341,54 @@ const workspaceModels = {
       serving: ["p1"],
     },
   ],
+  cloudTaskModels: [
+    { id: "claude-opus-5-5", name: "Claude Opus 5.5", vendor: "anthropic" },
+  ],
   agents: null,
   error: false,
 };
+
+it("offers the cloud Task choices even when the Workspace has no profiles", async () => {
+  const cloudModel = { id: "gpt-5.5", name: "GPT 5.5", vendor: "openai" };
+  const core = createScriptedCore({
+    values: (topic) =>
+      topic.topic === "stations"
+        ? { workspace: "w1", loading: false, stations: [] }
+        : topic.topic === "models"
+          ? {
+              ...workspaceModels,
+              models: [{ ...cloudModel, efforts: [], serving: [] }],
+              cloudTaskModels: [{ id: null, explicit: true }, cloudModel],
+            }
+          : undefined,
+    calls: (name) => (name === "chat.startTask" ? cloudTask : null),
+  });
+  renderDialog(core);
+  await flush();
+
+  await user().click(screen.getByRole("button", { name: "Model" }));
+  const menu = within(screen.getByRole("menu"));
+  expect(menu.getAllByRole("menuitemradio").map((item) => item.textContent)).toEqual([
+    "Comma built-in",
+    "GPT 5.5",
+  ]);
+  await user().click(menu.getByRole("menuitemradio", { name: "GPT 5.5" }));
+  await user().type(
+    screen.getByRole("textbox", { name: "What should it do?" }),
+    "Plan the offsite"
+  );
+  await user().click(screen.getByRole("button", { name: "Create task" }));
+  await flush();
+
+  expect(core.sentTo("chat.startTask")).toEqual([
+    {
+      workspaceId: "w1",
+      key: expect.any(String),
+      model: { id: "gpt-5.5", name: "GPT 5.5" },
+      text: "Plan the offsite",
+    },
+  ]);
+});
 
 /** The window's hidden file input, as the composer's. */
 const fileInput = () =>
@@ -878,6 +932,39 @@ it("runs a coding session on the subscription and model chosen, or the runtime's
                 subscription("acct_work", "codex", "Work ChatGPT"),
                 subscription("acct_home", "codex", "Home ChatGPT"),
               ],
+              sandboxTaskRuns: [
+                {
+                  runtime: "codex",
+                  accountId: "acct_work",
+                  accountName: "Work ChatGPT",
+                },
+                {
+                  runtime: "codex",
+                  accountId: "acct_work",
+                  accountName: "Work ChatGPT",
+                  model: "gpt-5.6-sol",
+                  modelName: "GPT-5.6 Sol",
+                },
+                {
+                  runtime: "codex",
+                  accountId: "acct_work",
+                  accountName: "Work ChatGPT",
+                  model: "gpt-6-sol",
+                  modelName: "GPT-6 Sol",
+                },
+                {
+                  runtime: "codex",
+                  accountId: "acct_home",
+                  accountName: "Home ChatGPT",
+                },
+                {
+                  runtime: "codex",
+                  accountId: "acct_home",
+                  accountName: "Home ChatGPT",
+                  model: "gpt-5.6-sol",
+                },
+                { runtime: "claude" },
+              ],
               models: [
                 {
                   id: "gpt-5.6-sol",
@@ -934,12 +1021,10 @@ it("runs a coding session on the subscription and model chosen, or the runtime's
     "GPT-5.6 SolWork ChatGPT",
     "GPT-6 SolWork ChatGPT",
     "CodexHome ChatGPT",
-    "GPT-5.6 SolHome ChatGPT",
+    "gpt-5.6-solHome ChatGPT",
     "Claude Code",
   ]);
-  await user().click(
-    screen.getAllByRole("menuitemradio", { name: /GPT-5\.6 Sol/ })[1]!
-  );
+  await user().click(screen.getByRole("menuitemradio", { name: /gpt-5\.6-sol/ }));
 
   await user().type(
     screen.getByRole("textbox", { name: "What should it do?" }),
@@ -964,6 +1049,8 @@ it("offers a sandbox a runtime without its own subscription only where the accou
           ? {
               ...workspaceModels,
               models: [],
+              cloudTaskModels: [{ id: null }],
+              sandboxTaskRuns: [{ runtime: "codex" }],
               agents: {
                 workspace_id: "w1",
                 agents: {},
@@ -1012,6 +1099,8 @@ it("reads the models again as it opens, and holds a sandbox Task that nothing le
           ? {
               ...workspaceModels,
               models: [],
+              cloudTaskModels: [{ id: null }],
+              sandboxTaskRuns: [],
               agents: {
                 workspace_id: "w1",
                 agents: {},
@@ -1067,6 +1156,7 @@ it("as a request's card, declines it or accepts it with the chosen model", async
                   serving: ["p1"],
                 },
               ],
+              cloudTaskModels: [{ id: "gpt-5.5", name: "GPT 5.5", vendor: "openai" }],
             }
           : undefined,
     calls: (name, params) => {
@@ -1139,6 +1229,7 @@ it("as a request's card, accepts into Comma's cloud with the built-in Task model
           ? {
               ...workspaceModels,
               models: [],
+              cloudTaskModels: [{ id: null }],
               agents: {
                 workspace_id: "w1",
                 agents: { router: {} },
@@ -1862,6 +1953,10 @@ it("remembers Comma cloud or Comma station selections even when another station 
                   serving: ["p1"],
                 },
               ],
+              cloudTaskModels: [
+                ...workspaceModels.cloudTaskModels,
+                { id: "gpt-5.5", name: "GPT 5.5", vendor: "openai" },
+              ],
             }
           : undefined,
     calls: (name) =>
@@ -1949,4 +2044,35 @@ it("keeps New task preference separate from accepting a Task request", async () 
   expect(screen.getByRole("button", { name: "Machine" })).toHaveTextContent(
     "Acme Engineering"
   );
+});
+
+it("offers a Team Workspace's Tasks only the cloud: none of the person's machines, which it does not read", async () => {
+  const read: string[] = [];
+  const core = createScriptedCore({
+    onSubscribe: (topic) => read.push(String(topic.topic)),
+    values: (topic) =>
+      topic.topic === "workspaces"
+        ? {
+            status: "ready",
+            activeWorkspaceId: "w_team",
+            workspaces: [
+              { id: "w_team", groupId: "g_team", name: "Acme", kind: "team" },
+            ],
+          }
+        : topic.topic === "stations"
+          ? {
+              workspace: "w_team",
+              loading: false,
+              stations: [station("st_studio", "Studio", "online")],
+            }
+          : undefined,
+  });
+  renderDialog(core, "w_team");
+  await flush();
+  expect(read).not.toContain("stations");
+  expect(read).not.toContain("pluginStations");
+  await user().click(screen.getByRole("button", { name: "Machine" }));
+  await flush();
+  expect(screen.getByRole("menuitemradio", { name: "Comma cloud" })).toBeVisible();
+  expect(screen.queryByRole("menuitemradio", { name: /Studio/ })).toBeNull();
 });

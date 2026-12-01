@@ -63,7 +63,7 @@ defmodule CommaWeb.HomeMail do
          },
          "monitors" => Enum.map(monitors, &monitor/1),
          "sources" => entries,
-         # Whether the owner used the desktop App in the last ten minutes.
+         # Whether the owner used the desktop App in the last three minutes.
          "app_active" => Comma.Accounts.present?(user["id"]),
          # Where a notify also reaches the owner while the App is not in use.
          "personal_targets" => CommaWeb.ProactiveDelivery.personal_targets(workspace, user["id"]),
@@ -94,7 +94,7 @@ defmodule CommaWeb.HomeMail do
   defp budget({:closed, next_at}), do: %{"remaining" => 0, "next_at" => next_at}
 
   def action(user, session, group, args) do
-    with {:ok, _workspace, ctx, home} <- authorize(user, session, group) do
+    with {:ok, workspace, ctx, home} <- authorize(user, session, group) do
       case args["action"] do
         "source" ->
           source_action(ctx, home, args)
@@ -103,13 +103,37 @@ defmodule CommaWeb.HomeMail do
           draft_action(user, session, ctx, home, args) |> changed(group, user)
 
         action when action in ~w(snooze handled resume link_task notify quiet) ->
-          mutate(ctx, home, args) |> changed(group, user)
+          mutate(ctx, home, args)
+          |> maybe_enqueue_unread_fallback(workspace, user, home, args)
+          |> changed(group, user)
 
         _ ->
           {:error, :invalid_mail_action}
       end
     end
   end
+
+  defp maybe_enqueue_unread_fallback(
+         {:ok, entry} = result,
+         workspace,
+         user,
+         home,
+         %{"action" => "notify"} = args
+       ) do
+    _ =
+      CommaWeb.ProactiveUnreadFallback.maybe_enqueue(
+        workspace,
+        user["id"],
+        home,
+        args["key"],
+        entry,
+        args["request_id"]
+      )
+
+    result
+  end
+
+  defp maybe_enqueue_unread_fallback(result, _workspace, _user, _home, _args), do: result
 
   # A changed matter changes the owner's notebook.
   defp changed({:ok, _} = result, group, user) do

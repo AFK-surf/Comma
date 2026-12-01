@@ -1,3 +1,4 @@
+import { getWorkspaceCapabilities } from "@comma/core/contract";
 /* oxlint-disable jsx-a11y/prefer-tag-over-role -- A source's Routine cards are one labelled group of actions, not a form, so fieldset does not fit. */
 import { uiClock } from "@comma/ui/clock";
 import { RoutinesCleared } from "./RoutinesCleared";
@@ -214,8 +215,9 @@ export const RecommendationRail = memo(function RecommendationRail({
   const initialLoading = !envelope && !error && !isRefreshing;
   const workspacesValue = useWorkspaces(active);
   const workspaceReady = workspacesValue?.status === "ready";
-  const isTeamWorkspace =
-    workspacesValue?.workspaces.find((w) => w.id === workspaceId)?.kind === "team";
+  const isTeamWorkspace = !getWorkspaceCapabilities(
+    workspacesValue?.workspaces.find((w) => w.id === workspaceId) ?? {}
+  ).has("personalRecommendations");
   useEffect(() => {
     if (!active || !envelope || !workspaceReady) return;
     if (

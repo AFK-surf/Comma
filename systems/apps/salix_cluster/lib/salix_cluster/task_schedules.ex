@@ -30,9 +30,12 @@ defmodule SalixCluster.TaskSchedules do
   alias SalixIM.{
     ConversationServer,
     Conversations,
+    ShareMention,
     TaskCalendarChanges,
     TaskConversationInput
   }
+
+  alias SalixIM.Ports.AgentWorkspace
 
   alias SalixStore.Ids
 
@@ -40,9 +43,17 @@ defmodule SalixCluster.TaskSchedules do
 
   def create_task_conversation(group_id, delegator_agent_id, target_agent_id, attrs)
       when is_map(attrs) do
+    {upload_source_agent_id, attrs} = Map.pop(attrs, "carry_uploads_from_agent_id")
     attrs = stringify(attrs)
 
-    with {:ok, command} <- command(attrs["content"]),
+    upload_source_agent_id =
+      if is_map(get_in(attrs, ["conversation_metadata", "collaboration"])) and
+           is_binary(upload_source_agent_id) and
+           upload_source_agent_id != "",
+         do: upload_source_agent_id,
+         else: nil
+
+    with {:ok, _command} <- command(attrs["content"]),
          {:ok, conversation_id, attrs} <-
            ConversationServer.reserve_task_conversation(
              group_id,
@@ -50,6 +61,14 @@ defmodule SalixCluster.TaskSchedules do
              target_agent_id,
              attrs
            ),
+         {:ok, attrs} <-
+           carry_collaboration_uploads(
+             upload_source_agent_id,
+             target_agent_id,
+             conversation_id,
+             attrs
+           ),
+         {:ok, command} <- command(attrs["content"]),
          {:ok, schedule} <-
            schedule_for_task_create(
              group_id,
@@ -82,6 +101,50 @@ defmodule SalixCluster.TaskSchedules do
       end
     end
   end
+
+  defp carry_collaboration_uploads(source_agent_id, target_agent_id, conversation_id, attrs)
+       when is_binary(source_agent_id) and source_agent_id != "" do
+    content = attrs["content"] || ""
+    paths = ShareMention.upload_paths(content)
+
+    Enum.reduce_while(paths, {:ok, content}, fn path, {:ok, acc_content} ->
+      case Regex.run(~r/\A\/uploads\/([A-Za-z0-9_-]{22})-([A-Za-z0-9._-]{1,255})\z/, path) do
+        [_whole, token, name] ->
+          prefix =
+            "u_" <>
+              (:crypto.hash(:sha256, token)
+               |> binary_part(0, 10)
+               |> Base.encode16(case: :lower))
+
+          dest = "/task/" <> conversation_id <> "/uploads/" <> prefix <> "-" <> name
+
+          with {:ok, ref} <- AgentWorkspace.file_ref(source_agent_id, path),
+               {:ok, _file} <- AgentWorkspace.put_ref(target_agent_id, dest, ref) do
+            rewritten =
+              String.replace(
+                acc_content,
+                "(workspace file: #{path})",
+                "(workspace file: #{dest})"
+              )
+
+            {:cont, {:ok, rewritten}}
+          else
+            {:error, reason} ->
+              {:halt, {:error, {:upload, path, reason}}}
+          end
+
+        nil ->
+          {:halt, {:error, {:upload, path, :invalid_path}}}
+      end
+    end)
+    |> case do
+      {:ok, rewritten} -> {:ok, Map.put(attrs, "content", rewritten)}
+      {:error, _reason} = error -> error
+    end
+  end
+
+  defp carry_collaboration_uploads(_source_agent_id, _target_agent_id, _conversation_id, attrs),
+    do: {:ok, attrs}
 
   defp finish_task_create(group_id, conversation_id, schedule, schedule_attrs, result) do
     case ensure_schedule_definition(

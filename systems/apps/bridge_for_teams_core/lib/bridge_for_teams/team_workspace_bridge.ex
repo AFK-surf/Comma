@@ -16,7 +16,21 @@ defmodule BridgeForTeams.TeamWorkspaceBridge do
   import Ecto.Query
 
   alias BillingCore.TeamWorkspacePools
-  alias BridgeForTeams.{Agents, Memberships, Orgs, Projects, Repo}
+
+  alias BridgeForTeams.{
+    Agents,
+    Memberships,
+    Orgs,
+    Projects,
+    Repo,
+    SelfServeTeamWorkspace,
+    TeamWorkspaceAdminAuth,
+    TeamWorkspaceAdminGeneral,
+    TeamWorkspaceAdminMembers,
+    TeamWorkspaceAdminRead,
+    TeamWorkspaceProjection
+  }
+
   alias BridgeForTeams.Ports.CommaTeamWorkspace
   alias BridgeForTeams.Salix.Client, as: SalixClient
 
@@ -32,6 +46,40 @@ defmodule BridgeForTeams.TeamWorkspaceBridge do
   }
 
   alias BridgeForTeams.Workers.TeamWorkspaceSync
+
+  # Per Comma user; about one check per keystroke pause while typing a name.
+  @slug_check_burst 30
+  @slug_check_rate 0.5
+
+  @doc """
+  Check whether `slug` can name a new Team Workspace organization, for a
+  signed-in Comma user. Rate limited per user (Redis, fails closed).
+  """
+  @spec check_org_slug_availability(String.t(), term()) ::
+          {:ok,
+           %{
+             slug: String.t(),
+             available: boolean(),
+             reason: nil | :invalid_format | :reserved | :taken
+           }}
+          | {:error, :rate_limited | :rate_limiter_unavailable | :invalid_params}
+  def check_org_slug_availability(comma_user_id, slug)
+      when is_binary(comma_user_id) and comma_user_id != "" do
+    with {:ok, _remaining} <-
+           BridgeForTeams.RateLimit.hit({:org_slug_check, comma_user_id}, 1,
+             burst: @slug_check_burst,
+             rate: @slug_check_rate
+           ) do
+      slug = BridgeForTeams.OrgSlug.normalize(slug)
+
+      case Orgs.check_slug_availability(slug) do
+        {:ok, :available} -> {:ok, %{slug: slug, available: true, reason: nil}}
+        {:error, reason} -> {:ok, %{slug: slug, available: false, reason: reason}}
+      end
+    end
+  end
+
+  def check_org_slug_availability(_comma_user_id, _slug), do: {:error, :invalid_params}
 
   @doc """
   Claim all `pending_signup` (or unclaimed `pending_acceptance`) bindings whose
@@ -52,19 +100,21 @@ defmodule BridgeForTeams.TeamWorkspaceBridge do
             on: o.id == b.org_id,
             join: m in OrgMembership,
             on: m.org_id == b.org_id and m.user_id == b.user_id,
+            left_join: inviter in User,
+            on: inviter.id == b.bound_by_user_id,
             where:
               b.comma_email == ^normalized and
                 b.status in ["pending_signup", "pending_acceptance"] and
                 (is_nil(b.comma_user_id) or b.comma_user_id == ^comma_user_id),
             order_by: [asc: b.created_at, asc: b.id],
-            select: {b, o}
+            select: {b, o, inviter}
           )
           |> Repo.all()
 
         claimed =
-          Enum.reduce(candidates, [], fn {binding, org}, acc ->
+          Enum.reduce(candidates, [], fn {binding, org, inviter}, acc ->
             case claim_one(binding, comma_user_id, normalized) do
-              {:ok, updated} -> [invitation_dto(updated, org) | acc]
+              {:ok, updated} -> [invitation_dto(updated, org, inviter) | acc]
               {:error, _reason} -> acc
             end
           end)
@@ -86,13 +136,15 @@ defmodule BridgeForTeams.TeamWorkspaceBridge do
         on: o.id == b.org_id,
         join: m in OrgMembership,
         on: m.org_id == b.org_id and m.user_id == b.user_id,
+        left_join: inviter in User,
+        on: inviter.id == b.bound_by_user_id,
         where:
           b.comma_user_id == ^comma_user_id and b.status in ["pending_acceptance", "provisioning"],
         order_by: [asc: b.created_at, asc: b.id],
-        select: {b, o}
+        select: {b, o, inviter}
       )
       |> Repo.all()
-      |> Enum.map(fn {binding, org} -> invitation_dto(binding, org) end)
+      |> Enum.map(fn {binding, org, inviter} -> invitation_dto(binding, org, inviter) end)
 
     {:ok, invitations}
   end
@@ -575,6 +627,289 @@ defmodule BridgeForTeams.TeamWorkspaceBridge do
 
   def send_to_swarm(_, _, _, _), do: {:error, :invalid_send_params}
 
+  @doc """
+  Live org authorization of a Comma principal acting through its Team
+  Workspace. Delegates to `BridgeForTeams.TeamWorkspaceAdminAuth` and returns
+  a plain-data context. `opts` accepts `:request_id` and `:operation`
+  (the audited name of a `:manage_tenant_config` write).
+  """
+  @spec authorize_org_action(map(), map(), atom() | String.t(), map()) ::
+          {:ok, map()} | {:error, term()}
+  def authorize_org_action(principal, org_ref, capability, opts) when is_map(opts) do
+    with {:ok, ctx} <-
+           TeamWorkspaceAdminAuth.authorize_org_action(
+             principal,
+             org_ref,
+             capability,
+             admin_auth_opts(opts)
+           ) do
+      {:ok, TeamWorkspaceAdminAuth.context_dto(ctx)}
+    end
+  end
+
+  def authorize_org_action(_, _, _, _), do: {:error, :invalid_principal}
+
+  @doc "Live org context of a Comma principal without a role check (plain data)."
+  @spec resolve_member_context(map(), map()) :: {:ok, map()} | {:error, term()}
+  def resolve_member_context(principal, org_ref) do
+    with {:ok, ctx} <- TeamWorkspaceAdminAuth.resolve_member_context(principal, org_ref) do
+      {:ok, TeamWorkspaceAdminAuth.context_dto(ctx)}
+    end
+  end
+
+  # ---- member writes from a Team Workspace (`TeamWorkspaceAdminMembers`) ----
+  # Each authorizes `:manage_members` live and writes in one transaction.
+  # `opts` accepts `:request_id`.
+
+  @doc "Invite a person to the org and a Team Workspace in one step."
+  @spec invite_team_member(map(), map(), map(), map()) :: {:ok, map()} | {:error, term()}
+  def invite_team_member(principal, org_ref, params, opts) when is_map(opts),
+    do: TeamWorkspaceAdminMembers.invite_member(principal, org_ref, params, admin_auth_opts(opts))
+
+  def invite_team_member(_, _, _, _), do: {:error, :invalid_params}
+
+  @doc "Change a member's org role (owner transfer included)."
+  @spec update_team_member_role(map(), map(), String.t(), String.t(), map()) ::
+          {:ok, map()} | {:error, term()}
+  def update_team_member_role(principal, org_ref, bft_user_id, role, opts) when is_map(opts),
+    do:
+      TeamWorkspaceAdminMembers.update_member_role(
+        principal,
+        org_ref,
+        bft_user_id,
+        role,
+        admin_auth_opts(opts)
+      )
+
+  def update_team_member_role(_, _, _, _, _), do: {:error, :invalid_params}
+
+  @doc "Set a member's monthly Team Workspace credit cap."
+  @spec update_team_member_cap(map(), map(), String.t(), map(), map()) ::
+          {:ok, map()} | {:error, term()}
+  def update_team_member_cap(principal, org_ref, bft_user_id, params, opts) when is_map(opts),
+    do:
+      TeamWorkspaceAdminMembers.update_member_cap(
+        principal,
+        org_ref,
+        bft_user_id,
+        params,
+        admin_auth_opts(opts)
+      )
+
+  def update_team_member_cap(_, _, _, _, _), do: {:error, :invalid_params}
+
+  @doc "Suspend a member's Team Workspace and keep their org membership."
+  @spec unbind_team_member_workspace(map(), map(), String.t(), map()) ::
+          {:ok, map()} | {:error, term()}
+  def unbind_team_member_workspace(principal, org_ref, bft_user_id, opts) when is_map(opts),
+    do:
+      TeamWorkspaceAdminMembers.unbind_member_workspace(
+        principal,
+        org_ref,
+        bft_user_id,
+        admin_auth_opts(opts)
+      )
+
+  def unbind_team_member_workspace(_, _, _, _), do: {:error, :invalid_params}
+
+  @doc "Remove a member from the org (their Team Workspace is suspended)."
+  @spec remove_team_member(map(), map(), String.t(), map()) :: {:ok, map()} | {:error, term()}
+  def remove_team_member(principal, org_ref, bft_user_id, opts) when is_map(opts),
+    do:
+      TeamWorkspaceAdminMembers.remove_member(
+        principal,
+        org_ref,
+        bft_user_id,
+        admin_auth_opts(opts)
+      )
+
+  def remove_team_member(_, _, _, _), do: {:error, :invalid_params}
+
+  @doc """
+  The org icon data URL, or nil when the org has none. Display data for
+  Comma's Team Workspace icon endpoint, which authorizes the caller first.
+  """
+  @spec get_org_icon(term()) :: {:ok, String.t() | nil} | {:error, :not_found}
+  def get_org_icon(org_id) when is_binary(org_id) do
+    with {:ok, uuid} <- Ecto.UUID.cast(org_id),
+         {icon} <- Repo.one(from o in Organization, where: o.id == ^uuid, select: {o.icon}) do
+      {:ok, icon}
+    else
+      _ -> {:error, :not_found}
+    end
+  end
+
+  def get_org_icon(_org_id), do: {:error, :not_found}
+
+  @doc "Find or create the BFT user for a registered Comma principal's verified email."
+  @spec find_or_create_bft_user_for_comma_user(map()) :: {:ok, map()} | {:error, term()}
+  def find_or_create_bft_user_for_comma_user(principal) do
+    case TeamWorkspaceAdminAuth.find_or_create_bft_user_for_comma_user(principal) do
+      {:ok, %User{} = user} -> {:ok, %{bft_user_id: user.id, email: user.email}}
+      {:error, %Ecto.Changeset{}} -> {:error, :invalid_bft_user}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  @doc """
+  Create (or resume) a self-serve Organization and the caller's Team Comma
+  Workspace in it. Delegates to `BridgeForTeams.SelfServeTeamWorkspace`.
+  """
+  @spec create_self_serve_team_workspace(map(), map()) :: {:ok, map()} | {:error, atom()}
+  def create_self_serve_team_workspace(principal, params)
+      when is_map(principal) and is_map(params),
+      do: SelfServeTeamWorkspace.create_team_workspace(principal, params)
+
+  def create_self_serve_team_workspace(_principal, _params), do: {:error, :invalid_params}
+
+  @doc "Organizations whose only owner is this Comma user (blocks account deletion)."
+  @spec sole_owner_orgs_for_comma_user(String.t()) :: {:ok, [map()]} | {:error, atom()}
+  def sole_owner_orgs_for_comma_user(comma_user_id),
+    do: SelfServeTeamWorkspace.sole_owner_orgs_for_comma_user(comma_user_id)
+
+  @doc """
+  Update the caller's org profile (`TeamWorkspaceAdminGeneral.update_org_general/4`).
+  `opts` accepts `:request_id`.
+  """
+  @spec update_org_general(map(), map(), map(), map()) :: {:ok, map()} | {:error, term()}
+  def update_org_general(principal, org_ref, attrs, opts) when is_map(opts),
+    do:
+      TeamWorkspaceAdminGeneral.update_org_general(
+        principal,
+        org_ref,
+        attrs,
+        admin_auth_opts(opts)
+      )
+
+  def update_org_general(_, _, _, _), do: {:error, :invalid_principal}
+
+  @doc """
+  Update the caller's org model policy (`TeamWorkspaceAdminGeneral.update_org_models/4`).
+  `opts` accepts `:request_id`.
+  """
+  @spec update_org_models(map(), map(), map(), map()) :: {:ok, map()} | {:error, term()}
+  def update_org_models(principal, org_ref, attrs, opts) when is_map(opts),
+    do:
+      TeamWorkspaceAdminGeneral.update_org_models(
+        principal,
+        org_ref,
+        attrs,
+        admin_auth_opts(opts)
+      )
+
+  def update_org_models(_, _, _, _), do: {:error, :invalid_principal}
+
+  @doc """
+  Team Workspace settings overview of the caller's org (plain data). Delegates
+  to `BridgeForTeams.TeamWorkspaceAdminRead.org_overview/3`, which authorizes
+  `:read_org` live. `opts` accepts `:request_id`.
+  """
+  @spec get_team_admin_overview(map(), map(), map()) :: {:ok, map()} | {:error, term()}
+  def get_team_admin_overview(principal, org_ref, opts) when is_map(opts),
+    do: TeamWorkspaceAdminRead.org_overview(principal, org_ref, admin_auth_opts(opts))
+
+  def get_team_admin_overview(_, _, _), do: {:error, :invalid_principal}
+
+  @doc "One page of the caller's org member directory (`TeamWorkspaceAdminRead.list_org_members/4`)."
+  @spec list_team_admin_members(map(), map(), map(), map()) :: {:ok, map()} | {:error, term()}
+  def list_team_admin_members(principal, org_ref, params, opts)
+      when is_map(params) and is_map(opts),
+      do:
+        TeamWorkspaceAdminRead.list_org_members(principal, org_ref, params, admin_auth_opts(opts))
+
+  def list_team_admin_members(_, _, _, _), do: {:error, :invalid_page}
+
+  @doc "The caller's org icon bytes (`TeamWorkspaceAdminRead.org_icon/3`)."
+  @spec get_team_admin_icon(map(), map(), map()) :: {:ok, map()} | {:error, term()}
+  def get_team_admin_icon(principal, org_ref, opts) when is_map(opts),
+    do: TeamWorkspaceAdminRead.org_icon(principal, org_ref, admin_auth_opts(opts))
+
+  def get_team_admin_icon(_, _, _), do: {:error, :invalid_principal}
+
+  @doc """
+  The Comma principal leaves the org of its Team Workspace (self-leave).
+
+  One transaction authorizes `:leave_org` under the org row lock, removes the
+  live `OrgMembership` with a `self_leave` audit row, and suspends the
+  binding (`binding_version` bump and durable `TeamWorkspaceSync` row). The
+  Comma Workspace is suspended online after commit; when that fails, the
+  outbox row converges it and `sync` is `"pending_sync"`. The suspended
+  Workspace keeps its data, and a later re-invite reactivates it.
+
+  The org's only owner gets `{:error, :sole_owner_must_transfer}` and nothing
+  changes. `opts` accepts `:request_id`.
+  """
+  @spec leave_org(map(), map(), map()) ::
+          {:ok,
+           %{
+             status: String.t(),
+             org_id: String.t(),
+             workspace_id: String.t(),
+             binding_id: String.t(),
+             binding_version: pos_integer(),
+             sync: String.t()
+           }}
+          | {:error, term()}
+  def leave_org(principal, org_ref, opts) when is_map(opts) do
+    case TeamWorkspaceAdminAuth.run_org_action(
+           principal,
+           org_ref,
+           :leave_org,
+           &leave_org_in_tx/1,
+           [lock_org: true] ++ admin_auth_opts(opts)
+         ) do
+      {:ok, {left, removal}} ->
+        sync = Memberships.settle_org_member_removal(removal)
+        {:ok, Map.put(left, :sync, Atom.to_string(sync))}
+
+      {:error, :last_owner} ->
+        {:error, :sole_owner_must_transfer}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  def leave_org(_, _, _), do: {:error, :invalid_principal}
+
+  defp leave_org_in_tx(ctx) do
+    audit_opts =
+      ctx
+      |> TeamWorkspaceAdminAuth.audit_opts()
+      |> Keyword.update!(:audit_metadata, &Map.put(&1, "self_leave", true))
+
+    with {:ok, removal} <-
+           Memberships.remove_org_member_in_tx(ctx.org.id, ctx.bft_user.id, audit_opts) do
+      binding_version =
+        case removal.cascade_sync do
+          {_outbox_row, %{binding_version: version}} -> version
+          nil -> ctx.binding.binding_version
+        end
+
+      {:ok,
+       {%{
+          status: "left",
+          org_id: ctx.org.id,
+          workspace_id: ctx.workspace_id,
+          binding_id: ctx.binding.id,
+          binding_version: binding_version
+        }, removal}}
+    end
+  end
+
+  defp admin_auth_opts(opts) do
+    request_id =
+      case Map.get(opts, :request_id) do
+        id when is_binary(id) and id != "" -> [request_id: id]
+        _ -> []
+      end
+
+    case Map.get(opts, :operation) do
+      op when is_binary(op) and op != "" -> [{:operation, op} | request_id]
+      _ -> request_id
+    end
+  end
+
   # ---- live audience_scope evaluation (fail-closed) ----
 
   @external_channel_types ~w(ext_shared external shared)
@@ -786,16 +1121,20 @@ defmodule BridgeForTeams.TeamWorkspaceBridge do
     # cap's `updated_at` before an already-committed `O1` is detected.
     with :ok <- BridgeForTeams.TeamWorkspaceBindings.settle_pending_credit_caps(binding.id),
          {:ok, pool} <- TeamWorkspacePools.ensure_pool(org.id, org.billing_account_id) do
-      case CommaTeamWorkspace.impl().provision_member_workspace(%{
-             org_id: org.id,
-             org_name: org.name,
-             org_salix_tenant_id: org.salix_tenant_id,
-             bft_user_id: binding.user_id,
-             comma_user_id: comma_user_id,
-             binding_id: binding.id,
-             binding_version: binding.binding_version,
-             idempotency_key: "bft:provision:#{binding.id}:v#{binding.binding_version}"
-           }) do
+      provision_params =
+        %{
+          org_id: org.id,
+          org_name: org.name,
+          org_salix_tenant_id: org.salix_tenant_id,
+          bft_user_id: binding.user_id,
+          comma_user_id: comma_user_id,
+          binding_id: binding.id,
+          binding_version: binding.binding_version,
+          idempotency_key: "bft:provision:#{binding.id}:v#{binding.binding_version}"
+        }
+        |> Map.merge(TeamWorkspaceProjection.provision_fields(org, binding.user_id))
+
+      case CommaTeamWorkspace.impl().provision_member_workspace(provision_params) do
         {:ok, workspace} ->
           activate_provisioned_workspace(binding, org, pool, comma_user_id, workspace)
 
@@ -844,7 +1183,8 @@ defmodule BridgeForTeams.TeamWorkspaceBridge do
              workspace_id: workspace_id,
              binding_id: binding.id,
              binding_version: binding.binding_version,
-             cap_credits: nil,
+             # The cap chosen at invitation, else the pool default.
+             cap_credits: binding.initial_cap_credits,
              actor_user_id: binding.bound_by_user_id
            }),
          {:ok, active_binding} <-
@@ -1108,9 +1448,10 @@ defmodule BridgeForTeams.TeamWorkspaceBridge do
 
   defp get_active_org_project_by_group(org_id, group_id) do
     case Repo.one(
-           from p in Project,
+           from(p in Project,
              where:
                p.org_id == ^org_id and p.salix_group_id == ^group_id and is_nil(p.archived_at)
+           )
          ) do
       nil -> {:error, :not_found}
       %Project{} = project -> {:ok, project}
@@ -1119,8 +1460,9 @@ defmodule BridgeForTeams.TeamWorkspaceBridge do
 
   defp get_active_org_project(org_id, project_id) do
     case Repo.one(
-           from p in Project,
+           from(p in Project,
              where: p.org_id == ^org_id and p.id == ^project_id and is_nil(p.archived_at)
+           )
          ) do
       nil -> {:error, :not_found}
       %Project{} = project -> {:ok, project}
@@ -1130,10 +1472,11 @@ defmodule BridgeForTeams.TeamWorkspaceBridge do
   defp find_active_binding_for_sender(org_id, %{comma_user_id: comma_user_id}, _connect_info)
        when is_binary(comma_user_id) and comma_user_id != "" do
     case Repo.one(
-           from b in OrgMemberCommaBinding,
+           from(b in OrgMemberCommaBinding,
              where:
                b.org_id == ^org_id and b.comma_user_id == ^comma_user_id and b.status == "active" and
                  not is_nil(b.team_workspace_id)
+           )
          ) do
       nil -> {:error, :not_bound}
       %OrgMemberCommaBinding{} = binding -> {:ok, binding}
@@ -1356,15 +1699,18 @@ defmodule BridgeForTeams.TeamWorkspaceBridge do
     }
   end
 
-  defp invitation_dto(%OrgMemberCommaBinding{} = b, %Organization{} = org) do
-    %{
-      "binding_id" => b.id,
-      "binding_version" => b.binding_version,
-      "org_id" => org.id,
-      "org_name" => org.name,
-      "comma_email" => b.comma_email,
-      "invited_at" => b.bound_at || b.created_at
-    }
+  defp invitation_dto(%OrgMemberCommaBinding{} = b, %Organization{} = org, inviter) do
+    Map.merge(
+      %{
+        "binding_id" => b.id,
+        "binding_version" => b.binding_version,
+        "org_id" => org.id,
+        "org_name" => org.name,
+        "comma_email" => b.comma_email,
+        "invited_at" => b.bound_at || b.created_at
+      },
+      BridgeForTeams.TeamWorkspaceInvites.inviter_fields(inviter)
+    )
   end
 
   defp binding_dto(%OrgMemberCommaBinding{} = b, %Organization{} = org) do

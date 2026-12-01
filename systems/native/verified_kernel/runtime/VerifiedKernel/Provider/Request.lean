@@ -25,6 +25,12 @@ def config (overrides apiKey authToken : Term) : KernelM Term := do
 
 private def text (v : Term) : String := (String.fromUTF8? (bytes v)).getD ""
 
+private def claudeModel (model : Term) : Bool :=
+  (((text model).toLower.splitOn "/").getLast?.getD "").startsWith "claude-"
+
+/-- Path under a Vertex AI location where the Anthropic model is served. -/
+private def vertexModelPath : String := "/publishers/anthropic/models/"
+
 /-- Whether a Claude endpoint is a Vertex AI location (`…/projects/<project>/locations/<region>`),
 directly or through a gateway such as Cloudflare AI Gateway's `google-vertex-ai` path. Vertex
 serves the Anthropic Messages API at the model's own path. -/
@@ -43,9 +49,8 @@ the Anthropic protocol get no block binding, nor does Claude on Vertex AI, which
 does not serve. -/
 def bindingControls (cfg : Term) : Bool :=
   let thinking := cfg.get (a "thinking")
-  let model := (((text (cfg.get (a "model"))).toLower.splitOn "/").getLast?.getD "")
   !vertex cfg && thinking.isMap && (get thinking "type" == b "adaptive" || get thinking "type" == b "enabled") &&
-    model.startsWith "claude-"
+    claudeModel (cfg.get (a "model"))
 
 /-- The `thinking` object of an Anthropic request. -/
 def anthropicThinking (cfg : Term) : Term :=
@@ -78,7 +83,7 @@ def ephemeral : Term := obj [("type", b "ephemeral")]
 next request often comes later than five minutes. Other models on the Anthropic protocol keep
 the default marker. -/
 def cacheMarker (cfg : Term) : Term :=
-  if ((((text (cfg.get (a "model"))).toLower.splitOn "/").getLast?.getD "").startsWith "claude-") then
+  if claudeModel (cfg.get (a "model")) then
     obj [("type", b "ephemeral"), ("ttl", b "1h")]
   else ephemeral
 
@@ -111,12 +116,15 @@ def cache (system tools messages enabled trailing : Term) (marker : Term := ephe
 
 /-- The first field of an Anthropic body: the model, or on Vertex AI, which names the model in the
 path, the API version. -/
-def anthropicHead (cfg : Term) : String × Term :=
-  if vertex cfg then ("anthropic_version", b "vertex-2023-10-16") else ("model", cfg.get (a "model"))
+def anthropicHead (cfg : Term) (vertexBody : Bool := vertex cfg) : String × Term :=
+  if vertexBody then ("anthropic_version", b "vertex-2023-10-16") else ("model", cfg.get (a "model"))
 
 theorem anthropicHead_key (cfg : Term) :
     (anthropicHead cfg).1 = "model" ∨ (anthropicHead cfg).1 = "anthropic_version" := by
   unfold anthropicHead; split <;> simp
+
+private def anthropicEnvelope (head : String × Term) (maxTokens messages : Term) : Term :=
+  obj [head, ("max_tokens", coalesce [maxTokens, i 4096]), ("messages", messages)]
 
 def body (protocol : String) (cfg : Term) (messages tools : List Term) (mode : String) : KernelM Term := do
   let model := cfg.get (a "model")
@@ -125,7 +133,7 @@ def body (protocol : String) (cfg : Term) (messages tools : List Term) (mode : S
   if protocol == "anthropic" then
     let .tuple [system, msgs, trailing] ← Messages.anthropicParts messages model | fail "badarg"
     let .tuple [system, specs, msgs] := cache system toolDefs msgs (cfg.get (a "prompt_caching")) trailing (cacheMarker cfg) | fail "badarg"
-    let mut value := obj [anthropicHead cfg, ("max_tokens", coalesce [cfg.get (a "max_tokens"), i 4096]), ("messages", msgs)]
+    let mut value := anthropicEnvelope (anthropicHead cfg) (cfg.get (a "max_tokens")) msgs
     value := putOptional (putOptional (putOptional value "system" system) "tools" specs) "thinking" (anthropicThinking cfg)
     -- Preserve the existing streaming request contract. Only blocking calls send output_config.
     if mode == "stream" then return value.put (b "stream") (a "true")
@@ -168,7 +176,7 @@ def endpoint (protocol : String) (cfg : Term) (mode : String) : KernelM Term := 
   let base := String.ofList ((String.fromUTF8! (bytes (cfg.get (a "base_url")))).toList.reverse.dropWhile (· == '/')).reverse
   let vertexCall := protocol == "anthropic" && vertex cfg
   let path := if vertexCall then
-      "/publishers/anthropic/models/" ++ text (cfg.get (a "model")) ++ (if mode == "stream" then ":streamRawPredict" else ":rawPredict")
+      vertexModelPath ++ text (cfg.get (a "model")) ++ (if mode == "stream" then ":streamRawPredict" else ":rawPredict")
     else if protocol == "anthropic" then "/v1/messages" else if protocol == "responses" then
     (if mode == "compact" then "/responses/compact" else "/responses") else "/chat/completions"
   let mut headers := []
@@ -198,6 +206,20 @@ def endpoint (protocol : String) (cfg : Term) (mode : String) : KernelM Term := 
   if protocol == "anthropic" && bindingControls cfg then headers ← withBindingBeta headers
   return .tuple [b (base ++ path), list headers]
 
+/-- Assemble a Messages request from the site API's projected text turns. -/
+def siteAnthropic (cfg messages system temperature topP : Term) (mode : String) : KernelM Term := do
+  let .tuple [url, headers] ← endpoint "anthropic" cfg mode | fail "badarg"
+  -- The site API also uses the Vertex body for a custom URL that already contains this path.
+  let vertexBody := ((text url).splitOn vertexModelPath).length > 1
+  let head := anthropicHead cfg vertexBody
+  let mut value := putOptional (anthropicEnvelope head (cfg.get (a "max_tokens")) messages) "system" system
+  -- Claude rejects sampling parameters. Other models on the Messages API accept them.
+  if !claudeModel (cfg.get (a "model")) then
+    if temperature != b "" then value := putOptional value "temperature" temperature
+    if topP != b "" then value := putOptional value "top_p" topP
+  if mode == "stream" then value := value.put (b "stream") (a "true")
+  return .tuple [url, value, headers]
+
 /-- An acknowledged assistant message (`Session.Attachments.acknowledged`) without its replayed
 Claude thinking. -/
 def withoutThinking (m : Term) : Term :=
@@ -214,7 +236,7 @@ def thinkingReplay (protocol : String) (cfg : Term) (messages : List Term) : Lis
   if protocol == "anthropic" && vertex cfg then messages.map withoutThinking else messages
 
 def encodedBody (protocol : String) (cfg : Term) (messages tools : List Term) (mode : String) : KernelM Term := do
-  let messages := thinkingReplay protocol cfg (Messages.settledTurns (protocol == "responses") messages)
+  let messages := thinkingReplay protocol cfg (Messages.settledTurns (protocol == "responses") (Messages.replyOrder messages))
   let messages := if protocol == "anthropic" then messages else messages.map scrub
   let tools := if protocol == "anthropic" then tools else tools.map scrub
   encode (scrub (← body protocol cfg messages tools mode))

@@ -44,13 +44,15 @@ user =
       u
   end
 
+org_slug = System.get_env("E2E_ORG_SLUG", "e2e-org")
+
 org =
-  case Orgs.get_org_by_slug("e2e") do
+  case Orgs.get_org_by_slug(org_slug) do
     {:ok, o} ->
       o
 
     _ ->
-      {:ok, o} = Orgs.create_org(%{"name" => "E2E Org", "slug" => "e2e"})
+      {:ok, o} = Orgs.create_org(%{"name" => "E2E Org", "slug" => org_slug})
       o
   end
 

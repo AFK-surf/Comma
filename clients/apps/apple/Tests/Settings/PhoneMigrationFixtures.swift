@@ -51,7 +51,12 @@ enum PhoneMigrationFixtures {
         core.serve("models") { _ in
             var agents = PhoneFeatureFixtures.agents
             agents["task_place"] = ["place": ["kind": "salix"], "sandboxes": true]
-            return ["workspace": "w1", "catalog": PhoneFeatureFixtures.catalog, "presets": [], "profiles": [PhoneFeatureFixtures.profile], "models": [["id": "gpt-5.5", "name": "GPT-5.5", "vendor": "openai", "serving": ["profile-1"]]], "agents": agents, "error": false]
+            let runs = [
+                ["runtime": "codex", "accountId": "profile-1", "accountName": "Alex’s ChatGPT"],
+                ["runtime": "codex", "accountId": "profile-1", "accountName": "Alex’s ChatGPT", "model": "gpt-5.5", "modelName": "GPT-5.5"],
+                ["runtime": "claude"]
+            ]
+            return ["workspace": "w1", "catalog": PhoneFeatureFixtures.catalog, "presets": [], "profiles": [PhoneFeatureFixtures.profile], "models": [["id": "gpt-5.5", "name": "GPT-5.5", "vendor": "openai", "serving": ["profile-1"]]], "sandboxTaskRuns": runs, "agents": agents, "error": false]
         }
         core.on("coding.repos") { _ in [["owner": "fixture", "name": "ios", "defaultBranch": "main", "private": true]] }
         core.on("coding.repoOwners") { _ in ["owners": [["login": "alex", "kind": "user"], ["login": "AFK-surf", "kind": "organization"], ["login": "Comma", "kind": "organization"]], "hasMore": false] }

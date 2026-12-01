@@ -97,6 +97,7 @@ References use Telegram IDs, never Salix or guessed ones. Comma never retries an
 ## Voice calls
 
 Twilio and `comma.voice.v1` calls enter `salix_voice`. GPT-Live delegates to the Group's Router.
+A Team Workspace has no voice calls: Comma's voice routes answer it 403.
 
 - **CallActor.** `SalixVoice.CallActor` owns the call's profile, model, carrier, transcript, delegations, deadline, and charge, not durably. Once model and carrier are up, it greets and sends the Router `voice.call_started`; `voice.call_ended` gives the reason and open delegations.
 - **Router tools.** `im_api.voice.say` speaks and answers any delegation. `voice.note` adds quiet context. `voice.hang_up` says an optional farewell, ending the call in 10 s. Text is up to 16,000 bytes, for a call of the tool's Group and connect. An ended call returns `voice_call_ended`. Do not retry.

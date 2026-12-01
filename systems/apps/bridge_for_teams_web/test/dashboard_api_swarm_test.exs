@@ -570,7 +570,12 @@ defmodule BridgeForTeamsWeb.DashboardAPISwarmTest do
 
       # Sandboxes set up, and no VM provider for the swarm yet: a sandbox is a
       # place, the Cloud VM is not.
-      assert %{"places" => [%{"id" => "salix"}, %{"id" => "sandbox"}]} =
+      assert %{
+               "places" => [
+                 %{"id" => "salix"},
+                 %{"id" => "sandbox", "models" => %{"codex" => [], "claude" => []}}
+               ]
+             } =
                conn
                |> get(swarm_path(org, project, "/tasks/targets"))
                |> json_response(200)

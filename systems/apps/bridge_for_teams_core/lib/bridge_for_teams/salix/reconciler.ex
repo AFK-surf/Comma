@@ -20,6 +20,9 @@ defmodule BridgeForTeams.Salix.Reconciler do
     * `"delete_group_im_connects"` — tenant/group-scoped route retirement after archival
     * `"update_group"`         — `%{"group_id" =>, "tenant_id" =>, "attrs" =>}` → `update_group/3`
     * `"update_agent"`         — `%{"agent_id" =>, "tenant_id" =>, "attrs" =>}` → `update_agent/3`
+    * `"team_workspace_projection"` — `%{"scope" => "org" | "member", "org_id" =>, "bft_user_id" =>}`
+      → `BridgeForTeams.TeamWorkspaceProjection.perform/1` (sends the current snapshot)
+    * `"send_binding_invite"`  — Team Workspace invitation email → `BridgeForTeams.TeamWorkspaceInvites.deliver/1`
 
   A Group's `search_group_ids` is sent as Postgres holds it when the row is
   applied (`BridgeForTeams.Departments.effective_search_group_ids_for_group/1`),
@@ -382,6 +385,14 @@ defmodule BridgeForTeams.Salix.Reconciler do
 
   defp apply_op("team_workspace_sync", payload) do
     BridgeForTeams.Workers.TeamWorkspaceSync.perform(payload)
+  end
+
+  defp apply_op("team_workspace_projection", payload) do
+    BridgeForTeams.TeamWorkspaceProjection.perform(payload)
+  end
+
+  defp apply_op("send_binding_invite", payload) do
+    BridgeForTeams.TeamWorkspaceInvites.deliver(payload)
   end
 
   defp apply_op(_unknown, _payload), do: :unknown_op

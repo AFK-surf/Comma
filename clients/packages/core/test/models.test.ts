@@ -126,13 +126,25 @@ function setup(
     sandboxRuntimes?: string[];
     replyStyle?: string;
     routerName?: string;
+    team?: boolean;
   },
   host = new FakeHost()
 ) {
   host.api.on("GET", "/v1/comma/workspaces", {
-    data: [{ id: WS, group_id: "grp", name: "Main" }],
+    data: [
+      {
+        id: WS,
+        group_id: "grp",
+        name: "Acme",
+        ...(state.team ? { kind: "team" } : {}),
+      },
+    ],
   });
-  host.api.on("GET", "/v1/comma/model-catalog", catalog);
+  host.api.on("GET", "/v1/comma/model-catalog", (request) =>
+    state.team && request.path.endsWith(`?workspace_id=${WS}`)
+      ? json(200, { ...catalog, models: [catalog.models[1]] })
+      : json(200, catalog)
+  );
   host.api.on("GET", profilesPath, () =>
     json(200, { accounts: state.profiles, next: "" })
   );
@@ -147,6 +159,7 @@ function setup(
         },
       },
       task_model: { selection: state.taskModel ?? taskModel },
+      ...(state.team ? { cloud_task_model_ids: ["gpt-5.5"] } : {}),
       ...(state.taskPlace
         ? {
             task_place: {
@@ -195,6 +208,51 @@ const profileOf = (value: ModelsValue, id: string) =>
   value.profiles?.find((p) => p.id === id);
 
 describe("Settings › Model & API", () => {
+  it("keeps the full catalog for Team settings and offers only runnable cloud Task models", async () => {
+    const t = setup({ team: true, profiles: [], taskModel: { kind: "builtin" } });
+    const shown = t.watch<ModelsValue>({ topic: "models", prefer: WS });
+    await t.time.pass(100);
+
+    expect(shown()).toMatchObject({
+      profiles: [],
+      catalog: { models: [{ id: "gpt-5.4" }, { id: "gpt-5.5" }] },
+      models: [
+        { id: "gpt-5.4", serving: [] },
+        { id: "gpt-5.5", serving: [] },
+      ],
+      cloudTaskModels: [
+        { id: null, explicit: true },
+        { id: "gpt-5.5", name: "GPT-5.5", vendor: "openai" },
+      ],
+    });
+    expect(t.api.seen("GET", "/v1/comma/model-catalog").map((r) => r.path)).toEqual([
+      "/v1/comma/model-catalog",
+    ]);
+
+    t.api.on("POST", `${base}/tasks`, json(201, { task_id: "task", group_id: "grp" }));
+    const created = t.client.call("chat.startTask", {
+      workspaceId: WS,
+      key: "team-task",
+      text: "Plan the offsite",
+      model: { id: "gpt-5.5", name: "GPT-5.5" },
+    });
+    await t.time.pass(100);
+    await expect(created).resolves.toEqual({ conversationId: "task", groupId: "grp" });
+    expect(t.api.seen("POST", `${base}/tasks`)[0]?.body).toEqual({
+      client_request_id: "team-task",
+      text: "Plan the offsite",
+      model: { id: "gpt-5.5" },
+    });
+
+    const personal = setup({ profiles: [], taskModel: { kind: "builtin" } });
+    const personalModels = personal.watch<ModelsValue>({ topic: "models", prefer: WS });
+    await personal.time.pass(100);
+    expect(personalModels()).toMatchObject({
+      models: [{ id: "gpt-5.4" }, { id: "gpt-5.5" }],
+      cloudTaskModels: [{ id: null }],
+    });
+  });
+
   it("reads the catalog, profiles and Agents, and works out what serves each model", async () => {
     const t = setup({ profiles: [codex, openaiKey, tokenDance] });
     const shown = t.watch<ModelsValue>({ topic: "models", prefer: WS });
@@ -540,7 +598,9 @@ describe("Settings › Model & API", () => {
     const shown = t.watch<ModelsValue>({ topic: "models", prefer: WS });
     await t.time.pass(100);
     const lent = () => shown().agents?.task_place.sandbox_runtimes;
+    const runs = () => shown().sandboxTaskRuns;
     expect(lent()).toEqual(["codex"]);
+    expect(runs()).toEqual([{ runtime: "codex" }]);
 
     // The server lends sandboxes the new Anthropic key: Claude runs there now.
     t.state.sandboxRuntimes = ["claude", "codex"];
@@ -552,6 +612,7 @@ describe("Settings › Model & API", () => {
     await t.time.pass(100);
     await created;
     expect(lent()).toEqual(["claude", "codex"]);
+    expect(runs()).toEqual([{ runtime: "codex" }, { runtime: "claude" }]);
 
     t.state.sandboxRuntimes = ["codex"];
     const off = t.client.call("models.updateProfile", {
@@ -562,6 +623,7 @@ describe("Settings › Model & API", () => {
     await t.time.pass(100);
     await off;
     expect(lent()).toEqual(["codex"]);
+    expect(runs()).toEqual([{ runtime: "codex" }]);
 
     t.state.sandboxRuntimes = ["claude", "codex"];
     const on = t.client.call("models.updateProfile", {
@@ -579,6 +641,26 @@ describe("Settings › Model & API", () => {
     await t.time.pass(100);
     await removed;
     expect(lent()).toEqual(["codex"]);
+  });
+
+  it("offers only served models on a sandbox subscription and keeps its default first", async () => {
+    const t = setup({
+      profiles: [
+        { ...codex, disabled_models: ["gpt-5.4"] },
+        { ...codex, id: "signed-out", status: "reauthorization_required" },
+        { ...openaiKey, disabled: false },
+      ],
+      taskPlace: { kind: "salix" },
+      sandboxRuntimes: ["claude", "codex"],
+    });
+    const shown = t.watch<ModelsValue>({ topic: "models", prefer: WS });
+    await t.time.pass(100);
+    const account = { runtime: "codex", accountId: codex.id, accountName: codex.name };
+    expect(shown().sandboxTaskRuns).toEqual([
+      account,
+      { ...account, model: "gpt-5.5", modelName: "GPT-5.5" },
+      { runtime: "claude" },
+    ]);
   });
 
   it("lets a ChatGPT plan spend its credits once its quota runs out", async () => {

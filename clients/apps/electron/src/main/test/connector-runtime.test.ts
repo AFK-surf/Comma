@@ -261,6 +261,7 @@ function createRuntimeHarness(
     rejectStableDevice?: boolean;
     staticStatusFilePath?: string;
     systemProxy?: (url: string) => Promise<string>;
+    teamWorkspace?: (workspaceId: string) => boolean;
   } = {}
 ) {
   const { authority, session, signIn } = createSessionHarness();
@@ -306,6 +307,7 @@ function createRuntimeHarness(
     clock: timers,
     staticStatusFilePath: options.staticStatusFilePath,
     ...(options.systemProxy ? { systemProxy: options.systemProxy } : {}),
+    ...(options.teamWorkspace ? { teamWorkspace: options.teamWorkspace } : {}),
     station,
     statusPollIntervalMs: POLL_MS,
     synchBinaryPath: join(tempDir, "synch"),
@@ -756,6 +758,32 @@ describe("WorkspaceConnectorRuntimeService", () => {
     await writeStatus(path);
     await harness.poll();
     await expect(pending).resolves.toMatchObject({ connectorRunId: "run_live" });
+    await harness.runtime.close();
+  });
+
+  it("keeps no connection for a Team Workspace and asks for no credential, then or on a retry", async () => {
+    const team = new Set(["wsp_team"]);
+    const harness = createRuntimeHarness({
+      failFirstMints: 1,
+      teamWorkspace: (workspaceId) => team.has(workspaceId),
+    });
+    harness.runtime.prewarm("wsp_team");
+    const target = harness.runtime.registrationTarget("wsp_team");
+    const scope = harness.runtime.scope("wsp_team");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(harness.endpoint.requests).toEqual([]);
+    expect(harness.station.starts).toBe(0);
+    await expect(target).resolves.toBeNull();
+    await expect(scope).resolves.toMatchObject({ workspaceId: "wsp_team" });
+
+    // A workspace listed as a Team Workspace only after its first attempt failed: the retry asks for nothing.
+    void harness.runtime.registrationTarget("wsp_alpha");
+    const retry = await harness.renewal();
+    expect(harness.endpoint.requests).toHaveLength(1);
+    team.add("wsp_alpha");
+    retry.run();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(harness.endpoint.requests).toHaveLength(1);
     await harness.runtime.close();
   });
 

@@ -1164,7 +1164,8 @@ defmodule CommaWeb.TelegramIntegrationTest do
     settle_receive({:telegram_message, "42001", _confirmation})
 
     for {command, expected} <- [
-          {"/start", "Welcome to Comma"},
+          {"/start",
+           "Connected to Comma workspace “Telegram Team”. You can message Comma here now.\n\n/start"},
           {"/help@comma_product_bot", "/status"},
           {"/link", "sign in with Telegram"},
           {"/status", "Telegram Team"},

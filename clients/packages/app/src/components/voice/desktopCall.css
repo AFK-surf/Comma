@@ -65,6 +65,15 @@
   white-space: nowrap;
 }
 
+/* The call's own workspace and who pays, while the account has several. */
+.comma-call-card-workspace {
+  overflow: hidden;
+  font-size: var(--text-xs);
+  color: var(--color-text-tertiary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .comma-call-card-status {
   color: var(--color-text-secondary);
   font-variant-numeric: tabular-nums;

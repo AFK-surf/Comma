@@ -3,14 +3,71 @@
 // may run on. Pure: models.ts publishes it with each change.
 import type {
   CatalogModel,
+  CloudTaskModel,
   ModelCatalog,
   ModelProfile,
   ModelProtocol,
   ProviderPreset,
   QuotaMeter,
+  SandboxTaskRun,
   ShownModel,
   ShownProfile,
+  TaskModelSelection,
 } from "./contract.ts";
+import { SANDBOX_TASK_RUNTIMES } from "./contract.ts";
+
+/** The runs a new sandbox offers in the task picker, in its selection order. */
+export function sandboxTaskRuns(
+  profiles: readonly ShownProfile[] | null,
+  models: readonly ShownModel[],
+  lent: readonly string[] | undefined
+): SandboxTaskRun[] {
+  const subscriptions =
+    profiles?.filter((profile) => profile.subscription && profile.usable) ?? [];
+  return SANDBOX_TASK_RUNTIMES.flatMap((runtime): SandboxTaskRun[] => {
+    const accounts = subscriptions.filter((profile) => profile.source === runtime);
+    if (accounts.length === 0) {
+      return lent && !lent.includes(runtime) ? [] : [{ runtime }];
+    }
+    return accounts.flatMap((account) => {
+      const run = {
+        runtime,
+        accountId: account.id,
+        accountName: account.name ?? account.email ?? runtime,
+      };
+      return [
+        run,
+        ...models
+          .filter((model) => model.serving.includes(account.id))
+          .map((model) => ({ ...run, model: model.id, modelName: model.name })),
+      ];
+    });
+  });
+}
+
+/** The choices for a cloud Task, with the Workspace's default first. */
+export function cloudTaskModels(
+  models: readonly CatalogModel[],
+  selection: TaskModelSelection | undefined,
+  team: boolean
+): CloudTaskModel[] {
+  const preferred = selection?.kind === "catalog" ? selection.model : undefined;
+  const choices: CloudTaskModel[] = models.map(({ id, name, vendor }) => ({
+    id,
+    name,
+    vendor,
+  }));
+  const builtin: CloudTaskModel = team ? { id: null, explicit: true } : { id: null };
+  const builtinFirst =
+    selection?.kind === "builtin" ||
+    (team && selection?.kind === "catalog" && !choices.some((m) => m.id === preferred));
+  return [
+    ...(builtinFirst ? [builtin] : []),
+    ...choices.filter((model) => model.id === preferred),
+    ...choices.filter((model) => model.id !== preferred),
+    ...(team && selection?.kind === "catalog" && !builtinFirst ? [builtin] : []),
+  ];
+}
 
 const groups: ProviderPreset["group"][] = [
   "labs",

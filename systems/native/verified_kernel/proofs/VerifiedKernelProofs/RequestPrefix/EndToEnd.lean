@@ -96,15 +96,73 @@ theorem thinkingReplay_append (protocol : String) (cfg : Term) (xs ys : List Ter
       Provider.Request.thinkingReplay protocol cfg xs ++ Provider.Request.thinkingReplay protocol cfg ys := by
   unfold Provider.Request.thinkingReplay; split <;> simp
 
-/-- The messages `encodedBody` gives `Request.body`: settled turns shown with their call, the
-thinking that `cfg` replays, then `wire`. -/
-def wireMessages (protocol : String) (cfg : Term) (xs : List Term) : List Term :=
-  wire protocol (Provider.Request.thinkingReplay protocol cfg (Provider.Messages.settledTurns (protocol == "responses") xs))
+/-- No message of `ys` takes a message of `xs` as input that arrived during its model call
+(`Provider.Messages.arrivedDuring`). `xs` was read before each reply of `ys` was requested. -/
+def Undisturbed (xs ys : List Term) : Prop :=
+  ∀ r ∈ ys, ∀ m ∈ xs, Provider.Messages.arrivedDuring r m = false
 
-theorem wireMessages_append (protocol : String) (cfg : Term) (xs ys : List Term) :
+theorem mem_foldl_replyStep {m : Term} : ∀ {acc l : List Term},
+    m ∈ l.foldl Provider.Messages.replyStep acc → m ∈ acc ∨ m ∈ l
+  | _, [], h => Or.inl h
+  | acc, x :: l, h => by
+    rcases mem_foldl_replyStep (acc := Provider.Messages.replyStep acc x) (l := l) h with h | h
+    · unfold Provider.Messages.replyStep at h
+      split at h
+      · simp only [List.mem_append, List.mem_cons, List.mem_filter] at h
+        rcases h with ⟨h, _⟩ | rfl | ⟨h, _⟩
+        · exact Or.inl h
+        · exact Or.inr (by simp)
+        · exact Or.inl h
+      · rcases List.mem_cons.mp h with rfl | h
+        · exact Or.inr (by simp)
+        · exact Or.inl h
+    · exact Or.inr (by simp [h])
+
+theorem replyStep_append {new old : List Term} {m : Term}
+    (h : ∀ z ∈ old, Provider.Messages.arrivedDuring m z = false) :
+    Provider.Messages.replyStep (new ++ old) m = Provider.Messages.replyStep new m ++ old := by
+  have hf : old.filter (Provider.Messages.arrivedDuring m) = [] :=
+    List.filter_eq_nil_iff.mpr (fun z hz => by simp [h z hz])
+  have hg : old.filter (fun x => !Provider.Messages.arrivedDuring m x) = old :=
+    List.filter_eq_self.mpr (fun z hz => by simp [h z hz])
+  have ha : old.any (Provider.Messages.arrivedDuring m) = false :=
+    List.any_eq_false.mpr (fun z hz => by simp [h z hz])
+  unfold Provider.Messages.replyStep
+  rw [List.any_append, ha, Bool.or_false, List.filter_append, List.filter_append, hf, hg, List.append_nil]
+  split <;> simp
+
+theorem foldl_replyStep_append {old : List Term} : ∀ {new ys : List Term},
+    (∀ r ∈ ys, ∀ z ∈ old, Provider.Messages.arrivedDuring r z = false) →
+    ys.foldl Provider.Messages.replyStep (new ++ old) = ys.foldl Provider.Messages.replyStep new ++ old
+  | _, [], _ => rfl
+  | new, y :: ys, h => by
+    simp only [List.foldl_cons]
+    rw [replyStep_append (h y (by simp))]
+    exact foldl_replyStep_append (fun r hr => h r (by simp [hr]))
+
+/-- `replyOrder` moves a message only behind a later reply, so it orders an undisturbed
+history and the messages after it apart. -/
+theorem replyOrder_append {xs ys : List Term} (h : Undisturbed xs ys) :
+    Provider.Messages.replyOrder (xs ++ ys) =
+      Provider.Messages.replyOrder xs ++ Provider.Messages.replyOrder ys := by
+  unfold Provider.Messages.replyOrder
+  rw [List.foldl_append]
+  have e := foldl_replyStep_append (old := xs.foldl Provider.Messages.replyStep []) (new := []) (ys := ys)
+    (fun r hr z hz => (mem_foldl_replyStep hz).elim (fun h' => by simp at h') (h r hr z))
+  rw [List.nil_append] at e
+  rw [e, List.reverse_append]
+
+/-- The messages `encodedBody` gives `Request.body`: each reply before the input that arrived
+during its call, settled turns shown with their call, the thinking that `cfg` replays, then
+`wire`. -/
+def wireMessages (protocol : String) (cfg : Term) (xs : List Term) : List Term :=
+  wire protocol (Provider.Request.thinkingReplay protocol cfg
+    (Provider.Messages.settledTurns (protocol == "responses") (Provider.Messages.replyOrder xs)))
+
+theorem wireMessages_append (protocol : String) (cfg : Term) {xs ys : List Term} (h : Undisturbed xs ys) :
     wireMessages protocol cfg (xs ++ ys) = wireMessages protocol cfg xs ++ wireMessages protocol cfg ys := by
   unfold wireMessages Provider.Messages.settledTurns
-  rw [List.flatMap_append, thinkingReplay_append, wire_append]
+  rw [replyOrder_append h, List.flatMap_append, thinkingReplay_append, wire_append]
 
 theorem encodedBody_run {protocol mode : String} {cfg body : Term} {msgs tools : List Term} {j k : List Term}
     (h : Provider.Request.encodedBody protocol cfg msgs tools mode j = .ok (body, k)) :
@@ -117,8 +175,9 @@ theorem encodedBody_run {protocol mode : String} {cfg body : Term} {msgs tools :
 /-- **Consecutive requests share a prefix.** Two dispatches of one Session send bodies `b₁` and
 `b₂` (then scrubbed and JSON-encoded). If the durable history `D` is closed, both bodies have the
 head of the projection `b₀` of `D` alone, and the messages of `b₀` are a prefix of the messages of
-each. The messages after `D` (the context that `s'` adds and request-time input) need
-no condition. -/
+each. The messages after `D` (the context that `s'` adds and request-time input) need only
+leave `D` in place: no reply among them has input in `D` that arrived during its call
+(`Undisturbed`). -/
 theorem consecutive_requests_share_prefix {s s' delta delta' cfg tools mode body body' : Term} {name : ByteArray} {xs : List Term} {pre pre' : List (Term × Term)}
     {J J' K K' : List Term} {host : Term → Term}
     (protocol : String.fromUTF8! name ∈ ["chat", "anthropic", "responses"])
@@ -133,10 +192,10 @@ theorem consecutive_requests_share_prefix {s s' delta delta' cfg tools mode body
       .ok (body', K')) :
     let pr := String.fromUTF8! name
     let md := String.fromUTF8! (Provider.bytes mode)
-    ∃ D Y tools' b₁ b₂, tools = list tools' ∧
-      (∃ X j k, Provider.Request.body pr cfg (wireMessages pr cfg (D ++ X)) (wire pr tools') md j = .ok (b₁, k)) ∧
+    ∃ D Y X X' tools' b₁ b₂, tools = list tools' ∧
+      (∃ j k, Provider.Request.body pr cfg (wireMessages pr cfg (D ++ X)) (wire pr tools') md j = .ok (b₁, k)) ∧
       (∃ j k, Provider.encode (Provider.scrub b₁) j = .ok (body, k)) ∧
-      (∃ X j k, Provider.Request.body pr cfg (wireMessages pr cfg (D ++ (Y ++ X))) (wire pr tools') md j = .ok (b₂, k)) ∧
+      (∃ j k, Provider.Request.body pr cfg (wireMessages pr cfg (D ++ (Y ++ X'))) (wire pr tools') md j = .ok (b₂, k)) ∧
       (∃ j k, Provider.encode (Provider.scrub b₂) j = .ok (body', k)) ∧
       (∃ C C', (∃ j k, Session.Request.context s j = .ok (list C, k)) ∧
         (∃ j k, Session.Request.context s' j = .ok (list (C ++ C'), k)) ∧
@@ -144,7 +203,7 @@ theorem consecutive_requests_share_prefix {s s' delta delta' cfg tools mode body
           (inlineOne host (watermark s)) ∧
         Y = C'.map (inlineOne host (watermark s'))) ∧
       ∀ b₀ j k, Provider.Request.body pr cfg (wireMessages pr cfg D) (wire pr tools') md j = .ok (b₀, k) →
-        ProviderLoop.ClosedHistory (wireMessages pr cfg D) →
+        ProviderLoop.ClosedHistory (wireMessages pr cfg D) → Undisturbed D X → Undisturbed D (Y ++ X') →
         ProviderLoop.headOf pr b₁ = ProviderLoop.headOf pr b₀ ∧ ProviderLoop.headOf pr b₂ = ProviderLoop.headOf pr b₀ ∧
           ProviderLoop.messagesOf pr b₀ <+: ProviderLoop.messagesOf pr b₁ ∧
           ProviderLoop.messagesOf pr b₀ <+: ProviderLoop.messagesOf pr b₂ := by
@@ -154,10 +213,10 @@ theorem consecutive_requests_share_prefix {s s' delta delta' cfg tools mode body
     dispatch_prefix hJ hJ' hpre hpre' window stored msgs msgs' ack h h'
   obtain ⟨b₁, ⟨_, _, hb₁⟩, e₁⟩ := encodedBody_run hb
   obtain ⟨b₂, ⟨_, _, hb₂⟩, e₂⟩ := encodedBody_run hb'
-  refine ⟨D, Y, tl, b₁, b₂, rfl, ⟨X, _, _, hb₁⟩, e₁, ⟨X', _, _, hb₂⟩, e₂, durable, ?_⟩
-  intro b₀ j k h₀ closed
-  rw [wireMessages_append] at hb₁ hb₂
-  rw [wireMessages_append] at hb₂
+  refine ⟨D, Y, X, X', tl, b₁, b₂, rfl, ⟨_, _, hb₁⟩, e₁, ⟨_, _, hb₂⟩, e₂, durable, ?_⟩
+  intro b₀ j k h₀ closed u₁ u₂
+  rw [wireMessages_append _ _ u₁] at hb₁
+  rw [wireMessages_append _ _ u₂] at hb₂
   exact ProviderLoop.request_prefix_stable protocol closed h₀ hb₁ hb₂
 
 end VerifiedKernel.RequestPrefix

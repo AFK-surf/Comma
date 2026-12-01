@@ -1,7 +1,7 @@
 import { test, expect } from "@playwright/test";
 
 const email = process.env.E2E_USER_EMAIL || "e2e@example.com";
-const org = process.env.E2E_SUBSCRIPTION_ORG || "e2e";
+const org = process.env.E2E_SUBSCRIPTION_ORG || process.env.E2E_ORG_SLUG || "e2e-org";
 
 // Organization accounts are a section of the React AI models page.
 test("organization subscriptions and Claude OAuth popup", async ({ page, context }, testInfo) => {

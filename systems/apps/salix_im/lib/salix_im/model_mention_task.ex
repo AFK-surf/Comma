@@ -127,8 +127,8 @@ defmodule SalixIM.ModelMentionTask do
 
   @doc """
   Starts a Task from the New task window (`CommaWeb.WindowTasks`) as a model
-  mention in Home does, without the message in Home: the catalog `model` (and
-  its `effort`) runs it, or the Workspace's Task model when `model` is nil,
+  mention in Home does, without the message in Home: `model_choice` runs it,
+  or the Workspace's Task model when it is nil,
   `text` is its first Message, and the uploads `text` names are shared into it
   first. Made once per `request_id` of `user_id`.
   Answers the Task as soon as it is made, for the window to open it; the
@@ -144,16 +144,15 @@ defmodule SalixIM.ModelMentionTask do
         %{text: text} = asked
       )
       when is_binary(text) and text != "" do
-    model = asked[:model]
+    choice = asked[:model_choice]
     runs_on = asked[:runs_on]
     runtime_model = asked[:runtime_model]
 
     mention = %{
-      model: model,
-      effort: asked[:effort],
+      model_choice: choice,
       runs_on: runs_on,
       runtime_model: runtime_model,
-      name: window_model_name(model, runs_on, runtime_model),
+      name: window_model_name(choice, runs_on, runtime_model),
       text: text,
       uploads: uploads_named(text),
       local_files: 0
@@ -221,8 +220,12 @@ defmodule SalixIM.ModelMentionTask do
   defp window_model_name(_model, %{"kind" => "station"}, nil),
     do: "the Monoid workspace's default model"
 
-  defp window_model_name(model, _runs_on, _runtime_model),
-    do: model || "the Workspace's Task model"
+  defp window_model_name(%{"model" => model}, _runs_on, _runtime_model), do: model
+
+  defp window_model_name(%{"kind" => "platform"}, _runs_on, _runtime_model),
+    do: "Comma's built-in model"
+
+  defp window_model_name(nil, _runs_on, _runtime_model), do: "the Workspace's Task model"
 
   defp create(_group_id, _router, _conversation_id, _message_id, _user_id, %{text: ""}),
     do: {:error, :empty}
@@ -252,7 +255,10 @@ defmodule SalixIM.ModelMentionTask do
           %{"runs_on" => mention.runs_on}
           |> put_present("model", mention[:runtime_model])
 
-        mention.model ->
+        mention[:model_choice] ->
+          %{"model" => mention.model_choice}
+
+        mention[:model] ->
           model =
             %{"kind" => "catalog", "model" => mention.model, "allow_paid" => true}
             |> put_present("reasoning_effort", mention.effort)

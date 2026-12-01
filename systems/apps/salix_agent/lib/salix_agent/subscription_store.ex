@@ -1,6 +1,7 @@
 defmodule SalixAgent.SubscriptionStore do
   @moduledoc false
-  alias SalixStore.Repo
+  alias SalixStore.{Repo, StationRuntime}
+  import StationRuntime, only: [is_supported: 1]
 
   # The operator secret protects stored subscription material. Tenant and record
   # identity bind ciphertext to its owner, as in the previous encrypted vault.
@@ -192,8 +193,10 @@ defmodule SalixAgent.SubscriptionStore do
 
   defp iso(_), do: nil
 
-  defp compatible_runtimes("anthropic_messages"), do: ["claude"]
-  defp compatible_runtimes(_), do: []
+  @doc "The station runtimes that accept an account API key using the wire protocol."
+  def compatible_runtimes(protocol) do
+    protocol |> stored_protocol() |> StationRuntime.account_key_runtime() |> List.wrap()
+  end
 
   def get(tenant, id) do
     case query("SELECT value, version FROM subscription_accounts WHERE tenant_id=$1 AND id=$2", [
@@ -635,7 +638,7 @@ defmodule SalixAgent.SubscriptionStore do
   @runtime_candidate_scan 50
 
   @doc "Bounded compatible account candidates for automatic Cloud VM runtime binding."
-  def runtime_candidates(tenant, provider, after_id \\ "") when provider in ~w(codex claude) do
+  def runtime_candidates(tenant, provider, after_id \\ "") when is_supported(provider) do
     now = SystemsClock.system_time(:millisecond)
 
     query(
@@ -643,10 +646,10 @@ defmodule SalixAgent.SubscriptionStore do
       SELECT value,version FROM subscription_accounts
       WHERE tenant_id=$1 AND id>$3 AND value->>'disabled'='false'
         AND ((value->>'credential'='subscription' AND value->>'source'=$2 AND value->>'status'='ok')
-          OR ($2='claude' AND value->>'credential'='api_key' AND value->>'protocol'='anthropic'))
+          OR (value->>'credential'='api_key' AND value->>'protocol'=$4))
       ORDER BY id LIMIT #{@runtime_candidate_scan}
       """,
-      [tenant, provider, after_id]
+      [tenant, provider, after_id, StationRuntime.account_key_protocol(provider)]
     )
     |> case do
       {:ok, %{rows: rows}} ->
@@ -671,23 +674,28 @@ defmodule SalixAgent.SubscriptionStore do
   @doc """
   The enabled accounts a Workload's station can run Claude or Codex with: their
   subscriptions that need no new sign-in (`status` `ok`), and API keys of the Anthropic protocol (Claude's). First
-  #{@station_accounts}, by id.
+  #{@station_accounts}, by id. When a Task selects an account, return only
+  that account if it is on that list.
   """
-  def station_accounts(tenant) do
+  def station_accounts(tenant, account_id \\ nil) do
     query(
       """
       SELECT value,version FROM subscription_accounts
       WHERE tenant_id=$1 AND value->>'disabled'='false'
-        AND ((value->>'credential'='subscription' AND value->>'source' IN ('claude','codex')
+        AND ((value->>'credential'='subscription' AND value->>'source'=ANY($2)
             AND value->>'status'='ok')
-          OR (value->>'credential'='api_key' AND value->>'protocol'='anthropic'))
+          OR (value->>'credential'='api_key' AND value->>'protocol'=ANY($3)))
       ORDER BY id LIMIT #{@station_accounts}
       """,
-      [tenant]
+      [tenant, StationRuntime.supported(), StationRuntime.account_key_protocols()]
     )
     |> case do
       {:ok, %{rows: rows}} ->
-        {:ok, Enum.map(rows, fn [value, version] -> Map.put(value, "version", version) end)}
+        accounts = Enum.map(rows, fn [value, version] -> Map.put(value, "version", version) end)
+
+        if is_binary(account_id),
+          do: {:ok, Enum.filter(accounts, &(&1["id"] == account_id))},
+          else: {:ok, accounts}
 
       _ ->
         {:error, :account_pool_unavailable}

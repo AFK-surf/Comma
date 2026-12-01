@@ -83,4 +83,50 @@ describe("the packaged Info.plist", () => {
     ])
       expect(info[key], key).toEqual(expect.stringMatching(/\S/));
   });
+
+  it("sets packagerConfig.appVersion from COMMA_PACK_VERSION for production releases", async () => {
+    const previousFlavor = process.env.COMMA_BUILD_FLAVOR;
+    const previousVersion = process.env.COMMA_PACK_VERSION;
+    try {
+      process.env.COMMA_BUILD_FLAVOR = "prod";
+      process.env.COMMA_PACK_VERSION = "1.0.23";
+      vi.resetModules();
+      const { default: prodConfig } = await import("../forge.config");
+      expect(prodConfig.packagerConfig?.appVersion).toBe("1.0.23");
+      expect(prodConfig.packagerConfig?.win32metadata?.CompanyName).toEqual(
+        expect.stringMatching(/\S/)
+      );
+    } finally {
+      if (previousFlavor === undefined) delete process.env.COMMA_BUILD_FLAVOR;
+      else process.env.COMMA_BUILD_FLAVOR = previousFlavor;
+      if (previousVersion === undefined) delete process.env.COMMA_PACK_VERSION;
+      else process.env.COMMA_PACK_VERSION = previousVersion;
+      vi.resetModules();
+    }
+  });
+
+  it("sets win32metadata.CompanyName and author for staging releases", async () => {
+    const previousFlavor = process.env.COMMA_BUILD_FLAVOR;
+    const previousVersion = process.env.COMMA_PACK_VERSION;
+    try {
+      process.env.COMMA_BUILD_FLAVOR = "staging";
+      process.env.COMMA_PACK_VERSION = "1.0.22-staging.280";
+      vi.resetModules();
+      const { default: stagingConfig } = await import("../forge.config");
+      expect(stagingConfig.packagerConfig?.appVersion).toBe("1.0.22-staging.280");
+      expect(stagingConfig.packagerConfig?.win32metadata?.CompanyName).toEqual(
+        expect.stringMatching(/\S/)
+      );
+      const pkg = JSON.parse(
+        readFileSync(join(import.meta.dirname, "..", "package.json"), "utf8")
+      ) as { author?: string };
+      expect(pkg.author).toEqual(expect.stringMatching(/\S/));
+    } finally {
+      if (previousFlavor === undefined) delete process.env.COMMA_BUILD_FLAVOR;
+      else process.env.COMMA_BUILD_FLAVOR = previousFlavor;
+      if (previousVersion === undefined) delete process.env.COMMA_PACK_VERSION;
+      else process.env.COMMA_PACK_VERSION = previousVersion;
+      vi.resetModules();
+    }
+  });
 });

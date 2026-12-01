@@ -358,6 +358,7 @@ config :bridge_for_teams_core,
   feishu_provider: BridgeForTeams.Auth.Feishu.Fake,
   lark_provider: BridgeForTeams.Auth.Lark.Fake,
   login_link_delivery: BridgeForTeams.LoginLinks.Delivery.Fake,
+  team_workspace_invite_delivery: BridgeForTeams.TeamWorkspaceInvites.Delivery.Fake,
   m2square: %{
     base_url: "http://127.0.0.1:1/gateway/base/biz",
     mch_id: nil,

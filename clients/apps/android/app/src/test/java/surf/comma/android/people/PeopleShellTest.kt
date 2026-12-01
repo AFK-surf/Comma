@@ -220,11 +220,19 @@ class PeopleShellTest {
 
     @Test fun `RequestDetailPage reads updated status from received when request leaves incoming`() = shell { activity, shell, core, _ ->
         val declined = request().put("status", "declined").put("decline_reason", "Not this week")
+        val declinedSent = JSONObject()
+            .put("id", "sent-declined-1")
+            .put("title", "Draft the Q3 summary")
+            .put("content", "Draft the Q3 summary")
+            .put("status", "declined")
+            .put("created_at", now - 3_600)
+            .put("workspace", JSONObject().put("id", "maya-w").put("name", "Maya's workspace").put("owner", maya))
         core.topics = { topic ->
             when (topic.getString("topic")) {
                 "taskRequests" -> taskRequests(topic.optString("prefer"))
                     .put("incoming", JSONArray())
                     .put("received", JSONArray().put(declined))
+                    .put("sent", JSONArray().put(declinedSent))
                 "collaborations" -> collaborations
                 else -> null
             }
@@ -246,8 +254,22 @@ class PeopleShellTest {
             shown.contains(activity.getString(R.string.ds_requests_accept)))
         assertTrue("RequestDetailPage shows Declined status from received",
             shown.contains(activity.getString(R.string.ds_requests_declined)))
-        assertTrue("RequestDetailPage shows decline reason from received",
+        assertTrue("RequestDetailPage shows declined notice title for received request",
+            shown.contains(activity.getString(R.string.ds_requests_declined_by_you)))
+        assertTrue("RequestDetailPage shows declined notice detail",
+            shown.contains(activity.getString(R.string.ds_requests_declined_detail)))
+        assertFalse("RequestDetailPage does not show decline reason in chat notice",
             shown.contains("Not this week"))
+
+        tab.back()
+        settle(40)
+        tab.open(surf.comma.android.settings.desktop.RequestDetailPage(tab, model.requests, declinedSent, incoming = false))
+        settle(60)
+        val sentTexts = shell.descendants.filterIsInstance<TextView>().filter { it.isShown }.map { it.text.toString() }
+        assertTrue("Declined sent request shows recipient declined notice",
+            sentTexts.contains(activity.getString(R.string.ds_requests_declined_by, "Maya Chen")))
+        assertTrue("Declined sent request shows no task created detail",
+            sentTexts.contains(activity.getString(R.string.ds_requests_declined_detail)))
     }
 
     @Test fun `WorkspaceScope onChange unsubscribes cleanly`() = shell { activity, _, core, _ ->

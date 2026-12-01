@@ -186,6 +186,7 @@ defmodule SalixVerifiedKernel.LoopHostTest do
       [runtime, assistant, activity] = record["intent"]
       assert runtime["message_id"] == 2 and runtime["created_at"] == 5 and runtime["no_wake"]
       assert assistant["message_id"] == 3 and assistant["input_tokens"] == 7
+      assert assistant["record_input_through"] == 1
       assert activity["activity_status"] == "execution"
       assert scope["assistant_id"] == 3 and scope["eligible"] == true
       assert record["admission"] == nil and record["speculative"] == false

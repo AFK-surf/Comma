@@ -12,6 +12,7 @@ import {
 } from "@raycast/api";
 import { useEffect, useState } from "react";
 import { Unauthorized, type ApiWorkspace } from "./lib/api";
+import { workspaceSections, workspaceTitle } from "./lib/workspaces";
 import { CommaActions } from "./actions";
 import { runtime } from "./runtime";
 
@@ -118,25 +119,29 @@ export default function SwitchWorkspace() {
           }
         />
       )}
-      {workspaces?.map((workspace) => (
-        <List.Item
-          key={workspace.id}
-          title={workspace.name}
-          icon={workspace.id === chosen ? Icon.CheckCircle : Icon.Circle}
-          actions={
-            <ActionPanel>
-              <Action
-                title="Use This Workspace"
-                onAction={async () => {
-                  await runtime().store.setWorkspace(workspace);
-                  await showHUD(`Comma uses ${workspace.name}`);
-                  await popToRoot();
-                }}
-              />
-              <CommaActions onDisconnected={onDisconnected} />
-            </ActionPanel>
-          }
-        />
+      {workspaceSections(workspaces ?? []).map((section) => (
+        <List.Section key={section.title} title={section.title}>
+          {section.workspaces.map((workspace) => (
+            <List.Item
+              key={workspace.id}
+              title={workspaceTitle(workspace)}
+              icon={workspace.id === chosen ? Icon.CheckCircle : Icon.Circle}
+              actions={
+                <ActionPanel>
+                  <Action
+                    title="Use This Workspace"
+                    onAction={async () => {
+                      await runtime().store.setWorkspace(workspace);
+                      await showHUD(`Comma uses ${workspaceTitle(workspace)}`);
+                      await popToRoot();
+                    }}
+                  />
+                  <CommaActions onDisconnected={onDisconnected} />
+                </ActionPanel>
+              }
+            />
+          ))}
+        </List.Section>
       ))}
     </List>
   );

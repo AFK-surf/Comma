@@ -249,27 +249,54 @@ defmodule SalixAgent.Tools do
       SalixAgent.Tools.Proactive.defs() ++
       SalixAgent.Tools.Recommendations.defs() ++
       SalixAgent.Tools.TaskRequests.defs() ++
-      SalixAgent.Tools.CftBridge.defs() ++
+      requiring_workspace(SalixAgent.Tools.CftBridge.defs(), :cft_swarms) ++
+      requiring_workspace(SalixAgent.Tools.TeamWorkspaceAdmin.defs(), :team_admin) ++
       SalixAgent.Tools.ChannelLink.defs() ++
       SalixAgent.Tools.PluginInstall.defs() ++
       SalixAgent.Tools.Meeting.defs() ++
       SalixAgent.Tools.History.entries() ++
       SalixAgent.Tools.Drive.defs() ++
       SalixAgent.Tools.RemoteShell.defs() ++
-      SalixAgent.Tools.DeviceConnection.defs() ++
+      requiring_workspace(SalixAgent.Tools.DeviceConnection.defs(), :local_computers) ++
       SalixAgent.Tools.InboundApi.defs() ++
       SalixAgent.Tools.SSH.defs() ++
       SalixAgent.CondensedWorkspace.defs() ++
-      SalixAgent.Tools.Stations.defs() ++
+      requiring_workspace(SalixAgent.Tools.Stations.defs(), :local_computers) ++
       SalixAgent.Tools.CloudVM.defs() ++
-      SalixAgent.Tools.LanGateway.defs() ++
-      SalixAgent.Tools.LanScript.defs() ++
-      SalixAgent.Tools.DeviceSecrets.defs() ++
+      requiring_workspace(SalixAgent.Tools.LanGateway.defs(), :local_computers) ++
+      requiring_workspace(SalixAgent.Tools.LanScript.defs(), :local_computers) ++
+      requiring_workspace(SalixAgent.Tools.DeviceSecrets.defs(), :local_computers) ++
       SalixAgent.Tools.Tailnet.defs() ++
       SalixAgent.Tools.GroupSearch.defs() ++
       SalixAgent.Tools.LiveActivity.defs() ++
       SalixAgent.Tools.Colab.defs()
   end
+
+  defp requiring_workspace(entries, capability) do
+    Enum.map(entries, fn
+      {name, desc, fun, wait} ->
+        {name, desc, fun, wait, [workspace_capability: capability]}
+
+      {name, desc, fun, wait, opts} when is_function(fun, 2) ->
+        {name, desc, fun, wait, Keyword.put(opts, :workspace_capability, capability)}
+
+      {name, desc, schema, fun, wait} ->
+        {name, desc, schema, fun, wait, [workspace_capability: capability]}
+
+      {name, desc, schema, fun, wait, opts} ->
+        {name, desc, schema, fun, wait, Keyword.put(opts, :workspace_capability, capability)}
+    end)
+  end
+
+  @doc false
+  def entry_workspace_capability({_name, _desc, fun, _wait, opts})
+      when is_function(fun, 2),
+      do: Keyword.get(opts, :workspace_capability)
+
+  def entry_workspace_capability({_name, _desc, _schema, _fun, _wait, opts}),
+    do: Keyword.get(opts, :workspace_capability)
+
+  def entry_workspace_capability(_entry), do: nil
 
   @doc """
   Tool specs in stable registration order, each carrying its
@@ -2573,8 +2600,14 @@ defmodule SalixAgent.Tools do
     path = required_arg(args, "path")
     content = arg(args, "content")
 
+    opts =
+      case raw_arg(args, "if_match") do
+        nil -> []
+        etag -> [if_match: etag]
+      end
+
     # A full replacement: nothing of the old file survives.
-    case FileBackend.prepare_write(ctx, path, content) do
+    case FileBackend.prepare_write(ctx, path, content, opts) do
       {:ok, event} ->
         {"wrote #{byte_size(content)} bytes to #{path}" <> rewrite_hint(content), journal(event)}
 
@@ -2609,7 +2642,7 @@ defmodule SalixAgent.Tools do
   def read_file(args, ctx) do
     path = required_arg(args, "path")
 
-    if SalixAgent.SkillProjection.matches?(path) do
+    if FileBackend.skill_path?(path) do
       case SalixAgent.SkillProjection.read_with_label(ctx, path) do
         {:ok, body, _label} ->
           # Pin the bytes: a concurrent custom-skill removal must not swap
@@ -3173,8 +3206,14 @@ defmodule SalixAgent.Tools do
   @doc false
   def list_files(args, ctx) do
     prefix = arg(args, "prefix")
-    paths = FileBackend.list(ctx, prefix)
-    Enum.join(paths, "\n")
+    ctx |> list_file_paths!(prefix) |> Enum.join("\n")
+  end
+
+  defp list_file_paths!(ctx, prefix) do
+    case FileBackend.list(ctx, prefix) do
+      {:error, reason} -> raise "list failed: #{inspect(reason)}"
+      paths -> paths
+    end
   end
 
   @doc false
@@ -3216,8 +3255,8 @@ defmodule SalixAgent.Tools do
     old = required_arg(args, "old")
     new = arg(args, "new")
 
-    case FileBackend.read(ctx, path) do
-      {:ok, body, _truncated} ->
+    case FileBackend.read_for_edit(ctx, path) do
+      {:ok, body, opts} ->
         case readable_text_body(path, body) do
           {:ok, %{decoded?: true}} ->
             raise "edit: decoded framed text view is read-only: #{path}"
@@ -3229,7 +3268,7 @@ defmodule SalixAgent.Tools do
         unless String.contains?(body, old), do: raise("edit: old text not found in #{path}")
         updated = String.replace(body, old, new, global: false)
 
-        case FileBackend.prepare_write(ctx, path, updated) do
+        case FileBackend.prepare_write(ctx, path, updated, opts) do
           {:ok, event} ->
             {"edited #{path}", journal(event)}
 
@@ -3283,7 +3322,7 @@ defmodule SalixAgent.Tools do
   def grep(args, ctx) do
     {:ok, re} = Regex.compile(required_arg(args, "pattern"))
     prefix = arg(args, "prefix")
-    paths = FileBackend.list(ctx, prefix)
+    paths = list_file_paths!(ctx, prefix)
 
     if length(paths) > @grep_max_files do
       raise "fs.grep: file budget exceeded (maximum #{@grep_max_files} files per request)"

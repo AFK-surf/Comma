@@ -2230,10 +2230,43 @@
    "dir": "rest"
   },
   {
-   "at": 6608,
+   "at": 6592,
    "dir": "out",
    "data": {
     "id": 43,
+    "call": "notifications.readRouter",
+    "params": {
+     "group": "grp-smoke",
+     "messageId": "msg-quick-chat-router"
+    }
+   }
+  },
+  {
+   "at": 6592,
+   "dir": "rest"
+  },
+  {
+   "at": 6592,
+   "dir": "in",
+   "data": {
+    "id": 43,
+    "ok": {
+     "conversationId": "cnv_public_chat_smoke",
+     "unreadCount": 0,
+     "latestMessageId": "msg-quick-chat-router",
+     "latestSeq": 0
+    }
+   }
+  },
+  {
+   "at": 6592,
+   "dir": "rest"
+  },
+  {
+   "at": 6608,
+   "dir": "out",
+   "data": {
+    "id": 44,
     "subscribe": {
      "topic": "taskSummaries",
      "group": "grp-smoke",
@@ -2246,7 +2279,7 @@
    "at": 6608,
    "dir": "out",
    "data": {
-    "id": 44,
+    "id": 45,
     "subscribe": {
      "topic": "chatView",
      "workspace": "ws-smoke",
@@ -2264,7 +2297,7 @@
    "at": 6608,
    "dir": "in",
    "data": {
-    "id": 43,
+    "id": 44,
     "value": {
      "summaries": [
       {
@@ -2304,7 +2337,7 @@
    "at": 6608,
    "dir": "in",
    "data": {
-    "id": 44,
+    "id": 45,
     "value": {
      "session": {
       "sessionId": "e2e-session:smoke@comma.local",
@@ -2363,7 +2396,7 @@
    "at": 6608,
    "dir": "in",
    "data": {
-    "id": 44,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -2408,7 +2441,7 @@
    "at": 6608,
    "dir": "out",
    "data": {
-    "id": 45,
+    "id": 46,
     "call": "taskFiles.list",
     "params": {
      "group": "grp-smoke",
@@ -2420,7 +2453,7 @@
    "at": 6608,
    "dir": "out",
    "data": {
-    "id": 46,
+    "id": 47,
     "subscribe": {
      "topic": "agentRequests",
      "group": "grp-smoke",
@@ -2436,7 +2469,7 @@
    "at": 6608,
    "dir": "in",
    "data": {
-    "id": 46,
+    "id": 47,
     "value": {
      "requests": [],
      "loading": true,
@@ -2452,7 +2485,7 @@
    "at": 6608,
    "dir": "in",
    "data": {
-    "id": 45,
+    "id": 46,
     "ok": {
      "status": "ready",
      "files": [],
@@ -2479,7 +2512,7 @@
    "at": 6608,
    "dir": "in",
    "data": {
-    "id": 44,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -2494,7 +2527,7 @@
    "at": 6608,
    "dir": "in",
    "data": {
-    "id": 46,
+    "id": 47,
     "delta": [
      {
       "path": [
@@ -2534,7 +2567,7 @@
    "at": 6608,
    "dir": "in",
    "data": {
-    "id": 44,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -2568,7 +2601,7 @@
    "at": 6608,
    "dir": "in",
    "data": {
-    "id": 44,
+    "id": 45,
     "delta": [
      {
       "path": [

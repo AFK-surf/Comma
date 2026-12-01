@@ -447,6 +447,19 @@ defmodule SalixWeb.RuntimeTaskPlacementTest do
                false
              )
 
+    # A custom endpoint speaking the Anthropic protocol can run Claude.
+    assert {:ok, _} =
+             SalixAgent.SubscriptionStore.create(scope.tenant_id, %{
+               "id" => "anthropic-compatible",
+               "credential" => "api_key",
+               "source" => "custom",
+               "protocol" => "anthropic",
+               "disabled" => false
+             })
+
+    assert {:ok, %{runs_on: %{"kind" => "sandbox"}, session_model: ^claude}} =
+             TaskPlacement.resolve(scope, scope.agent_id, sandbox, false)
+
     lend(scope, "claude-team", "claude")
 
     assert {:ok, %{runs_on: %{"kind" => "sandbox"}, session_model: ^claude}} =

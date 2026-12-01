@@ -300,7 +300,11 @@ defmodule BridgeForTeamsWeb.TeamsPaymentContractTest do
 
     {:ok, org} =
       Orgs.create_org(
-        %{name: "Buyer Team", slug: "team-" <> id, billing_account_id: "ba_teams_" <> id},
+        %{
+          name: "Buyer Team",
+          slug: "team-" <> String.replace(id, "-", ""),
+          billing_account_id: "ba_teams_" <> id
+        },
         id: id
       )
 

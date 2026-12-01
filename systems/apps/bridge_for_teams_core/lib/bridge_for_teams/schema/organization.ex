@@ -6,6 +6,8 @@ defmodule BridgeForTeams.Schema.Organization do
   use Ecto.Schema
   import Ecto.Changeset
 
+  alias BridgeForTeams.OrgSlug
+
   @max_icon_chars 512_000
   @icon_prefixes [
     "data:image/png;base64,",
@@ -44,6 +46,10 @@ defmodule BridgeForTeams.Schema.Organization do
     field :default_task_model, :map, source: :default_worker_model
     # The Org <-> Salix link: the canonical Salix tenant id.
     field :salix_tenant_id, :string
+    # Monotonic counter of the Org -> Team Comma Workspace projection
+    # (`BridgeForTeams.TeamWorkspaceProjection`). Only that module advances
+    # it, so it is not cast.
+    field :team_projection_version, :integer, default: 0
 
     has_many :memberships, BridgeForTeams.Schema.OrgMembership, foreign_key: :org_id
     has_many :projects, BridgeForTeams.Schema.Project, foreign_key: :org_id
@@ -52,7 +58,10 @@ defmodule BridgeForTeams.Schema.Organization do
     timestamps()
   end
 
-  @doc "Changeset for an organization. (schemas slice fills validations.)"
+  @doc """
+  Changeset for an organization. A new or changed name and slug must follow
+  `BridgeForTeams.OrgSlug`.
+  """
   @spec changeset(t() | Ecto.Changeset.t(), map()) :: Ecto.Changeset.t()
   def changeset(org, attrs) do
     org
@@ -72,8 +81,10 @@ defmodule BridgeForTeams.Schema.Organization do
     |> update_change(:billing_account_id, &blank_to_nil/1)
     |> update_change(:salix_tenant_id, &blank_to_nil/1)
     |> update_change(:default_locale, &blank_to_nil/1)
+    |> OrgSlug.normalize_changes(:name, :slug)
     |> reject_identity_update(attrs, :salix_tenant_id)
     |> validate_required([:name, :slug, :billing_account_id, :salix_tenant_id])
+    |> OrgSlug.validate_changes(:name, :slug)
     |> validate_length(:icon, max: @max_icon_chars)
     |> validate_icon()
     |> validate_model_choices()

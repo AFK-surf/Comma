@@ -42,36 +42,34 @@ defmodule Comma.ReleaseTenantDirectoryTest do
 
   test "the post-rollout backfill fills the directory and records each Tenant's product once" do
     workspace_tenant = old_tenant!("Workspace")
+    legacy_team_tenant = old_tenant!("Legacy seat")
     guest_tenant = old_tenant!("Comma guests")
     org_tenant = old_tenant!("Org")
     direct_tenant = old_tenant!("Direct")
 
     Comma.Repo.insert!(%Comma.Data.User{id: "usr_dir_test", normalized_email: "dir@example.test"})
-    group = Ids.new_group_id(workspace_tenant)
-
-    Comma.Repo.insert!(%Comma.Data.Workspace{
-      id: "wsp_" <> SystemsRuntime.Proc.uuid(),
-      name: "Workspace",
-      salix_tenant_id: workspace_tenant,
-      salix_group_id: group,
-      group_generation: "test-generation",
-      salix_router_agent_id: Ids.new_agent_id(group),
-      salix_worker_agent_id: Ids.new_agent_id(group),
-      billing_owner_id: "billing-dir-test",
-      status: "active",
-      owner_user_id: "usr_dir_test"
-    })
+    insert_workspace!(workspace_tenant)
 
     {:ok, _} = TenantProfiles.put_router_only(guest_tenant, 4)
 
-    %BridgeForTeams.Schema.Organization{}
-    |> BridgeForTeams.Schema.Organization.changeset(%{
-      name: "Org",
-      slug: "dir-org-#{SystemsRuntime.Proc.unique_integer([:positive])}",
-      salix_tenant_id: org_tenant,
-      billing_account_id: "bridge-ba-dir-test"
-    })
-    |> BridgeForTeams.Repo.insert!()
+    org =
+      %BridgeForTeams.Schema.Organization{}
+      |> BridgeForTeams.Schema.Organization.changeset(%{
+        name: "Org",
+        slug: "dir-org-#{SystemsRuntime.Proc.unique_integer([:positive])}",
+        salix_tenant_id: org_tenant,
+        billing_account_id: "bridge-ba-dir-test"
+      })
+      |> BridgeForTeams.Repo.insert!()
+
+    insert_workspace!(org_tenant, kind: "team", org_id: org.id, org_salix_tenant_id: org_tenant)
+
+    insert_workspace!(legacy_team_tenant,
+      kind: "team",
+      status: "suspended",
+      org_id: org.id,
+      org_salix_tenant_id: org_tenant
+    )
 
     # Pages of two Tenants: the stage runs until the next stage's cursor.
     assert {:ok, %{processed: 2, next: next}} =
@@ -85,6 +83,7 @@ defmodule Comma.ReleaseTenantDirectoryTest do
     assert run_stage(stage_cursor("tenant_directory"), 0) == "workspace_provisioning"
 
     assert record(workspace_tenant)["product"] == "comma"
+    assert record(legacy_team_tenant)["product"] == "comma"
     assert record(guest_tenant)["product"] == "comma"
     assert record(org_tenant)["product"] == "cft"
     refute Map.has_key?(record(direct_tenant), "product")
@@ -92,6 +91,7 @@ defmodule Comma.ReleaseTenantDirectoryTest do
     assert {:ok, %{"product" => "comma", "name" => "Workspace"}} =
              TenantDirectory.get(workspace_tenant)
 
+    assert {:ok, %{"product" => "comma"}} = TenantDirectory.get(legacy_team_tenant)
     assert {:ok, %{"product" => "comma"}} = TenantDirectory.get(guest_tenant)
     assert {:ok, %{"product" => "cft"}} = TenantDirectory.get(org_tenant)
     assert {:ok, %{"product" => nil, "name" => "Direct"}} = TenantDirectory.get(direct_tenant)
@@ -105,6 +105,30 @@ defmodule Comma.ReleaseTenantDirectoryTest do
 
     assert %{"processed" => 0, "next_cursor" => next_cursor} = result(output)
     assert %{"stage" => "workspace_provisioning"} = decode(next_cursor)
+  end
+
+  defp insert_workspace!(tenant, attrs \\ []) do
+    group = Ids.new_group_id(tenant)
+
+    Comma.Repo.insert!(
+      struct!(
+        Comma.Data.Workspace,
+        Keyword.merge(
+          [
+            id: "wsp_" <> SystemsRuntime.Proc.uuid(),
+            name: "Workspace",
+            salix_tenant_id: tenant,
+            salix_group_id: group,
+            group_generation: "test-generation",
+            salix_router_agent_id: Ids.new_agent_id(group),
+            billing_owner_id: "billing-dir-" <> tenant,
+            status: "active",
+            owner_user_id: "usr_dir_test"
+          ],
+          attrs
+        )
+      )
+    )
   end
 
   defp run_stage(cursor, pages) when pages < 100 do

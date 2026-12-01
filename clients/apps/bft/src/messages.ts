@@ -320,6 +320,19 @@ const en = {
     unbindBody: (name: string) =>
       `${name} will immediately lose access to their team workspace. Existing files and history remain with the organization.`,
     unbindConfirm: "Unbind",
+    resendInviteAction: "Resend",
+    revokeInviteAction: "Withdraw",
+    invitedBy: (who: string) => `Invited by ${who}`,
+    inviteBoundaryNote:
+      "The organization sees and manages only the team workspace, never the member's personal workspace.",
+    resendInviteTitle: "Resend invitation",
+    resendInviteBody: (name: string, email: string) =>
+      `The invitation email goes to ${email} again, so ${name} can accept it in Comma.`,
+    resendInviteConfirm: "Send again",
+    revokeInviteTitle: "Withdraw invitation",
+    revokeInviteBody: (name: string) =>
+      `${name}'s pending invitation stops working. You can invite them again later.`,
+    revokeInviteConfirm: "Withdraw invitation",
     capDialogTitle: "Adjust personal credit cap",
     capDialogBody: (name: string, used: string) =>
       `Set the monthly team workspace allowance for ${name}. Current period usage: ${used}. Lowering the cap takes effect immediately for future requests without clawing back past usage.`,
@@ -3803,6 +3816,18 @@ const zhHans: Messages = {
     unbindBody: (name: string) =>
       `${name} 将立即失去该公司工作空间的访问权限，既有档案与会话保留在公司域内。`,
     unbindConfirm: "确认解绑",
+    resendInviteAction: "重发邀请",
+    revokeInviteAction: "撤回邀请",
+    invitedBy: (who: string) => `由 ${who} 邀请`,
+    inviteBoundaryNote: "组织只能查看和管理公司工作空间，看不到成员的个人工作空间。",
+    resendInviteTitle: "重发邀请",
+    resendInviteBody: (name: string, email: string) =>
+      `将再次向 ${email} 发送邀请邮件，${name} 可在 Comma 中接受。`,
+    resendInviteConfirm: "重发",
+    revokeInviteTitle: "撤回邀请",
+    revokeInviteBody: (name: string) =>
+      `${name} 尚未接受的邀请将失效，之后可以重新邀请。`,
+    revokeInviteConfirm: "确认撤回",
     capDialogTitle: "调整个人月限额",
     capDialogBody: (name: string, used: string) =>
       `设置 ${name} 在公司工作空间的当月个人限额（当前已用 ${used}）。调低限额不追溯已消耗部分，立即对后续请求生效。`,

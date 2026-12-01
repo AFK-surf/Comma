@@ -47,9 +47,14 @@ defmodule CommaWeb.TelegramCommands do
   end
 
   def help(code) do
-    commands = Enum.map_join(menu(code), "\n", &"/#{&1["command"]} — #{&1["description"]}")
-    message(:welcome, code) <> "\n\n" <> commands <> "\n\n" <> message(:link, code)
+    message(:welcome, code) <> "\n\n" <> command_list(code) <> "\n\n" <> message(:link, code)
   end
+
+  def bound_help(code, workspace),
+    do: message(:connected, code, workspace) <> "\n\n" <> command_list(code)
+
+  defp command_list(code),
+    do: Enum.map_join(menu(code), "\n", &"/#{&1["command"]} — #{&1["description"]}")
 
   def message(kind, code, workspace \\ "") do
     {en, zh} =

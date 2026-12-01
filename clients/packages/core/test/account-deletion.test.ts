@@ -79,4 +79,52 @@ describe("deleting the account", () => {
     await t.time.pass(100);
     await asked;
   });
+
+  it("passes on which organizations the account alone owns, as names, when the server refuses with sole_owner_must_transfer", async () => {
+    const t = setup();
+    const session = t.watch({ topic: "session" });
+    t.api.on("POST", CODE, () =>
+      json(409, {
+        error: "sole_owner_must_transfer",
+        orgs: [{ id: "org-1", name: "Acme" }, " Globex ", "", 7, "Acme"],
+      })
+    );
+    t.api.on("POST", DELETE, () =>
+      json(409, { error: "sole_owner_must_transfer", org_names: ["Initech"] })
+    );
+
+    const asked = expect(
+      t.client.call("accountDeletion.requestCode", {})
+    ).rejects.toMatchObject({
+      code: "sole_owner_must_transfer",
+      status: 409,
+      detail: { orgs: ["Acme", "Globex"] },
+    });
+    await t.time.pass(100);
+    await asked;
+
+    const deleting = expect(
+      t.client.call("accountDeletion.delete", { challengeId: "chl-1", code: "123456" })
+    ).rejects.toMatchObject({
+      code: "sole_owner_must_transfer",
+      detail: { orgs: ["Initech"] },
+    });
+    await t.time.pass(100);
+    await deleting;
+    // The refusal keeps the session.
+    expect(session().rejected).toBeUndefined();
+  });
+
+  it("answers sole_owner_must_transfer with no names when the server gives none", async () => {
+    const t = setup();
+    t.api.on("POST", CODE, () => json(409, { error: "sole_owner_must_transfer" }));
+    const asked = expect(
+      t.client.call("accountDeletion.requestCode", {})
+    ).rejects.toMatchObject({
+      code: "sole_owner_must_transfer",
+      detail: { orgs: [] },
+    });
+    await t.time.pass(100);
+    await asked;
+  });
 });

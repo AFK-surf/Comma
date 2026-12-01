@@ -127,6 +127,17 @@ Run `ChatImagePreviewTests` for source selection and bounded decoding.
 Run `ChatVideoPlaybackTests` for native cover decoding, playback, range bounds, and account changes.
 Run `ChatImageUITests` in the gesture fixture for native media identity, mixed paging, playback cleanup, dismissal and return.
 
+## Share image
+
+A message's Select Text puts Share as Image in the edit menu. It opens the selection as the desktop's share card:
+the selection in ink, about two lines of the text before and after it fading into the page, the Task's title, and the
+App Store and Google Play codes. A selection of more than 600 visible characters shows a toast and stays selected.
+The action opens the system share sheet with the PNG, which Copy and Save Image take as a picture.
+The app asks for no access. Save Image asks for add-only Photos access through the system (`NSPhotoLibraryAddUsageDescription`).
+
+Run `ShareCardTests` for the text rules, line breaks and the rendered card, whose two codes are read back.
+Run `MessageTextSelectionUITests` in the gesture fixture for the edit menu and the share sheet's Copy and Save Image.
+
 ## Mini Apps
 
 The Apps tab lists the current Workspace's own, shared, and installed apps. Search reads this list without per-app requests.

@@ -5,4 +5,8 @@
     <item name="comma_composer" type="id" />
     <item name="failed_send_retry" type="id" />
     <item name="failed_send_delete" type="id" />
+    <item name="message_share_image" type="id" />
+    <item name="share_image_preview" type="id" />
+    <item name="share_image_save" type="id" />
+    <item name="share_image_share" type="id" />
 </resources>

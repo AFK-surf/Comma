@@ -26,6 +26,10 @@ export interface Workspace {
   id: string;
   groupId: string;
   name: string;
+  /** `team`: an organization's workspace; absent where it was chosen before the extension knew. */
+  kind?: "standard" | "guest" | "team" | undefined;
+  /** A team workspace's organization. */
+  orgName?: string | undefined;
 }
 
 /** A Workspace's Home conversation, kept so that a message needs no request to find it. */

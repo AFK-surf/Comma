@@ -55,15 +55,30 @@ defmodule CommaWeb.DeviceSetupOffers do
   def report(user, session, workspace_id, body) do
     with {:ok, workspace} <- authorize(user, session, workspace_id),
          {:ok, report} <- validate_report(body) do
-      online = online_devices(workspace)
-
-      outcomes =
-        Enum.map(report.devices, fn device ->
-          outcome(workspace, user, report, device, online)
-        end)
-
-      {:ok, %{"devices" => outcomes}}
+      report_in(workspace, user, report)
     end
+  end
+
+  # A Team Workspace runs only in the cloud and never sets up a member's own
+  # device (`Comma.Workspaces.team_group?/1`): every device it is told of is
+  # `ignored`, with no offer and no Message, so a phone's scan stays quiet.
+  defp report_in(%{"kind" => "team"}, _user, report),
+    do:
+      {:ok,
+       %{
+         "devices" =>
+           Enum.map(report.devices, &%{"short_id" => &1["short_id"], "outcome" => "ignored"})
+       }}
+
+  defp report_in(workspace, user, report) do
+    online = online_devices(workspace)
+
+    outcomes =
+      Enum.map(report.devices, fn device ->
+        outcome(workspace, user, report, device, online)
+      end)
+
+    {:ok, %{"devices" => outcomes}}
   end
 
   defp outcome(_workspace, _user, _report, %{"state" => state} = device, _online)

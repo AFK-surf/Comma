@@ -11,7 +11,7 @@ export const dialogShell =
 
 /** Full-screen backdrop + centering container. */
 export const dialogOverlay =
-  "fixed inset-0 z-50 flex items-center justify-center bg-overlay-scrim p-xl outline-none";
+  "fixed inset-0 z-50 flex items-center justify-center comma-dialog-scrim p-xl outline-none";
 
 /** Modal positioning wrapper from react-aria-components. */
 export const dialogModal =

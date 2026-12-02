@@ -54,13 +54,49 @@ defmodule SalixAgent.LLMMetering do
       })
 
     case before_llm_call(fact) do
-      :ok -> :ok
-      {:ok, decision} when is_map(decision) -> {:ok, decision}
-      {:ok, _decision} -> :ok
-      {:error, {:billing_unavailable, decision}} -> {:error, decision}
-      {:error, _reason} -> {:error, %{reason: "fee_control_error"}}
+      :ok ->
+        :ok
+
+      {:ok, decision} when is_map(decision) ->
+        {:ok, decision}
+
+      {:ok, _decision} ->
+        :ok
+
+      {:error, {:billing_unavailable, decision}} when is_map(decision) ->
+        {:error, preserve_platform_admit_decision(decision, fact)}
+
+      {:error, {:billing_unavailable, decision}} ->
+        {:error, decision}
+
+      {:error, _reason} ->
+        {:error, %{reason: "fee_control_error"}}
     end
   end
+
+  defp preserve_platform_admit_decision(decision, fact) do
+    decision =
+      if is_nil(Map.get(decision, :settlement) || Map.get(decision, "settlement")) do
+        put_decision_key(decision, :settlement, "deduct")
+      else
+        decision
+      end
+
+    account_id = fact[:billing_account_id] || fact["billing_account_id"]
+
+    if is_binary(account_id) and account_id != "" and
+         is_nil(Map.get(decision, :billing_account_id) || Map.get(decision, "billing_account_id")) do
+      put_decision_key(decision, :billing_account_id, account_id)
+    else
+      decision
+    end
+  end
+
+  defp put_decision_key(%_{} = struct, key, value) do
+    if Map.has_key?(struct, key), do: Map.put(struct, key, value), else: struct
+  end
+
+  defp put_decision_key(map, key, value) when is_map(map), do: Map.put(map, key, value)
 
   @doc """
   The meter fact of a dispatch, following what served it: a platform key on

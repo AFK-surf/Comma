@@ -144,6 +144,55 @@ defmodule BridgeForTeams.DailyBriefChatSettingsTest do
       assert {:ok, %{"github" => nil}} = ChatSettings.set_github(ctx.group, bo, "")
       assert Repo.all(from(a in DailyBriefAlias, where: a.kind == "github")) == []
     end
+
+    test "a member manages role, duties, and exclusions for their own brief", ctx do
+      bo = origin(ctx.group, "UBO1")
+
+      assert {:ok, %{"role" => "iOS Lead", "duties" => [], "exclusions" => []}} =
+               ChatSettings.set_profile(ctx.group, bo, "role", " iOS Lead ", "add")
+
+      assert {:ok,
+              %{
+                "role" => "iOS Lead",
+                "duties" => ["iOS signing certificates"],
+                "exclusions" => []
+              }} =
+               ChatSettings.set_profile(
+                 ctx.group,
+                 bo,
+                 "duty",
+                 "iOS signing certificates",
+                 "add"
+               )
+
+      assert {:ok,
+              %{
+                "role" => "iOS Lead",
+                "duties" => ["iOS signing certificates"],
+                "exclusions" => ["AWS billing"]
+              }} = ChatSettings.set_profile(ctx.group, bo, "exclusion", "AWS billing", "add")
+
+      assert {:ok,
+              %{
+                "role" => "Mobile Lead",
+                "duties" => ["iOS signing certificates"],
+                "exclusions" => ["AWS billing"]
+              }} = ChatSettings.set_profile(ctx.group, bo, "role", "Mobile Lead", "add")
+
+      assert {:ok, %{"role" => nil, "duties" => ["iOS signing certificates"], "exclusions" => []}} =
+               (
+                 {:ok, _} =
+                   ChatSettings.set_profile(ctx.group, bo, "exclusion", "aws billing", "remove")
+
+                 ChatSettings.set_profile(ctx.group, bo, "role", "", "remove")
+               )
+
+      assert {:error, :invalid_profile_entry} =
+               ChatSettings.set_profile(ctx.group, bo, "duty", "   ", "add")
+
+      assert {:error, :invalid_request} =
+               ChatSettings.set_profile(ctx.group, bo, "unknown", "foo", "add")
+    end
   end
 
   test "a member moves their own brief", ctx do

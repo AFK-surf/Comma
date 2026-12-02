@@ -142,19 +142,24 @@ defmodule BridgeForTeamsWeb.DashboardTriage do
          true <- channel_controls?(connect) || channels_invalid(),
          ids = ids |> Enum.reject(&(&1 == "")) |> Enum.uniq(),
          true <- (ids != [] and length(ids) <= @max_new_channels) || channels_invalid() do
-      failed =
-        for id <- ids,
-            {:error, reason} <- [
-              Triage.set_connect_triage(org, user, connect_ref(connect), {:provision, id})
-            ],
-            do: reason
+      results =
+        Enum.map(ids, fn id ->
+          {id, Triage.set_connect_triage(org, user, connect_ref(connect), {:provision, id})}
+        end)
 
-      added = length(ids) - length(failed)
+      added_ids = for {id, {:ok, _}} <- results, do: id
+      unconfirmed_ids = for {id, {:error, :timeout}} <- results, do: id
+      rejected_ids = for {id, {:error, reason}} <- results, reason != :timeout, do: id
+      failed = for {_id, {:error, reason}} <- results, do: reason
+      added = length(added_ids)
 
       cond do
         failed == [] ->
           {:ok,
            %{
+             "added" => added_ids,
+             "rejected" => [],
+             "unconfirmed" => [],
              "notice" =>
                ngettext("1 Slack channel added.", "%{count} Slack channels added.", added)
            }}
@@ -165,10 +170,22 @@ defmodule BridgeForTeamsWeb.DashboardTriage do
              "%{added} channels were added; %{failed} could not be added. The current state was re-read.",
              added: added,
              failed: length(failed)
-           ), %{}}
+           ),
+           %{
+             "added" => added_ids,
+             "rejected" => rejected_ids,
+             "unconfirmed" => unconfirmed_ids
+           }}
 
         true ->
-          switch_error(hd(failed))
+          {:error, status, code, message, details} = switch_error(hd(failed))
+
+          {:error, status, code, message,
+           Map.merge(details, %{
+             "added" => [],
+             "rejected" => rejected_ids,
+             "unconfirmed" => unconfirmed_ids
+           })}
       end
     end
   end
@@ -199,7 +216,7 @@ defmodule BridgeForTeamsWeb.DashboardTriage do
   defp connect_ref(connect), do: Map.take(connect, [:connect_id, :project_id, :group_id])
 
   defp configured_channels(org, agent) do
-    case safely(fn -> Triage.connect_posture(org) end) do
+    case safely(fn -> Triage.connect_posture_for_project(org, agent.project_id) end) do
       {:ok, %{connects: connects}} ->
         for connect <- connects,
             same_ref?(connect[:inbound_agent_id], agent.salix_agent_id),
@@ -214,7 +231,8 @@ defmodule BridgeForTeamsWeb.DashboardTriage do
   # The connect must be one of the selected Agent's own Slack sources.
   defp source(org, agent, connect_id) do
     with true <- is_binary(connect_id),
-         {:ok, %{connects: connects}} <- Triage.connect_posture(org),
+         {:ok, %{connects: connects}} <-
+           Triage.connect_posture_for_project(org, agent.project_id),
          %{} = connect <-
            Enum.find(connects, fn connect ->
              connect.connect_id == connect_id and
@@ -1001,7 +1019,12 @@ defmodule BridgeForTeamsWeb.DashboardTriage do
 
   # ---- Agents ----
 
-  # The requested router Agent, checked against the org's current roster.
+  # The requested router Agent, checked against the org's current roster
+  # (or reused when already authorized and resolved for `org` by CLITriage).
+  defp agent(_org, %{"_resolved_agent" => %{agent_id: _, project_id: _, group_id: _} = agent}) do
+    {:ok, agent, {:ok, [agent]}}
+  end
+
   defp agent(org, params) do
     case safely(fn -> Triage.router_agents(org) end) do
       {:ok, agents} ->

@@ -2,15 +2,25 @@
 // messages get a banner and words it (`chatAppended`: title, body, reply placeholder); Main shows them while the
 // person is away from Comma and its notification settings allow, and acts on a banner's click and reply.
 import type { ChatTarget } from "@comma/chat-contract";
-import type { ChatAppendedValue } from "@comma/core/contract";
+import type {
+  ChatAppendedValue,
+  TaskRequestIncoming,
+  TaskRequestsValue,
+} from "@comma/core/contract";
+import { messages, type CommaLocale } from "@comma/i18n";
+
+const TASK_REQUEST_BODY_LIMIT = 160;
+const REQUEST_NOTIFICATION_SOUND = "request.wav";
 
 export interface MessageNotificationShowInput {
   body: string;
   onClick: () => void;
-  onReply: (text: string) => void;
+  onReply?: ((text: string) => void) | undefined;
   /** Whether the banner carries Comma's sound; the OS switch still applies. */
   playSound: boolean;
-  replyPlaceholder: string;
+  replyPlaceholder?: string | undefined;
+  /** Sound filename inside the app bundle's Resources; defaults to notification.wav. */
+  sound?: string | undefined;
   title: string;
 }
 
@@ -33,12 +43,24 @@ export interface MessageNotificationsPlatform {
 export interface MessageNotificationsPreferences {
   notificationSound: boolean;
   notifyRouterMessages: boolean;
+  requestSound?: boolean | undefined;
   systemNotifications: boolean;
 }
 
-export interface MessageNotificationEmission {
-  target: { conversationId: string; groupId: string; workspaceId: string };
-  type: "clicked";
+export type MessageNotificationEmission =
+  | {
+      target: { conversationId: string; groupId: string; workspaceId: string };
+      type: "clicked";
+    }
+  | {
+      requestId: string;
+      type: "task-request-clicked";
+    };
+
+export interface TaskRequestNotificationNotice {
+  body: string;
+  requestId: string;
+  title: string;
 }
 
 export class MessageNotificationsService {
@@ -152,4 +174,90 @@ export class MessageNotificationsService {
     this.#unseenCount += deliveredCount;
     this.#platform.setBadgeCount(this.#unseenCount);
   }
+
+  /** Shows system banners for newly arrived collaborator task requests while the user is away. */
+  async showTaskRequests(
+    requests: readonly TaskRequestNotificationNotice[]
+  ): Promise<void> {
+    if (!this.#platform.isSupported()) return;
+    const preferences = this.#preferences();
+    if (!preferences.systemNotifications) return;
+    if (this.#platform.isAppFocused()) return;
+    if (requests.length === 0) return;
+
+    const focusGeneration = this.#focusGeneration;
+    const playRequestSound = preferences.requestSound ?? true;
+    let deliveredCount = 0;
+    for (const request of requests) {
+      if (focusGeneration !== this.#focusGeneration) return;
+      const delivered = await this.#platform.show({
+        body: request.body,
+        onClick: () => {
+          this.#emitEvent({
+            requestId: request.requestId,
+            type: "task-request-clicked",
+          });
+        },
+        playSound: playRequestSound && deliveredCount === 0,
+        sound: REQUEST_NOTIFICATION_SOUND,
+        title: request.title,
+      });
+      if (delivered) deliveredCount += 1;
+    }
+
+    if (deliveredCount === 0) {
+      this.#onDeliveryRefused();
+      return;
+    }
+    if (focusGeneration !== this.#focusGeneration) return;
+    this.#unseenCount += deliveredCount;
+    this.#platform.setBadgeCount(this.#unseenCount);
+  }
+}
+
+function formatTaskRequestNotice(
+  request: TaskRequestIncoming,
+  locale: CommaLocale
+): TaskRequestNotificationNotice {
+  const name =
+    request.sender?.name ||
+    request.sender?.email ||
+    messages.task_requests_unknown_person({}, { locale });
+  const words = request.content.trim() || request.title.trim();
+  const body =
+    words.length > TASK_REQUEST_BODY_LIMIT
+      ? `${words.slice(0, TASK_REQUEST_BODY_LIMIT)}…`
+      : words;
+  return {
+    body,
+    requestId: request.id,
+    title: messages.task_requests_arrived({ name }, { locale }),
+  };
+}
+
+/**
+ * Tracks `taskRequests` topic snapshots for Main and returns notices for newly
+ * arrived incoming requests, ignoring what was already waiting on the first read
+ * of each workspace.
+ */
+export function createTaskRequestNotificationTracker(locale: () => CommaLocale) {
+  let seen: { ids: Set<string>; workspace: string } | null = null;
+  return (value: TaskRequestsValue | null): TaskRequestNotificationNotice[] => {
+    if (!value?.workspace) {
+      seen = null;
+      return [];
+    }
+    if (!value.incoming) return [];
+    const waiting = new Set(value.incoming.map((request) => request.id));
+    const before = seen?.workspace === value.workspace ? seen.ids : null;
+    seen = { ids: waiting, workspace: value.workspace };
+    if (!before) return [];
+    const currentLocale = locale();
+    const notices: TaskRequestNotificationNotice[] = [];
+    for (const request of value.incoming) {
+      if (before.has(request.id)) continue;
+      notices.push(formatTaskRequestNotice(request, currentLocale));
+    }
+    return notices;
+  };
 }

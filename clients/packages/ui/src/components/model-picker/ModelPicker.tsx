@@ -4,7 +4,10 @@ import {
   Dialog as AriaDialog,
   DialogTrigger,
 } from "react-aria-components";
+import { Button } from "../Button";
+import { settingsCompactButtonClassName } from "../settings-panel/SettingsPanel";
 import { ChevronDownIcon, ChevronRightSmallIcon, PlusSmallIcon } from "../icons";
+import { LoadingIndicator } from "../LoadingIndicator";
 import { MenuPopover } from "../menu";
 import { ScrollArea } from "../scroll-area";
 import { Toggle } from "../toggle";
@@ -51,20 +54,23 @@ export interface ModelPickerLabels {
   autoNote: string;
   allowPaid: string;
   allowPaidHint: string;
+  /** Says the panel turned pay-per-use on because only API keys serve the model. */
+  allowPaidAuto: string;
 }
 
 export interface ModelPickerProps {
   /** Names the trigger and its panel. */
   label: string;
   value: ModelPickerValue;
-  builtin: { label: string; icon: ReactNode };
+  /** The first choice in the list and the trigger's name while it is chosen. Omit where it is no choice. */
+  builtin?: { label: string; icon: ReactNode };
   /**
-   * Off: the built-in is not a choice in the list; it only names the trigger while no model is chosen, as a picker
-   * that adds a model to a list does ("Add model").
+   * An action button opens the panel instead of the current choice, as a picker that adds a model to a list does
+   * ("Add model"). `loading` names the busy state while the models still arrive.
    */
-  offerBuiltin?: boolean;
-  /** The panel closes once a model with no effort to choose is picked, as a menu that adds one does. */
-  closeOnPick?: boolean;
+  trigger?: { label: string; icon: ReactNode; loading?: string };
+  /** `fixed` gives the trigger the settings column's width, so pickers down a card line up. */
+  width?: "content" | "fixed";
   /** Names a current choice that is not among `models`, such as an older setting. */
   currentLabel?: string;
   /** Marks that choice's maker; the built-in's mark would misname it. */
@@ -76,6 +82,11 @@ export interface ModelPickerProps {
   disabled?: boolean;
   /** Off when the model runs on its own sign-in, so there is no account to choose. */
   chooseAccount?: boolean;
+  /**
+   * Whether only pay-per-use keys serve a model. Picking such a model with an
+   * automatic account turns pay-per-use on, since nothing else can run it.
+   */
+  paidOnly?: (model: string) => boolean;
   /** Secondary action in the model list (for example, adding a profile). */
   action?: { label: string; onPress: () => void };
   /** Each choice takes effect at once. */
@@ -98,8 +109,8 @@ export function ModelPicker({
   label,
   value,
   builtin,
-  offerBuiltin = true,
-  closeOnPick = false,
+  trigger,
+  width = "content",
   currentLabel,
   currentIcon,
   models,
@@ -107,6 +118,7 @@ export function ModelPicker({
   labels,
   disabled,
   chooseAccount = true,
+  paidOnly,
   action,
   onChange,
 }: ModelPickerProps) {
@@ -117,6 +129,10 @@ export function ModelPicker({
   const [accountsOpen, setAccountsOpen] = useState(false);
   const accountButton = useRef<HTMLButtonElement>(null);
   const accountChosen = useRef(false);
+  // Whether the panel, not the member, turned pay-per-use on: picking a
+  // model only an API key serves does so and says so under the account row.
+  // Picking another model undoes it; the member's own switch or key keeps it.
+  const [autoPaid, setAutoPaid] = useState(false);
   // Choosing an account closes its panel and puts focus back on the Account
   // button in the same commit. The panel's own restore waits a frame, and
   // until then focus rests on the page, where an enclosing dialog may take it.
@@ -152,6 +168,7 @@ export function ModelPicker({
   const [awaitingEffort, setAwaitingEffort] = useState(false);
   const choose = (patch: Partial<ModelPickerValue>) => {
     const next = { ...draft, ...patch };
+    if ("allowPaid" in patch || patch.profile) setAutoPaid(false);
     setDraft(next);
     if (!awaitingEffort || "effort" in patch) {
       setAwaitingEffort(false);
@@ -161,17 +178,21 @@ export function ModelPicker({
   const pickModel = (id: string | null) => {
     if (id === draft.model) return;
     const next = models.find((model) => model.id === id);
+    // An account the new model cannot use is dropped.
+    const profile =
+      id && draft.profile && accountsFor(id).some((entry) => entry.id === draft.profile)
+        ? draft.profile
+        : null;
+    const allowed = draft.allowPaid && !autoPaid;
+    const auto =
+      !allowed && id !== null && profile === null && (paidOnly?.(id) ?? false);
+    setAutoPaid(auto);
     const picked = {
       ...draft,
       model: id,
       effort: null,
-      // An account the new model cannot use is dropped.
-      profile:
-        id &&
-        draft.profile &&
-        accountsFor(id).some((entry) => entry.id === draft.profile)
-          ? draft.profile
-          : null,
+      profile,
+      allowPaid: allowed || auto,
     };
     setDraft(picked);
     if (next && next.efforts.length > 0) {
@@ -179,7 +200,8 @@ export function ModelPicker({
     } else {
       setAwaitingEffort(false);
       onChange(picked);
-      if (closeOnPick) setOpen(false);
+      // Nothing is left to choose for a model with no efforts and no account.
+      if (!chooseAccount) setOpen(false);
     }
   };
 
@@ -200,6 +222,7 @@ export function ModelPicker({
           onChange(draft);
         }
         if (next) {
+          setAutoPaid(false);
           setDraft(value);
           setAwaitingEffort(false);
           setFilter("");
@@ -207,42 +230,68 @@ export function ModelPicker({
         }
       }}
     >
-      <AriaButton
-        aria-label={label}
-        // The name is the Agent; the current choice is read after it.
-        aria-describedby={valueId}
-        isDisabled={disabled ?? false}
-        data-slot="model-picker-trigger"
-        className={cx(
-          "comma-settings-dropdown flex h-9 min-w-0 max-w-full cursor-pointer items-center gap-sm rounded-lg bg-primary px-md text-sm text-primary shadow-xs ring-1 ring-primary ring-inset outline-none",
-          "hover:bg-primary_hover focus-visible:ring-2 disabled:cursor-not-allowed disabled:opacity-60"
-        )}
-      >
-        {value.model ? (current?.icon ?? currentIcon) : builtin.icon}
-        <span id={valueId} className="flex min-w-0 items-center gap-sm">
-          <span className="min-w-0 truncate font-medium">
-            {value.model
-              ? (current?.name ?? currentLabel ?? value.model)
-              : builtin.label}
+      {trigger ? (
+        <Button
+          className={settingsCompactButtonClassName}
+          data-slot="model-picker-trigger"
+          hierarchy="secondary-gray"
+          iconLeading={
+            trigger.loading ? (
+              <LoadingIndicator label={trigger.loading} />
+            ) : (
+              trigger.icon
+            )
+          }
+          isDisabled={disabled ?? false}
+          size="sm"
+        >
+          {trigger.label}
+        </Button>
+      ) : (
+        <AriaButton
+          aria-label={label}
+          // The name is the Agent; the current choice is read after it.
+          aria-describedby={valueId}
+          isDisabled={disabled ?? false}
+          data-slot="model-picker-trigger"
+          className={cx(
+            "comma-settings-dropdown flex h-9 min-w-0 max-w-full cursor-pointer items-center gap-sm rounded-lg bg-primary px-md text-sm text-primary shadow-xs ring-1 ring-primary ring-inset outline-none",
+            "hover:bg-primary_hover focus-visible:ring-2 disabled:cursor-not-allowed disabled:opacity-60",
+            width === "fixed" && "w-64"
+          )}
+        >
+          {value.model ? (current?.icon ?? currentIcon) : builtin?.icon}
+          <span
+            id={valueId}
+            className={cx(
+              "flex min-w-0 items-center gap-sm",
+              width === "fixed" && "flex-1"
+            )}
+          >
+            <span className="min-w-0 truncate font-medium">
+              {value.model
+                ? (current?.name ?? currentLabel ?? value.model)
+                : builtin?.label}
+            </span>
+            {current ? (
+              <>
+                {/* A model with no effort to choose reads by its name alone. */}
+                {current.efforts.length > 0 || value.effort ? (
+                  <span className="shrink-0 text-tertiary">
+                    {value.effort ?? labels.defaultEffort}
+                  </span>
+                ) : null}
+                {chooseAccount ? (
+                  <span className="min-w-0 truncate text-tertiary">
+                    {valueAccount?.name ?? labels.auto}
+                  </span>
+                ) : null}
+              </>
+            ) : null}
           </span>
-          {current ? (
-            <>
-              {/* A model with no effort to choose reads by its name alone. */}
-              {current.efforts.length > 0 || value.effort ? (
-                <span className="shrink-0 text-tertiary">
-                  {value.effort ?? labels.defaultEffort}
-                </span>
-              ) : null}
-              {chooseAccount ? (
-                <span className="min-w-0 truncate text-tertiary">
-                  {valueAccount?.name ?? labels.auto}
-                </span>
-              ) : null}
-            </>
-          ) : null}
-        </span>
-        <ChevronDownIcon className="size-4 shrink-0 text-quaternary" />
-      </AriaButton>
+          <ChevronDownIcon className="size-4 shrink-0 text-quaternary" />
+        </AriaButton>
+      )}
       <MenuPopover offset={spacing.xs} placement="bottom end">
         <AriaDialog
           aria-label={label}
@@ -268,7 +317,7 @@ export function ModelPicker({
               ) : null}
               <ScrollArea className="max-h-80" edgeEffect="mask">
                 <div className="flex flex-col gap-xxs">
-                  {offerBuiltin ? (
+                  {builtin ? (
                     <button
                       type="button"
                       aria-pressed={draft.model === null}
@@ -332,7 +381,7 @@ export function ModelPicker({
                 </div>
               ) : null}
             </section>
-            {chosen ? (
+            {chosen && chosen.efforts.length > 0 ? (
               <section
                 className="flex w-36 flex-col gap-xxs"
                 aria-label={labels.effort}
@@ -441,6 +490,11 @@ export function ModelPicker({
                 </MenuPopover>
               </DialogTrigger>
             </div>
+          ) : null}
+          {autoPaid ? (
+            <output className="block px-md pt-xs text-xs text-pretty text-tertiary">
+              {labels.allowPaidAuto}
+            </output>
           ) : null}
         </AriaDialog>
       </MenuPopover>

@@ -31,7 +31,7 @@ defmodule SalixIM.LarkSuiteSwarmInteractionTest do
 
   alias SalixIM.TestSupport.BanditServer
   alias SalixStore.{CasRecord, Ids, Keys, Repo}
-  alias SalixStore.LarkSuiteTriage, as: TriageStore
+  alias SalixStore.GroupTriage, as: TriageStore
 
   @bot "ou_bot_self"
   @peer_bot "ou_bot_peer"

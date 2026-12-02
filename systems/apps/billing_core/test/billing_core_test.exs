@@ -87,7 +87,7 @@ defmodule BillingCoreTest do
             %{rows: [], num_rows: 0}
 
           query =~ "FROM meter_pricing_catalog" ->
-            %{rows: [["v1", 2, "token"]], num_rows: 1}
+            %{rows: [["v1", 2, "token", nil]], num_rows: 1}
 
           query =~ "jsonb_agg(policy_snapshot)" ->
             %{rows: [[1_000, []]], num_rows: 1}
@@ -120,7 +120,7 @@ defmodule BillingCoreTest do
             %{rows: [], num_rows: 0}
 
           query =~ "FROM meter_pricing_catalog" ->
-            %{rows: [["v1", 2, "token"]], num_rows: 1}
+            %{rows: [["v1", 2, "token", nil]], num_rows: 1}
 
           query =~ "jsonb_agg(policy_snapshot)" ->
             %{
@@ -185,6 +185,10 @@ defmodule BillingCoreTest do
 
       SQLAccountFixture.query(query, params) ||
         cond do
+          # The ledger lookup, which also reads a waived pending charge.
+          query =~ "FROM credit_ledger" and query =~ "SELECT" ->
+            %{rows: [], num_rows: 0}
+
           query =~ "FROM pending_meter_charges" and query =~ "SELECT" ->
             %{
               rows: [
@@ -229,6 +233,10 @@ defmodule BillingCoreTest do
 
       SQLAccountFixture.query(query, params) ||
         cond do
+          # The ledger lookup, which also reads a waived pending charge.
+          query =~ "FROM credit_ledger" and query =~ "SELECT" ->
+            %{rows: [], num_rows: 0}
+
           query =~ "FROM pending_meter_charges" and query =~ "SELECT" ->
             %{
               rows: [
@@ -253,7 +261,7 @@ defmodule BillingCoreTest do
             }
 
           query =~ "FROM meter_pricing_catalog" ->
-            %{rows: [["v1", 2, "token"]], num_rows: 1}
+            %{rows: [["v1", 2, "token", nil]], num_rows: 1}
 
           query =~ "FROM credit_ledger" and query =~ "SELECT" ->
             %{rows: [], num_rows: 0}
@@ -279,7 +287,8 @@ defmodule BillingCoreTest do
   # A pending charge of a platform Router call that records (settlement in its snapshot).
   defmodule RecordSnapshotPendingSQL do
     def query!(repo, query, params, opts \\ []) do
-      if query =~ "FROM pending_meter_charges" and query =~ "SELECT" do
+      if query =~ "FROM pending_meter_charges" and query =~ "SELECT" and
+           not (query =~ "FROM credit_ledger") do
         %{rows: [row]} = MapSnapshotPendingSQL.query!(repo, query, params, opts)
         snapshot = row |> Enum.at(6) |> Map.put("settlement", "record") |> Jason.encode!()
         %{rows: [List.replace_at(row, 6, snapshot)], num_rows: 1}
@@ -302,7 +311,7 @@ defmodule BillingCoreTest do
             %{rows: [], num_rows: 0}
 
           query =~ "FROM meter_pricing_catalog" ->
-            %{rows: [["v1", 1, "token"]], num_rows: 1}
+            %{rows: [["v1", 1, "token", nil]], num_rows: 1}
 
           query =~ "jsonb_agg(policy_snapshot)" ->
             %{rows: [[513, []]], num_rows: 1}

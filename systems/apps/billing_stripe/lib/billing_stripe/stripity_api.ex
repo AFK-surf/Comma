@@ -9,6 +9,22 @@ defmodule BillingStripe.StripityAPI do
   end
 
   @impl true
+  def create_setup_intent(params, opts), do: Stripe.SetupIntent.create(params, opts)
+
+  @impl true
+  def create_payment_intent(params, opts), do: Stripe.PaymentIntent.create(params, opts)
+
+  @impl true
+  def retrieve_payment_method(id, params, opts),
+    do: Stripe.PaymentMethod.retrieve(id, params, opts)
+
+  @impl true
+  def update_customer(id, params, opts), do: Stripe.Customer.update(id, params, opts)
+
+  @impl true
+  def retrieve_customer(id, params, opts), do: Stripe.Customer.retrieve(id, params, opts)
+
+  @impl true
   def create_checkout_session(params, opts) do
     Stripe.Checkout.Session.create(params, opts)
   end

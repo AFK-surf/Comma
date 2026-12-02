@@ -668,6 +668,70 @@ describe("the usage block", () => {
     });
   });
 
+  it("shows resets, ends, or only the batch expiry date when next-cycle outcome is unknown", () => {
+    let time = start;
+    const { controller, helper, select } = helperHarness(
+      {
+        inProgressTasks: [],
+        usage: {
+          accounts: [],
+          comma: {
+            credits: 750,
+            plan: "Comma Pro",
+            status: "ready",
+            unlimited: false,
+            usage: {
+              ends: true,
+              otherCredits: 0,
+              resetsAt: "2026-10-13T11:00:00Z",
+              usedPercent: 25,
+            },
+          },
+          refresh: { state: "idle", updatedAt: start },
+        },
+      },
+      { now: () => time }
+    );
+    const commaRow = () =>
+      (helper.showStatusMenu.mock.lastCall![0] as { rows: StatusMenuRow[] }).rows.find(
+        (row) => row.id === "usage:comma"
+      );
+
+    expect(commaRow()).toMatchObject({ detail: "25% · ends 3h" });
+
+    controller.update({
+      inProgressTasks: [],
+      usage: {
+        accounts: [],
+        comma: {
+          credits: 750,
+          plan: "Comma Pro",
+          status: "ready",
+          unlimited: false,
+          usage: {
+            ends: null,
+            otherCredits: 0,
+            resetsAt: "2026-10-13T11:00:00Z",
+            usedPercent: 25,
+          },
+        },
+        refresh: { state: "idle", updatedAt: start },
+      },
+    });
+    expect(commaRow()).toMatchObject({
+      detail: expect.stringMatching(/^25% · expires /u),
+      fraction: 0.25,
+    });
+    expect(commaRow()?.detail).not.toMatch(/resets|ends/iu);
+
+    time += 4 * 60 * 60_000;
+    select("status-menu:open");
+    expect(commaRow()).toMatchObject({
+      detail: expect.stringMatching(/^Expired /u),
+    });
+    expect(commaRow()?.detail).not.toMatch(/Reset|Ended/u);
+  });
+
   it("shows the balance without a plan, and no usage while signed out", () => {
     const { controller, helper } = helperHarness({
       inProgressTasks: [],

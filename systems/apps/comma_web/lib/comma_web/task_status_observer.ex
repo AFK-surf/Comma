@@ -11,9 +11,16 @@ defmodule CommaWeb.TaskStatusObserver do
   def task_status_changed(%{"collaboration" => true} = snapshot) do
     # A Task together's host hears only its status
     # (`CommaWeb.CollaborationNotice`), never a Home matter that reads it.
+    if snapshot["status"] in ["cancelled", "archived", "deleted", "active"] do
+      Comma.Collaborations.notify_invited_changed(snapshot["conversation_id"])
+    end
+
     CommaWeb.TaskEndedAnalytics.observe(snapshot)
     CommaWeb.CollaborationNotice.task_status_changed(snapshot)
   end
+
+  def task_status_changed(%{"task_request_id" => "srq_" <> _} = snapshot),
+    do: CommaWeb.SwarmTaskRequestReceipts.task_status_changed(snapshot)
 
   def task_status_changed(snapshot) do
     CommaWeb.TaskEndedAnalytics.observe(snapshot)

@@ -46,8 +46,12 @@ export const AiInput = ({
   onVoiceConfirm,
   accessLabel,
   attachLabel,
+  caretHandleRef,
   voiceLabel,
   voiceLevel,
+  voicePending,
+  voicePhase: voicePhaseProp,
+  voiceTranscript,
   sendLabel,
   showAccessButton = false,
   showAttachButton = true,
@@ -80,8 +84,23 @@ export const AiInput = ({
   const attachmentsRef = useRef<HTMLDivElement>(null);
   const preview = useAttachmentPreview(attachments);
   const shellRef = useRef<HTMLDivElement>(null);
+  const voice = useVoiceRecording({
+    disabled,
+    onVoiceCancel,
+    onVoiceConfirm,
+    onVoicePress,
+    promptRef,
+    readOnly,
+    showVoiceButton,
+    submitPending,
+    voicePending,
+    voicePhase: voicePhaseProp,
+  });
+  const hasVoiceTranscript = voice.isVoiceBusy && Boolean(voiceTranscript?.trim());
   const sizing = useAiInputAutoSize({
     attachmentsRef,
+    forceExpanded:
+      isSmall && voice.isVoiceBusy && (currentValue.length > 0 || hasVoiceTranscript),
     hasValue: currentValue.length > 0,
     isSmall,
     maxHeightOverride: textareaMaxHeightOverride,
@@ -92,7 +111,11 @@ export const AiInput = ({
     promptRef,
     shellRef,
   });
-  const attachTooltip = useAttachTooltip(attachments, onAttachPress, showAttachButton);
+  const attachTooltip = useAttachTooltip(
+    attachments,
+    onAttachPress,
+    showAttachButton && !voice.isVoiceBusy
+  );
   const shellDrop = useFileDrop(onDropFiles);
   const drop =
     surfaceDropActive === undefined
@@ -119,16 +142,7 @@ export const AiInput = ({
   useLayoutEffect(() => {
     if (autoFocus) promptRef.current?.focus();
   }, [autoFocus, usesRichText]);
-  const voice = useVoiceRecording({
-    disabled,
-    onVoiceCancel,
-    onVoiceConfirm,
-    onVoicePress,
-    promptRef,
-    readOnly,
-    showVoiceButton,
-    submitPending,
-  });
+
   const filePaste = useFilePaste({ clipboard, onPaste, onPasteFiles, onPasteText });
   const textareaEdit = useTextareaEditMenu(textareaMenu, {
     clipboard,
@@ -150,12 +164,15 @@ export const AiInput = ({
       disabled={disabled}
       drop={drop}
       dropPlaceholder={dropPlaceholder}
+      hasValue={currentValue.length > 0}
       isSmall={isSmall}
-      isVoiceRecording={voice.isVoiceRecording}
       onAttachmentRemove={onAttachmentRemove}
+      voicePhase={voice.voicePhase}
+      voiceTranscript={voiceTranscript}
       preview={preview}
       prompt={
         <AiInputPrompt
+          caretHandleRef={caretHandleRef}
           clipboard={clipboard}
           currentValue={currentValue}
           disabled={disabled}

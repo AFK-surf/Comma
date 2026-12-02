@@ -283,4 +283,54 @@ defmodule SalixWeb.StillfailWorkspaceConnectTest do
     assert personal_connected["group_name"] == "Default"
     assert personal_connected["owner_user_id"] == "usr_lin"
   end
+
+  test "still.fail station stays visible when >100 dev-sbx-* coding sandboxes precede it in S3",
+       %{tenant_id: tenant, group_id: group} do
+    # Seed 105 coding sandbox devices (`dev-sbx-*` sorts before `dev_*` because '-' < '_').
+    for idx <- 1..105 do
+      conv_id = "cnv1_#{String.pad_leading(Integer.to_string(idx), 4, "0")}"
+      device_id = SalixStore.CodingSandboxes.device_id(conv_id)
+      key = SalixStore.Keys.ctl_group_device(tenant, group, device_id)
+
+      record = %{
+        "device_id" => device_id,
+        "tenant_id" => tenant,
+        "group_id" => group,
+        "status" => "disconnected",
+        "meta" => %{"kind" => "coding_sandbox"}
+      }
+
+      {:ok, _} = SalixStore.S3.put(key, Jason.encode!(record))
+    end
+
+    sf_token = token(group, tenant)
+    assert {:ok, %{"device_id" => sf_device}} = connect(sf_token, "ws_past_100")
+
+    assert {:ok, true} = StillfailDevices.exists?(group)
+    assert {:ok, [%{"id" => ^sf_device, "connected" => true}]} = StillfailDevices.list(group)
+
+    assert {:ok, [%{"id" => ^sf_device, "connected" => true}], false} =
+             StillfailDevices.first_page(group)
+
+    assert {:ok, %{"id" => ^sf_device}} = StillfailDevices.get(group, sf_device)
+  end
+
+  test "concurrent workspace claims allow exactly one device per workspace in a Group",
+       %{tenant_id: tenant, group_id: group} do
+    _t1 = token(group, tenant)
+    _t2 = token(group, tenant)
+    {:ok, [d1, d2]} = SalixStore.StillfailStations.list_device_ids(tenant, group)
+
+    results =
+      [d1, d2]
+      |> Task.async_stream(
+        fn dev -> StillfailDevices.claim_workspace(tenant, group, dev, "ws_race") end,
+        max_concurrency: 2,
+        ordered: false
+      )
+      |> Enum.map(fn {:ok, res} -> res end)
+
+    assert Enum.count(results, &match?({:ok, _}, &1)) == 1
+    assert Enum.count(results, &match?({:error, {:workspace_held, _}}, &1)) == 1
+  end
 end

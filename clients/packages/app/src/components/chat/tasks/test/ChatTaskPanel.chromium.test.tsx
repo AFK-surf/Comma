@@ -16,6 +16,7 @@ afterEach(() => {
 
 const task = (index: number): ChatCreatedTask => ({
   archiveVersion: undefined,
+  groupId: "grp_1",
   conversationId: `cnv_task_${index}`,
   messageId: undefined,
   needsAttention: false,
@@ -113,6 +114,7 @@ it("stretches the left task focus bubble full width and keeps inline actions ins
   await page.viewport(800, 600);
   const reviewTask: ChatCreatedTask = {
     archiveVersion: 7,
+    groupId: "grp_1",
     conversationId: "cnv_task_review",
     messageId: "msg_a1",
     needsAttention: true,

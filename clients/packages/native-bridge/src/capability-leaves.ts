@@ -4940,12 +4940,20 @@ export type MessageNotificationTarget = z.output<
   typeof messageNotificationTargetSchema
 >;
 
-export const messageNotificationEventSchema = z
-  .object({
-    target: messageNotificationTargetSchema,
-    type: z.literal("clicked"),
-  })
-  .strict();
+export const messageNotificationEventSchema = z.discriminatedUnion("type", [
+  z
+    .object({
+      target: messageNotificationTargetSchema,
+      type: z.literal("clicked"),
+    })
+    .strict(),
+  z
+    .object({
+      requestId: z.string().min(1),
+      type: z.literal("task-request-clicked"),
+    })
+    .strict(),
+]);
 export type MessageNotificationEvent = z.output<typeof messageNotificationEventSchema>;
 
 const mockMessageNotificationEvent = messageNotificationEventSchema.parse({

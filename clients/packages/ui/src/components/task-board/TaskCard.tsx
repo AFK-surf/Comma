@@ -25,7 +25,7 @@ export interface TaskCardProps extends Omit<HTMLAttributes<HTMLDivElement>, "tit
   title: ReactNode;
   /**
    * What the card names, such as its Task id: a text title renamed for the same
-   * one blurs across (`TitleSwap`); a card reused for another shows it at once.
+   * one transitions in place (`TitleSwap`); a card reused for another shows it at once.
    */
   titleIdentity?: Key | undefined;
   /** Secondary line aligned under the title, e.g. a worker status. */

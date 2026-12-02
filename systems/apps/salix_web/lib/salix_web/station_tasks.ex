@@ -74,7 +74,9 @@ defmodule SalixWeb.StationTasks do
       longer takes part in (one that moved while it was not connected). With `tasks` (`[{task, fetched}]`, how far it has each), from
       there: one it has less of than it was given is given the rest again, one
       it does not name it has none of (its put answers `unknown`). Without (a
-      station from before `tasks`), from what it was given.
+      station from before `tasks`), from what it was given. A coding Task's
+      sandbox whose Workload still starts is given it once the Workload is
+      ready (`SalixWeb.CodingSandboxes.connected/1`).
   """
 
   @behaviour SalixIM.Ports.TaskStations
@@ -2394,7 +2396,7 @@ defmodule SalixWeb.StationTasks do
   defp giving(key, failures) do
     {group, conversation, device} = key
 
-    case give_now(group, conversation, device, false) do
+    case give_once_started(group, conversation, device) do
       result when result in [:ok, :unreachable, {:ok, :retry_pending}] ->
         # Not connected (:unreachable): it says hello when it is.
         if result == :unreachable, do: wake(group, conversation, device)
@@ -2534,6 +2536,30 @@ defmodule SalixWeb.StationTasks do
       {:ok, _} -> {:error, :no_station_worker}
       {:error, _reason} = error -> error
     end
+  end
+
+  # A coding Task's sandbox whose Workload still starts is given nothing, as a
+  # station that is not connected. Its station is sent the accounts it runs
+  # with when it connects, and its Workload is marked ready only after that
+  # (`SalixWeb.CodingSandboxes.connected/1`), which gives it the Task. A woken
+  # sandbox keeps the model key of the generation before on its disk until
+  # then, and `SalixWeb.StationLLM` refuses that key: a turn given earlier
+  # fails. A Workload that cannot be read now is given as before.
+  defp give_once_started(group, conversation, device) do
+    if sandbox_starting?(group, device),
+      do: :unreachable,
+      else: give_now(group, conversation, device, false)
+  end
+
+  defp sandbox_starting?(group, device) do
+    SalixStore.CodingSandboxes.device?(device) and
+      match?(
+        {:ok, %{spec: %{"state" => "starting"}}},
+        SalixStore.CodingSandboxes.get_by_device(
+          SalixStore.Ids.tenant_id_from_group!(group),
+          device
+        )
+      )
   end
 
   # `invited_again`: the station was invited again in this giving already.

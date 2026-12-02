@@ -49,25 +49,35 @@ function open(value: WorkspacesValue) {
   };
 }
 
-it("blocks with the organization's name until the person switches to their own workspace", async () => {
+it("blocks, naming the organization, until the person switches to their own workspace", async () => {
   const t = open({
     status: "ready",
     activeWorkspaceId: null,
     workspaces: [own],
     lost: team,
   });
-  expect(
-    await screen.findByText("Acme workspace is no longer available")
-  ).toBeInTheDocument();
+  const dialog = await screen.findByRole("dialog", { name: "Workspace unavailable" });
+  expect(dialog).toHaveTextContent("You no longer have access to Acme.");
   expect(t.called("workspace.select")).toEqual([]);
 
   await t.user.click(
     screen.getByRole("button", { name: /Switch to personal workspace/ })
   );
   expect(t.called("workspace.select")).toEqual([{ workspace: own.id }]);
-  await waitFor(() =>
-    expect(screen.queryByText("Acme workspace is no longer available")).toBeNull()
-  );
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+});
+
+it("can be closed when the account has no workspace to offer instead", async () => {
+  const t = open({
+    status: "ready",
+    activeWorkspaceId: null,
+    workspaces: [],
+    lost: team,
+  });
+  await screen.findByRole("dialog", { name: "Workspace unavailable" });
+  await t.user.click(screen.getByRole("button", { name: /Close/ }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(t.called("workspace.select")).toEqual([]);
 });
 
 it("shows nothing while the workspace the app works in is there", () => {

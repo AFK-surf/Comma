@@ -73,7 +73,7 @@ export interface TaskListItemProps extends Omit<
   title: ReactNode;
   /**
    * What the row names, such as its Task id: a text title renamed for the same
-   * one blurs across (`TitleSwap`); a row reused for another shows it at once.
+   * one transitions in place (`TitleSwap`); a row reused for another shows it at once.
    */
   titleIdentity?: Key | undefined;
   /** Chips shown after the title, ahead of the tail. */

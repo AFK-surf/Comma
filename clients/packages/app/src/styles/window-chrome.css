@@ -1,0 +1,242 @@
+.app-login-shell {
+  -webkit-app-region: drag;
+}
+
+.comma-app-shell,
+.comma-window-frame {
+  -webkit-app-region: drag;
+}
+
+.comma-app-shell {
+  --comma-shell-transition-duration: 150ms;
+  --comma-rail-fold-shift: var(--spacing-md);
+  --comma-rail-fold-scale: 0.98;
+  --comma-rail-fold-ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --comma-window-corner-radius: var(--radius-xl);
+  --comma-window-inset: var(--spacing-none);
+  --comma-window-inner-corner-radius: calc(
+    var(--comma-window-corner-radius) - var(--comma-window-inset)
+  );
+  --comma-window-bar-search-max-width: 400px;
+}
+
+/* Main draws the main window over a system frosted material, macOS vibrancy
+   or Windows 11 acrylic (window-options.ts, renderComma.tsx). The page root leaves it clear, the
+   shell alone tints it with a translucent window ground, and the frame and the
+   sidebar inside the shell leave it clear so the tints do not stack. The white
+   content panels stay opaque. The material follows the system appearance, not
+   Comma's theme: when the two differ, the ground is opaque. Appearance turns
+   the translucent ground off (the page then paints its usual opaque ground
+   over the material) and sets how much of the material shows through the
+   window color (--comma-window-transparency, which commaAppearance.tsx writes
+   on the shell). Both values live on the shell alone and do not inherit, so a
+   Transparency drag restyles the shell, not every element in it. */
+@property --comma-window-transparency {
+  syntax: "<percentage>";
+  inherits: false;
+  initial-value: 50%;
+}
+
+@property --comma-window-material-tint {
+  syntax: "<percentage>";
+  inherits: false;
+  initial-value: 50%;
+}
+
+html[data-comma-window-material]:not([data-comma-window-translucency="off"]) {
+  background: transparent;
+}
+
+@media (prefers-color-scheme: light) {
+  html[data-comma-window-material]:not(
+      [data-comma-window-translucency="off"]
+    )[data-theme="Dark mode"]
+    .comma-app-shell {
+    --comma-window-material-tint: 100%;
+  }
+}
+
+@media (prefers-color-scheme: dark) {
+  html[data-comma-window-material]:not(
+      [data-comma-window-translucency="off"]
+    )[data-theme="Light mode"]
+    .comma-app-shell {
+    --comma-window-material-tint: 100%;
+  }
+}
+
+[data-comma-window-material]:not([data-comma-window-translucency="off"])
+  .comma-app-shell {
+  --comma-window-material-tint: calc(100% - var(--comma-window-transparency));
+  background-color: color-mix(
+    in srgb,
+    var(--color-bg-window) var(--comma-window-material-tint),
+    transparent
+  );
+}
+
+[data-comma-window-material]:not([data-comma-window-translucency="off"])
+  .comma-app-shell
+  :is(.comma-window-frame, .comma-sidebar) {
+  background-color: transparent;
+}
+
+/* A picked-up rail row cannot repaint a ground the page does not draw: it
+   blurs the rows it crosses instead, so their labels still give way. */
+[data-comma-window-material]:not([data-comma-window-translucency="off"])
+  .comma-sidebar-nav-row[data-pointer-dragging="true"]
+  .comma-sidebar-link {
+  background: transparent;
+  backdrop-filter: blur(var(--spacing-md));
+}
+
+/* The unread pip's ring cannot paint the ground either: it is a clear gap
+   cut through the icon slot, through its selected or hovered fill and its
+   glyph alike, so the material shows between the pip and the slot. The pip
+   is 7.2px, 4px from the slot's right edge and 2px from its top, so its
+   centre sits 7.6px and 5.6px inside the slot's top-right corner; the gap is
+   the ring's 1.5px around it. The pip inside the gap stays drawn. */
+[data-comma-window-material]:not([data-comma-window-translucency="off"])
+  [data-slot="left-rail-item-badge"] {
+  box-shadow: none;
+}
+
+[data-comma-window-material]:not([data-comma-window-translucency="off"])
+  [data-slot="left-rail-item-icon"]:has(> [data-slot="left-rail-item-badge"]) {
+  mask-image: radial-gradient(
+    circle at calc(100% - 7.6px) 5.6px,
+    #000 3.6px,
+    transparent 3.6px,
+    transparent 5.1px,
+    #000 5.1px
+  );
+}
+
+/* Windows' acrylic lets the desktop behind the window through, blurred but
+   at its own colour and brightness, so the shell's mid-grey icons and rail
+   labels (tuned for the opaque window ground) fade into it, and a disabled
+   history arrow nearly vanishes. Over it the window bar and the sidebar draw
+   them one step stronger, as Windows' own caption buttons are; disabled keeps
+   below enabled. The opaque content panels keep their tokens. */
+[data-comma-window-material="acrylic"]:not([data-comma-window-translucency="off"])
+  .comma-app-shell
+  :is(.comma-window-bar, .comma-sidebar) {
+  --color-sidebar-icon-primary: var(--color-sidebar-text-secondary);
+  --color-sidebar-icon-secondary: var(--color-sidebar-text-secondary);
+  --color-sidebar-icon-disabled: var(--color-fg-quaternary);
+  --color-text-quaternary: var(--color-text-tertiary);
+}
+
+/* The window bar's three columns: the leading controls and the trailing
+   controls are equal flexible flanks, so the search hint sits on the window's
+   centre line rather than in the middle of whatever is left beside the
+   controls. Each flank never drops below its own controls; a narrow window
+   shrinks the hint instead. */
+.comma-window-bar {
+  grid-template-columns:
+    1fr
+    minmax(0, calc(var(--comma-window-bar-search-max-width) + var(--spacing-md) * 2))
+    1fr;
+}
+
+/* The guest sign-up prompt takes the search hint's slot and needs a wider one. */
+.comma-window-bar[data-guest="true"] {
+  --comma-window-bar-search-max-width: 560px;
+}
+
+.comma-window-frame {
+  border-radius: var(--comma-window-inner-corner-radius);
+}
+
+.comma-window-titlebar-region {
+  -webkit-app-region: drag;
+}
+
+.comma-window-titlebar-region :is(a, button, input, select, textarea, [role="button"]) {
+  -webkit-app-region: no-drag;
+}
+
+/* A region stays on the box that declares it (ui styles.css, base layer), so
+   a control drawn past its no-drag box (a row's badge or action) would sit on
+   the drag shell. Each control declares its own no-drag, except where an
+   enclosing box's region covers what shows: the content panel clips what it
+   holds, and scrolled content would register its hidden controls over the
+   window bar (scroll-area GUIDE.md). One selector per kind of control, so
+   only those elements try it. */
+button:not(.comma-content *, .comma-scroll-area__content *),
+a[href]:not(.comma-content *, .comma-scroll-area__content *),
+input:not(.comma-content *, .comma-scroll-area__content *),
+select:not(.comma-content *, .comma-scroll-area__content *),
+textarea:not(.comma-content *, .comma-scroll-area__content *),
+[role="button"]:not(.comma-content *, .comma-scroll-area__content *),
+[role="link"]:not(.comma-content *, .comma-scroll-area__content *),
+[role="menuitem"]:not(.comma-content *, .comma-scroll-area__content *),
+[role="option"]:not(.comma-content *, .comma-scroll-area__content *),
+[role="tab"]:not(.comma-content *, .comma-scroll-area__content *),
+[role="switch"]:not(.comma-content *, .comma-scroll-area__content *),
+[role="slider"]:not(.comma-content *, .comma-scroll-area__content *) {
+  -webkit-app-region: no-drag;
+}
+
+.comma-content-header {
+  position: relative;
+  -webkit-app-region: no-drag;
+}
+
+.comma-content-header::before {
+  position: absolute;
+  z-index: 0;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: var(--spacing-xl);
+  content: "";
+  pointer-events: auto;
+  -webkit-app-region: no-drag;
+}
+
+.comma-content-header[data-window-drag-region="true"]::before,
+.comma-content-header[data-window-drag-region="true"] :where(*) {
+  -webkit-app-region: drag;
+}
+
+.comma-content-header[data-window-drag-region="true"]
+  :is(
+    a,
+    button,
+    input,
+    select,
+    textarea,
+    [contenteditable="true"],
+    [role="button"],
+    [role="link"]
+  ),
+.comma-content-header[data-window-drag-region="true"]
+  :is(
+    a,
+    button,
+    input,
+    select,
+    textarea,
+    [contenteditable="true"],
+    [role="button"],
+    [role="link"]
+  )
+  * {
+  -webkit-app-region: no-drag;
+}
+
+.comma-content-header > * {
+  position: relative;
+  z-index: 1;
+}
+
+/* No app region here: the panel's no-drag rectangle already covers these
+   controls, and an explicit one on a header inside scroll content (a chat
+   card, a page title row) registers at its unclipped rect once scrolled up,
+   cutting a hole into the window bar. The Content Header's own controls opt
+   out above. */
+.comma-content header :is(a, button, input, select, textarea, [role="button"]) {
+  position: relative;
+  z-index: 6;
+}

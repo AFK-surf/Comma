@@ -197,6 +197,7 @@ class WorkerHistorySheet(
     private val store: WorkspaceStore,
     private val taskId: String,
     private val worker: BoundWorker,
+    groupId: String? = null,
 ) : CommaSheet(activity, worker.name.ifEmpty { activity.getString(R.string.task_details_worker) }, Detent.LARGE) {
     private val adapter = RowsAdapter()
     private val list = RecyclerView(activity).apply {
@@ -213,7 +214,9 @@ class WorkerHistorySheet(
     private var loaded = false
     private var error: String? = null
     private var first = true
-    private val group = store.tasks.state.value.groupId
+    private val group = groupId?.takeIf(String::isNotEmpty)
+        ?: store.task(taskId)?.groupId?.takeIf(String::isNotEmpty)
+        ?: store.tasks.state.value.groupId
     private var following: kotlinx.coroutines.Job? = null
 
     init {

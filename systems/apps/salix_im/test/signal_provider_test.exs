@@ -81,6 +81,9 @@ defmodule SalixIM.SignalProviderTest do
 
     @impl true
     def groups(_account_id), do: {:ok, []}
+
+    @impl true
+    def group_memberships(_account_id, _peers), do: {:ok, []}
     @impl true
     def change_members(account_id, peer, action, members) do
       record({:signal_members, account_id, peer, action, members})

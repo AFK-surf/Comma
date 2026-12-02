@@ -182,4 +182,45 @@ class TaskDockTest {
             }
         }
     }
+
+    @Test fun `WorkerHistorySheet subscribes and loads against an isolated collaborative task group`() {
+        Robolectric.buildActivity(ComponentActivity::class.java).use { controller ->
+            val activity = controller.get()
+            activity.setTheme(R.style.Theme_Chat)
+            controller.create()
+            val subscribed = mutableListOf<JSONObject>()
+            val calls = mutableListOf<Pair<String, JSONObject>>()
+            val recordingCore = object : CoreApi {
+                override suspend fun call(name: String, params: JSONObject): Any? {
+                    calls += name to params
+                    return null
+                }
+                override fun <T> subscribe(topic: JSONObject, read: (Any?) -> T): Flow<TopicValue<T>> {
+                    subscribed += topic
+                    return emptyFlow()
+                }
+            }
+            val auth = TestAuthRepository(MemorySessions())
+            AuthGraph.install(auth, CoroutineScope(SupervisorJob() + Dispatchers.Unconfined), recordingCore)
+            runBlocking { auth.start(); auth.awaitState<AuthState.Login>() }
+            val sessions = FakeSessions().apply { scopes.value = scope(1) }
+            val tasks = ServerTaskRepository(sessions, Core(), io = Dispatchers.Unconfined).apply { start(); setForeground(true) }
+            val store = WorkspaceStore(activity, auth, tasks, CommaApi(recordingCore))
+            controller.start().resume().visible()
+            val sheet = WorkerHistorySheet(activity, store, "collab-1",
+                BoundWorker("p-worker", "a-worker", "Worker", true), "g-collab-iso")
+            try {
+                ShadowLooper.idleMainLooper()
+                val topic = subscribed.single { it.optString("topic") == "history" }
+                assertEquals("g-collab-iso", topic.getString("group"))
+                assertEquals("collab-1", topic.getString("conversation"))
+                val load = calls.single { it.first == "history.load" }.second
+                assertEquals("g-collab-iso", load.getString("group"))
+                assertEquals("collab-1", load.getString("conversation"))
+            } finally {
+                sheet.dismiss()
+                tasks.close()
+            }
+        }
+    }
 }

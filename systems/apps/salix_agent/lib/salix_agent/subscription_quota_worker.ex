@@ -10,11 +10,15 @@ defmodule SalixAgent.SubscriptionQuotaWorker do
     if SystemsRuntime.get_env(:salix_agent, :subscription_storage_key) do
       # Each node claims at most four due rows. The claim skips rows another
       # worker holds; network work occurs after the short transaction commits.
+      # Profiles with managed_by='cmft_station' hand over their OAuth refresh
+      # token exclusively to the CMFT Pion station after one-time handover, so
+      # the cloud quota/refresh worker must never poll or refresh them.
       sql = """
       WITH due AS (
         SELECT tenant_id,id FROM subscription_accounts
         WHERE next_poll_at<=now() AND value->>'credential'='subscription'
           AND value->>'disabled'='false' AND value->>'status'='ok'
+          AND COALESCE(value->>'managed_by', '') != 'cmft_station'
         ORDER BY next_poll_at,tenant_id,id LIMIT 4 FOR UPDATE SKIP LOCKED
       ) UPDATE subscription_accounts a SET next_poll_at=now()+interval '5 minutes'
         FROM due WHERE a.tenant_id=due.tenant_id AND a.id=due.id RETURNING a.tenant_id,a.id

@@ -9,7 +9,7 @@ import {
 import { uiClock } from "@comma/ui/clock";
 import { Button } from "@comma/ui/components/Button";
 import { Dialog } from "@comma/ui/components/dialog";
-import { ChevronRightSmallIcon } from "@comma/ui/components/icons";
+import { ChevronRightSmallIcon, MoreHorizontalIcon } from "@comma/ui/components/icons";
 import type { SettingsCategoryDefinition } from "@comma/ui/components/settings";
 import type {
   SettingsPanelItem,
@@ -21,24 +21,26 @@ import { AvatarCropDialog } from "../profile/AvatarCropDialog";
 import { avatarTypes, isAcceptedAvatarFile } from "../profile/avatarImage";
 import { useAvatarUrl } from "../useProfileAvatarUrl";
 import {
-  consoleSection,
+  codeOf,
+  consoleTitleAction,
   factItem,
   roleLabel,
   teamCategoryIds,
   teamStateSections,
+  teamWriteError,
   type Messages,
   type TeamSettingsContext,
 } from "./teamSettingsPrimitives";
 import { TeamLeaveDialog } from "./TeamLeaveDialog";
 
 /** `Organization.@max_icon_chars`: the longest icon data URL CFT keeps. */
-export const maxTeamIconChars = 512_000;
+const maxTeamIconChars = 512_000;
 const slugPattern = /^[a-z0-9](?:[a-z0-9]|-(?!-)){1,38}[a-z0-9]$/;
 const slugCheckDelayMs = 350;
 const teamUrlHost = "comma.surf";
 
 /** What a refused save says, by the server's code. */
-export function teamSaveError(m: Messages, code: string | undefined): string {
+function teamSaveError(m: Messages, code: string | undefined): string {
   switch (code) {
     case "slug_taken":
       return m.team_settings_slug_taken();
@@ -50,18 +52,10 @@ export function teamSaveError(m: Messages, code: string | undefined): string {
       return m.team_settings_name_invalid();
     case "invalid_icon":
       return m.team_settings_icon_invalid();
-    case "insufficient_role":
-    case "forbidden":
-      return m.team_settings_save_forbidden();
     default:
-      return m.team_settings_save_failed();
+      return teamWriteError(m, code);
   }
 }
-
-const codeOf = (error: unknown) =>
-  typeof error === "object" && error !== null && "code" in error
-    ? String((error as { code: unknown }).code)
-    : undefined;
 
 function readDataUrl(file: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -73,26 +67,22 @@ function readDataUrl(file: Blob): Promise<string> {
 }
 
 /** The org's icon, or its initial on a plain tile while it has none. */
-export function TeamOrgIcon({
+function TeamOrgIcon({
   workspace,
   general,
-  size = "md",
 }: {
   workspace: string;
   general: Pick<TeamAdminGeneral, "name" | "has_icon" | "icon_hash">;
-  size?: "sm" | "md";
 }) {
   const url = useAvatarUrl(
     general.has_icon && general.icon_hash
       ? { source: "team-icon", workspace, revision: general.icon_hash }
       : undefined
   );
-  const box =
-    size === "md" ? "size-10 rounded-lg text-md" : "size-6 rounded-md text-xs";
   return (
     <span
       aria-hidden="true"
-      className={`inline-flex shrink-0 items-center justify-center overflow-hidden border-[0.5px] border-primary bg-secondary font-medium text-secondary ${box}`}
+      className="inline-flex size-10 shrink-0 items-center justify-center overflow-hidden rounded-lg bg-avatar-bg text-md font-semibold text-tertiary ring-1 ring-avatar-profile-photo-border"
     >
       {url ? (
         <img alt="" className="size-full object-cover" src={url} />
@@ -119,6 +109,8 @@ function TeamNameDialog({
   const [pending, setPending] = useState(false);
   const trimmed = name.trim();
   const invalid = trimmed.length < 2 || trimmed.length > 80;
+  const shownError =
+    error ?? (invalid && name !== current ? m.team_settings_name_invalid() : undefined);
   const save = async () => {
     setPending(true);
     try {
@@ -154,7 +146,7 @@ function TeamNameDialog({
         "aria-label": m.team_settings_name(),
         autoFocus: true,
         maxLength: 80,
-        ...(error ? { errorMessage: error } : {}),
+        ...(shownError ? { errorMessage: shownError } : {}),
         onChange: (event) => {
           setName(event.target.value);
           setError(undefined);
@@ -166,7 +158,7 @@ function TeamNameDialog({
       onOpenChange={(open) => {
         if (!open) onClose();
       }}
-      title={m.team_settings_name_edit()}
+      title={m.team_settings_name_dialog_title()}
       variant="input"
     />
   );
@@ -179,14 +171,13 @@ type SlugCheck =
   | { state: "failed"; slug: string };
 
 /** What the slug field says under it: the rule, the live availability, or why the save was refused. */
-export function slugHint(
+function slugHint(
   m: Messages,
   slug: string,
   current: string,
   check: SlugCheck
 ): { hint?: string; error?: string } {
-  if (!slug) return { hint: m.team_settings_slug_rule() };
-  if (slug === current) return { hint: m.team_settings_slug_unchanged() };
+  if (!slug || slug === current) return { hint: m.team_settings_slug_rule() };
   if (!slugPattern.test(slug)) return { error: m.team_settings_slug_invalid() };
   if (check.state === "checking" || check.state === "idle" || check.slug !== slug)
     return { hint: m.team_settings_slug_checking() };
@@ -281,10 +272,11 @@ function TeamSlugDialog({
       input={{
         "aria-label": m.team_settings_slug(),
         autoFocus: true,
+        leadingText: `${teamUrlHost}/`,
         maxLength: 40,
         ...(shownError ? { errorMessage: shownError } : hint ? { hint } : {}),
         onChange: (event) => {
-          setSlug(event.target.value);
+          setSlug(event.target.value.toLowerCase());
           setSaveError(undefined);
         },
         value: slug,
@@ -335,6 +327,7 @@ export function useTeamSettingsGeneralTab(
   const overview: TeamAdminOverview | null = ctx.value?.overview ?? null;
 
   const base = {
+    compact: true,
     id: teamCategoryIds.general,
     icon: "team-general" as const,
     label: m.team_settings_general(),
@@ -395,56 +388,65 @@ export function useTeamSettingsGeneralTab(
     m.team_settings_language_en();
   const teamUrl = `${teamUrlHost}/${general.slug}`;
 
-  const iconItem: SettingsPanelItem = {
-    id: "team.general.icon",
-    title: m.team_settings_icon(),
-    description: m.team_settings_icon_description(),
-    ...(iconError ? { errorMessage: iconError } : {}),
-    control: {
-      type: "custom",
-      content: (
-        <div className="flex items-center gap-md">
-          {canEdit ? (
-            <>
-              {general.has_icon ? (
-                <Button
-                  disabled={iconPending}
-                  hierarchy="link-gray"
-                  onPress={() => void saveIcon(null)}
-                  size="sm"
-                >
-                  {m.settings_profile_remove_avatar()}
-                </Button>
-              ) : null}
-              <Button
-                disabled={iconPending}
-                hierarchy="secondary-gray"
-                onPress={() => fileInput.current?.click()}
-                size="sm"
-              >
-                {general.has_icon
-                  ? m.team_settings_icon_change()
-                  : m.team_settings_icon_upload()}
-              </Button>
-              <input
-                ref={fileInput}
-                accept={avatarTypes.join(",")}
-                aria-label={m.team_settings_icon_upload()}
-                className="hidden"
-                onChange={(event) => {
-                  chooseIcon(event.target.files?.[0]);
-                  event.target.value = "";
-                }}
-                type="file"
-              />
-            </>
-          ) : null}
-          <TeamOrgIcon general={general} workspace={ctx.workspace} />
-        </div>
-      ),
-    },
-  };
+  const iconTile = <TeamOrgIcon general={general} workspace={ctx.workspace} />;
+  // Like Profile's avatar: the tile itself opens the file picker; Remove waits in the row's overflow menu.
+  const iconItem: SettingsPanelItem = canEdit
+    ? {
+        id: "team.general.icon",
+        title: m.team_settings_icon(),
+        description: m.team_settings_icon_description(),
+        ...(iconError ? { errorMessage: iconError } : {}),
+        controlLeading: (
+          <>
+            <Button
+              aria-label={m.team_settings_icon_upload()}
+              className="size-10 rounded-lg p-0 [&>span]:p-0"
+              disabled={iconPending}
+              hierarchy="link-gray"
+              onPress={() => fileInput.current?.click()}
+              size="md"
+            >
+              {iconTile}
+            </Button>
+            <input
+              ref={fileInput}
+              accept={avatarTypes.join(",")}
+              aria-label={m.team_settings_icon_upload()}
+              className="hidden"
+              onChange={(event) => {
+                chooseIcon(event.target.files?.[0]);
+                event.target.value = "";
+              }}
+              type="file"
+            />
+          </>
+        ),
+        ...(general.has_icon
+          ? {
+              control: {
+                type: "menu" as const,
+                label: m.team_settings_icon_actions(),
+                icon: <MoreHorizontalIcon />,
+                disabled: iconPending,
+                items: [
+                  {
+                    id: "remove",
+                    label: m.settings_profile_remove_avatar(),
+                    tone: "destructive" as const,
+                    onPress: () => void saveIcon(null),
+                  },
+                ],
+              },
+            }
+          : {}),
+      }
+    : {
+        id: "team.general.icon",
+        title: m.team_settings_icon(),
+        control: { type: "custom", content: iconTile },
+      };
 
+  const soleOwner = permissions.capabilities.is_sole_owner;
   const sections: SettingsPanelSection[] = [
     {
       id: "team.general.organization",
@@ -456,6 +458,7 @@ export function useTeamSettingsGeneralTab(
           ? {
               id: "team.general.name",
               title: m.team_settings_name(),
+              description: m.team_settings_name_description(),
               control: {
                 type: "custom",
                 content: editButton(m.team_settings_name_edit(), general.name, () =>
@@ -463,7 +466,9 @@ export function useTeamSettingsGeneralTab(
                 ),
               },
             }
-          : factItem("team.general.name", m.team_settings_name(), general.name),
+          : factItem("team.general.name", m.team_settings_name(), general.name, {
+              description: m.team_settings_name_description(),
+            }),
         canEdit
           ? {
               id: "team.general.slug",
@@ -500,13 +505,12 @@ export function useTeamSettingsGeneralTab(
         factItem(
           "team.general.role",
           m.team_settings_your_role(),
-          roleLabel(m, general.my_role),
-          { description: m.team_settings_your_role_description() }
+          roleLabel(m, general.my_role)
         ),
       ],
     },
-    ...consoleSection(ctx, "team.general", general.cft_dashboard_url),
-    // Kept apart, last: leaving is the one step here that takes the workspace away.
+    // Kept apart, last: leaving is the one step here that takes the workspace away. The only owner cannot leave,
+    // so their row leads to Members to hand ownership over instead.
     {
       id: "team.general.danger",
       title: m.settings_danger_zone(),
@@ -514,21 +518,21 @@ export function useTeamSettingsGeneralTab(
         {
           id: "team.general.leave",
           title: m.team_settings_leave(),
-          description: permissions.capabilities.is_sole_owner
+          description: soleOwner
             ? m.team_settings_sole_owner_hint()
             : m.team_settings_leave_description({ org: general.name }),
-          control: {
-            type: "custom",
-            content: (
-              <Button
-                hierarchy="destructive"
-                onPress={() => setLeaveOpen(true)}
-                size="sm"
-              >
-                {m.team_settings_leave_button()}
-              </Button>
-            ),
-          },
+          control: soleOwner
+            ? {
+                type: "button",
+                label: m.team_settings_transfer_ownership(),
+                onPress: () => ctx.openCategory(teamCategoryIds.members),
+              }
+            : {
+                type: "button",
+                tone: "danger",
+                label: m.team_settings_leave_button(),
+                onPress: () => setLeaveOpen(true),
+              },
         },
       ],
     },
@@ -536,6 +540,7 @@ export function useTeamSettingsGeneralTab(
 
   return {
     ...base,
+    titleAction: consoleTitleAction(m, general.cft_dashboard_url),
     sections,
     overlay: (
       <>
@@ -564,7 +569,6 @@ export function useTeamSettingsGeneralTab(
           <TeamLeaveDialog
             ctx={ctx}
             orgName={general.name}
-            soleOwner={permissions.capabilities.is_sole_owner}
             onClose={() => setLeaveOpen(false)}
             onOpenMembers={() => {
               setLeaveOpen(false);

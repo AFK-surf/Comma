@@ -1,0 +1,38 @@
+.comma-home-rail-handle[aria-expanded="true"] {
+  cursor: col-resize;
+  touch-action: none;
+}
+/* Keep the short indicator while showing the complete draggable seam. */
+.comma-home-rail-handle::before {
+  position: absolute;
+  top: 50%;
+  height: calc(100% - 2 * var(--comma-window-inner-corner-radius));
+  left: 50%;
+  width: 1px;
+  transform: translate(-50%, -50%);
+  border-radius: var(--radius-full);
+  background: linear-gradient(
+    to bottom,
+    transparent 10%,
+    var(--color-fg-quinary-hover) 50%,
+    transparent 90%
+  );
+  content: "";
+  opacity: 0;
+  transition: opacity 140ms ease;
+}
+.comma-home-rail-handle[aria-expanded="false"]::before {
+  display: none;
+}
+
+.comma-home-rail-handle:hover::before,
+.comma-home-rail-handle:focus-visible::before,
+.comma-home-layout[data-resizing="greet"] .comma-home-greet-rail-handle::before,
+.comma-home-layout[data-resizing="tasks"] .comma-home-tasks-rail-handle::before {
+  opacity: 1;
+}
+
+.comma-home-layout[data-resizing="greet"] .comma-home-greet-rail-handle::after,
+.comma-home-layout[data-resizing="tasks"] .comma-home-tasks-rail-handle::after {
+  opacity: 1;
+}

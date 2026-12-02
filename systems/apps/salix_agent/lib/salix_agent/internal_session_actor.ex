@@ -90,7 +90,12 @@ defmodule SalixAgent.InternalSessionActor do
     revision: nil,
     # Supervisor of this session's outbound SSH sessions, started on the
     # first ssh.open and linked to this actor (`SalixAgent.SSH.Sessions`).
-    ssh_sessions: nil
+    ssh_sessions: nil,
+    # Message id boundary whose replayed Vertex AI Anthropic thinking blocks
+    # were invalidated (`thinking_signature_invalid`) during the current turn.
+    # Assistant messages at or before this id omit replayed thinking on later
+    # rounds of the turn; newly generated assistant turns after it still replay.
+    thinking_replay_after: nil
   ]
 
   @type t :: %__MODULE__{}
@@ -241,9 +246,14 @@ defmodule SalixAgent.InternalSessionActor do
     )
   end
 
-  def execute_tool(pid, tool_name, attrs, timeout \\ :infinity)
-      when SystemsRuntime.Proc.is_process(pid) and is_binary(tool_name) and is_map(attrs) do
-    SalixAgent.SessionResidency.call(pid, {:execute_tool, tool_name, attrs}, timeout)
+  def execute_tool(pid, tool_name, attrs, timeout \\ :infinity, source_message_ids \\ [])
+      when SystemsRuntime.Proc.is_process(pid) and is_binary(tool_name) and is_map(attrs) and
+             is_list(source_message_ids) do
+    SalixAgent.SessionResidency.call(
+      pid,
+      {:execute_tool, tool_name, attrs, source_message_ids},
+      timeout
+    )
   end
 
   def complete_async_tool_call(pid, tool_call_id, result, meta, timeout \\ :infinity)
@@ -347,6 +357,30 @@ defmodule SalixAgent.InternalSessionActor do
       when SystemsRuntime.Proc.is_process(pid) and is_map(event) do
     SalixAgent.SessionResidency.call(pid, {:seed_transcript, event}, timeout)
   end
+
+  @doc """
+  Absorbs the Session's queued no-wake input the way an activation would,
+  without running a round: the kernel's own materialization
+  (`materialize_pending_input_events`) turns the queued items into transcript
+  messages (still `no_wake`, so no round is due) and acknowledges the queue.
+  For a Session whose turns run on an external runtime (CMFT): its input
+  becomes the current turn (trusted origins, visible-reply scope) and the
+  queue never fills. Queued input that would wake the cloud loop is left to
+  that loop.
+  """
+  def absorb_external_input(pid, timeout \\ :infinity) when SystemsRuntime.Proc.is_process(pid),
+    do: SalixAgent.SessionResidency.call(pid, :absorb_external_input, timeout)
+
+  @doc """
+  Ends external-runtime turns with the kernel's own `ack`, never while the
+  Session is busy or holds input that would wake the cloud loop. `bound` is
+  either `%{before_ms: ms}` (acknowledge the input delivered before `ms`: a
+  finished turn's) or `%{keep: k, over: o}` (when more than `o` messages are
+  unacknowledged, acknowledge all but the newest `k`: a bounded current turn).
+  """
+  def ack_external_input(pid, bound, timeout \\ :infinity)
+      when SystemsRuntime.Proc.is_process(pid) and is_map(bound),
+      do: SalixAgent.SessionResidency.call(pid, {:ack_external_input, bound}, timeout)
 
   def seed_transcript_in_owner(agent_id, session_id, event)
       when is_binary(agent_id) and is_binary(session_id) and is_map(event) do
@@ -524,12 +558,16 @@ defmodule SalixAgent.InternalSessionActor do
     reply(result, %{data | ssh_sessions: supervisor})
   end
 
-  def handle_call({:execute_tool, tool_name, attrs}, _from, data) do
+  def handle_call({:execute_tool, tool_name, attrs}, from, data) do
+    handle_call({:execute_tool, tool_name, attrs, []}, from, data)
+  end
+
+  def handle_call({:execute_tool, tool_name, attrs, source_message_ids}, _from, data) do
     case SessionToolExecution.execute(
            data.agent_id,
            data.session_id,
            :internal,
-           [],
+           source_message_ids,
            tool_name,
            attrs
          ) do
@@ -830,6 +868,16 @@ defmodule SalixAgent.InternalSessionActor do
     result = notify_session_result(result, data.agent_id, target_session_id)
 
     reply(result, forget(data))
+  end
+
+  def handle_call(:absorb_external_input, _from, data) do
+    result = absorb_external_input_in_owner(data.agent_id, data.session_id)
+    reply(notify_session_result(result, data.agent_id, data.session_id), forget(data))
+  end
+
+  def handle_call({:ack_external_input, bound}, _from, data) do
+    result = ack_external_input_in_owner(data.agent_id, data.session_id, bound)
+    reply(notify_session_result(result, data.agent_id, data.session_id), forget(data))
   end
 
   def handle_call({:seed_transcript, event}, _from, data) do
@@ -1802,17 +1850,50 @@ defmodule SalixAgent.InternalSessionActor do
   defp round_opts(ctx, :speculative) do
     context = Map.put(round_context(ctx), :persistence_gate, ctx.gate)
 
-    {context,
-     [resolved_round_config: ctx.config, prepared_activation: ctx.prepared, speculative: true]}
+    opts =
+      [resolved_round_config: ctx.config, prepared_activation: ctx.prepared, speculative: true]
+      |> maybe_put_thinking_replay_after(ctx.data, ctx.rev)
+
+    {context, opts}
   end
 
   defp round_opts(ctx, kind) do
     opts =
       [resolved_round_config: ctx.config, runtime_failure_reply: kind == :guard]
       |> maybe_put_prepared_activation(ctx.prepared)
+      |> maybe_put_thinking_replay_after(ctx.data, ctx.rev)
 
     {round_context(ctx), Keyword.merge(ctx.ropts, opts)}
   end
+
+  defp maybe_put_thinking_replay_after(opts, data, rev) do
+    boundary = data.thinking_replay_after
+    session = rev && rev.state
+
+    next_id =
+      if InternalSession.is_session(session),
+        do: InternalSession.get(session, :next_message_id),
+        else: nil
+
+    ack_id =
+      if InternalSession.is_session(session),
+        do: InternalSession.get(session, :last_ack_message_id),
+        else: nil
+
+    cond do
+      not (is_integer(boundary) and boundary > 0) -> opts
+      is_integer(next_id) and next_id <= boundary -> opts
+      is_integer(ack_id) and ack_id >= boundary -> opts
+      true -> Keyword.put(opts, :thinking_replay_after, boundary)
+    end
+  end
+
+  defp remember_thinking_replay_after(data, boundary)
+       when is_integer(boundary) and boundary > 0 do
+    %{data | thinking_replay_after: max(data.thinking_replay_after || 0, boundary)}
+  end
+
+  defp remember_thinking_replay_after(data, _boundary), do: data
 
   defp call_model(ctx, driver, request, facts) do
     data = cancel_prompt_cache_keepalive(ctx.data)
@@ -1978,6 +2059,8 @@ defmodule SalixAgent.InternalSessionActor do
     do: drop_unfenced_llm(data, pending)
 
   defp complete_llm_response(data, pending, response, duration_ms, meter_meta) do
+    data = remember_thinking_replay_after(data, meter_meta[:thinking_replay_after])
+
     SalixStore.ReadScope.run(fn ->
       {revision, data} = resident_revision(data)
 
@@ -3006,6 +3089,102 @@ defmodule SalixAgent.InternalSessionActor do
   # activation this actor is fencing: a caller-side read could observe the
   # session before that fence and report the activation's own messages as
   # appended by the seed.
+  defp absorb_external_input_in_owner(agent_id, session_id) do
+    with {:ok, session} <- InternalSessionStore.read(agent_id, session_id) do
+      queued = InternalSession.query(session, :input_queue_length)
+
+      cond do
+        not is_integer(queued) or queued == 0 ->
+          {:ok, :nothing_queued}
+
+        InternalSession.status(session) not in [:idle, "idle"] ->
+          {:ok, :session_busy}
+
+        true ->
+          case InternalSession.materialize_pending_input_events(session, queued) do
+            {[], _wake?, _hwm} ->
+              {:ok, :nothing_queued}
+
+            # Something queued would wake the cloud loop: that is the loop's.
+            {_events, true, _hwm} ->
+              {:ok, :cloud_input_pending}
+
+            {events, false, hwm} ->
+              InternalSessionStore.commit(agent_id, session_id, events, hwm: hwm)
+          end
+      end
+    end
+  end
+
+  defp ack_external_input_in_owner(agent_id, session_id, bound) do
+    with {:ok, session} <- InternalSessionStore.read(agent_id, session_id) do
+      last_ack = InternalSession.last_ack_message_id(session) || 0
+
+      unacked =
+        session
+        |> InternalSession.get(:messages)
+        |> List.wrap()
+        |> Enum.filter(&(is_integer(message_id(&1)) and message_id(&1) > last_ack))
+
+      cond do
+        InternalSession.status(session) not in [:idle, "idle"] ->
+          {:ok, :session_busy}
+
+        InternalSession.has_unprocessed_stable_work?(session) ->
+          {:ok, :cloud_input_pending}
+
+        true ->
+          case external_ack_hwm(unacked, bound) do
+            hwm when is_integer(hwm) and hwm > last_ack ->
+              InternalSessionStore.commit(agent_id, session_id, [
+                %{"type" => "ack", "session_id" => session_id, "last_ack_message_id" => hwm}
+              ])
+
+            _ ->
+              {:ok, :within_bound}
+          end
+      end
+    end
+  end
+
+  defp external_ack_hwm(unacked, %{before_ms: before_ms}) when is_integer(before_ms) do
+    unacked
+    |> Enum.filter(&(delivered_ms(&1) < before_ms))
+    |> Enum.map(&message_id/1)
+    |> Enum.max(fn -> nil end)
+  end
+
+  defp external_ack_hwm(unacked, %{keep: keep, over: over})
+       when is_integer(keep) and keep >= 0 and is_integer(over) and over >= 0 do
+    if length(unacked) > max(over, keep),
+      do: unacked |> Enum.drop(-keep) |> List.last() |> message_id(),
+      else: nil
+  end
+
+  defp external_ack_hwm(_unacked, _bound), do: nil
+
+  defp delivered_ms(message) do
+    case Map.get(message, :delivered_at_ms) || Map.get(message, "delivered_at_ms") do
+      ms when is_integer(ms) ->
+        ms
+
+      _ ->
+        case Map.get(message, :created_at) || Map.get(message, "created_at") do
+          s when is_integer(s) -> s * 1000
+          _ -> 0
+        end
+    end
+  end
+
+  defp message_id(message) when is_map(message) do
+    case Map.get(message, :id) || Map.get(message, "id") do
+      id when is_integer(id) -> id
+      _ -> nil
+    end
+  end
+
+  defp message_id(_message), do: nil
+
   defp commit_transcript_seed(agent_id, session_id, event) do
     with {:ok, before} <- InternalSessionStore.ensure(agent_id, session_id, %{}),
          {:ok, session} <- InternalSessionStore.commit(agent_id, session_id, [stringify(event)]) do

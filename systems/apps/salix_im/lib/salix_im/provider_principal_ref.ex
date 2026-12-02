@@ -32,7 +32,8 @@ defmodule SalixIM.ProviderPrincipalRef do
           "subject_id" => subject_id
         } = source
       )
-      when is_binary(provider) and provider != "" and is_binary(subject_id) and subject_id != "" and
+      when is_binary(provider) and provider not in ["", "comma"] and is_binary(subject_id) and
+             subject_id != "" and
              is_binary(group_id) do
     if Ids.valid_group_id?(group_id) do
       %{

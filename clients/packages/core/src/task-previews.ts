@@ -5,7 +5,7 @@
 // Bounds: one read in flight per task; at most 128 tasks kept (the least recently shown go first, never one shown now).
 import type { CoreError, Topic, Value } from "@comma/core-kernel";
 import { Effect, Option, Result } from "effect";
-import { route } from "./api.ts";
+import { groupConversationPath } from "./collaborations.ts";
 import { commaConversationPreviewSchema } from "./comma/api-schemas.ts";
 import type { TaskPreviewValue } from "./contract.ts";
 import { type Ctx, Live } from "./ctx.ts";
@@ -78,7 +78,7 @@ export class TaskPreviews {
         .request(
           account.value,
           "GET",
-          `${route`/v1/comma/groups/${String(topic.group)}/conversations/${String(topic.conversation)}`}/preview`,
+          `${groupConversationPath({ groupId: String(topic.group), conversationId: String(topic.conversation) })}/preview`,
           commaConversationPreviewSchema
         )
         .pipe(Effect.result);

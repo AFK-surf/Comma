@@ -113,7 +113,7 @@ export class SendIntents {
         return Effect.asVoid(entry.channel.send(text, { consumeDraft: false }));
       const clientDeviceId = this.#getClientDeviceId?.(target.workspaceId);
       return Effect.asVoid(
-        boundary.api.sendMessage(target.groupId, target.conversationId, {
+        boundary.api.sendMessage(target, {
           text,
           ...(clientDeviceId ? { clientDeviceId } : {}),
         })
@@ -178,7 +178,7 @@ export class SendIntents {
                 clientRequestId: requestId,
                 ...(messageType ? { messageType } : {}),
               })
-          : boundary.api.sendMessage(target.groupId, target.conversationId, {
+          : boundary.api.sendMessage(target, {
               text,
               clientRequestId: requestId,
               ...(messageType ? { messageType } : {}),

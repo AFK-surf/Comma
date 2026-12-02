@@ -15,12 +15,17 @@ defmodule SalixEnv.Registry do
 
   require Logger
 
-  alias SalixStore.{Ids, Keys, S3}
+  alias SalixStore.{CodingSandboxes, Ids, Keys, S3}
 
   @cas_attempts 5
   @swept_device_page 100
   @device_page_scan 100
   @device_expiry_ms 30 * 24 * 60 * 60 * 1000
+  @coding_sandbox_prefix "dev-sbx-"
+  # ASCII '-' (0x2D) < '.' (0x2E): every "dev-sbx-*.json" sorts strictly before
+  # "dev-sbx.", and every non-sandbox "*.json" after "dev-sbx-" (including
+  # "dev-sbx.json" and "dev_*") sorts strictly after "dev-sbx.".
+  @coding_sandbox_end "dev-sbx."
 
   @type device_record :: %{required(String.t()) => term()}
 
@@ -82,11 +87,21 @@ defmodule SalixEnv.Registry do
     end
   end
 
-  @doc "List every stable device owned by one group."
+  @doc """
+  List stable devices owned by one group.
+
+  Options:
+    * `:status` — keep only records matching this status.
+    * `:coding_sandboxes` — `:all` (default, retains disconnected `dev-sbx-*`
+      records for internal callers), `:exclude` (skips all `dev-sbx-*` keys via
+      S3 key-range jump with zero sandbox GETs), or `:connected` (merges
+      non-sandbox keys with currently connected sandboxes from the live-sandbox
+      run index, doing zero GETs on disconnected sandboxes).
+  """
   @spec list_by_group(String.t(), keyword()) :: {:ok, [device_record()]} | {:error, term()}
   def list_by_group(group_id, opts \\ []) do
     with {:ok, tenant_id} <- tenant_for_group(group_id),
-         {:ok, records} <- list_records(Keys.ctl_group_devices_prefix(tenant_id, group_id)) do
+         {:ok, records} <- list_group_records(tenant_id, group_id, opts) do
       {:ok, filter_status(records, opts[:status])}
     end
   end
@@ -94,7 +109,9 @@ defmodule SalixEnv.Registry do
   @doc """
   List one bounded page of stable devices owned by a group. `:keep` (a
   predicate over records, default all) leaves records out of the page while
-  it is read, so records it drops never take a page's place. One call reads
+  it is read, so records it drops never take a page's place. `:coding_sandboxes`
+  supports `:all` (default), `:exclude`, or `:connected` to skip accumulated
+  disconnected `dev-sbx-*` records without fetching them. One call reads
   at most #{@device_page_scan} device records, so a page can hold fewer than
   `limit` devices while `next_cursor` says more may follow. The cursor names
   the last device record read.
@@ -105,7 +122,13 @@ defmodule SalixEnv.Registry do
     keep = Keyword.get(opts, :keep, fn _record -> true end)
 
     with {:ok, tenant_id} <- tenant_for_group(group_id) do
-      scan_page(Keys.ctl_group_devices_prefix(tenant_id, group_id), keep, opts)
+      scan_page(
+        tenant_id,
+        group_id,
+        Keys.ctl_group_devices_prefix(tenant_id, group_id),
+        keep,
+        opts
+      )
     end
   end
 
@@ -118,7 +141,8 @@ defmodule SalixEnv.Registry do
 
   @doc "List connected devices owned by one group."
   @spec list_connected_by_group(String.t()) :: {:ok, [device_record()]} | {:error, term()}
-  def list_connected_by_group(group_id), do: list_by_group(group_id, status: "connected")
+  def list_connected_by_group(group_id),
+    do: list_by_group(group_id, status: "connected", coding_sandboxes: :connected)
 
   @doc "Permanently delete one stable device and its current connector run."
   @spec delete_device(String.t(), String.t(), String.t()) ::
@@ -147,7 +171,7 @@ defmodule SalixEnv.Registry do
   owner. Their credentials may still be live, so the caller removes them
   through `SalixEnv.ConnectorTokens.remove_device/1`.
 
-  One call reads only the group's first #{@swept_device_page} device records.
+  One call reads only the group's first #{@swept_device_page} non-sandbox device records.
   Deleted records leave that page, so repeated calls reach later ones while
   the group has fewer live devices than the page holds.
   """
@@ -156,9 +180,14 @@ defmodule SalixEnv.Registry do
   def sweep_devices(tenant_id, group_id, owner_user_id, surface, keep_device_id) do
     now = now_ms()
 
+    # Coding sandboxes (`dev-sbx-*`) have no `owner_user_id` and never match
+    # `abandoned_device?/4` or `expired_device?/2`; skip them via range jump so
+    # accumulated sandbox records never block sweeping user devices.
     with {:ok, %{objects: objects}} <-
-           S3.list(Keys.ctl_group_devices_prefix(tenant_id, group_id),
-             max_keys: @swept_device_page
+           list_non_sandbox_keys_page(
+             Keys.ctl_group_devices_prefix(tenant_id, group_id),
+             nil,
+             @swept_device_page
            ) do
       objects
       |> Enum.reduce_while({:ok, [], []}, fn %{key: key}, {:ok, deleted, expired} ->
@@ -292,17 +321,38 @@ defmodule SalixEnv.Registry do
           {:ok, %{records: [device_record()], next_cursor: String.t() | nil}} | {:error, term()}
   def page_owned_by_group(group_id, owner_user_id, opts)
       when is_binary(owner_user_id) and owner_user_id != "" do
-    page_by_group(group_id, Keyword.put(opts, :keep, &owned_computer?(&1, owner_user_id)))
+    page_by_group(
+      group_id,
+      opts
+      |> Keyword.put(:coding_sandboxes, :exclude)
+      |> Keyword.put(:keep, &owned_computer?(&1, owner_user_id))
+    )
   end
 
-  defp scan_page(prefix, keep, opts) do
+  defp scan_page(tenant_id, group_id, prefix, keep, opts) do
     limit = opts |> Keyword.fetch!(:limit) |> min(100) |> max(1)
+    mode = Keyword.get(opts, :coding_sandboxes, :all)
 
     with {:ok, start_after} <- page_cursor(prefix, opts[:cursor]),
-         {:ok, %{objects: objects, next: next}} <-
-           S3.list(prefix, maybe_put([max_keys: @device_page_scan], :start_after, start_after)) do
-      take_kept(objects, prefix, keep, limit, not is_nil(next), nil, [])
+         {:ok, %{objects: objects, more?: more?}} <-
+           list_page_keys(tenant_id, group_id, prefix, start_after, @device_page_scan, mode) do
+      take_kept(objects, prefix, keep, limit, more?, nil, [])
     end
+  end
+
+  defp list_page_keys(_tenant_id, _group_id, prefix, start_after, max_keys, :all) do
+    with {:ok, %{objects: objects, next: next}} <-
+           S3.list(prefix, maybe_put([max_keys: max_keys], :start_after, start_after)) do
+      {:ok, %{objects: objects, more?: not is_nil(next)}}
+    end
+  end
+
+  defp list_page_keys(_tenant_id, _group_id, prefix, start_after, max_keys, :exclude) do
+    list_non_sandbox_keys_page(prefix, start_after, max_keys)
+  end
+
+  defp list_page_keys(tenant_id, group_id, prefix, start_after, max_keys, :connected) do
+    list_public_keys_page(tenant_id, group_id, prefix, start_after, max_keys)
   end
 
   defp page_cursor(_prefix, nil), do: {:ok, nil}
@@ -359,23 +409,23 @@ defmodule SalixEnv.Registry do
   end
 
   @doc "List stable devices below one tenant through its direct group records."
-  @spec list_by_tenant(String.t()) :: {:ok, [device_record()]} | {:error, term()}
-  def list_by_tenant(tenant_id) do
+  @spec list_by_tenant(String.t(), keyword()) :: {:ok, [device_record()]} | {:error, term()}
+  def list_by_tenant(tenant_id, opts \\ []) do
     if Ids.valid_tenant_id?(tenant_id) do
-      list_valid_tenant(tenant_id)
+      list_valid_tenant(tenant_id, opts)
     else
       {:error, :invalid_tenant_id}
     end
   end
 
-  defp list_valid_tenant(tenant_id) do
+  defp list_valid_tenant(tenant_id, opts) do
     group_prefix = Keys.ctl_groups_prefix_for_tenant(tenant_id)
 
     with {:ok, group_objects} <- S3.list_all(group_prefix) do
       group_objects
       |> Enum.map(&group_id_from_object/1)
       |> SystemsClock.async_stream(
-        fn group_id -> list_records(Keys.ctl_group_devices_prefix(tenant_id, group_id)) end,
+        fn group_id -> list_group_records(tenant_id, group_id, opts) end,
         max_concurrency: 8,
         ordered: false,
         timeout: :infinity
@@ -711,6 +761,9 @@ defmodule SalixEnv.Registry do
         else
           case S3.put(key, Jason.encode!(updated), if_match: etag) do
             {:ok, _} ->
+              if current["status"] == "connected" and updated["status"] == "disconnected",
+                do: delete_live_sandbox_run(current)
+
               {:ok, updated, stop_targets}
 
             {:error, :precondition_failed} ->
@@ -806,6 +859,9 @@ defmodule SalixEnv.Registry do
 
         case S3.put(key, Jason.encode!(updated), if_match: etag) do
           {:ok, _} ->
+            if current["status"] == "connected" and updated["status"] == "disconnected",
+              do: delete_live_sandbox_run(current)
+
             {:ok, updated, stop_targets}
 
           {:error, :precondition_failed} ->
@@ -1593,6 +1649,7 @@ defmodule SalixEnv.Registry do
     else
       with :ok <- put_new_json(Keys.connector_run(connector_run_id), run),
            :ok <- put_new_json(Keys.connector_run_by_node(node, connector_run_id), run),
+           :ok <- put_live_sandbox_run(run),
            {:ok, _} <- S3.put(device_key(scope), Jason.encode!(device), device_put_opts) do
         settle_committed_connection(previous, run, device, opts)
       else
@@ -1764,6 +1821,9 @@ defmodule SalixEnv.Registry do
         end
 
         cleanup_run(%{
+          "tenant_id" => previous["tenant_id"],
+          "group_id" => previous["group_id"],
+          "device_id" => previous["device_id"],
           "connector_run_id" => previous_run_id,
           "node" => previous["node"]
         })
@@ -1827,6 +1887,7 @@ defmodule SalixEnv.Registry do
     if is_binary(connector_run_id) do
       delete_key(Keys.connector_run(connector_run_id))
       if is_binary(node), do: delete_node_marker(node, connector_run_id)
+      delete_live_sandbox_run(run)
     end
 
     :ok
@@ -1839,6 +1900,16 @@ defmodule SalixEnv.Registry do
   # marker-without-record can only be deletion residue) is safe to drop.
   def prune_node_marker(node, connector_run_id),
     do: delete_node_marker(node, connector_run_id)
+
+  @doc false
+  # Recovery's deep pass reconciles the live coding-sandbox index against the
+  # authoritative run records: a marker whose run record is gone (run ids are
+  # random and never reused, and connect writes the run record BEFORE the
+  # marker, so marker-without-record can only be deletion residue) is safe to
+  # drop.
+  def prune_live_sandbox_marker(tenant_id, group_id, device_id, connector_run_id) do
+    delete_key(Keys.ctl_group_live_sandbox_run(tenant_id, group_id, device_id, connector_run_id))
+  end
 
   defp delete_node_marker(node, connector_run_id) do
     delete_key(Keys.connector_run_by_node(node, connector_run_id))
@@ -2268,6 +2339,229 @@ defmodule SalixEnv.Registry do
     key |> String.replace_prefix("ctl/groups/", "") |> String.trim_trailing(".json")
   end
 
+  defp list_group_records(tenant_id, group_id, opts) do
+    prefix = Keys.ctl_group_devices_prefix(tenant_id, group_id)
+
+    case Keyword.get(opts, :coding_sandboxes, :all) do
+      :all ->
+        list_records(prefix)
+
+      :exclude ->
+        with {:ok, objects} <- list_all_non_sandbox_keys(prefix) do
+          hydrate_objects_allow_missing(objects)
+        end
+
+      :connected ->
+        with {:ok, non_sbx_keys} <- list_all_non_sandbox_keys(prefix),
+             {:ok, live_sbx_keys} <- list_live_sandbox_keys(tenant_id, group_id, prefix) do
+          merged =
+            (non_sbx_keys ++ live_sbx_keys)
+            |> Enum.uniq_by(& &1.key)
+            |> Enum.sort_by(& &1.key)
+
+          with {:ok, records} <- hydrate_objects_allow_missing(merged) do
+            {:ok,
+             Enum.filter(records, fn record ->
+               not CodingSandboxes.device?(record["device_id"]) or
+                 record["status"] == "connected"
+             end)}
+          end
+        end
+    end
+  end
+
+  defp list_non_sandbox_keys_page(prefix, start_after, max_keys) do
+    sandbox_start = prefix <> @coding_sandbox_prefix
+    sandbox_end = prefix <> @coding_sandbox_end
+
+    effective_start_after =
+      if is_binary(start_after) and start_after >= sandbox_start and start_after < sandbox_end do
+        sandbox_end
+      else
+        start_after
+      end
+
+    with {:ok, %{objects: objects, next: next}} <-
+           S3.list(prefix, maybe_put([max_keys: max_keys], :start_after, effective_start_after)) do
+      {before_sbx, from_sbx} = Enum.split_while(objects, &(not sandbox_key?(&1.key, prefix)))
+
+      case from_sbx do
+        [] ->
+          {:ok, %{objects: before_sbx, more?: not is_nil(next)}}
+
+        _hit_sandbox ->
+          after_sbx = Enum.drop_while(from_sbx, &sandbox_key?(&1.key, prefix))
+
+          cond do
+            after_sbx != [] ->
+              {:ok, %{objects: before_sbx ++ after_sbx, more?: not is_nil(next)}}
+
+            is_nil(next) ->
+              {:ok, %{objects: before_sbx, more?: false}}
+
+            true ->
+              remaining = max(max_keys - length(before_sbx), 1)
+
+              with {:ok, %{objects: post_objects, next: post_next}} <-
+                     S3.list(prefix, max_keys: remaining, start_after: sandbox_end) do
+                {:ok, %{objects: before_sbx ++ post_objects, more?: not is_nil(post_next)}}
+              end
+          end
+      end
+    end
+  end
+
+  defp list_all_non_sandbox_keys(prefix), do: collect_non_sandbox_keys(prefix, nil, [])
+
+  defp collect_non_sandbox_keys(prefix, start_after, acc) do
+    with {:ok, %{objects: objects, more?: more?}} <-
+           list_non_sandbox_keys_page(prefix, start_after, 1000) do
+      acc = Enum.reverse(objects, acc)
+
+      if more? and objects != [] do
+        collect_non_sandbox_keys(prefix, List.last(objects).key, acc)
+      else
+        {:ok, Enum.reverse(acc)}
+      end
+    end
+  end
+
+  defp list_public_keys_page(tenant_id, group_id, prefix, start_after, max_keys) do
+    sandbox_start = prefix <> @coding_sandbox_prefix
+    sandbox_end = prefix <> @coding_sandbox_end
+
+    cond do
+      is_binary(start_after) and start_after >= sandbox_end ->
+        with {:ok, %{objects: objects, next: next}} <-
+               S3.list(prefix, max_keys: max_keys, start_after: start_after) do
+          {:ok, %{objects: objects, more?: not is_nil(next)}}
+        end
+
+      is_binary(start_after) and start_after >= sandbox_start ->
+        with {:ok, live_keys} <- list_live_sandbox_keys(tenant_id, group_id, prefix) do
+          remaining_live = Enum.filter(live_keys, &(&1.key > start_after))
+          combine_live_and_after(prefix, sandbox_end, [], remaining_live, max_keys)
+        end
+
+      true ->
+        with {:ok, %{objects: objects, next: next}} <-
+               S3.list(prefix, maybe_put([max_keys: max_keys], :start_after, start_after)) do
+          {before_sbx, from_sbx} = Enum.split_while(objects, &(not sandbox_key?(&1.key, prefix)))
+
+          case from_sbx do
+            [] ->
+              {:ok, %{objects: before_sbx, more?: not is_nil(next)}}
+
+            _hit_sandbox ->
+              with {:ok, live_keys} <- list_live_sandbox_keys(tenant_id, group_id, prefix) do
+                after_sbx = Enum.drop_while(from_sbx, &sandbox_key?(&1.key, prefix))
+
+                if after_sbx != [] do
+                  merged = before_sbx ++ live_keys ++ after_sbx
+
+                  if length(merged) > max_keys do
+                    {:ok, %{objects: Enum.take(merged, max_keys), more?: true}}
+                  else
+                    {:ok, %{objects: merged, more?: not is_nil(next)}}
+                  end
+                else
+                  combine_live_and_after(prefix, sandbox_end, before_sbx, live_keys, max_keys)
+                end
+              end
+          end
+        end
+    end
+  end
+
+  defp combine_live_and_after(prefix, sandbox_end, before_keys, live_keys, max_keys) do
+    prefix_keys = before_keys ++ live_keys
+
+    cond do
+      length(prefix_keys) > max_keys ->
+        {:ok, %{objects: Enum.take(prefix_keys, max_keys), more?: true}}
+
+      length(prefix_keys) == max_keys ->
+        with {:ok, %{objects: peek}} <-
+               S3.list(prefix, max_keys: 1, start_after: sandbox_end) do
+          {:ok, %{objects: prefix_keys, more?: peek != []}}
+        end
+
+      true ->
+        remaining = max_keys - length(prefix_keys)
+
+        with {:ok, %{objects: post_objects, next: post_next}} <-
+               S3.list(prefix, max_keys: remaining, start_after: sandbox_end) do
+          {:ok, %{objects: prefix_keys ++ post_objects, more?: not is_nil(post_next)}}
+        end
+    end
+  end
+
+  defp list_live_sandbox_keys(tenant_id, group_id, prefix) do
+    live_prefix = Keys.ctl_group_live_sandboxes_prefix(tenant_id, group_id)
+
+    with {:ok, objects} <- S3.list_all(live_prefix) do
+      keys =
+        objects
+        |> Enum.flat_map(fn %{key: key} ->
+          case live_sandbox_device_id(key, live_prefix) do
+            nil -> []
+            device_id -> [%{key: prefix <> "#{device_id}.json"}]
+          end
+        end)
+        |> Enum.uniq_by(& &1.key)
+        |> Enum.sort_by(& &1.key)
+
+      {:ok, keys}
+    end
+  end
+
+  defp live_sandbox_device_id(key, live_prefix) do
+    case key |> String.replace_prefix(live_prefix, "") |> String.split("/", parts: 2) do
+      [device_id, _run_file] when device_id != "" ->
+        if CodingSandboxes.device?(device_id), do: device_id, else: nil
+
+      _ ->
+        nil
+    end
+  end
+
+  defp sandbox_key?(key, prefix), do: String.starts_with?(key, prefix <> @coding_sandbox_prefix)
+
+  defp put_live_sandbox_run(%{"device_id" => device_id} = run) do
+    if CodingSandboxes.device?(device_id) do
+      put_new_json(
+        Keys.ctl_group_live_sandbox_run(
+          run["tenant_id"],
+          run["group_id"],
+          device_id,
+          run["connector_run_id"]
+        ),
+        run
+      )
+    else
+      :ok
+    end
+  end
+
+  defp delete_live_sandbox_run(%{
+         "tenant_id" => tenant_id,
+         "group_id" => group_id,
+         "device_id" => device_id,
+         "connector_run_id" => connector_run_id
+       })
+       when is_binary(tenant_id) and is_binary(group_id) and is_binary(device_id) and
+              is_binary(connector_run_id) do
+    if CodingSandboxes.device?(device_id) do
+      delete_key(
+        Keys.ctl_group_live_sandbox_run(tenant_id, group_id, device_id, connector_run_id)
+      )
+    else
+      :ok
+    end
+  end
+
+  defp delete_live_sandbox_run(_run), do: :ok
+
   defp list_records(prefix) do
     with {:ok, objects} <- S3.list_all(prefix) do
       hydrate_objects(objects)
@@ -2278,6 +2572,20 @@ defmodule SalixEnv.Registry do
     Enum.reduce_while(objects, {:ok, []}, fn %{key: key}, {:ok, records} ->
       case read_json(key) do
         {:ok, record} -> {:cont, {:ok, [record | records]}}
+        {:error, reason} -> {:halt, {:error, {:device_read_failed, key, reason}}}
+      end
+    end)
+    |> case do
+      {:ok, records} -> {:ok, Enum.reverse(records)}
+      error -> error
+    end
+  end
+
+  defp hydrate_objects_allow_missing(objects) do
+    Enum.reduce_while(objects, {:ok, []}, fn %{key: key}, {:ok, records} ->
+      case read_json(key) do
+        {:ok, record} -> {:cont, {:ok, [record | records]}}
+        {:error, :not_found} -> {:cont, {:ok, records}}
         {:error, reason} -> {:halt, {:error, {:device_read_failed, key, reason}}}
       end
     end)

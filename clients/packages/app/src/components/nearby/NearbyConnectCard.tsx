@@ -66,7 +66,11 @@ export function NearbyConnectCard({
         m.nearby_invited_title_unnamed();
   return (
     <div className="comma-nearby" data-open={open || undefined} data-phase={phase}>
-      <div aria-hidden="true" className="comma-nearby__veil" onClick={onClose} />
+      <div
+        aria-hidden="true"
+        className="comma-nearby__veil comma-dialog-scrim"
+        onClick={onClose}
+      />
       <dialog aria-label={title} className="comma-nearby__card" open>
         <button
           aria-label={m.nearby_close()}

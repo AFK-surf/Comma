@@ -91,7 +91,7 @@ function renderRail({
 }
 
 describe("SidebarChrome", () => {
-  it("switches to an account kept signed in, or adds one, from the account menu", async () => {
+  it("switches to an account kept signed in, or adds one, under Switch workspace", async () => {
     const otherAccounts = {
       list: [{ userId: "user-2", email: "two@example.com" }],
       add: vi.fn(async () => undefined),
@@ -102,29 +102,35 @@ describe("SidebarChrome", () => {
     await userEvent.click(await screen.findByRole("button", { name: "Account" }));
     expect(screen.getByRole("menuitem", { name: "Settings" })).toBeVisible();
     expect(screen.getByRole("menuitem", { name: "Sign out" })).toBeVisible();
-    await userEvent.click(screen.getByRole("menuitem", { name: "Switch account" }));
-    const switcher = await screen.findByTestId("sidebar-account-switcher");
+    await userEvent.click(screen.getByRole("menuitem", { name: "Switch workspace" }));
+    const switcher = await screen.findByTestId("sidebar-workspace-switcher");
+    const account = within(switcher).getByRole("group", { name: "Account" });
     expect(
-      within(switcher).getByRole("menuitem", { name: /two@example.com/ })
+      within(account).getByRole("menuitem", { name: /two@example.com/ })
     ).toBeVisible();
     await userEvent.click(
-      within(switcher).getByRole("menuitem", { name: /two@example.com/ })
+      within(account).getByRole("menuitem", { name: /two@example.com/ })
     );
     expect(otherAccounts.switchTo).toHaveBeenCalledWith("user-2");
 
     await userEvent.click(screen.getByRole("button", { name: "Account" }));
-    await userEvent.click(screen.getByRole("menuitem", { name: "Switch account" }));
+    await userEvent.click(screen.getByRole("menuitem", { name: "Switch workspace" }));
     await userEvent.click(
       await screen.findByRole("menuitem", { name: "Add an account…" })
     );
     expect(otherAccounts.add).toHaveBeenCalledOnce();
   });
 
-  it("offers no account switching where the device keeps one account", async () => {
+  it("offers no other account or adding one where the device keeps one account", async () => {
     renderRail();
     await userEvent.click(await screen.findByRole("button", { name: "Account" }));
     expect(screen.getByRole("menuitem", { name: "Settings" })).toBeVisible();
-    expect(screen.queryByRole("menuitem", { name: "Switch account" })).toBeNull();
+    await userEvent.click(screen.getByRole("menuitem", { name: "Switch workspace" }));
+    const switcher = await screen.findByTestId("sidebar-workspace-switcher");
+    expect(
+      within(switcher).getByRole("menuitem", { name: "Create team workspace…" })
+    ).toBeVisible();
+    expect(screen.queryByRole("menuitem", { name: "Add an account…" })).toBeNull();
   });
 
   beforeAll(() => {

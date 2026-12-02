@@ -2,8 +2,9 @@ defmodule SalixIM.ConversationDeliveryAttachmentRefTest do
   use SystemsClock.Case, async: false
 
   alias SalixIM.ConversationDelivery
+  alias SalixIM.ProviderPrincipalRef
 
-  test "provider-user Conversation delivery seals the shared principal shape" do
+  test "Conversation delivery seals command authority only for a recognized member reference" do
     tenant_id = SalixAgent.TestSupport.new_tenant_id()
     group_id = SalixStore.Ids.new_group_id(tenant_id)
     agent_id = SalixStore.Ids.new_agent_id(group_id)
@@ -14,25 +15,55 @@ defmodule SalixIM.ConversationDeliveryAttachmentRefTest do
       "participant_payload" => %{"session_id" => SalixStore.Ids.new_session_id()},
       "participant_id" => SalixStore.Ids.new_participant_id(),
       "participant_role_label" => "agent",
-      "source_actor_type" => "provider_user",
-      "source_user_id" => "U1",
+      "source_user_id" => "member",
       "conversation_id" => SalixStore.Ids.new_conversation_id(),
       "conversation_kind" => "user_chat",
       "agent_group_id" => group_id,
       "message_id" => SalixStore.Ids.new_message_id(),
       "message_created_at" => 1,
-      "message_metadata" => %{"provider" => "slack", "connect_id" => "conn1"},
-      "message_content" => "send my private calendar link"
+      "message_content" => "Summarize the report"
     }
 
-    assert {:ok, ^agent_id, payload, _opts} = ConversationDelivery.materialize_agent(delivery)
+    for {actor, provider, connect, principal} <- [
+          {"user", nil, nil, "comma_user|member"},
+          {"user", "comma", nil, "comma_user|member"},
+          {"provider_user", "slack", "conn1", "provider_user|conn1|member"},
+          {"provider_user", "feishu", "conn1", "provider_user|conn1|member"},
+          {"provider_user", "lark", "conn1", "provider_user|conn1|member"},
+          {"provider_user", "slack", nil, nil},
+          {"provider_user", "slack", "", nil},
+          {"provider_user", "slack", "  ", nil},
+          {"provider_user", "bft", "conn1", nil},
+          {"provider_user", "unknown", "conn1", nil}
+        ] do
+      rec =
+        Map.merge(delivery, %{
+          "source_actor_type" => actor,
+          "message_metadata" => %{"provider" => provider, "connect_id" => connect}
+        })
 
-    assert payload.trusted_origin["principal_ref"] == %{
-             "namespace" => "slack_user",
-             "tenant_id" => tenant_id,
-             "subject_id" => "U1",
-             "connect_id" => "conn1"
-           }
+      ref =
+        ProviderPrincipalRef.seal(%{
+          "source_actor_type" => actor,
+          "provider" => provider,
+          "group_id" => group_id,
+          "subject_id" => "member",
+          "connect_id" => connect
+        })
+
+      assert {:ok, ^agent_id, payload, _opts} = ConversationDelivery.materialize_agent(rec)
+      origin = payload.trusted_origin
+      assert origin["principal_ref"] == ref
+
+      if principal do
+        assert origin["authority"] == %{"integrity" => "command", "principal" => principal}
+        assert {:ok, decoded} = SalixAgent.Principal.decode(principal)
+        assert SalixAgent.Principal.from_origin(origin) == decoded
+      else
+        assert origin["authority"] == %{"integrity" => "data"}
+        assert SalixAgent.Principal.from_origin(origin) == nil
+      end
+    end
   end
 
   test "staged Feishu PDF stays a structured VFS file ref the round can announce" do

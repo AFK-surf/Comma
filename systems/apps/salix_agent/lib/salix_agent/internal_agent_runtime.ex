@@ -655,12 +655,12 @@ defmodule SalixAgent.InternalAgentRuntime do
     end
   end
 
-  @spec execute_session_tool(String.t(), String.t(), String.t(), map()) ::
+  @spec execute_session_tool(String.t(), String.t(), String.t(), map(), keyword()) ::
           {:ok, map()} | {:error, term()}
-  def execute_session_tool(agent_id, session_id, tool_name, attrs)
+  def execute_session_tool(agent_id, session_id, tool_name, attrs, opts \\ [])
       when is_binary(agent_id) and is_binary(session_id) and is_binary(tool_name) and
-             is_map(attrs) do
-    SalixAgent.execute_session_tool(agent_id, session_id, tool_name, attrs)
+             is_map(attrs) and is_list(opts) do
+    SalixAgent.execute_session_tool(agent_id, session_id, tool_name, attrs, opts)
   end
 
   @spec session_trace(String.t(), String.t(), keyword()) :: {:ok, map()} | {:error, term()}

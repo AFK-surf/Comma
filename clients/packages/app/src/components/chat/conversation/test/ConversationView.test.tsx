@@ -1410,7 +1410,8 @@ describe("ConversationView", () => {
       const textbox = screen.getByRole("textbox", { name: "AI prompt" });
       expect(textbox).toBeEnabled();
       expect(textbox).toHaveTextContent(/^$/);
-      expect(screen.getByRole("button", { name: "Send message" })).toBeDisabled();
+      expect(screen.queryByRole("button", { name: "Send message" })).toBeNull();
+      expect(screen.getByRole("button", { name: "Voice input" })).toBeEnabled();
       expect(screen.queryByTestId("ai-input-submit-spinner")).toBeNull();
 
       typeIntoComposerRichEditor(textbox, "Send a second thought");
@@ -1898,7 +1899,9 @@ describe("ConversationView", () => {
         "data-status",
         "failed"
       );
-      expect(card).toHaveTextContent("换一个模型，或在模型与 API 里启用能用它的账户。");
+      expect(card).toHaveTextContent(
+        "换一个模型，或在模型与 API 里启用能用它的账户；只有 API Key 能用它时，还要打开「允许按量付费（API Key）」。"
+      );
       expect(screen.queryByTestId("provider-quota")).toBeNull();
       fireEvent.click(within(card).getByRole("button", { name: "模型与 API" }));
       expect(window.location.hash).toBe("#/settings?category=models");
@@ -2430,6 +2433,7 @@ describe("ConversationView", () => {
     expect(onOpenConversationRef).toHaveBeenCalledOnce();
     expect(onOpenConversationRef).toHaveBeenCalledWith({
       conversationId: "cnv_child_task",
+      groupId: "grp_1",
       kind: "agent_task",
       title: "核对上线清单",
     });
@@ -3159,9 +3163,9 @@ describe("ConversationView", () => {
       </>,
       (ui) => <DraftSelectionsProvider>{ui}</DraftSelectionsProvider>
     );
-    const send = await screen.findByRole("button", { name: "Send message" });
-    // Nothing is typed and nothing staged: there is nothing to send.
-    expect(send).toBeDisabled();
+    // Nothing is typed and nothing staged: empty composer offers Voice input, nothing to send.
+    expect(await screen.findByRole("button", { name: "Voice input" })).toBeEnabled();
+    expect(screen.queryByRole("button", { name: "Send message" })).toBeNull();
     await user.click(screen.getByRole("button", { name: "Stage 1" }));
     await user.click(screen.getByRole("button", { name: "Stage 2" }));
     await user.click(
@@ -3173,6 +3177,7 @@ describe("ConversationView", () => {
       )
     ).toEqual(["And this link"]);
 
+    const send = screen.getByRole("button", { name: "Send message" });
     expect(send).toBeEnabled();
     fireEvent.click(send);
     await act(async () => {
@@ -3210,7 +3215,8 @@ describe("ConversationView", () => {
       />,
       (ui) => <DraftSelectionsProvider>{ui}</DraftSelectionsProvider>
     );
-    expect(await screen.findByRole("button", { name: "Send message" })).toBeDisabled();
+    expect(await screen.findByRole("button", { name: "Voice input" })).toBeEnabled();
+    expect(screen.queryByRole("button", { name: "Send message" })).toBeNull();
     expect(document.querySelector('[data-slot="selection-attachment"]')).toBeNull();
     idle.unmount();
 
@@ -3732,7 +3738,8 @@ describe("ConversationView", () => {
       );
 
       expect(screen.queryByLabelText("Quoted text: 圆橡皮")).toBeNull();
-      expect(screen.getByRole("button", { name: "Send message" })).toBeDisabled();
+      expect(screen.queryByRole("button", { name: "Send message" })).toBeNull();
+      expect(screen.getByRole("button", { name: "Voice input" })).toBeEnabled();
     } finally {
       rect.mockRestore();
     }

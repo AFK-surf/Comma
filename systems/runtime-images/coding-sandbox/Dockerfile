@@ -10,7 +10,8 @@
 # secrets the sandbox was created with. Chromium, with fonts for Latin, CJK
 # (from the station base) and emoji text, lets the agent open the page it
 # builds; an Xvfb display (:99, comma-display.service) is there for a browser
-# or program that needs a window.
+# or program that needs a window. fuse3 and the locked JuiceFS client let L4ES's sbx-persist mount the sandbox's
+# persistent volume at /persist.
 # The base is Debian trixie (build.sh).
 # build.sh exports it as the EROFS image Salix adds to each L4ES workspace
 # (SalixWeb.L4ES.ensure_image/1).
@@ -41,7 +42,7 @@ RUN --mount=type=bind,source=systems/runtime-images/station/apt-package-recovery
        libtinfo6 libstdc++6 libssl3t64 libsctp1 \
        build-essential pkg-config rustup golang-go \
        chromium chromium-sandbox xvfb xdotool \
-       fonts-liberation fonts-noto-color-emoji \
+       fonts-liberation fonts-noto-color-emoji fuse3 \
        $(grep -v '^#' /tmp/native-build-packages) \
     # The same floor as the VMM Station's Chromium (runtime-images/station/Dockerfile).
     && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' chromium)" ge 156.0.8078.73 \
@@ -127,8 +128,68 @@ RUN install -d -m 1777 -o root -g root /tmp \
 COPY systems/runtime-images/coding-sandbox/comma-display.service /etc/systemd/system/comma-display.service
 COPY systems/runtime-images/coding-sandbox/comma-station.service /etc/systemd/system/comma-station.service
 COPY systems/runtime-images/coding-sandbox/comma-station-start /usr/local/bin/comma-station-start
-RUN chmod 0755 /usr/local/bin/comma-station-start \
-    && systemctl enable comma-display.service comma-station.service
+COPY systems/runtime-images/coding-sandbox/cmft-station.service /etc/systemd/system/cmft-station.service
+COPY systems/runtime-images/coding-sandbox/cmft-station-start /usr/local/bin/cmft-station-start
+ARG STILLFAIL_STATION_TARBALL
+ARG STILLFAIL_STATION_SHA256
+RUN --mount=type=cache,target=/var/cache/comma-downloads,sharing=locked set -eu; \
+    cached="/var/cache/comma-downloads/$(basename "${STILLFAIL_STATION_TARBALL}")"; \
+    if [ -f "$cached" ] && printf '%s  %s\n' "${STILLFAIL_STATION_SHA256}" "$cached" | sha256sum -c - >/dev/null 2>&1; then \
+      cp "$cached" /tmp/stillfail-station.tgz; \
+    else \
+      curl --fail --location --silent --show-error --retry 5 --retry-delay 10 "${STILLFAIL_STATION_TARBALL}" --output /tmp/stillfail-station.tgz; \
+    fi \
+    && printf '%s  %s\n' "${STILLFAIL_STATION_SHA256}" /tmp/stillfail-station.tgz | sha256sum -c - \
+    && cp /tmp/stillfail-station.tgz "$cached" \
+    && rm -rf /opt/stillfail-station \
+    && install -d -m 0755 /opt/stillfail-station \
+    && tar -xzf /tmp/stillfail-station.tgz --strip-components=1 -C /opt/stillfail-station \
+    && rm -f /tmp/stillfail-station.tgz \
+    && test -x /opt/stillfail-station/station/stillfail-station-pion \
+    && test -x /opt/stillfail-station/station/stillfail-runner \
+    && ln -sf /opt/stillfail-station/station/stillfail-station-pion /opt/stillfail-station/stillfail-station \
+    && (ldd /opt/stillfail-station/station/stillfail-station-pion 2>/dev/null | grep -q "not found" && exit 1 || true) \
+    && /opt/stillfail-station/station/stillfail-station-pion --version
+# The locked JuiceFS client, for this image's architecture. L4ES's sbx-persist
+# (l4h-sandbox) mounts /persist only with the JuiceFS binary whose SHA-256 its
+# allowlist names, and refuses any other: the binary is checked against that
+# same value here, so an image whose /persist mount would fail is not built.
+# It is installed as released, never stripped. The tarball's SHA-256 in the
+# lock is the reviewed release asset; the builder's cache keeps it, so a
+# rebuild does not depend on GitHub release downloads.
+ARG JUICEFS_VERSION
+ARG JUICEFS_AMD64_TARBALL
+ARG JUICEFS_AMD64_SHA256
+ARG JUICEFS_AMD64_BINARY_SHA256
+ARG JUICEFS_ARM64_TARBALL
+ARG JUICEFS_ARM64_SHA256
+ARG JUICEFS_ARM64_BINARY_SHA256
+RUN --mount=type=cache,target=/var/cache/comma-downloads,sharing=locked set -eu; \
+    case "$(dpkg --print-architecture)" in \
+      amd64) url="$JUICEFS_AMD64_TARBALL" sha="$JUICEFS_AMD64_SHA256" binary_sha="$JUICEFS_AMD64_BINARY_SHA256" ;; \
+      arm64) url="$JUICEFS_ARM64_TARBALL" sha="$JUICEFS_ARM64_SHA256" binary_sha="$JUICEFS_ARM64_BINARY_SHA256" ;; \
+      *) echo "no JuiceFS client for $(dpkg --print-architecture)" >&2; exit 1 ;; \
+    esac; \
+    test -n "$url" && test -n "$sha" && test -n "$binary_sha"; \
+    cached="/var/cache/comma-downloads/$(basename "$url")"; \
+    if [ -f "$cached" ] && printf '%s  %s\n' "$sha" "$cached" | sha256sum -c - >/dev/null 2>&1; then \
+      cp "$cached" /tmp/juicefs.tgz; \
+    else \
+      curl --fail --location --silent --show-error --retry 5 --retry-delay 10 "$url" --output /tmp/juicefs.tgz; \
+    fi \
+    && printf '%s  %s\n' "$sha" /tmp/juicefs.tgz | sha256sum -c - \
+    && cp /tmp/juicefs.tgz "$cached" \
+    && install -d /tmp/juicefs \
+    && tar -xzf /tmp/juicefs.tgz -C /tmp/juicefs juicefs LICENSE \
+    && install -m 0755 /tmp/juicefs/juicefs /usr/local/bin/juicefs \
+    && install -D -m 0644 /tmp/juicefs/LICENSE /usr/local/share/doc/juicefs/LICENSE \
+    && printf '%s  %s\n' "$binary_sha" /usr/local/bin/juicefs | sha256sum -c - \
+    && rm -rf /tmp/juicefs /tmp/juicefs.tgz \
+    && /usr/local/bin/juicefs --version | grep -F "version ${JUICEFS_VERSION}" \
+    && test -x /bin/fusermount3
+
+RUN chmod 0755 /usr/local/bin/comma-station-start /usr/local/bin/cmft-station-start \
+    && systemctl enable comma-display.service comma-station.service cmft-station.service
 
 STOPSIGNAL SIGRTMIN+3
 ENTRYPOINT []

@@ -33,6 +33,11 @@ defmodule SalixAgent.Tools.HttpRequest do
       archived arguments. A placeholder without an entry is an error.
     * `timeout_ms` — 1 000 to 60 000, default 20 000. The dispatcher deadline
       is derived from it (`SalixAgent.Tools.tool_timeout_ms/2`).
+    * `max_response_bytes` — the read cap on the response body, 256 to
+      262 144, default 262 144. The body is read up to it and the connection
+      closed: a poll that needs only the start of a page (a version, a newest
+      entry) reads that much, and its result does not move when the rest of
+      the page does.
     * `via_tailnet` — `true` sends the request to a device in the Group's
       tailnet (`SalixAgent.Tailnet`) instead of the public internet.
     * `tailcat` — a Tailcat address (`tc…`, or a DNS name with a `tailcat=`
@@ -47,7 +52,8 @@ defmodule SalixAgent.Tools.HttpRequest do
   string per name; a header the client reports more than once is joined
   with `, `), `body` when the response parsed as JSON,
   otherwise `body_text` (neither for an empty body), `truncated` when the
-  body was cut at the read cap, and `duration_ms`. A non-2xx status is a
+  body was cut at the read cap (then always `body_text`, without a character
+  the cut split), and `duration_ms`. A non-2xx status is a
   result, not a tool error, so a script or Loop can branch on it. Redirects
   are not followed: a 3xx comes back with its `location` header. Refused
   arguments, blocked destinations, transport failures and timeouts raise.
@@ -95,6 +101,7 @@ defmodule SalixAgent.Tools.HttpRequest do
   # the tool: the request must time out first and return a real error.
   @dispatch_grace_ms 5_000
   @max_response_bytes 256 * 1024
+  @min_response_bytes 256
   @max_body_bytes 1024 * 1024
   @max_headers 32
   @max_header_bytes 8 * 1024
@@ -128,6 +135,7 @@ defmodule SalixAgent.Tools.HttpRequest do
     method = method!(args)
     uri = url!(args)
     timeout_ms = timeout!(args)
+    max_bytes = response_cap!(args)
     secrets = credentials!(args, ctx)
     uri = put_query(uri, query!(args, secrets))
     headers = headers!(args, secrets)
@@ -151,7 +159,7 @@ defmodule SalixAgent.Tools.HttpRequest do
       end
 
     started = SystemsClock.monotonic_time(:millisecond)
-    result = perform(uri, connect, method, headers, body, timeout_ms, @max_response_bytes)
+    result = perform(uri, connect, method, headers, body, timeout_ms, max_bytes)
     elapsed = SystemsClock.monotonic_time(:millisecond) - started
 
     case result do
@@ -448,6 +456,23 @@ defmodule SalixAgent.Tools.HttpRequest do
 
   defp parse_timeout(_value), do: {:error, "timeout_ms must be an integer"}
 
+  # The read cap of this call: the body is cut at it and the connection
+  # closed unread, so a poll that needs only the head of a page reads only
+  # that and gets the same bytes each time the head is unchanged.
+  defp response_cap!(args) do
+    case raw(args, "max_response_bytes") do
+      nil ->
+        @max_response_bytes
+
+      bytes
+      when is_integer(bytes) and bytes >= @min_response_bytes and bytes <= @max_response_bytes ->
+        bytes
+
+      _other ->
+        raise "#{@tool}: max_response_bytes must be an integer from #{@min_response_bytes} to #{@max_response_bytes}"
+    end
+  end
+
   # `credential_env` follows `env.exec`: absent or `[]` resolves to nothing;
   # anything else goes through the OAuth resolver under the calling Agent.
   defp credentials!(args, ctx) do
@@ -714,15 +739,38 @@ defmodule SalixAgent.Tools.HttpRequest do
 
   defp put_body(result, "", _truncated, _content_type), do: result
 
-  defp put_body(result, body, truncated, content_type) do
-    with false <- truncated,
-         true <- json_like?(body, content_type),
+  defp put_body(result, body, true, _content_type),
+    do: Map.put(result, "body_text", SalixAgent.Utf8.scrub(drop_partial_character(body)))
+
+  defp put_body(result, body, false, content_type) do
+    with true <- json_like?(body, content_type),
          {:ok, decoded} <- Jason.decode(body) do
       Map.put(result, "body", decoded)
     else
       _ -> Map.put(result, "body_text", SalixAgent.Utf8.scrub(body))
     end
   end
+
+  # A body cut at the read cap can end inside a multi-byte UTF-8 character.
+  # That partial character is dropped, so the text is a prefix of the body
+  # and not a replacement character that changes with where the cut fell.
+  defp drop_partial_character(body), do: drop_partial_character(body, 1)
+
+  defp drop_partial_character(body, back) when back > 3 or back > byte_size(body), do: body
+
+  defp drop_partial_character(body, back) do
+    byte = :binary.at(body, byte_size(body) - back)
+
+    cond do
+      byte in 0x80..0xBF -> drop_partial_character(body, back + 1)
+      byte >= 0xC0 and utf8_length(byte) > back -> binary_part(body, 0, byte_size(body) - back)
+      true -> body
+    end
+  end
+
+  defp utf8_length(byte) when byte >= 0xF0, do: 4
+  defp utf8_length(byte) when byte >= 0xE0, do: 3
+  defp utf8_length(_byte), do: 2
 
   defp json_like?(body, content_type) do
     String.contains?(String.downcase(content_type), "json") or

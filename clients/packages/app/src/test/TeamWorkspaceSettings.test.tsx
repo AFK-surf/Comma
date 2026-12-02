@@ -281,6 +281,30 @@ describe("Settings › Team Workspace", () => {
     ).toBeVisible();
     expect(setting("team.general.slug").getByText("comma.surf/acme")).toBeVisible();
     expect(setting("team.general.role").getByText("Owner")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Open console" })).toBeVisible();
+    expect(
+      setting("team.general.icon").getByRole("button", { name: "Upload" })
+    ).toBeEnabled();
+  });
+
+  it("puts the SSO setup on the SSO row for an admin, with the domains listed in full", async () => {
+    const open = vi.spyOn(window, "open").mockReturnValue(null);
+    const { user } = teamSettings({ overview: teamOverview("admin", { sso: true }) });
+    await flush();
+    await user.click(within(sidebar()).getByRole("button", { name: "Security" }));
+    await flush();
+    expect(setting("team.security.sso").getByText("On")).toBeVisible();
+    await user.click(
+      setting("team.security.sso").getByRole("button", { name: "Manage" })
+    );
+    expect(open).toHaveBeenCalledWith(
+      "https://teams.example.com/login?o=acme&sso",
+      "_blank",
+      "noopener,noreferrer"
+    );
+    expect(setting("team.security.sso.domains").getByText("example.com")).toBeVisible();
+    expect(screen.queryByText("Roles")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Open console" })).toBeNull();
   });
 
   it("shows a member the org read-only", async () => {
@@ -292,14 +316,14 @@ describe("Settings › Team Workspace", () => {
     await flush();
     expect(setting("team.general.name").queryByRole("button")).toBeNull();
     expect(setting("team.general.name").getByText("Acme")).toBeVisible();
-    expect(
-      screen.getByText("Only owners and admins can change these settings.")
-    ).toBeVisible();
+    expect(setting("team.general.icon").queryByRole("button")).toBeNull();
+    expect(screen.getByText("Only owners and admins can edit.")).toBeVisible();
     await member.user.click(
       within(sidebar()).getByRole("button", { name: "Security" })
     );
     await flush();
     expect(setting("team.security.sso").getByText("Off")).toBeVisible();
+    expect(setting("team.security.sso").queryByRole("button")).toBeNull();
     expect(
       document.querySelector('[data-setting-id="team.security.sso.secret"]')
     ).toBeNull();
@@ -326,9 +350,10 @@ describe("Settings › Team Workspace", () => {
       })
     );
     const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText("comma.surf/")).toBeVisible();
     const input = within(dialog).getByRole("textbox", { name: "Team URL" });
     await user.clear(input);
-    await user.type(input, "globex");
+    await user.type(input, "Globex");
     await advance(400);
     expect(core.sentTo("teamAdmin.checkSlug")).toEqual([{ slug: "globex" }]);
     expect(
@@ -337,7 +362,7 @@ describe("Settings › Team Workspace", () => {
     expect(within(dialog).getByRole("button", { name: /Save/ })).toBeDisabled();
   });
 
-  it("explains leaving, and sends the only owner to Members instead", async () => {
+  it("explains leaving, and sends an owner the server finds to be the only one to Members", async () => {
     const { user, core } = teamSettings({
       overview: teamOverview("owner"),
       calls: (name) => {
@@ -356,11 +381,9 @@ describe("Settings › Team Workspace", () => {
       setting("team.general.leave").getByRole("button", { name: "Leave" })
     );
     const dialog = await screen.findByRole("dialog");
-    expect(within(dialog).getByText("Leave workspace?")).toBeVisible();
+    expect(within(dialog).getByText("Leave Team Workspace?")).toBeVisible();
     expect(
-      within(dialog).getByText(
-        "Your company workspace is archived. Its tasks, files and history stay with Acme."
-      )
+      within(dialog).getByText(/Your tasks, files and history stay with Acme/)
     ).toBeVisible();
     await user.click(within(dialog).getByRole("button", { name: /^Leave/ }));
     await flush();
@@ -370,22 +393,26 @@ describe("Settings › Team Workspace", () => {
     await user.click(within(blocked).getByRole("button", { name: /Go to Members/ }));
     await flush();
     expect(screen.queryByText("Transfer ownership first")).toBeNull();
-    expect(seatSummary().getByText("3 of 10")).toBeVisible();
+    expect(screen.getByText("3 of 10 seats")).toBeVisible();
     expect(memberRow("Lin").getByText("Lin (You)")).toBeVisible();
   });
 
-  it("opens the only owner's leave straight on the hand-over step", async () => {
+  it("offers the only owner a hand-over to Members in place of Leave", async () => {
     const { user, core } = teamSettings({
       overview: teamOverview("owner", { soleOwner: true }),
     });
     await flush();
     await user.click(within(sidebar()).getAllByRole("button", { name: "General" })[0]!);
     await flush();
+    expect(
+      setting("team.general.leave").queryByRole("button", { name: "Leave" })
+    ).toBeNull();
     await user.click(
-      setting("team.general.leave").getByRole("button", { name: "Leave" })
+      setting("team.general.leave").getByRole("button", { name: "Transfer ownership" })
     );
-    const dialog = await screen.findByRole("dialog");
-    expect(within(dialog).getByText("Transfer ownership first")).toBeVisible();
+    await flush();
+    expect(screen.queryByText("Transfer ownership first")).toBeNull();
+    expect(screen.getByText("3 of 10 seats")).toBeVisible();
     expect(core.sentTo("teamAdmin.leave")).toEqual([]);
   });
 });
@@ -453,7 +480,6 @@ function adminRows(viewer: TeamOrgRole): TeamAdminMember[] {
 const adminPage = (viewer: TeamOrgRole) => () =>
   members({ members: adminRows(viewer), total: 3 });
 
-const seatSummary = () => within(screen.getByRole("region", { name: "Seats" }));
 const memberDirectory = () =>
   within(screen.getByRole("table", { name: "Member list" }));
 const memberRow = (name: string) =>
@@ -480,57 +506,76 @@ const writeError = (code: string) => () => {
 };
 
 describe("Settings › Team Workspace › Members", () => {
-  it("reconciles seats against what the org bought, and says so when it is over", async () => {
+  it("shows the seat count, warns an admin past the bought seats, and states usage on one line", async () => {
     const { user } = teamSettings({
       overview: teamOverview("owner", { overSeats: true }),
       page: adminPage("owner"),
     });
     await openMembers(user);
-    const counts = seatSummary();
-    expect(counts.getByText("3 of 2")).toBeVisible();
-    expect(counts.getByText("Seats left").nextSibling).toHaveTextContent("0");
-    expect(counts.getByText("Members in directory").nextSibling).toHaveTextContent("3");
-    expect(counts.getByText("Active workspaces").nextSibling).toHaveTextContent("2");
-    expect(counts.getByText("Pending invitations").nextSibling).toHaveTextContent("1");
-    expect(
-      screen.getByText(
-        "Each organization member takes one seat. A workspace takes no extra seat."
-      )
-    ).toBeVisible();
+    expect(screen.getByText("3 of 2 seats")).toBeVisible();
+    expect(screen.queryByText("Seats left")).toBeNull();
     expect(
       screen.getByText("More members than purchased seats. Add seats in the console.")
     ).toBeVisible();
+    expect(screen.getByRole("button", { name: "Open console" })).toBeVisible();
     expect(
       memberDirectory()
         .getAllByRole("columnheader")
         .map((column) => column.textContent)
-    ).toEqual(["Name", "Role", "Workspace", "Monthly usage", "Actions"]);
+    ).toEqual(["Name", "Role", "Monthly usage", "Actions"]);
     expect(memberRow("Lin").getByText("$12.50 / $50")).toBeVisible();
     expect(memberRow("Bo").getByText("$4.00 / $20")).toBeVisible();
-    expect(memberRow("Lin").getByText("Default limit")).toBeVisible();
-    expect(memberRow("Ada").getByText("Custom limit")).toBeVisible();
-    expect(memberRow("Ada").getByText("Active")).toBeVisible();
+    expect(memberRow("Lin").queryByText("Custom")).toBeNull();
+    expect(memberRow("Ada").getByText("Custom")).toBeVisible();
   });
 
-  it("shows a member the directory and seat count only, with nothing to manage", async () => {
-    const { user } = teamSettings({ overview: teamOverview("member") });
+  it("shows a member the directory with join dates and the seat count, with nothing to manage", async () => {
+    const { user } = teamSettings({
+      overview: teamOverview("member", { overSeats: true }),
+      page: () => {
+        const page = members();
+        page.page!.members[1] = {
+          ...page.page!.members[1]!,
+          joined_at: "2025-03-14T09:00:00Z",
+        };
+        return page;
+      },
+    });
     await openMembers(user);
-    expect(seatSummary().getByText("3 of 10")).toBeVisible();
-    expect(seatSummary().queryByText("Members in directory")).toBeNull();
+    expect(screen.getByText("3 of 2 seats")).toBeVisible();
+    expect(
+      screen.queryByText("More members than purchased seats. Add seats in the console.")
+    ).toBeNull();
     expect(
       memberDirectory()
         .getAllByRole("columnheader")
         .map((column) => column.textContent)
-    ).toEqual(["Name", "Role"]);
-    expect(
-      screen.queryByRole("button", { name: /Filter workspace status/ })
-    ).toBeNull();
+    ).toEqual(["Name", "Role", "Joined"]);
+    expect(memberDirectory().getByRole("row", { name: /^Members\s*2$/ })).toBeVisible();
     expect(memberRow("Ada").getByText("Member")).toBeVisible();
+    expect(memberRow("Ada").getByText("Mar 2025")).toBeVisible();
     expect(screen.queryByRole("button", { name: /Invite/ })).toBeNull();
     expect(screen.queryByRole("button", { name: /Actions for/ })).toBeNull();
-    expect(
-      screen.getByText("Only owners and admins can invite or manage members.")
-    ).toBeVisible();
+  });
+
+  it("says when the directory could not be read, and reads it again", async () => {
+    const { user, core } = teamSettings({
+      overview: teamOverview("owner"),
+      page: () => ({
+        status: "error",
+        workspace: "ws_team",
+        page: null,
+        error: "failed",
+      }),
+    });
+    await openMembers(user);
+    expect(screen.getByText("Couldn't load members.")).toBeVisible();
+    const before = core.sentTo("teamAdmin.refresh").length;
+    await user.click(screen.getByRole("button", { name: "Try again" }));
+    await flush();
+    expect(core.sentTo("teamAdmin.refresh").slice(before)).toEqual([
+      { workspace: "ws_team" },
+    ]);
   });
 
   it("searches the directory once typing pauses, from its first page", async () => {
@@ -560,44 +605,46 @@ describe("Settings › Team Workspace › Members", () => {
     expect(screen.queryByRole("button", { name: "Next" })).toBeNull();
   });
 
-  it("filters workspace status within the current page and keeps pagination available", async () => {
+  it("groups the shown page under workspace status bars and keeps pagination", async () => {
     const reads = new Set<number>();
-    const active = adminRows("owner");
-    const firstPage = Array.from({ length: 20 }, (_, index) => ({
-      ...active[index % active.length]!,
-      bft_user_id: `first_page_${index}`,
-      is_self: index === 0,
-    }));
-    const pending = { ...active[2]!, binding: binding("pending_acceptance") };
+    const rows = adminRows("owner");
+    const firstPage = [
+      rows[0]!,
+      rows[1]!,
+      { ...rows[2]!, binding: binding("pending_acceptance") },
+    ];
+    const paused = {
+      ...rows[2]!,
+      bft_user_id: "u_kai",
+      name: "Kai",
+      binding: binding("suspended"),
+    };
     const { user } = teamSettings({
       overview: teamOverview("owner"),
       page: (topic) => {
         const offset = Number(topic.offset ?? 0);
         reads.add(offset);
         return members({
-          members: offset ? [pending] : firstPage,
-          total: 21,
+          members: offset ? [paused] : firstPage,
+          total: 4,
           offset,
-          next_offset: offset ? null : 20,
+          next_offset: offset ? null : 3,
         });
       },
     });
     await openMembers(user);
-
-    await user.click(screen.getByRole("button", { name: /Filter workspace status/ }));
-    await user.click(screen.getByRole("option", { name: "Invited" }));
-    expect([...reads]).toEqual([0]);
-    expect(memberDirectory().getByText("Members on this page")).toBeVisible();
-    expect(memberDirectory().getByText("0 of 20")).toBeVisible();
-    expect(
-      memberDirectory().getByText("No members on this page have this workspace status.")
-    ).toBeVisible();
+    const bars = () =>
+      memberDirectory()
+        .getAllByRole("row")
+        .filter((row) => within(row).queryAllByRole("cell").length === 1)
+        .map((row) => row.textContent);
+    expect(bars()).toEqual(["Active2", "Invited1"]);
+    expect(screen.queryByRole("button", { name: /Filter/ })).toBeNull();
 
     await user.click(screen.getByRole("button", { name: "Next" }));
     await flush();
-    expect([...reads]).toEqual([0, 20]);
-    expect(memberRow("Bo").getByText("Invited")).toBeVisible();
-    expect(memberDirectory().getByText("1 of 1")).toBeVisible();
+    expect([...reads]).toEqual([0, 3]);
+    expect(bars()).toEqual(["Paused1"]);
   });
 
   it("invites in one step, with role and limit, and words a refusal", async () => {
@@ -758,9 +805,7 @@ describe("Settings › Team Workspace › Members", () => {
     await user.click(screen.getByRole("menuitem", { name: "Pause workspace…" }));
     let dialog = await screen.findByRole("dialog");
     expect(
-      within(dialog).getByText(
-        "Pauses this member's company workspace. They stay in Acme and keep their seat."
-      )
+      within(dialog).getByText("They stay in Acme and keep their seat.")
     ).toBeVisible();
     await user.click(within(dialog).getByRole("button", { name: /^Pause/ }));
     await flush();
@@ -818,9 +863,9 @@ describe("Team Workspace MCP", () => {
       });
       await flush();
       await user.click(within(sidebar()).getByRole("button", { name: "MCP" }));
-      await user.click(
-        await screen.findByRole("button", { name: "Add organization server" })
-      );
+      expect(await screen.findByText("docs.example.com")).toBeVisible();
+      expect(setting("team.mcp.org.mcp_docs").getByText("Not enabled")).toBeVisible();
+      await user.click(screen.getByRole("button", { name: "Add server" }));
       let dialog = within(
         screen.getByRole("dialog", { name: "Add organization server" })
       );
@@ -832,7 +877,7 @@ describe("Team Workspace MCP", () => {
         dialog.getByRole("textbox", { name: "Name (optional)" }),
         "Tools"
       );
-      await user.click(dialog.getByRole("button", { name: "Add organization server" }));
+      await user.click(dialog.getByRole("button", { name: "Add" }));
       await advance(300);
       expect(core.sentTo("mcpServer.add")).toEqual([
         { workspace: team.id, url: "https://mcp.example.com/tools", name: "Tools" },
@@ -864,10 +909,13 @@ describe("Team Workspace MCP", () => {
       dialog = within(
         screen.getByRole("dialog", { name: "Delete organization server?" })
       );
-      expect(dialog.getByText("Acme Docs")).toBeVisible();
-      expect(dialog.getByText("Organization connections (2)")).toBeVisible();
+      expect(
+        dialog.getByText(
+          "Acme Docs is used by 2 workspaces. They will be disconnected."
+        )
+      ).toBeVisible();
       expect(core.sentTo("mcpServer.removeDefinition")).toEqual([]);
-      await user.click(dialog.getByRole("button", { name: "Delete server" }));
+      await user.click(dialog.getByRole("button", { name: "Delete" }));
       await flush();
       expect(core.sentTo("mcpServer.removeDefinition")).toEqual([
         { workspace: team.id, server: "mcp_docs" },
@@ -887,14 +935,17 @@ describe("Team Workspace MCP", () => {
     await flush();
     await user.click(within(sidebar()).getByRole("button", { name: "MCP" }));
     expect(await screen.findByText("Acme Docs")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Add server" })).toBeNull();
     expect(
-      screen.queryByRole("button", { name: "Add organization server" })
-    ).toBeNull();
+      screen.getByText("Only owners and admins can add or change these servers.")
+    ).toBeVisible();
     expect(
       screen.queryByRole("button", { name: "Manage organization server Acme Docs" })
     ).toBeNull();
     expect(screen.getByText("8 tools")).toBeVisible();
-    expect(screen.getByText("Needs authorization")).toBeVisible();
+    expect(
+      setting("team.mcp.connection.bind_drive").getByText("Needs sign-in")
+    ).toBeVisible();
 
     await user.click(
       setting("team.mcp.org.mcp_docs").getByRole("button", { name: "Enable" })
@@ -913,14 +964,38 @@ describe("Team Workspace MCP", () => {
 
     await user.click(
       setting("team.mcp.connection.bind_search").getByRole("button", {
-        name: "Disconnect",
+        name: "Manage connection to Search",
       })
     );
+    await user.click(screen.getByRole("menuitem", { name: "Disconnect" }));
     await flush();
     expect(core.sentTo("mcpServer.remove")).toEqual([
       { workspace: team.id, server: "bind_search" },
     ]);
     expect(core.sentTo("mcpServer.removeDefinition")).toEqual([]);
+  });
+
+  it("keeps the other rows live while one server connects", async () => {
+    const { core, user } = teamSettings({
+      overview: teamOverview("member"),
+      topics: { mcpServers },
+      calls: (name) =>
+        name === "mcpServer.bind" ? new Promise(() => undefined) : null,
+    });
+    await flush();
+    await user.click(within(sidebar()).getByRole("button", { name: "MCP" }));
+    const docs = setting("team.mcp.org.mcp_docs");
+    await user.click(await docs.findByRole("button", { name: "Enable" }));
+    expect(docs.getByRole("status", { name: "Connecting…" })).toBeVisible();
+    expect(docs.getByRole("button", { name: "Enable" })).toBeDisabled();
+
+    await user.click(
+      setting("team.mcp.connection.bind_drive").getByRole("button", { name: "Sign in" })
+    );
+    await flush();
+    expect(core.sentTo("mcpServer.connect")).toEqual([
+      { workspace: team.id, server: "bind_drive" },
+    ]);
   });
 
   it("shows a live 403 inline after an administrator opens the add form", async () => {
@@ -938,9 +1013,7 @@ describe("Team Workspace MCP", () => {
     });
     await flush();
     await user.click(within(sidebar()).getByRole("button", { name: "MCP" }));
-    await user.click(
-      await screen.findByRole("button", { name: "Add organization server" })
-    );
+    await user.click(await screen.findByRole("button", { name: "Add server" }));
     const dialog = within(
       screen.getByRole("dialog", { name: "Add organization server" })
     );
@@ -948,7 +1021,7 @@ describe("Team Workspace MCP", () => {
       dialog.getByRole("textbox", { name: "Server URL" }),
       "https://mcp.example.com/tools"
     );
-    await user.click(dialog.getByRole("button", { name: "Add organization server" }));
+    await user.click(dialog.getByRole("button", { name: "Add" }));
     expect(await dialog.findByRole("alert")).toHaveTextContent(
       "Your role can't change this."
     );
@@ -962,10 +1035,10 @@ describe("Team Workspace MCP", () => {
     await flush();
     await user.click(within(sidebar()).getByRole("button", { name: "MCP" }));
     expect(await screen.findByText("Search")).toBeVisible();
-    expect(screen.getByRole("button", { name: "Disconnect" })).toBeVisible();
     expect(
-      screen.queryByRole("button", { name: "Add organization server" })
-    ).toBeNull();
+      screen.getByRole("button", { name: "Manage connection to Search" })
+    ).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Add server" })).toBeNull();
   });
 });
 
@@ -1039,6 +1112,37 @@ describe("Team Workspace plugins", () => {
     expect(core.sentTo("plugin.uninstall")).toEqual([
       { workspace: team.id, plugin: "github" },
     ]);
+  });
+
+  it("shows an empty catalog as empty lists", async () => {
+    const { user } = teamSettings({
+      overview: teamOverview("member"),
+      topics: { plugins: { status: "empty" } satisfies PluginsValue },
+    });
+    await flush();
+    await user.click(within(sidebar()).getByRole("button", { name: "Plugins" }));
+    expect(await screen.findByText("No plugins installed.")).toBeVisible();
+    expect(screen.getByText("No plugins available.")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+  });
+
+  it("says what an install in progress is doing", async () => {
+    const { user } = teamSettings({
+      overview: teamOverview("member"),
+      topics: {
+        plugins: {
+          ...plugins,
+          plugins: plugins.plugins.map((plugin) =>
+            plugin.id === "notion" ? { ...plugin, activity: "installing" } : plugin
+          ),
+        } satisfies PluginsValue,
+      },
+    });
+    await flush();
+    await user.click(within(sidebar()).getByRole("button", { name: "Plugins" }));
+    const notion = setting("team.plugins.notion");
+    expect(await notion.findByRole("status", { name: "Installing…" })).toBeVisible();
+    expect(notion.getByRole("button", { name: "Install" })).toBeDisabled();
   });
 
   it("lets a member retry a catalog read for the same workspace", async () => {

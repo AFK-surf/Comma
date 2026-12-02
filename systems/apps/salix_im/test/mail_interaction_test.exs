@@ -68,10 +68,10 @@ defmodule SalixIM.MailInteractionTest do
 
     conversation = present(conversation, "a", "high", now)
     conversation = present(conversation, "b", "high", now + 1)
-    assert {:open, 18} = MailInteraction.automatic_budget(conversation, @owner, now + 1)
+    assert {:open, 10} = MailInteraction.automatic_budget(conversation, @owner, now + 1)
 
     conversation = decide(conversation, "a", "quiet", "d1", now + 2)
-    assert {:open, 10} = MailInteraction.notification_budget(conversation, @owner, now + 2)
+    assert {:open, 5} = MailInteraction.notification_budget(conversation, @owner, now + 2)
 
     assert %{"state" => "quiet", "decision" => %{"decision" => "quiet", "decided_at" => decided}} =
              MailInteraction.entries(conversation)[MailInteraction.key("internal", "a")]
@@ -98,7 +98,7 @@ defmodule SalixIM.MailInteractionTest do
     conversation = %{"metadata" => %{}}
 
     conversation =
-      Enum.reduce(["a" | Enum.map(1..13, &"r#{&1}")], conversation, fn thread, acc ->
+      Enum.reduce(["a" | Enum.map(1..8, &"r#{&1}")], conversation, fn thread, acc ->
         present(acc, thread, "critical", now, if(thread == "a", do: "ordinary", else: "reserve"))
       end)
 
@@ -118,7 +118,7 @@ defmodule SalixIM.MailInteractionTest do
              )
 
     conversation =
-      Enum.reduce(Enum.map(1..9, &"r#{&1}"), conversation, fn thread, acc ->
+      Enum.reduce(Enum.map(1..4, &"r#{&1}"), conversation, fn thread, acc ->
         decide(acc, thread, "notify", "d-" <> thread, now + @minute)
       end)
 
@@ -137,7 +137,7 @@ defmodule SalixIM.MailInteractionTest do
              )
 
     conversation =
-      Enum.reduce(~w(r10 r11 r12), conversation, fn thread, acc ->
+      Enum.reduce(~w(r5 r6 r7), conversation, fn thread, acc ->
         decide(acc, thread, "notify", "d-" <> thread, now + 2 * @minute)
       end)
 
@@ -151,10 +151,37 @@ defmodule SalixIM.MailInteractionTest do
     assert %{"notified_at" => ordinary, "reserve_notified_at" => reserve} =
              conversation["metadata"]["proactive"][@owner]
 
-    assert {length(ordinary), length(reserve)} == {10, 4}
+    assert {length(ordinary), length(reserve)} == {5, 4}
 
     assert {:open, 1} =
              MailInteraction.notification_budget(conversation, @owner, now + 24 * 60 * @minute)
+  end
+
+  test "existing ordinary and reserve timestamps determine where the next spend is recorded" do
+    now = 1_000_000_000
+    ordinary_handoffs = List.duplicate(now - @minute, 12)
+    ordinary_notifications = List.duplicate(now - @minute, 5)
+
+    history = %{
+      "sent_at" => ordinary_handoffs,
+      "notified_at" => ordinary_notifications,
+      "reserve_sent_at" => [now - @minute],
+      "reserve_notified_at" => [now - @minute]
+    }
+
+    conversation = %{"metadata" => %{"proactive" => %{@owner => history}}}
+    assert {:open, 5} = MailInteraction.automatic_budget(conversation, @owner, now, true)
+    assert {:open, 3} = MailInteraction.notification_budget(conversation, @owner, now, true)
+
+    conversation = present(conversation, "reserve", "critical", now, "reserve")
+    conversation = decide(conversation, "reserve", "notify", "notify-reserve", now + 1)
+
+    assert conversation["metadata"]["proactive"][@owner] == %{
+             "sent_at" => ordinary_handoffs,
+             "notified_at" => ordinary_notifications,
+             "reserve_sent_at" => [now, now - @minute],
+             "reserve_notified_at" => [now + 1, now - @minute]
+           }
   end
 
   test "the reserve goes by the cost, its time and whether it can be undone, not by the label" do
@@ -184,7 +211,7 @@ defmodule SalixIM.MailInteractionTest do
     now = 1_000_000_000
 
     conversation =
-      Enum.reduce(1..20, %{"metadata" => %{}}, fn i, acc ->
+      Enum.reduce(1..12, %{"metadata" => %{}}, fn i, acc ->
         present(acc, "o#{i}", "high", now + i)
       end)
 
@@ -223,7 +250,7 @@ defmodule SalixIM.MailInteractionTest do
     assert %{"sent_at" => ordinary, "reserve_sent_at" => reserve} =
              conversation["metadata"]["proactive"][@owner]
 
-    assert {length(ordinary), length(reserve)} == {20, 6}
+    assert {length(ordinary), length(reserve)} == {12, 6}
   end
 
   test "codes spend their own pool and leave the others to other matters" do
@@ -250,8 +277,8 @@ defmodule SalixIM.MailInteractionTest do
              present(conversation, "code7", "high", now + 2, "code")
 
     # The ordinary pools and the reserve stay whole.
-    assert {:open, 20} = MailInteraction.automatic_budget(conversation, @owner, now + 2)
-    assert {:open, 10} = MailInteraction.notification_budget(conversation, @owner, now + 2)
+    assert {:open, 12} = MailInteraction.automatic_budget(conversation, @owner, now + 2)
+    assert {:open, 5} = MailInteraction.notification_budget(conversation, @owner, now + 2)
 
     assert {:open, 4} =
              MailInteraction.reserve_budget(conversation, @owner, :notification, now + 2)
@@ -272,7 +299,7 @@ defmodule SalixIM.MailInteractionTest do
         "text" => "Sign-in alert"
       })
 
-    assert {:open, 19} = MailInteraction.automatic_budget(conversation, @owner, now + 3)
+    assert {:open, 11} = MailInteraction.automatic_budget(conversation, @owner, now + 3)
   end
 
   test "agent and agent_code pools isolate station_task and task matters from passive inbox and OTP code pools" do
@@ -318,7 +345,7 @@ defmodule SalixIM.MailInteractionTest do
 
     # Exhaust ordinary passive inbox handoffs and email OTP codes first.
     conversation =
-      Enum.reduce(1..20, %{"metadata" => %{}}, fn i, acc ->
+      Enum.reduce(1..12, %{"metadata" => %{}}, fn i, acc ->
         present(acc, "inbox-#{i}", "high", now + i)
       end)
 
@@ -368,8 +395,8 @@ defmodule SalixIM.MailInteractionTest do
     assert {:error, :proactive_notification_budget_exhausted} =
              notify_agent.(conversation, "station_task", "ag-31", "n-ag-31", now + 191)
 
-    # Passive notification pool remains untouched at 10/10.
-    assert {:open, 10} = MailInteraction.notification_budget(conversation, @owner, now + 191)
+    # Passive notification pool remains untouched at 5/5.
+    assert {:open, 5} = MailInteraction.notification_budget(conversation, @owner, now + 191)
 
     # Expiring interactive agent cards still break through via agent_code even
     # when ordinary, email code, and agent pools are all exhausted.
@@ -584,7 +611,7 @@ defmodule SalixIM.MailInteractionTest do
     assert {:closed, _} = MailInteraction.signal_budget(conv, @owner, :handoff, now + 4)
 
     assert {:error, :proactive_budget_exhausted} = signal_present.(conv, "sig5", now + 4)
-    assert {:open, 20} = MailInteraction.automatic_budget(conv, @owner, now + 4)
+    assert {:open, 12} = MailInteraction.automatic_budget(conv, @owner, now + 4)
 
     # Notification 1 succeeds; a second notification within 2 hours is blocked by spacing.
     conv = decide(conv, "sig1", "notify", "d-sig1", now + 10)
@@ -604,7 +631,7 @@ defmodule SalixIM.MailInteractionTest do
              decide(conv, "sig3", "notify", "d-sig3", now + 10 + 5 * hour)
 
     # Ordinary and reserve notification pools stay completely untouched.
-    assert {:open, 10} = MailInteraction.notification_budget(conv, @owner, now + 10 + 5 * hour)
+    assert {:open, 5} = MailInteraction.notification_budget(conv, @owner, now + 10 + 5 * hour)
 
     assert {:open, 4} =
              MailInteraction.reserve_budget(conv, @owner, :notification, now + 10 + 5 * hour)
@@ -625,7 +652,7 @@ defmodule SalixIM.MailInteractionTest do
         "text" => "Spoof"
       })
 
-    assert {:open, 19} = MailInteraction.automatic_budget(spoofed, @owner, now + 10 + 5 * hour)
+    assert {:open, 11} = MailInteraction.automatic_budget(spoofed, @owner, now + 10 + 5 * hour)
   end
 
   test "last_command stores a compact digest witness while preserving replay, conflict, and legacy compatibility" do
@@ -1089,5 +1116,76 @@ defmodule SalixIM.MailInteractionTest do
     result_entries = MailInteraction.entries(updated)
     assert Map.has_key?(result_entries, MailInteraction.key("internal", "fresh-byte"))
     refute Map.has_key?(result_entries, MailInteraction.key("internal", "stale-byte"))
+  end
+
+  test "humanize_home_content replaces known Slack and Feishu IDs in prose and question blocks while preserving URLs and code" do
+    now = 1_000_000_000
+
+    conversation =
+      %{"metadata" => %{}}
+      |> run(now, %{
+        "action" => "present",
+        "automatic" => true,
+        "urgency" => "high",
+        "key" => MailInteraction.key("slack-1", "t1"),
+        "request_id" => "req-dn-1",
+        "account_id" => "slack-1",
+        "thread_id" => "t1",
+        "message_id" => "m1",
+        "source_url" => "https://acme.slack.com/archives/C0BEVT4QPC7/p1796190000000000",
+        "channel" => "#comma-ios",
+        "display_names" => %{
+          "channels" => %{"C0BEVT4QPC7" => "comma-ios"},
+          "users" => %{"U09KNU8QD1V" => "pengxiao"}
+        },
+        "text" => "Ping"
+      })
+      |> run(now + 1, %{
+        "action" => "present",
+        "automatic" => true,
+        "urgency" => "high",
+        "key" => MailInteraction.key("feishu-1", "t2"),
+        "request_id" => "req-dn-2",
+        "account_id" => "feishu-1",
+        "thread_id" => "t2",
+        "message_id" => "m2",
+        "source_url" => "https://applink.feishu.cn/client/chat/open?openChatId=oc_launch99",
+        "channel" => "Comma 研发群",
+        "text" => "Lark ping"
+      })
+
+    url = "https://acme.slack.com/archives/C0BEVT4QPC7/p1796190000000000"
+
+    content = [
+      %{
+        "type" => "text",
+        "text" =>
+          "<@U09KNU8QD1V> 在 <#C0BEVT4QPC7> 和 #C0BEVT4QPC7 提到 oc_launch99，<!here> 原消息见 #{url}，代码 `#C0BEVT4QPC7` 和\n```\noc_launch99 <@U09KNU8QD1V>\n```\n未解析 #C99999999 保留。"
+      },
+      %{
+        "type" => "question",
+        "prompt" => "要在 #C0BEVT4QPC7 回复 <@U09KNU8QD1V> 吗？",
+        "choices" => [
+          %{
+            "id" => "c1",
+            "label" => "回复 oc_launch99",
+            "description" => "在 <#C0BEVT4QPC7> 里同步状态"
+          }
+        ]
+      }
+    ]
+
+    [text_block, question_block] = MailInteraction.humanize_home_content(content, conversation)
+
+    assert text_block["text"] ==
+             "@pengxiao 在 #comma-ios 和 #comma-ios 提到 Comma 研发群，@here 原消息见 #{url}，代码 `#C0BEVT4QPC7` 和\n```\noc_launch99 <@U09KNU8QD1V>\n```\n未解析 #C99999999 保留。"
+
+    assert question_block["prompt"] == "要在 #comma-ios 回复 @pengxiao 吗？"
+    assert hd(question_block["choices"])["label"] == "回复 Comma 研发群"
+    assert hd(question_block["choices"])["description"] == "在 #comma-ios 里同步状态"
+
+    # Public projection strips internal display_names map.
+    entry = MailInteraction.entries(conversation)[MailInteraction.key("slack-1", "t1")]
+    refute Map.has_key?(MailInteraction.public(entry), "display_names")
   end
 end

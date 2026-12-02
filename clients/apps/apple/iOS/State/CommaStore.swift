@@ -3,6 +3,11 @@ import Foundation
 import Observation
 import UIKit
 
+enum InboxDeepLink: Equatable, Sendable {
+    case taskRequest(id: String)
+    case collaborationInvite(id: String)
+}
+
 /**
  * The phone's account, Workspace and task list, as the client core shows them. The core runs the session, the
  * Workspace's chat, the task list and the account's settings; the store reads their topics into what the screens draw
@@ -53,6 +58,8 @@ final class CommaStore {
     let mentionModels = MentionModelsModel()
     /// The router chat ("Comma"), its visibility and unread replies.
     let router = RouterChatModel()
+    /// Pending notification tap into Inbox (an incoming task request or collaboration invitation).
+    private(set) var pendingInboxRoute: (id: Int, target: InboxDeepLink)?
     /// The notice over the app; iPhone and iPad draw it (`ToastStage`).
     let toasts = ToastCenter()
     /// The Task shown in the bottom sheet. Opening another Task replaces it; the router chat is untouched.
@@ -199,7 +206,9 @@ final class CommaStore {
     /// own routes (the core picks them by its Group); nil for a Task of the member's own Group.
     func openTask(id: String, group: String? = nil) async {
         guard let own = workspace else { return }
-        let workspace = group.map { Workspace(id: own.id, groupID: $0, name: own.name, status: own.status) } ?? own
+        let resolvedGroup = group.flatMap { $0.isEmpty ? nil : $0 }
+            ?? taskSummary(id: id).flatMap { $0.groupID.isEmpty ? nil : $0.groupID }
+        let workspace = resolvedGroup.map { Workspace(id: own.id, groupID: $0, name: own.name, status: own.status) } ?? own
         router.setObscured("task", true)
         taskRevealRequest += 1
         if task?.taskID == id, task?.workspace.groupID == workspace.groupID, task?.closed == false { return }
@@ -212,6 +221,30 @@ final class CommaStore {
     /// Latest known state of a Task: its task-list entry.
     func taskSummary(id: String) -> TaskSummary? { tasks.first { $0.id == id } }
 
+    /// True for a Task hosted in the active Workspace (either in its home Group or an isolated Collaborative Task Group).
+    func isOwnTask(_ pane: ConversationPane) -> Bool {
+        guard let own = workspace else { return false }
+        if pane.workspace.groupID == own.groupID { return true }
+        guard let id = pane.taskID else { return false }
+        if let summary = taskSummary(id: id) {
+            return summary.workspaceID == own.id && summary.groupID == pane.workspace.groupID
+        }
+        if let summary = pane.summary,
+           summary.id == id,
+           summary.groupID == pane.workspace.groupID,
+           let userID = session?.user.id,
+           summary.together.first == userID {
+            return true
+        }
+        return false
+    }
+
+    /// Summary for an own Task pane (active list entry, or the pane's own summary for archived/unlisted hosted Tasks).
+    func ownTaskSummary(for pane: ConversationPane) -> TaskSummary? {
+        guard isOwnTask(pane), let id = pane.taskID else { return nil }
+        return taskSummary(id: id) ?? pane.summary
+    }
+
     func closeTask() {
         task?.close()
         task = nil
@@ -222,6 +255,17 @@ final class CommaStore {
     func revealRouter() {
         closeTask()
         router.requestReveal()
+    }
+
+    /// A notification tap: the Task sheet closes and Inbox opens to the target request or invitation.
+    func revealInbox(_ target: InboxDeepLink) {
+        closeTask()
+        let next = (pendingInboxRoute?.id ?? 0) + 1
+        pendingInboxRoute = (next, target)
+    }
+
+    func consumePendingInboxRoute(id: Int) {
+        if pendingInboxRoute?.id == id { pendingInboxRoute = nil }
     }
 
     func dismissError() { error = nil }

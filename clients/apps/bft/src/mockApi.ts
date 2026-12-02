@@ -13,6 +13,8 @@ import type {
   BftSwarmStillfail,
 } from "./api";
 
+import { billingDemoPeople, billingDemoSwarms, billingMockReply } from "./billingMock";
+
 const user = { id: "usr_01", name: "Maya Chen", email: "maya@acme-robotics.com" };
 const orgs = [
   { slug: "acme", name: "Acme Robotics" },
@@ -247,19 +249,26 @@ function globexOverview() {
 function context(slug: string) {
   const org = orgs.find((candidate) => candidate.slug === slug);
   if (!org) return undefined;
+  const preview = new URLSearchParams(window.location.search).has("billing-preview");
+  const member = preview && new URLSearchParams(window.location.search).has("member");
+  const previewOrg = { slug, name: "Acme Corp" };
   return {
-    user,
-    orgs,
-    org: { ...org, role: "owner" },
+    user: preview ? billingDemoPeople[0] : user,
+    orgs: preview ? [previewOrg] : orgs,
+    org: { ...(preview ? previewOrg : org), role: member ? "member" : "owner" },
     capabilities: {
       operations: true,
       triage: slug !== "globex",
       data_policy: true,
       meetings: slug !== "globex",
       daily_brief: slug !== "globex",
-      settings: true,
+      settings: !member,
     },
-    projects: slug === "globex" ? globexProjects : projects,
+    projects: preview
+      ? billingDemoSwarms
+      : slug === "globex"
+        ? globexProjects
+        : projects,
   };
 }
 
@@ -6279,14 +6288,15 @@ interface LarkMockChat {
 }
 interface LarkMockSource {
   connect_id: string;
-  provider: "feishu" | "lark";
+  provider: "feishu" | "lark" | "telegram";
   app_name: string;
   enabled: boolean;
+  reads_all_messages?: boolean;
   chats: LarkMockChat[];
 }
 interface LarkMockItem {
   id: string;
-  provider: "feishu" | "lark";
+  provider: "feishu" | "lark" | "telegram";
   chat_id: string;
   chat_name: string;
   state: "applied" | "stale" | "failed";
@@ -6332,6 +6342,14 @@ const larkTriageState: {
           provider: "lark",
           app_name: "R&D Assistant",
           enabled: false,
+          chats: [],
+        },
+        {
+          connect_id: "imc_telegram_rd",
+          provider: "telegram",
+          app_name: "RD Helper Bot",
+          enabled: false,
+          reads_all_messages: false,
           chats: [],
         },
       ],
@@ -6476,11 +6494,11 @@ function larkTriageReply(
     return ok({
       notice: zh
         ? target.enabled
-          ? "已为这个连接开启飞书 / Lark 分诊。"
-          : "已暂停这个连接的飞书 / Lark 分诊。"
+          ? "已为这个连接开启群聊分诊。"
+          : "已暂停这个连接的群聊分诊。"
         : target.enabled
-          ? "Feishu / Lark triage enabled for this connection."
-          : "Feishu / Lark triage paused for this connection.",
+          ? "Group chat triage enabled for this connection."
+          : "Group chat triage paused for this connection.",
     });
   }
   const chat = /^\/sources\/([^/]+)\/chats\/([^/]+)$/.exec(rest);
@@ -6584,6 +6602,63 @@ export const mockFetch: typeof fetch = async (input, init) => {
     const headers = new Headers(init?.headers);
     if (headers.get("x-csrf-token") !== mockCsrfToken) {
       return new Response("Invalid CSRF token", { status: 403 });
+    }
+  }
+  const billing = /^\/dashboard\/api\/v1\/orgs\/([^/]+)\/billing(\/.*)$/.exec(
+    url.pathname
+  );
+  if (billing) {
+    const slug = decodeURIComponent(billing[1] ?? "");
+    const org = context(slug);
+    if (!org) return notFound();
+    if (!org.capabilities.settings) return reply(403, { error: "forbidden" });
+    const body = typeof init?.body === "string" ? JSON.parse(init.body) : {};
+    return billingMockReply(slug, billing[2] ?? "", method, url.searchParams, body);
+  }
+  if (new URLSearchParams(window.location.search).has("billing-preview")) {
+    if (/\/orgs\/[^/]+\/members$/.test(url.pathname) && method === "GET") {
+      return reply(200, {
+        ok: true,
+        data: {
+          viewer: {
+            user_id: billingDemoPeople[0]?.id,
+            role: "owner",
+            can_manage: true,
+            can_grant_owner: true,
+          },
+          members: billingDemoPeople.map((person) => ({
+            user_id: person.id,
+            name: person.name,
+            email: person.email,
+            mobile: null,
+            role: "member",
+            joined_at: null,
+            sso: false,
+            sso_provider: null,
+          })),
+        },
+      });
+    }
+    if (/\/orgs\/[^/]+\/meetings\/[^/]+$/.test(url.pathname) && method === "GET") {
+      const connects = ["slack", "feishu", "lark"].map((provider) => ({
+        connect_id: `billing_${provider}`,
+        provider,
+        app_name: "Billing alerts",
+        state: "connected",
+      }));
+      return reply(200, { ok: true, data: { ...meetingsOverview(), connects } });
+    }
+    if (url.pathname.endsWith("/daily-brief/channels") && method === "GET") {
+      return reply(200, {
+        ok: true,
+        data: {
+          channels: [
+            { id: "C000BILLING", name: "Billing" },
+            { id: "oc_billing", name: "Finance" },
+          ],
+          complete: true,
+        },
+      });
     }
   }
   const larkTriage = /^\/dashboard\/api\/v1\/orgs\/([^/]+)\/lark-triage(\/.*)?$/.exec(

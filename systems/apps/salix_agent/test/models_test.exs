@@ -4,11 +4,11 @@ defmodule SalixAgent.ModelsTest do
   alias SalixAgent.Models
 
   test "one catalog model carries each source's own request id" do
-    assert {:ok, %{"model" => "gpt-5.5", "protocol" => "responses"}} =
-             Models.route("gpt-5.5", "openai")
+    assert {:ok, %{"model" => "gpt-5.6-sol", "protocol" => "responses"}} =
+             Models.route("gpt-5.6-sol", "openai")
 
-    assert {:ok, %{"model" => "openai/gpt-5.5"}} = Models.route("gpt-5.5", "openrouter")
-    assert {:ok, %{"model" => "gpt-5.5"}} = Models.route("gpt-5.5", "codex")
+    assert {:ok, %{"model" => "openai/gpt-5.6-sol"}} = Models.route("gpt-5.6-sol", "openrouter")
+    assert {:ok, %{"model" => "gpt-5.6-sol"}} = Models.route("gpt-5.6-sol", "codex")
     assert {:ok, %{"kind" => "subscription"}} = Models.source("codex")
   end
 

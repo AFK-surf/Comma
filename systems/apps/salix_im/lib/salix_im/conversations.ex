@@ -7,6 +7,7 @@ defmodule SalixIM.Conversations do
   """
 
   alias SalixIM.{
+    ConversationArchive,
     ConversationGroupActor,
     ConversationMessage,
     ConversationPGStore,
@@ -40,7 +41,8 @@ defmodule SalixIM.Conversations do
     "_task_feed_cluster",
     "_participant_identity_slots",
     "log_start_seq",
-    "_list_index_previous_updated_at"
+    "_list_index_previous_updated_at",
+    "dynamic_title"
   ]
   @spec list_group_conversations(String.t(), keyword()) :: {:ok, map()} | {:error, term()}
   def list_group_conversations(group_id, opts \\ []) do
@@ -353,6 +355,9 @@ defmodule SalixIM.Conversations do
     end
   end
 
+  @doc false
+  def message_page_max_limit, do: @message_page_max_limit
+
   @doc """
   One bounded, `seq`-contiguous page of Messages, positioned by a `seq` of
   this Conversation.
@@ -366,11 +371,15 @@ defmodule SalixIM.Conversations do
   page size: default #{@message_page_default_limit}, clamped to
   #{@message_page_max_limit}.
 
+  Internal scans can use `after_seq` as a cursor. Zero starts at the head.
+  The cursor immediately before the head is valid. With `require_contiguous`,
+  a missing sequence returns `{:error, {:range_gap, bounds}}`. Tombstones
+  count toward the covered span and do not appear in `messages`.
+
   The page reports:
 
-  - `covered`: the `seq` span it read, `nil` when it read none. Each `seq` in
-    the span is in `messages`; a reader that hides a Message still knows that
-    `seq` is read.
+  - `covered`: the `seq` span it read, `nil` when it read none. A reader that
+    hides a Message still knows that `seq` is read.
   - `has_older` and `has_newer`: whether the Conversation has Messages outside
     the span, at read time.
   - `bounds`: the Conversation head and tail `seq` from the same record read,
@@ -381,23 +390,68 @@ defmodule SalixIM.Conversations do
   def list_group_conversation_message_page(group_id, conversation_id, opts \\ []) do
     with {:ok, conversation} <- get_group_conversation_record(group_id, conversation_id),
          {:ok, position} <- message_page_position(opts),
-         {:ok, limit} <- message_page_limit(opts[:limit]),
-         {:ok, {first_seq, last_seq}} <- message_page_range(conversation, position, limit),
-         {:ok, messages} <-
-           collect_messages(conversation, first_seq, max(last_seq - first_seq + 1, 0)) do
-      head_seq = conversation_head_seq(conversation)
-      tail_seq = conversation_tail_seq(conversation)
+         {:ok, limit} <- message_page_limit(opts[:limit]) do
+      read_message_page(conversation, position, limit, opts[:require_contiguous])
+    end
+  end
 
+  defp read_message_page(conversation, position, limit, require_contiguous) do
+    head_seq = conversation_head_seq(conversation)
+    tail_seq = conversation_tail_seq(conversation)
+    bounds = if tail_seq > 0, do: %{"head_seq" => head_seq, "tail_seq" => tail_seq}
+
+    with {:ok, {first_seq, last_seq}} <- message_page_range(head_seq, tail_seq, position, limit),
+         {:ok, messages, covered} <-
+           collect_message_page(conversation, first_seq, last_seq, require_contiguous) do
       {:ok,
        %{
          "messages" => present(conversation, messages),
-         "covered" => covered_span(messages),
+         "covered" => covered,
          "has_older" => tail_seq > 0 and min(first_seq, last_seq + 1) > head_seq,
          "has_newer" => tail_seq > 0 and max(last_seq, first_seq - 1) < tail_seq,
-         "bounds" =>
-           if(tail_seq > 0, do: %{"head_seq" => head_seq, "tail_seq" => tail_seq}, else: nil)
+         "bounds" => bounds
        }}
+    else
+      {:error, :range_gap} -> {:error, {:range_gap, bounds}}
+      {:error, _reason} = error -> error
     end
+  end
+
+  defp collect_message_page(_conversation, first_seq, last_seq, _require_contiguous)
+       when first_seq > last_seq,
+       do: {:ok, [], nil}
+
+  defp collect_message_page(conversation, first_seq, last_seq, true) do
+    scope =
+      ConversationPGStore.new(conversation["agent_group_id"], conversation["conversation_id"])
+
+    with {:ok, snapshots} <-
+           ConversationPGStore.message_snapshots(
+             scope,
+             "m.seq BETWEEN $3 AND $4 ORDER BY m.seq",
+             [first_seq, last_seq]
+           ),
+         :ok <- check_message_snapshots(snapshots, first_seq, last_seq),
+         {:ok, messages} <- ConversationArchive.hydrate_many(snapshots) do
+      {:ok, messages, %{"first_seq" => first_seq, "last_seq" => last_seq}}
+    else
+      {:error, :archive_incomplete} -> {:error, :range_gap}
+      {:error, _reason} = error -> error
+    end
+  end
+
+  defp collect_message_page(conversation, first_seq, last_seq, _require_contiguous) do
+    with {:ok, messages} <- collect_messages(conversation, first_seq, last_seq - first_seq + 1),
+         do: {:ok, messages, covered_span(messages)}
+  end
+
+  defp check_message_snapshots(snapshots, first_seq, last_seq) do
+    if length(snapshots) == last_seq - first_seq + 1 and
+         Enum.all?(Enum.with_index(snapshots, first_seq), fn {snapshot, seq} ->
+           snapshot.seq == seq
+         end),
+       do: :ok,
+       else: {:error, :range_gap}
   end
 
   defp covered_span([]), do: nil
@@ -407,7 +461,12 @@ defmodule SalixIM.Conversations do
 
   defp message_page_position(opts) do
     positions =
-      [before: opts[:before], after: opts[:after], around: opts[:around]]
+      [
+        before: opts[:before],
+        after: opts[:after],
+        around: opts[:around],
+        after_seq: opts[:after_seq]
+      ]
       # A nested query parameter arrives as a map or list; it is present, and
       # the parse below rejects it.
       |> Enum.reject(fn {_key, value} ->
@@ -418,14 +477,25 @@ defmodule SalixIM.Conversations do
       [] ->
         {:ok, :tail}
 
+      [{:after_seq, value}] when is_integer(value) and value >= 0 ->
+        {:ok, {:after_seq, value}}
+
+      [{:after_seq, _value}] ->
+        {:error, {:bad_request, "after_seq must be a non-negative integer"}}
+
       [{key, value}] ->
         case parse_positive_integer(value) do
           {:ok, seq} -> {:ok, {key, seq}}
           :error -> {:error, {:bad_request, "#{key} must be a positive integer"}}
         end
 
-      _many ->
-        {:error, {:bad_request, "at most one of before, after, around is allowed"}}
+      many ->
+        options =
+          if Keyword.has_key?(many, :after_seq),
+            do: "before, after, around, after_seq",
+            else: "before, after, around"
+
+        {:error, {:bad_request, "at most one of #{options} is allowed"}}
     end
   end
 
@@ -453,16 +523,20 @@ defmodule SalixIM.Conversations do
   # An empty range has `last_seq = first_seq - 1`. The position is checked
   # against this Conversation's own head and tail, so a seq from another
   # Conversation cannot address a Message outside this one.
-  defp message_page_range(conversation, position, limit) do
-    head_seq = conversation_head_seq(conversation)
-    tail_seq = conversation_tail_seq(conversation)
-
+  defp message_page_range(head_seq, tail_seq, position, limit) do
     case position do
       :tail when tail_seq == 0 ->
         {:ok, {1, 0}}
 
       :tail ->
         {:ok, {max(tail_seq - limit + 1, head_seq), tail_seq}}
+
+      {:after_seq, seq} when seq == 0 or (seq >= head_seq - 1 and seq <= tail_seq) ->
+        first_seq = max(seq + 1, head_seq)
+        {:ok, {first_seq, min(first_seq + limit - 1, tail_seq)}}
+
+      {:after_seq, _seq} ->
+        {:error, :range_gap}
 
       {_kind, seq} when tail_seq == 0 or seq < head_seq or seq > tail_seq ->
         {:error, :not_found}

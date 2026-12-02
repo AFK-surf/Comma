@@ -101,6 +101,11 @@ defmodule BridgeForTeamsWeb.DashboardSwarmStillfail do
         {:error, 404, "not_found", gettext("This Agent Swarm has no such still.fail station."),
          %{}}
 
+      {:error, :too_many_stillfail_stations} ->
+        {:error, 409, "too_many_stillfail_stations",
+         gettext("This Agent Swarm already has the maximum number of still.fail connections."),
+         %{}}
+
       {:error, :unsupported} ->
         {:error, 503, "unavailable", gettext("Salix cannot answer this yet."), %{}}
 

@@ -220,14 +220,14 @@ export function TextShareImageDialog({
 
   return (
     <ModalOverlay
-      className="comma-text-share-overlay"
+      className="comma-text-share-overlay comma-dialog-scrim comma-native-surface-overlay"
       isDismissable
       isOpen={isOpen}
       onOpenChange={(open) => {
         if (!open) onClose();
       }}
     >
-      <Modal className="comma-text-share-modal">
+      <Modal className="comma-text-share-modal comma-native-surface-modal">
         <NativeSurfaceSuppressor />
         <RacDialog
           aria-labelledby={titleId}

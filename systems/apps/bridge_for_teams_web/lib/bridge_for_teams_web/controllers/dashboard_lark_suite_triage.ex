@@ -1,8 +1,8 @@
 defmodule BridgeForTeamsWeb.DashboardLarkSuiteTriage do
   @moduledoc """
-  Feishu / Lark triage pages for `DashboardAPIController`: Overview (each
-  Swarm's Feishu and Lark connects, their monitoring switch and watched group
-  chats) and Timeline (settled batches and their audited message text).
+  Group chat triage pages for `DashboardAPIController`: Overview (each
+  Swarm's Feishu, Lark and Telegram connects, their monitoring switch and
+  watched group chats) and Timeline (settled batches and their audited message text).
   Slack triage is `BridgeForTeamsWeb.DashboardTriage`.
 
   The controller admits owners and admins only. A request reads the org's
@@ -23,7 +23,7 @@ defmodule BridgeForTeamsWeb.DashboardLarkSuiteTriage do
 
   # ---- Overview ----
 
-  @doc "Every Router Agent with its Feishu and Lark connects."
+  @doc "Every Router Agent with its Feishu, Lark and Telegram connects."
   def overview(org) do
     case safely(fn -> Triage.router_agents(org) end) do
       {:ok, agents} ->
@@ -84,6 +84,7 @@ defmodule BridgeForTeamsWeb.DashboardLarkSuiteTriage do
             "provider" => source.provider,
             "app_name" => source.app_name,
             "enabled" => source.enabled,
+            "reads_all_messages" => Map.get(source, :reads_all_messages),
             "chats" =>
               for(
                 chat <- source.chats,
@@ -103,6 +104,7 @@ defmodule BridgeForTeamsWeb.DashboardLarkSuiteTriage do
     with {:ok, agent} <- agent(org, params),
          {:ok, page} <-
            salix(org, agent, :chats, %{
+             router_agent_id: agent.salix_agent_id,
              connect_id: text(params["connect"]),
              chat_id: present(text(params["chat_id"]))
            }) do
@@ -121,6 +123,7 @@ defmodule BridgeForTeamsWeb.DashboardLarkSuiteTriage do
          {:ok, agent} <- agent(org, params),
          {:ok, _source} <-
            salix(org, agent, :set_source, %{
+             router_agent_id: agent.salix_agent_id,
              connect_id: connect_id,
              enabled: params["enabled"],
              updated_by: user.id
@@ -129,8 +132,8 @@ defmodule BridgeForTeamsWeb.DashboardLarkSuiteTriage do
        %{
          "notice" =>
            if(params["enabled"],
-             do: gettext("Feishu / Lark triage enabled for this connection."),
-             else: gettext("Feishu / Lark triage paused for this connection.")
+             do: gettext("Group chat triage enabled for this connection."),
+             else: gettext("Group chat triage paused for this connection.")
            )
        }}
     end
@@ -148,31 +151,60 @@ defmodule BridgeForTeamsWeb.DashboardLarkSuiteTriage do
           id != "",
           do: %{chat_id: id, chat_name: present(text(chat["name"]))}
 
+    requested_ids = Enum.map(chats, & &1.chat_id) |> Enum.uniq()
+
     with true <- chats != [] || invalid(),
-         {:ok, agent} <- agent(org, params),
-         {:ok, result} <-
-           salix(org, agent, :add_chats, %{
+         {:ok, agent} <- agent(org, params) do
+      case salix(org, agent, :add_chats, %{
+             router_agent_id: agent.salix_agent_id,
              connect_id: connect_id,
              chats: chats,
              updated_by: user.id
            }) do
-      cond do
-        result.conflicts != [] ->
-          claimed(org, result.conflicts, length(result.added))
+        {:ok, result} ->
+          failed = Map.get(result, :failed, [])
 
-        result.added == [] ->
-          {:error, 422, "chats_not_added", gettext("The group chats could not be added."), %{}}
+          cond do
+            result.conflicts != [] ->
+              claimed(org, result.conflicts, result.added, failed)
 
-        true ->
-          {:ok,
-           %{
-             "notice" =>
-               ngettext(
-                 "1 group chat added.",
-                 "%{count} group chats added.",
-                 length(result.added)
-               )
-           }}
+            result.added == [] ->
+              {:error, 422, "chats_not_added", gettext("The group chats could not be added."),
+               %{
+                 "added_ids" => [],
+                 "rejected_ids" => requested_ids,
+                 "unconfirmed_ids" => []
+               }}
+
+            true ->
+              {:ok,
+               %{
+                 "added" => result.added,
+                 "failed" => failed,
+                 "notice" =>
+                   ngettext(
+                     "1 group chat added.",
+                     "%{count} group chats added.",
+                     length(result.added)
+                   )
+               }}
+          end
+
+        {:error, status, code, message, details} when status in [503, 504] ->
+          {:error, status, code, message,
+           Map.merge(details, %{
+             "added_ids" => [],
+             "rejected_ids" => [],
+             "unconfirmed_ids" => requested_ids
+           })}
+
+        {:error, status, code, message, details} ->
+          {:error, status, code, message,
+           Map.merge(details, %{
+             "added_ids" => [],
+             "rejected_ids" => requested_ids,
+             "unconfirmed_ids" => []
+           })}
       end
     end
   end
@@ -182,6 +214,7 @@ defmodule BridgeForTeamsWeb.DashboardLarkSuiteTriage do
     with true <- is_boolean(params["enabled"]) || invalid(),
          {:ok, agent} <- agent(org, params) do
       case salix(org, agent, :set_chat, %{
+             router_agent_id: agent.salix_agent_id,
              connect_id: connect_id,
              chat_id: chat_id,
              enabled: params["enabled"]
@@ -197,7 +230,7 @@ defmodule BridgeForTeamsWeb.DashboardLarkSuiteTriage do
            }}
 
         {:error, 409, "chat_already_claimed", _message, %{"owner" => owner}} ->
-          claimed(org, [%{chat_id: chat_id, chat_name: nil, group_id: owner}], 0)
+          claimed(org, [%{chat_id: chat_id, chat_name: nil, group_id: owner}], [], [])
 
         error ->
           error
@@ -205,9 +238,21 @@ defmodule BridgeForTeamsWeb.DashboardLarkSuiteTriage do
     end
   end
 
-  defp claimed(org, conflicts, added) do
+  defp claimed(org, conflicts, added_ids, failed) do
     [first | _] = conflicts
     swarm = LarkSuiteTriage.swarm_name(org, first.group_id)
+
+    conflict_ids = Enum.map(conflicts, & &1.chat_id)
+
+    failed_ids =
+      Enum.flat_map(failed, fn
+        %{chat_id: id} when is_binary(id) -> [id]
+        %{"chat_id" => id} when is_binary(id) -> [id]
+        id when is_binary(id) -> [id]
+        _ -> []
+      end)
+
+    rejected_ids = Enum.uniq(conflict_ids ++ failed_ids)
 
     message =
       case {swarm, first.chat_name} do
@@ -232,7 +277,10 @@ defmodule BridgeForTeamsWeb.DashboardLarkSuiteTriage do
 
     {:error, 409, "chat_already_claimed", message,
      %{
-       "added" => added,
+       "added" => length(added_ids),
+       "added_ids" => added_ids,
+       "rejected_ids" => rejected_ids,
+       "unconfirmed_ids" => [],
        "conflicts" =>
          for(
            conflict <- conflicts,
@@ -252,20 +300,28 @@ defmodule BridgeForTeamsWeb.DashboardLarkSuiteTriage do
     with {:ok, agent} <- agent(org, params),
          {:ok, page} <-
            salix(org, agent, :activity, %{
+             router_agent_id: agent.salix_agent_id,
+             provider: present(text(params["provider"])),
              kind: if(params["kind"] in @kinds, do: params["kind"]),
              chat_id: present(text(params["chat"])),
              before: cursor(params["cursor"]),
              limit: 20
            }) do
-      {:ok,
-       %{
-         "items" => Enum.map(page.items, &public_item/1),
-         "next_cursor" =>
-           case page.next_cursor do
-             {us, id} -> "#{us}:#{id}"
-             nil -> nil
-           end
-       }}
+      page_router = Map.get(page, :router_agent_id)
+
+      if is_binary(page_router) and page_router != agent.salix_agent_id do
+        {:ok, %{"items" => [], "next_cursor" => nil}}
+      else
+        {:ok,
+         %{
+           "items" => Enum.map(page.items, &public_item/1),
+           "next_cursor" =>
+             case page.next_cursor do
+               {us, id} -> "#{us}:#{id}"
+               nil -> nil
+             end
+         }}
+      end
     end
   end
 
@@ -311,7 +367,11 @@ defmodule BridgeForTeamsWeb.DashboardLarkSuiteTriage do
   def reveal(org, user, params) do
     with {:ok, agent} <- agent(org, params),
          batch_id when batch_id != "" <- text(params["batch"]),
-         {:ok, batch} <- salix(org, agent, :reveal, %{batch_id: batch_id}) do
+         {:ok, batch} <-
+           salix(org, agent, :reveal, %{
+             router_agent_id: agent.salix_agent_id,
+             batch_id: batch_id
+           }) do
       ids = Enum.map(batch.messages, & &1.message_id)
 
       case ids != [] &&
@@ -348,6 +408,10 @@ defmodule BridgeForTeamsWeb.DashboardLarkSuiteTriage do
 
   # ---- helpers ----
 
+  defp agent(_org, %{"_resolved_agent" => %{agent_id: _, project_id: _, group_id: _} = agent}) do
+    {:ok, agent}
+  end
+
   defp agent(org, params) do
     case safely(fn -> Triage.router_agents(org) end) do
       {:ok, agents} ->
@@ -372,6 +436,10 @@ defmodule BridgeForTeamsWeb.DashboardLarkSuiteTriage do
       {:error, {:chat_already_claimed, %{group_id: group_id}}} ->
         {:error, 409, "chat_already_claimed", "", %{"owner" => group_id}}
 
+      {:error, :router_changed} ->
+        {:error, 409, "router_changed",
+         gettext("This swarm's active Router changed. Re-read status and retry."), %{}}
+
       {:error, :not_found} ->
         missing()
 
@@ -389,7 +457,7 @@ defmodule BridgeForTeamsWeb.DashboardLarkSuiteTriage do
          %{}}
 
       _unavailable ->
-        unavailable(gettext("Feishu / Lark triage"))
+        unavailable(gettext("Group chat triage"))
     end
   end
 

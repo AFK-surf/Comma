@@ -113,7 +113,8 @@ defmodule BillingCore.LLMMetering do
       billing_exemption: fact[:billing_exemption],
       settlement: settlement(fact),
       authorized_at: authorized_at(fact),
-      binding_version: binding_version(fact)
+      binding_version: binding_version(fact),
+      bft_user_id: get_nested(fact, :bft_user_id)
     }
     |> Map.update!(:usage, fn usage ->
       %{
@@ -186,7 +187,8 @@ defmodule BillingCore.LLMMetering do
           actor_type: actor_type(fact),
           settlement: settlement(fact),
           authorized_at: authorized_at(fact),
-          binding_version: binding_version(fact)
+          binding_version: binding_version(fact),
+          bft_user_id: get_nested(fact, :bft_user_id)
         })
     end
   end
@@ -219,9 +221,13 @@ defmodule BillingCore.LLMMetering do
   # A call with a settlement (a platform Router's platform key) is never
   # tenant-funded.
   defp tenant_funded?(fact) do
+    organization_call? =
+      surface(fact) == "bridge" and
+        BillingCore.TeamWorkspacePools.org_account?(billing_account_id(fact))
+
     is_nil(settlement(fact)) and
       (fact[:tenant_account_pool] == true or fact["tenant_account_pool"] == true or
-         (surface(fact) == "comma" and
+         ((surface(fact) == "comma" or organization_call?) and
             (fact[:credential_scope] || fact["credential_scope"]) == "tenant"))
   end
 

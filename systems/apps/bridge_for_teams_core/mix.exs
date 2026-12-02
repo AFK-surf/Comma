@@ -51,7 +51,9 @@ defmodule BridgeForTeamsCore.MixProject do
       {:req, "~> 0.6"},
       {:hammer_backend_redis, "~> 7.1"},
       # JWT/JWK verification for OIDC id_tokens.
-      {:jose, "~> 1.11"}
+      {:jose, "~> 1.11"},
+      # Seals personal link requests and grants (`BridgeForTeams.PersonalBridge`).
+      {:plug_crypto, "~> 2.1"}
     ]
   end
 
@@ -63,8 +65,9 @@ defmodule BridgeForTeamsCore.MixProject do
     ]
   end
 
-  defp prepare_test_database(_args) do
-    Mix.Task.run("ecto.create", ["--quiet"])
-    Mix.Task.run("ecto.migrate", ["--quiet"])
+  defp prepare_test_database(args) do
+    compile_opts = if "--no-compile" in args, do: ["--no-compile"], else: []
+    Mix.Task.run("ecto.create", ["--quiet" | compile_opts])
+    Mix.Task.run("ecto.migrate", ["--quiet" | compile_opts])
   end
 end

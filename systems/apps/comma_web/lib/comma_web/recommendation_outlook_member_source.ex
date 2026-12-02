@@ -10,12 +10,112 @@ defmodule CommaWeb.RecommendationOutlookMemberSource do
 
   @graph "https://graph.microsoft.com/v1.0/me"
   @week 7 * 86_400
+  @sent_days 30
+  @sent_limit 25
   # A message's own text replaces the 255-character preview, which often ends
   # before the deadline or the consequence. Text bodies of 40 messages fit.
   @mail_bytes 4_000_000
   # Junk mail is mostly spam. The most recent few reach the judgment, which
   # sees where they came from.
   @junk 10
+
+  @doc """
+  Bounded, read-only read of the member's own sent Outlook messages of the last
+  30 days (`SentItems`), newest per conversation first, for portrait enrichment.
+  """
+  def own_sent_messages(request, now) do
+    since = now |> DateTime.add(-@sent_days * 86_400) |> DateTime.to_iso8601()
+
+    sent_url =
+      @graph <>
+        "/mailFolders/SentItems/messages?" <>
+        URI.encode_query(%{
+          "$top" => @sent_limit,
+          "$filter" => "sentDateTime ge #{since}",
+          "$orderby" => "sentDateTime desc",
+          "$select" => "id,conversationId,subject,toRecipients,sentDateTime,bodyPreview,webLink"
+        })
+
+    [profile, sent] =
+      RecommendationMemberRead.map(
+        [@graph <> "?$select=id,mail,userPrincipalName", sent_url],
+        &request.("GET", &1, []),
+        2
+      )
+
+    with {:ok, %{"id" => id} = me} when is_binary(id) and id != "" <- profile,
+         true <- is_binary(me["mail"]) or is_binary(me["userPrincipalName"]),
+         {:ok, %{"value" => value}} when is_list(value) <- sent do
+      items =
+        value
+        |> Enum.filter(fn m ->
+          is_map(m) and is_binary(m["id"]) and is_binary(m["webLink"]) and
+            outlook_url?(m["webLink"]) and is_binary(m["sentDateTime"])
+        end)
+        |> Enum.sort_by(& &1["sentDateTime"], :desc)
+        |> Enum.uniq_by(&(&1["conversationId"] || &1["id"]))
+        |> Enum.take(@sent_limit)
+        |> Enum.flat_map(fn m ->
+          subject = clean_sent_text(m["subject"], 160)
+          snippet = clean_sent_text(m["bodyPreview"], 200)
+          to = outlook_recipients(m["toRecipients"])
+
+          if subject == "" and snippet == "" do
+            []
+          else
+            [
+              %{
+                "app" => "Outlook",
+                "subject" => subject,
+                "to" => to,
+                "snippet" => snippet,
+                "sentAt" => m["sentDateTime"],
+                "url" => m["webLink"]
+              }
+              |> Map.reject(fn {_k, v} -> v in [nil, ""] end)
+            ]
+          end
+        end)
+
+      {:ok, items, %{"provider_user_id" => id}}
+    else
+      {:error, _} = error -> error
+      _ -> {:error, :invalid_provider_response}
+    end
+  end
+
+  defp outlook_recipients(recipients) when is_list(recipients) do
+    recipients
+    |> Enum.take(4)
+    |> Enum.flat_map(fn r ->
+      name = clean_sent_text(get_in(r, ["emailAddress", "name"]), 60)
+      address = clean_sent_text(get_in(r, ["emailAddress", "address"]), 80)
+
+      cond do
+        name != "" and address != "" and String.downcase(name) != String.downcase(address) ->
+          ["#{name} <#{address}>"]
+
+        address != "" ->
+          [address]
+
+        name != "" ->
+          [name]
+
+        true ->
+          []
+      end
+    end)
+    |> Enum.join(", ")
+    |> String.slice(0, 160)
+  end
+
+  defp outlook_recipients(_recipients), do: ""
+
+  defp clean_sent_text(value, max_chars) when is_binary(value) do
+    value |> String.replace(~r/\s+/u, " ") |> String.trim() |> String.slice(0, max_chars)
+  end
+
+  defp clean_sent_text(_value, _max_chars), do: ""
 
   def read(request, now) do
     since = now |> DateTime.add(-@week) |> DateTime.to_iso8601()

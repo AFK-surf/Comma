@@ -455,4 +455,71 @@ defmodule BridgeForTeams.DailyBriefComposeTest do
     assert written.text =~ stillfail_url
     refute written.text =~ invented_url
   end
+
+  test "personal brief projects member role, duties, projects, and exclusions into me", ctx do
+    defmodule ProfileCaptureModel do
+      def compose(%{view: :mine, input: input}) do
+        owner = SystemsRuntime.get_env(:bridge_for_teams_core, :daily_brief_test_owner)
+        SystemsRuntime.Proc.send(owner, {:mine_me, input["me"]})
+
+        {:ok,
+         %{text: Jason.encode!(%{"items" => []}), usage: %{input_tokens: 1, output_tokens: 1}}}
+      end
+
+      def compose(%{input: input}) do
+        owner = SystemsRuntime.get_env(:bridge_for_teams_core, :daily_brief_test_owner)
+        SystemsRuntime.Proc.send(owner, {:brief_me, input["me"]})
+        {:ok, %{text: "今天平静", usage: %{input_tokens: 1, output_tokens: 1}}}
+      end
+    end
+
+    {:ok, _} =
+      DailyBrief.put_aliases(ctx.member, [
+        %{term: "Alice", kind: "name"},
+        %{term: "iOS Lead", kind: "role"},
+        %{term: "iOS signing certificates", kind: "duty"},
+        %{term: "AcmeApp", kind: "project"},
+        %{term: "AWS billing", kind: "exclusion"}
+      ])
+
+    member = Repo.preload(ctx.member, :aliases, force: true)
+
+    assert {:ok, _written} =
+             Compose.write(
+               %{
+                 settings: ctx.settings,
+                 member: member,
+                 shared: %{
+                   messages: [message("C1", "1792720800.000100", nil, "早会同步")],
+                   relevant: %{
+                     member.id => [
+                       %{
+                         message: message("C1", "1792720800.000100", nil, "早会同步"),
+                         reasons: [:channel],
+                         tier: :p1
+                       }
+                     ]
+                   },
+                   channel_names: %{"C1" => "engineering"},
+                   window: %{after: @window_after, before: @now}
+                 },
+                 now: @now
+               },
+               model: ProfileCaptureModel,
+               agent_id: "agt",
+               members: [member]
+             )
+
+    expected_me = %{
+      "label" => "@Alice",
+      "names" => ["Alice"],
+      "role" => "iOS Lead",
+      "duties" => ["iOS signing certificates"],
+      "projects" => ["AcmeApp"],
+      "exclusions" => ["AWS billing"]
+    }
+
+    assert_received {:mine_me, ^expected_me}
+    assert_received {:brief_me, ^expected_me}
+  end
 end

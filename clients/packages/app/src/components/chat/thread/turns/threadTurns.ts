@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import type { ChatConversationRef } from "@comma/core/chat";
+import type { ResolvedConversationRef } from "@comma/core/chat";
 import type { LocalFilePreviewLoader } from "../attachments/useLocalFilePreviews";
 import type { ConversationTurn } from "../layout/conversationLayout";
 import type { OutgoingPresentations } from "../outgoing/useOutgoingPresentations";
@@ -16,7 +16,9 @@ type ThreadRowBindings = {
   live: boolean;
   onAnchorOutgoingTurn: (turnKey: string) => void;
   onDiscard: (clientRequestId: string) => void;
-  onOpenConversationRef: ((conversationRef: ChatConversationRef) => void) | undefined;
+  onOpenConversationRef:
+    | ((conversationRef: ResolvedConversationRef) => void)
+    | undefined;
   onOutgoingAnimationComplete: (launchId: number) => void;
   onPreviewLocalFile: LocalFilePreviewLoader | undefined;
   onRetry: (clientRequestId: string) => void;

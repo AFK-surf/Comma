@@ -25,8 +25,12 @@ import Observation
     public var busy: Bool { [.loading, .enabling, .disabling].contains(status) }
     public var canToggle: Bool { !identitySuspended && sessionID != nil && !busy && record != nil && (intent || workspace != nil) }
     public var hasFailure: Bool { [.enableFailed, .scopeFailed, .disableFailed, .legacyFailed].contains(status) }
-    public func allowsForegroundAlert(sessionID: String?, workspaceID: String?, groupID: String?) -> Bool {
-        canPresent && sessionID != nil && sessionID == self.sessionID && workspaceID == workspace?.id && groupID == workspace?.groupID
+    public func allowsForegroundAlert(sessionID: String?, workspaceID: String?, groupID: String?,
+                                      requireMatchingWorkspace: Bool = true, requireMatchingGroup: Bool = true) -> Bool {
+        guard canPresent, sessionID != nil, sessionID == self.sessionID,
+              !requireMatchingWorkspace || workspaceID == workspace?.id,
+              let groupID, !groupID.isEmpty else { return false }
+        return !requireMatchingGroup || groupID == workspace?.groupID
     }
     public var canPresent: Bool {
         !identitySuspended && record?.intent == true && record?.retirementRequested == false && status != .disabling &&

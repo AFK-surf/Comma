@@ -785,6 +785,7 @@
   --motion-duration-pointer-intent: 100ms;
   --motion-duration-submenu-open-delay: 80ms;
   --motion-duration-submenu-close-delay: 80ms;
+  --motion-duration-submenu-safe-area-idle: 280ms;
   --motion-duration-login-stage-enter: 750ms;
   --motion-duration-login-stage-exit: 380ms;
   --motion-duration-caret-blink: 1100ms;

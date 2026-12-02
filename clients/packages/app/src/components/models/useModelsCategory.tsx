@@ -297,6 +297,9 @@ export function useModelsCategory(enabled: boolean): {
         return m.settings_providers_port_in_use();
       if (code === "authorization_expired")
         return m.settings_providers_signin_expired();
+      if (code === "model_not_served") return m.settings_providers_no_profile();
+      if (code === "pay_per_use_required")
+        return m.settings_providers_allow_paid_required();
       return m.settings_providers_error();
     },
     [m]
@@ -933,6 +936,13 @@ export function useModelsCategory(enabled: boolean): {
     ];
   };
 
+  /** Whether only API keys serve the model: then it runs only with pay-per-use. */
+  const paidOnly = (id: string) => {
+    const model = modelById.get(id);
+    const serving = model ? servingOf(model) : [];
+    return serving.length > 0 && !serving.some((account) => account.subscription);
+  };
+
   /** Why this agent's choice cannot run, if it cannot. */
   const runWarning = (
     model: ShownModel | undefined,
@@ -964,6 +974,7 @@ export function useModelsCategory(enabled: boolean): {
     autoNote: m.settings_providers_picker_auto_note(),
     allowPaid: m.settings_providers_allow_paid(),
     allowPaidHint: m.settings_providers_allow_paid_on(),
+    allowPaidAuto: m.settings_providers_allow_paid_auto(),
   };
 
   /** Renames the Agent; shows while the row is hovered or the button has focus. */
@@ -1033,6 +1044,7 @@ export function useModelsCategory(enabled: boolean): {
             )
           }
           labels={pickerLabels}
+          paidOnly={paidOnly}
           disabled={!workspace || !catalog}
           action={{
             label: m.settings_providers_add_profile(),

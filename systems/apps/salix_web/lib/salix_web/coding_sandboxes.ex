@@ -341,14 +341,22 @@ defmodule SalixWeb.CodingSandboxes do
     end
   end
 
-  @doc "The station of a coding Task connected with its exact Workload generation and run."
+  @doc """
+  The station of a coding Task connected with its exact Workload generation and run.
+
+  A Workload that was starting is marked ready, and its station is then given
+  what its Task holds for it. While the Workload started, the station was
+  given nothing (`SalixWeb.StationTasks`). The caller sends the station the
+  accounts its Sessions run with before this call
+  (`SalixWeb.ConnectorSocket`), so they reach it before a turn starts.
+  """
   def connected(%{tenant_id: tenant, device_id: device} = connection) do
-    with {:ok, workload} <- Store.get_by_device(tenant, device),
+    with {:ok, found} <- Store.get_by_device(tenant, device),
          {:ok, workload} <-
            SalixEnv.StationConnection.with_current(
              connection,
              fn _owner ->
-               Store.update(workload.id, fn w ->
+               Store.update(found.id, fn w ->
                  if w.spec["state"] in ~w(starting ready) do
                    # Under the row lock: a run whose station connects twice
                    # is timed once, by the connection that found it starting.
@@ -379,6 +387,11 @@ defmodule SalixWeb.CodingSandboxes do
       if workload.spec["invited"] != true or length(spec_starts(workload.spec)) > 1 do
         reconcile_invites(workload)
       end
+
+      # Its hello may have come while the Workload still started, when it was
+      # given nothing: it is given the Task now.
+      if found.spec["state"] == "starting",
+        do: StationTasks.give(workload.spec["group_id"], workload.spec["conversation_id"], device)
 
       :ok
     else

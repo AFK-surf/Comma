@@ -118,7 +118,11 @@ defmodule BillingCommerce.Subscriptions do
     BillingTelemetry.emit_operation(
       :cycle,
       "system",
-      if(Enum.any?(issued, &(Map.get(&1, :last_error) || Map.get(&1, "last_error"))),
+      if(
+        Enum.any?(issued, fn entry ->
+          not is_nil(Map.get(entry, :error)) or
+            not is_nil(get_in(entry, [:cycle, :last_error]))
+        end),
         do: "error",
         else: "ok"
       ),
@@ -126,6 +130,40 @@ defmodule BillingCommerce.Subscriptions do
     )
 
     {:ok, %{processed: length(issued), cycles: issued}}
+  end
+
+  @doc """
+  Returns the earliest `period_start` strictly after `after` among pending
+  subscription cycles, or `nil` when none exist.
+  """
+  @spec next_pending_cycle_at(map()) :: {:ok, DateTime.t() | nil}
+  def next_pending_cycle_at(attrs \\ %{}) when is_map(attrs) do
+    repo = repo(attrs)
+    sql = sql(attrs)
+    after_at = attrs[:after] || attrs["after"] || SystemsClock.utc_now()
+
+    result =
+      sql.query!(
+        repo,
+        """
+        SELECT period_start
+        FROM billing_subscription_cycles
+        WHERE status = 'pending'
+          AND period_start > $1
+        ORDER BY period_start ASC
+        LIMIT 1
+        """,
+        [after_at]
+      )
+
+    next_at =
+      case result.rows do
+        [[%DateTime{} = dt]] -> dt
+        [[%NaiveDateTime{} = ndt]] -> DateTime.from_naive!(ndt, "Etc/UTC")
+        _ -> nil
+      end
+
+    {:ok, next_at}
   end
 
   @spec issue_one_time_purchase(map()) :: {:ok, map()} | {:error, term()}

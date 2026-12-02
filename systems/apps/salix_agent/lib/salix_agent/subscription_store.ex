@@ -576,17 +576,35 @@ defmodule SalixAgent.SubscriptionStore do
   enabled, signed-in subscriptions. `truncated` is true when more exist.
   """
   def serving_profiles(tenant) do
-    with {:ok, %{rows: rows}} <-
-           query(
-             """
-             SELECT value,version FROM subscription_accounts
-             WHERE tenant_id=$1 AND value->>'disabled'='false'
-               AND (value->>'credential'='api_key'
-                 OR (value->>'credential'='subscription' AND value->>'status'='ok'))
-             ORDER BY id LIMIT $2
-             """,
-             [tenant, @serving_profile_limit + 1]
-           ) do
+    profile_page(
+      tenant,
+      """
+      SELECT value,version FROM subscription_accounts
+      WHERE tenant_id=$1 AND value->>'disabled'='false'
+        AND (value->>'credential'='api_key'
+          OR (value->>'credential'='subscription' AND value->>'status'='ok'))
+      ORDER BY id LIMIT $2
+      """
+    )
+  end
+
+  @doc """
+  Up to 100 enabled Profiles, whatever a subscription's sign-in state.
+  `truncated` is true when more exist.
+  """
+  def enabled_profiles(tenant) do
+    profile_page(
+      tenant,
+      """
+      SELECT value,version FROM subscription_accounts
+      WHERE tenant_id=$1 AND value->>'disabled'='false'
+      ORDER BY id LIMIT $2
+      """
+    )
+  end
+
+  defp profile_page(tenant, sql) do
+    with {:ok, %{rows: rows}} <- query(sql, [tenant, @serving_profile_limit + 1]) do
       {:ok,
        %{
          profiles:

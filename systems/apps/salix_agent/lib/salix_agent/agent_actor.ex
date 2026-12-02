@@ -126,9 +126,61 @@ defmodule SalixAgent.AgentActor do
       when is_binary(agent_id) and is_binary(session_id) and is_binary(tool_name) and
              is_map(attrs) do
     run_command(agent_id, opts, fn _agent ->
-      SessionCommand.execute_session_tool(agent_id, session_id, tool_name, attrs)
+      SessionCommand.execute_session_tool(agent_id, session_id, tool_name, attrs, opts)
     end)
   end
+
+  @doc "Archives an external runtime's turn usage report (`SessionCommand`)."
+  def record_external_usage(agent_id, session_id, usage)
+      when is_binary(agent_id) and is_map(usage),
+      do: SessionCommand.record_external_usage(agent_id, session_id, usage)
+
+  @doc "An external runtime's turn ended: bound the Session's current turn (`SessionDelivery`)."
+  def settle_external_turn(agent_id, session_id, started_at_ms, opts \\ [])
+      when is_binary(agent_id) and is_binary(session_id) and is_integer(started_at_ms) do
+    route_to_owner(agent_id, :settle_external_turn_local, [
+      agent_id,
+      session_id,
+      started_at_ms,
+      opts
+    ])
+  end
+
+  @doc false
+  def settle_external_turn_local(agent_id, session_id, started_at_ms, _opts \\ []),
+    do:
+      SalixAgent.AgentActor.SessionDelivery.settle_external_turn(
+        agent_id,
+        session_id,
+        started_at_ms
+      )
+
+  @doc "An external runtime reads an agent-visible file (`SessionCommand`)."
+  def external_file_read(agent_id, session_id, path, opts \\ [])
+      when is_binary(agent_id) and is_binary(session_id) and is_binary(path),
+      do: SessionCommand.external_file_read(agent_id, session_id, path, opts)
+
+  @doc "An external runtime writes an agent-visible file (`SessionCommand`)."
+  def external_file_write(agent_id, session_id, path, content, opts \\ [])
+      when is_binary(agent_id) and is_binary(session_id) and is_binary(path) and
+             is_binary(content),
+      do: SessionCommand.external_file_write(agent_id, session_id, path, content, opts)
+
+  @doc "An external runtime's live Session state, applied on the agent owner."
+  def external_activity(agent_id, session_id, status, preview, opts \\ [])
+      when is_binary(agent_id) and is_binary(session_id) do
+    route_to_owner(agent_id, :external_activity_local, [
+      agent_id,
+      session_id,
+      status,
+      preview,
+      opts
+    ])
+  end
+
+  @doc false
+  def external_activity_local(agent_id, session_id, status, preview, _opts \\ []),
+    do: SessionCommand.external_activity(agent_id, session_id, status, preview)
 
   @spec complete_async_tool_call(String.t(), String.t(), String.t(), map(), map(), keyword()) ::
           {:ok, map()} | {:error, term()}

@@ -30,7 +30,11 @@ import {
   releaseToastObstructionRight,
   toast,
 } from "@comma/ui/components/toast";
-import { useNativeSurfaceSuppressed } from "@comma/ui/components/native-surface/nativeSurfaceSuppression";
+import {
+  markNativeSurfaceHidden,
+  markNativeSurfaceVisible,
+  useNativeSurfaceSuppressed,
+} from "@comma/ui/components/native-surface/nativeSurfaceSuppression";
 import { useCommaMessages } from "@comma/i18n/react";
 import {
   getNativeBridge,
@@ -66,7 +70,7 @@ import {
 } from "../chat/conversation/ConversationView";
 import { type TasksFilterLink, useOpenTasksFilter } from "../tasks/taskChips";
 import type { ChatConversationFile } from "@comma/chat-contract";
-import type { AttachmentUploadInput, ChatConversationRef } from "@comma/core/chat";
+import type { AttachmentUploadInput, ResolvedConversationRef } from "@comma/core/chat";
 import { useChatRegistry } from "../chat/ChatProvider";
 import { useConversation } from "../chat/conversation/useConversation";
 import { useWorkspaceSkills } from "../chat/useWorkspaceSkills";
@@ -492,11 +496,11 @@ export function ChatSidebarSurface({
     if (!activeChat) return;
     onOpenChat(activeChat);
   };
-  const openChildChat = (conversationRef: ChatConversationRef) => {
+  const openChildChat = (conversationRef: ResolvedConversationRef) => {
     if (!displayedHost || conversationRef.kind !== "agent_task") return;
     openChat(displayedHost, {
       conversationId: conversationRef.conversationId,
-      groupId: conversationRef.groupId ?? activeChat?.groupId ?? displayedHost.groupId,
+      groupId: conversationRef.groupId,
       kind: "agent_task",
       title: conversationRef.title,
       workspaceId: activeChat?.workspaceId ?? displayedHost.workspaceId,
@@ -1128,7 +1132,7 @@ function ChatSidebarConversation({
   /** Opens the Task on its own page, leaving the sidebar. */
   onOpenPage: () => void;
   onOpenBrowser: (url: string) => void;
-  onOpenConversationRef: (conversationRef: ChatConversationRef) => void;
+  onOpenConversationRef: (conversationRef: ResolvedConversationRef) => void;
   surfaceActive: boolean;
   target: ChatSidebarConversationTarget;
 }) {
@@ -1748,6 +1752,7 @@ function NativeBrowserViewport({
   // What the native view may show right now: the product says the panel is
   // displayed AND no full-window DOM overlay holds a suppression claim.
   const nativeVisible = visible && !suppressed;
+  const nativeSurfaceId = `browser-sidebar:${sessionId}`;
   const visibleRef = useRef(nativeVisible);
   const [suppressionSnapshotUrl, setSuppressionSnapshotUrl] = useState<
     string | undefined
@@ -1811,6 +1816,11 @@ function NativeBrowserViewport({
   const reflectNativeState = useCallback(
     (state: BrowserSidebarState) => {
       openedRef.current = state.available && state.active;
+      if (state.available && state.active && state.visible === true) {
+        markNativeSurfaceVisible(nativeSurfaceId);
+      } else if (!state.available || !state.active || state.visible === false) {
+        markNativeSurfaceHidden(nativeSurfaceId);
+      }
       if (openedRef.current) {
         openingRef.current = false;
         capacityBlockedAttemptEpochRef.current = undefined;
@@ -1826,7 +1836,7 @@ function NativeBrowserViewport({
         requestRecovery();
       }
     },
-    [onUnavailable, requestRecovery]
+    [nativeSurfaceId, onUnavailable, requestRecovery]
   );
   const publishState = useCallback(
     (state: BrowserSidebarState, capacityAttemptEpoch?: number | undefined) => {
@@ -1976,6 +1986,7 @@ function NativeBrowserViewport({
     const openingIntent = requestedNavigationRef.current;
     lastSubmittedNavigationRevisionRef.current = openingIntent.navigationRevision;
     const openingVisible = visibleRef.current;
+    if (openingVisible) markNativeSurfaceVisible(nativeSurfaceId);
     void getNativeBridge()
       .browserSidebar.open({
         ...placement,
@@ -2025,6 +2036,8 @@ function NativeBrowserViewport({
             );
           } catch {
             // The view will also be closed by cleanup if its owner disappears.
+          } finally {
+            if (!visibleRef.current) markNativeSurfaceHidden(nativeSurfaceId);
           }
         } else {
           const settled = settleOpenState(
@@ -2042,6 +2055,7 @@ function NativeBrowserViewport({
               // The overlay left while this view opened hidden. The show sent
               // then found no opened view, so show it now.
               const shownPlacement = readPlacement();
+              markNativeSurfaceVisible(nativeSurfaceId);
               void getNativeBridge()
                 .browserSidebar.update({ ...shownPlacement, sessionId, visible: true })
                 .then((state) =>
@@ -2053,6 +2067,7 @@ function NativeBrowserViewport({
                   )
                 )
                 .catch((error: unknown) => {
+                  markNativeSurfaceHidden(nativeSurfaceId);
                   if (
                     !isCurrentViewportIntent(openingViewportGeneration, openingIntent)
                   ) {
@@ -2078,6 +2093,7 @@ function NativeBrowserViewport({
           const latestRequestGeneration = openRequestGenerationRef.current + 1;
           openRequestGenerationRef.current = latestRequestGeneration;
           const latestCapacityEpoch = nativeCapacityEpochRef.current;
+          if (visibleRef.current) markNativeSurfaceVisible(nativeSurfaceId);
           void getNativeBridge()
             .browserSidebar.open({
               ...latestPlacement,
@@ -2102,6 +2118,7 @@ function NativeBrowserViewport({
               }
             })
             .catch((error: unknown) => {
+              if (!openedRef.current) markNativeSurfaceHidden(nativeSurfaceId);
               if (
                 !isCurrentViewportGeneration(latestViewportGeneration) ||
                 openRequestGenerationRef.current !== latestRequestGeneration ||
@@ -2118,6 +2135,7 @@ function NativeBrowserViewport({
         }
       })
       .catch((error: unknown) => {
+        if (!openedRef.current) markNativeSurfaceHidden(nativeSurfaceId);
         if (
           !isCurrentViewportGeneration(openingViewportGeneration) ||
           openRequestGenerationRef.current !== openingRequestGeneration ||
@@ -2136,6 +2154,7 @@ function NativeBrowserViewport({
   }, [
     isCurrentViewportGeneration,
     isCurrentViewportIntent,
+    nativeSurfaceId,
     onUnavailable,
     readPlacement,
     sessionId,
@@ -2184,6 +2203,7 @@ function NativeBrowserViewport({
         mountedRef.current = false;
       }
       revokeSuppressionSnapshot();
+      markNativeSurfaceHidden(nativeSurfaceId);
       openingRef.current = false;
       openedRef.current = false;
       capacityBlockedAttemptEpochRef.current = undefined;
@@ -2203,7 +2223,7 @@ function NativeBrowserViewport({
           .catch(() => {});
       });
     };
-  }, [revokeSuppressionSnapshot, sessionId]);
+  }, [nativeSurfaceId, revokeSuppressionSnapshot, sessionId]);
 
   useLayoutEffect(() => {
     const epoch = ++nativeVisibilityEpochRef.current;
@@ -2231,6 +2251,9 @@ function NativeBrowserViewport({
               onUnavailable(
                 error instanceof Error ? error.message : nativeBrowserUnavailable
               );
+            })
+            .finally(() => {
+              if (currentEpoch()) markNativeSurfaceHidden(nativeSurfaceId);
             });
         if (suppressed && visible) {
           // Hiding for a DOM overlay, with the panel still displayed: the
@@ -2300,6 +2323,8 @@ function NativeBrowserViewport({
         // the page loads: an agent's open-tab waits for that load, and the
         // overlay can stay up longer than the agent waits.
         openView();
+      } else if (!openingRef.current) {
+        markNativeSurfaceHidden(nativeSurfaceId);
       }
       return;
     }
@@ -2308,6 +2333,7 @@ function NativeBrowserViewport({
     if (openedRef.current) {
       const viewportGeneration = viewportGenerationRef.current;
       const requestIntent = requestedNavigationRef.current;
+      markNativeSurfaceVisible(nativeSurfaceId);
       void getNativeBridge()
         .browserSidebar.update({ sessionId, visible: true })
         .then((result) => {
@@ -2322,6 +2348,7 @@ function NativeBrowserViewport({
           if (currentEpoch()) clearSuppressionSnapshot();
         })
         .catch((error: unknown) => {
+          if (currentEpoch()) markNativeSurfaceHidden(nativeSurfaceId);
           if (!isCurrentViewportIntent(viewportGeneration, requestIntent)) return;
           onUnavailable(
             error instanceof Error ? error.message : nativeBrowserUnavailable
@@ -2333,6 +2360,7 @@ function NativeBrowserViewport({
   }, [
     clearSuppressionSnapshot,
     isCurrentViewportIntent,
+    nativeSurfaceId,
     nativeVisible,
     onUnavailable,
     openView,

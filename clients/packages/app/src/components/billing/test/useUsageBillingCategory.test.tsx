@@ -179,3 +179,62 @@ describe("useUsageBillingCategory in a team workspace", () => {
     ]);
   });
 });
+
+describe("useUsageBillingCategory subscription credit expiry", () => {
+  it("shows the expiry of a positive-balance redeem_subscription_cycle grant and ignores exhausted earlier grants", async () => {
+    renderBilling([], {
+      current_credits: 59_636_846,
+      active_grants: [
+        {
+          id: "grant_old_exhausted",
+          package_code: "comma_pro",
+          package_version: "1",
+          original_credits: 20_000_000,
+          remaining_credits: 0,
+          valid_from: "2026-11-15T00:00:00Z",
+          expires_at: "2026-12-15T00:00:00Z",
+          source_type: "subscription_cycle",
+          source_id: "cycle_old",
+        },
+        {
+          id: "grant_new_redeem",
+          package_code: "comma_pro_plus",
+          package_version: "1",
+          original_credits: 60_000_000,
+          remaining_credits: 59_636_846,
+          valid_from: "2026-12-01T00:00:00Z",
+          expires_at: "2027-01-01T12:00:00Z",
+          source_type: "redeem_subscription_cycle",
+          source_id: "cycle_new",
+        },
+      ],
+    });
+
+    expect(
+      await screen.findByText(/Subscription credits expire Jan 1, 2027/u)
+    ).toBeVisible();
+    expect(screen.queryByText(/Dec 15, 2026/u)).not.toBeInTheDocument();
+  });
+
+  it("omits subscription credit expiry when all subscription cycle grants are exhausted", async () => {
+    renderBilling([], {
+      current_credits: 0,
+      active_grants: [
+        {
+          id: "grant_exhausted",
+          package_code: "comma_pro",
+          package_version: "1",
+          original_credits: 20_000_000,
+          remaining_credits: 0,
+          valid_from: "2026-11-15T00:00:00Z",
+          expires_at: "2026-12-15T00:00:00Z",
+          source_type: "subscription_cycle",
+          source_id: "cycle_old",
+        },
+      ],
+    });
+
+    expect(await screen.findByText("Personal · Current balance")).toBeVisible();
+    expect(screen.queryByText(/Subscription credits expire/u)).not.toBeInTheDocument();
+  });
+});

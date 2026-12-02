@@ -129,6 +129,11 @@ struct AppShellView: View {
         }
         .onChange(of: navigation.routerOpen) { _, open in store.router.setSurfaceVisible(open) }
         .onChange(of: store.router.revealRequest) { _, _ in navigation.openRouter() }
+        .onChange(of: store.pendingInboxRoute?.id) { _, _ in
+            guard store.pendingInboxRoute != nil else { return }
+            navigation.closeRouter()
+            navigation.tab = .inbox
+        }
         .onChange(of: store.workspace?.id) { _, _ in query.reset() }
     }
 

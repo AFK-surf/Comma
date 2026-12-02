@@ -8,15 +8,17 @@ defmodule SalixAgent.TestSupport.Settle do
   same steps happen on every machine.
   """
 
-  # The code under test: Salix processes and the test's own mocks, and the
-  # HTTP and WebSocket servers of this node that serve them. Library processes
-  # (connection pools, pollers) keep their own schedules.
+  # The code under test: Salix processes and the test's own mocks, the CMFT
+  # control cache consulted on SessionDelivery.stage/3 when `comma_web` is
+  # wired, and the HTTP and WebSocket servers of this node that serve them.
+  # Library processes (connection pools, pollers) keep their own schedules.
   @scope [
     "Elixir.SalixAgent",
     "Elixir.SalixStore",
     "Elixir.SalixIM",
     "Elixir.SalixCluster",
     "Elixir.Salix.",
+    "Elixir.Comma.Ports.CmftControl",
     "Elixir.ThousandIsland",
     "Elixir.Bandit",
     "Elixir.WebSockex"

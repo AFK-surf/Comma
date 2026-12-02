@@ -3,6 +3,7 @@ export type AdminSection =
   | "users"
   | "oauth"
   | "compute"
+  | "cmft"
   | "billing"
   | "free-models"
   | "guest"
@@ -11,13 +12,14 @@ export type AdminSection =
 const defaultAdminSection: AdminSection = "users";
 const sectionParam = "section";
 // View-scoped parameters belong to the section that wrote them.
-const viewParams = ["tenant", "registration", "user"];
+const viewParams = ["tenant", "registration", "user", "cmft_tab", "project"];
 
 export function adminSectionFromSearch(search: string): AdminSection {
   const section = new URLSearchParams(search).get(sectionParam);
   return section === "overview" ||
     section === "oauth" ||
     section === "compute" ||
+    section === "cmft" ||
     section === "billing" ||
     section === "free-models" ||
     section === "guest" ||

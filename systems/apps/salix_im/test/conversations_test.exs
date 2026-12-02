@@ -2466,6 +2466,192 @@ defmodule SalixIM.ConversationsTest do
            )
   end
 
+  defmodule FakeCollabWakeGate do
+    @behaviour SalixIM.Ports.CollaborationWakeGate
+
+    @impl true
+    def evaluate(request, identity) do
+      if pid = SystemsRuntime.get_env(:salix_im, :fake_collab_wake_gate_pid) do
+        SystemsRuntime.Proc.send(pid, {:collab_wake_gate_evaluated, request, identity})
+      end
+
+      {:ok, SystemsRuntime.get_env(:salix_im, :fake_collab_wake_gate_decision, :silence)}
+    end
+  end
+
+  test "CollaborationWakeGate wakes Worker via hidden system app_event without granting host_command? and direct reply to Worker wakes immediately",
+       %{
+         group_id: group_id,
+         router_id: router_id,
+         worker_id: worker_id
+       } do
+    prev =
+      for key <- [
+            :collaboration_wake_gate_enabled,
+            :collaboration_wake_gate_mod,
+            :collaboration_wake_gate_debounce_ms,
+            :fake_collab_wake_gate_pid,
+            :fake_collab_wake_gate_decision
+          ],
+          do: {key, SystemsRuntime.get_env(:salix_im, key)}
+
+    SystemsRuntime.put_env(:salix_im, :collaboration_wake_gate_enabled, true)
+    SystemsRuntime.put_env(:salix_im, :collaboration_wake_gate_mod, FakeCollabWakeGate)
+    SystemsRuntime.put_env(:salix_im, :collaboration_wake_gate_debounce_ms, 50)
+    SystemsRuntime.put_env(:salix_im, :fake_collab_wake_gate_pid, SystemsRuntime.Proc.self())
+    SystemsRuntime.put_env(:salix_im, :fake_collab_wake_gate_decision, :wake)
+
+    on_exit(fn ->
+      Enum.each(prev, fn
+        {k, nil} -> SystemsRuntime.delete_env(:salix_im, k)
+        {k, v} -> SystemsRuntime.put_env(:salix_im, k, v)
+      end)
+    end)
+
+    {conversation_id, session_id, _watch} =
+      start_watched_plain_task(
+        group_id,
+        router_id,
+        worker_id,
+        "collab-wake-gate-e2e",
+        true,
+        %{
+          "owner_user_id" => "current",
+          "conversation_metadata" => %{"collaboration" => %{"host_user_id" => "current"}},
+          "initial_message_attrs" => %{
+            "kind" => "message",
+            "actor_type" => "user",
+            "user_id" => "current",
+            "content" => "Summarize the thread.",
+            "metadata" => %{"message_type" => "task_command"},
+            "client_request_id" => "collab-wake-gate-opening",
+            "created_at" => SystemsClock.system_time(:millisecond)
+          }
+        }
+      )
+
+    assert {:ok, %{"message_id" => worker_reply_id}} =
+             append_task_result_message(
+               group_id,
+               conversation_id,
+               worker_id,
+               "collab-wake-gate-worker-reply",
+               "Initial summary ready."
+             )
+
+    TaskSessionActivity.set(
+      worker_id,
+      session_id,
+      "stopped",
+      SystemsClock.system_time(:millisecond)
+    )
+
+    # 1. Unmentioned message commits as context_only, then gate wakes Worker via hidden app_event
+    assert {:ok, %{"message_id" => unmentioned_id}} =
+             ConversationServer.append_group_conversation_message(
+               group_id,
+               conversation_id,
+               %{
+                 "kind" => "message",
+                 "content" => "那你看看昨天 anthropic 的更新，写个文档",
+                 "client_request_id" => "collab-wake-gate-unmentioned-1"
+               }
+             )
+
+    assert {:ok, unmentioned_msg} =
+             Conversations.get_group_conversation_message(
+               group_id,
+               conversation_id,
+               unmentioned_id
+             )
+
+    assert get_in(unmentioned_msg, ["metadata", "context_only"]) == true
+
+    # Drain no_wake context delivery first
+    settle_receive({:captured_agent_delivery, ^worker_id, _ctx_payload, ctx_opts})
+    assert ctx_opts[:no_wake] == true
+
+    # Advance virtual clock past debounce
+    SystemsClock.advance(100)
+
+    settle_receive({:collab_wake_gate_evaluated, gate_request, gate_identity})
+    assert gate_identity.agent_id == worker_id
+    assert [%{"text" => "那你看看昨天 anthropic 的更新，写个文档"}] = gate_request["new_messages"]
+
+    # Gate appends invisible collaboration.wake app_event and wakes Worker with no_wake: false
+    settle_receive({:captured_agent_delivery, ^worker_id, wake_payload, wake_opts})
+    assert wake_opts[:no_wake] == false
+    assert wake_payload.trusted_origin["provider"] == "collaboration_wake_gate"
+    assert wake_payload.trusted_origin["source_actor_type"] == "system"
+    wake_msg_id = wake_payload.trusted_origin["message_id"]
+    assert is_binary(wake_msg_id) and wake_msg_id != ""
+
+    assert {:ok, wake_msg} =
+             Conversations.get_group_conversation_message(group_id, conversation_id, wake_msg_id)
+
+    assert wake_msg["kind"] == "app_event"
+    assert wake_msg["actor_type"] == "system"
+    assert get_in(wake_msg, ["metadata", "context_only"]) == true
+    assert get_in(wake_msg, ["metadata", "event_type"]) == "collaboration.wake"
+    assert SalixIM.ConversationMessage.internal_delivery?(wake_msg)
+
+    # Pure gate wake NEVER satisfies host_command?
+    refute SalixIM.CollaborationCommand.host_command?(%{
+             group_id: group_id,
+             trusted_origin: wake_payload.trusted_origin
+           })
+
+    # Host explicit @Comma combined with gate wake STILL satisfies host_command?
+    assert {:ok, %{"message_id" => host_explicit_id}} =
+             ConversationServer.append_group_conversation_message(
+               group_id,
+               conversation_id,
+               %{
+                 "kind" => "message",
+                 "content" => "@Comma confirm loop",
+                 "client_request_id" => "collab-wake-gate-host-explicit"
+               }
+             )
+
+    assert SalixIM.CollaborationCommand.host_command?(%{
+             group_id: group_id,
+             trusted_origin: wake_payload.trusted_origin,
+             trusted_origins: [
+               %{"conversation_id" => conversation_id, "message_id" => host_explicit_id}
+             ]
+           })
+
+    settle_receive({:captured_agent_delivery, ^worker_id, _host_payload, host_opts})
+    refute host_opts[:no_wake] == true
+
+    # 2. Direct reply to Worker message wakes immediately without invoking the gate
+    assert {:ok, %{"message_id" => direct_reply_id}} =
+             ConversationServer.append_group_conversation_message(
+               group_id,
+               conversation_id,
+               %{
+                 "kind" => "message",
+                 "content" => "按 PDF 输出吧",
+                 "reply_to_message_id" => worker_reply_id,
+                 "client_request_id" => "collab-wake-gate-direct-reply"
+               }
+             )
+
+    assert {:ok, direct_reply_msg} =
+             Conversations.get_group_conversation_message(
+               group_id,
+               conversation_id,
+               direct_reply_id
+             )
+
+    refute get_in(direct_reply_msg, ["metadata", "context_only"]) == true
+    settle_receive({:captured_agent_delivery, ^worker_id, _reply_payload, reply_opts})
+    refute reply_opts[:no_wake] == true
+
+    SystemsClock.advance(200)
+    settle_refute_receive({:collab_wake_gate_evaluated, _, _}, 100)
+  end
+
   test "TaskWorkerWatch reminds a Worker that recorded only milestones before it stopped", %{
     group_id: group_id,
     router_id: router_id,
@@ -3200,6 +3386,198 @@ defmodule SalixIM.ConversationsTest do
 
     settle_receive({:captured_agent_delivery, ^worker_id, nudge, _opts})
     assert nudge.content =~ "publish exactly one result Message"
+  end
+
+  test "TaskWorkerWatch leaves a Loop run that its Worker settled silently, also after a restart",
+       %{group_id: group_id, router_id: router_id, worker_id: worker_id} do
+    {conversation_id, watch, session_id} =
+      quiet_loop_task(group_id, router_id, worker_id, "quiet")
+
+    source = quiet_loop_wake!(group_id, conversation_id, worker_id, session_id, "run-1")
+
+    # The Worker checked, found nothing to report and ended its turn with
+    # end_turn(outcome: "done", no_reply: true).
+    worker_pid = task_worker_participant_id(group_id, conversation_id, worker_id)
+    wake_seq = loop_wake_seq(group_id, conversation_id, source)
+
+    assert {:ok, ^wake_seq} =
+             quiet_loop_run(group_id, conversation_id, worker_id, session_id, [source])
+
+    assert {:ok, %{"metadata" => %{"task_loop_quiet" => %{^worker_pid => ^wake_seq}}}} =
+             Conversations.get_group_conversation(group_id, conversation_id)
+
+    stopped_at = SystemsClock.system_time(:millisecond)
+    version = Integer.to_string(stopped_at)
+    TaskSessionActivity.set(worker_id, session_id, "stopped", stopped_at)
+    TaskSessionActivity.notify(worker_id, session_id)
+
+    assert {:scheduled, ^version, :stopped, nil, _timer, _token} =
+             eventually_value(fn -> watch_stop(watch, {worker_id, session_id}) end)
+
+    # The grace passes: no reminder to the Worker and nothing to the Router.
+    settle_after(SalixIM.TaskWorkerWatch.grace_ms() + 1)
+
+    assert eventually_value(fn ->
+             match?({:acted, ^version, _, _, _, _}, watch_stop(watch, {worker_id, session_id}))
+           end)
+
+    settle_refute_receive({:captured_agent_delivery, ^router_id, _, _}, 100)
+    assert watch_message_types(group_id, conversation_id) == []
+
+    # A restarted owner decides from the Task alone and still sends nothing.
+    :ok = SalixIM.ConversationFleet.stop(group_id, conversation_id)
+    assert {:ok, owner} = ConversationPlacement.ensure_started(group_id, conversation_id)
+    assert {:ok, restarted} = SalixIM.ConversationActor.task_worker_watch(owner)
+    refute restarted == watch
+    assert eventually_value(fn -> watch_stop(restarted, {worker_id, session_id}) end)
+    settle_after(SalixIM.TaskWorkerWatch.grace_ms() + 1)
+
+    assert eventually_value(fn ->
+             match?(
+               {:acted, ^version, _, _, _, _},
+               watch_stop(restarted, {worker_id, session_id})
+             )
+           end)
+
+    settle_refute_receive({:captured_agent_delivery, ^router_id, _, _}, 100)
+    assert watch_message_types(group_id, conversation_id) == []
+  end
+
+  # A quiet record covers only the wakes up to its `seq`: a later wake that
+  # the Worker left unsettled is reminded and then reported as before.
+  test "TaskWorkerWatch reminds a Worker that left a Loop run unsettled after a quiet one, then tells the Router",
+       %{group_id: group_id, router_id: router_id, worker_id: worker_id} do
+    {conversation_id, watch, session_id} =
+      quiet_loop_task(group_id, router_id, worker_id, "unsettled")
+
+    first = quiet_loop_wake!(group_id, conversation_id, worker_id, session_id, "run-1")
+    first_seq = loop_wake_seq(group_id, conversation_id, first)
+
+    assert {:ok, ^first_seq} =
+             quiet_loop_run(group_id, conversation_id, worker_id, session_id, [first])
+
+    second = quiet_loop_wake!(group_id, conversation_id, worker_id, session_id, "run-2")
+    assert loop_wake_seq(group_id, conversation_id, second) > first_seq
+
+    # The runtime parked the Worker on its round budget before it settled.
+    stopped_at = SystemsClock.system_time(:millisecond)
+    version = Integer.to_string(stopped_at)
+
+    TaskSessionActivity.set(
+      worker_id,
+      session_id,
+      "error",
+      stopped_at,
+      "input_round_budget_parked"
+    )
+
+    TaskSessionActivity.notify(worker_id, session_id)
+
+    assert {:scheduled, ^version, :error, "input_round_budget_parked", _timer, _token} =
+             eventually_value(fn -> watch_stop(watch, {worker_id, session_id}) end)
+
+    settle_after(SalixIM.TaskWorkerWatch.grace_ms() + 1)
+    settle_receive({:captured_agent_delivery, ^worker_id, nudge, _opts})
+    assert nudge.content =~ "used its whole round budget"
+
+    # Woken by the reminder, it stops again without a result.
+    stop_worker_again!(watch, worker_id, session_id, stopped_at)
+    settle_receive({:captured_agent_delivery, ^router_id, notice, _opts})
+    assert notice.content =~ "stopped_after_reminder"
+
+    assert watch_message_types(group_id, conversation_id) == [
+             "task_worker_nudge",
+             "task_worker_stopped"
+           ]
+  end
+
+  test "TaskWorkerWatch reminds a Worker whose silence also covered a person's Message",
+       %{group_id: group_id, router_id: router_id, worker_id: worker_id} do
+    {conversation_id, watch, session_id} =
+      quiet_loop_task(group_id, router_id, worker_id, "mixed")
+
+    assert {:ok, _question} =
+             ConversationServer.append_group_conversation_message(group_id, conversation_id, %{
+               "actor_type" => "user",
+               "user_id" => "owner-user-1",
+               "content" => "Why is today's data missing?",
+               "client_request_id" => "quiet-loop-person-question"
+             })
+
+    settle_receive({:captured_agent_delivery, ^worker_id, _question, question_opts})
+    question_source = question_opts[:source_message_id]
+    assert is_binary(question_source)
+    source = quiet_loop_wake!(group_id, conversation_id, worker_id, session_id, "run-1")
+
+    # An activation that held the person's Message as well settles nothing.
+    assert {:error, :not_quiet} =
+             quiet_loop_run(group_id, conversation_id, worker_id, session_id, [
+               source,
+               question_source
+             ])
+
+    # A later activation of the wake alone records it, but the person's
+    # Message before it still owes a result.
+    assert {:ok, _seq} =
+             quiet_loop_run(group_id, conversation_id, worker_id, session_id, [source])
+
+    stopped_at = SystemsClock.system_time(:millisecond)
+    version = Integer.to_string(stopped_at)
+    TaskSessionActivity.set(worker_id, session_id, "stopped", stopped_at)
+    TaskSessionActivity.notify(worker_id, session_id)
+
+    assert {:scheduled, ^version, :stopped, nil, _timer, _token} =
+             eventually_value(fn -> watch_stop(watch, {worker_id, session_id}) end)
+
+    settle_after(SalixIM.TaskWorkerWatch.grace_ms() + 1)
+    settle_receive({:captured_agent_delivery, ^worker_id, nudge, _opts})
+    assert nudge.content =~ "Do not stay silent."
+
+    # It stops again: the Router hears of the person's Message once.
+    stop_worker_again!(watch, worker_id, session_id, stopped_at)
+
+    assert watch_message_types(group_id, conversation_id) == [
+             "task_worker_nudge",
+             "task_worker_stopped"
+           ]
+
+    # The Router was told, so that Message no longer keeps later quiet runs
+    # from settling: the next run settled silently sends nothing more.
+    later = quiet_loop_wake!(group_id, conversation_id, worker_id, session_id, "run-2")
+    assert {:ok, _seq} = quiet_loop_run(group_id, conversation_id, worker_id, session_id, [later])
+    stopped_later = SystemsClock.system_time(:millisecond)
+    later_version = Integer.to_string(stopped_later)
+    TaskSessionActivity.set(worker_id, session_id, "active", stopped_later - 1)
+    TaskSessionActivity.notify(worker_id, session_id)
+    assert eventually_value(fn -> watch_stop(watch, {worker_id, session_id}) == nil end)
+    TaskSessionActivity.set(worker_id, session_id, "stopped", stopped_later)
+    TaskSessionActivity.notify(worker_id, session_id)
+
+    assert {:scheduled, ^later_version, :stopped, nil, _timer, _token} =
+             eventually_value(fn -> watch_stop(watch, {worker_id, session_id}) end)
+
+    settle_after(SalixIM.TaskWorkerWatch.grace_ms() + 1)
+
+    assert eventually_value(fn ->
+             match?(
+               {:acted, ^later_version, _, _, _, _},
+               watch_stop(watch, {worker_id, session_id})
+             )
+           end)
+
+    settle_refute_receive({:captured_agent_delivery, ^worker_id, _, _}, 100)
+
+    assert watch_message_types(group_id, conversation_id) == [
+             "task_worker_nudge",
+             "task_worker_stopped"
+           ]
+
+    # A lifecycle notice of the Loop is the Worker's to report in the Task.
+    lifecycle =
+      quiet_loop_wake!(group_id, conversation_id, worker_id, session_id, "lifecycle:failed")
+
+    assert {:error, :not_quiet} =
+             quiet_loop_run(group_id, conversation_id, worker_id, session_id, [lifecycle])
   end
 
   test "TaskWorkerWatch tells the Router at once when billing refuses the Worker", %{
@@ -4943,6 +5321,110 @@ defmodule SalixIM.ConversationsTest do
            end)
 
     {conversation_id, watch, router_session_id}
+  end
+
+  # A Loop Task whose Loop runs, whose Worker answered its command; returns
+  # the Task, its watch and the Worker's session.
+  defp quiet_loop_task(group_id, router_id, worker_id, request_id) do
+    SalixIM.TestSupport.TaskLoops.install(
+      {:all, %{"status" => "active", "trigger" => %{"every_minutes" => 15}}}
+    )
+
+    # A person's Task: its owner may write in it.
+    assert {:ok, %{"conversation_id" => parent_id}} =
+             SalixIM.ConversationInput.create_group_conversation(group_id, %{
+               "kind" => "user_chat",
+               "title" => "Home",
+               "owner_user_id" => "owner-user-1"
+             })
+
+    {conversation_id, watch, _router_session_id} =
+      watched_task_with_worker_result(
+        group_id,
+        router_id,
+        worker_id,
+        "quiet-loop-" <> request_id,
+        %{
+          "loop" => %{"cadence" => %{"every_minutes" => 15}},
+          "source_refs" => %{"parent_conversation_id" => parent_id}
+        }
+      )
+
+    session_id = watch_worker_session_id(watch, worker_id)
+    assert is_binary(session_id)
+    {conversation_id, watch, session_id}
+  end
+
+  # A wake of the Task's Loop; answers the source the Worker was given it
+  # with, as its delivery carried it.
+  defp quiet_loop_wake!(group_id, conversation_id, worker_id, session_id, key) do
+    assert {:ok, :created} =
+             ConversationServer.task_loop_wake(
+               group_id,
+               conversation_id,
+               %{"loop_id" => "lop1_quiet", "agent_id" => worker_id, "session_id" => session_id},
+               %{content: "Background loop run"},
+               "loop:lop1_quiet:" <> key
+             )
+
+    settle_receive({:captured_agent_delivery, ^worker_id, _wake, opts})
+    assert is_binary(opts[:source_message_id])
+    opts[:source_message_id]
+  end
+
+  # What the Worker's Round reports through `SalixAgent.Loops.TaskOwner`
+  # after it committed an accepted end_turn(outcome: "done", no_reply: true)
+  # for an activation of these sources.
+  defp quiet_loop_run(group_id, conversation_id, worker_id, session_id, source_ids),
+    do:
+      ConversationServer.task_loop_quiet(
+        group_id,
+        conversation_id,
+        worker_id,
+        session_id,
+        source_ids
+      )
+
+  # Woken by the reminder, the Worker stops again without a result.
+  defp stop_worker_again!(watch, worker_id, session_id, stopped_at) do
+    TaskSessionActivity.set(worker_id, session_id, "active", stopped_at + 500)
+    TaskSessionActivity.notify(worker_id, session_id)
+    assert eventually_value(fn -> watch_stop(watch, {worker_id, session_id}) == nil end)
+
+    TaskSessionActivity.set(
+      worker_id,
+      session_id,
+      "stopped",
+      SystemsClock.system_time(:millisecond)
+    )
+
+    TaskSessionActivity.notify(worker_id, session_id)
+    settle_after(SalixIM.TaskWorkerWatch.grace_ms() + 1)
+  end
+
+  defp task_worker_participant_id(group_id, conversation_id, worker_id) do
+    assert {:ok, %{"participants" => participants}} =
+             Conversations.list_group_conversation_participants(group_id, conversation_id)
+
+    Enum.find(participants, &(&1["agent_id"] == worker_id))["participant_id"]
+  end
+
+  defp loop_wake_seq(group_id, conversation_id, source) do
+    assert {:ok, messages} =
+             Conversations.list_group_conversation_messages(group_id, conversation_id, limit: 50)
+
+    Enum.find(messages, &(&1["source_message_id"] == source))["seq"]
+  end
+
+  defp watch_message_types(group_id, conversation_id) do
+    assert {:ok, messages} =
+             Conversations.list_group_conversation_messages(group_id, conversation_id, limit: 50)
+
+    watch_types = ~w(task_worker_nudge task_worker_stopped task_status_pending)
+
+    messages
+    |> Enum.map(&get_in(&1, ["metadata", "message_type"]))
+    |> Enum.filter(&(&1 in watch_types))
   end
 
   defp watch_stop(watch, key) do

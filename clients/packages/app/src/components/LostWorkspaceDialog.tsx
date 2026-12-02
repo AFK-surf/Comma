@@ -15,7 +15,13 @@ export function LostWorkspaceDialog() {
   const value = useWorkspaces();
   const lost = value?.status === "ready" ? value.lost : undefined;
   if (!lost) return null;
-  return <LostWorkspaceNotice lost={lost} workspaces={value?.workspaces ?? []} />;
+  return (
+    <LostWorkspaceNotice
+      key={lost.id}
+      lost={lost}
+      workspaces={value?.workspaces ?? []}
+    />
+  );
 }
 
 /** The workspace offered instead: the person's own, else the first the account still has. */
@@ -39,6 +45,8 @@ function LostWorkspaceNotice({
   const m = useCommaMessages();
   const call = useCall();
   const [pending, setPending] = useState(false);
+  // With no workspace to offer, the notice still lets the person close it instead of trapping them.
+  const [closed, setClosed] = useState(false);
   const replacement = lostWorkspaceReplacement(workspaces);
   const switchTo = () => {
     if (!replacement) return;
@@ -47,12 +55,13 @@ function LostWorkspaceNotice({
       .catch(() => toast.error(m.workspace_lost_switch_failed()))
       .finally(() => setPending(false));
   };
+  if (closed) return null;
   return (
     <Dialog
       isOpen
       isDismissable={false}
-      title={m.workspace_lost_title({ orgName: lost.orgName || lost.name })}
-      description={m.workspace_lost_body()}
+      title={m.workspace_lost_title()}
+      description={m.workspace_lost_body({ orgName: lost.orgName || lost.name })}
       actions={
         replacement
           ? [
@@ -69,7 +78,13 @@ function LostWorkspaceNotice({
                 onPress: switchTo,
               },
             ]
-          : []
+          : [
+              {
+                label: m.workspace_lost_close(),
+                hierarchy: "secondary-gray",
+                onPress: () => setClosed(true),
+              },
+            ]
       }
     />
   );

@@ -65,6 +65,12 @@ Human mode:
   bft slack setup --org acme --project bridge
   bft slack connects list --org acme --project bridge
   bft slack connects create --org acme --project bridge --app-id A123 --client-id 123.abc --client-secret-env BFT_SLACK_CLIENT_SECRET --signing-secret-env BFT_SLACK_SIGNING_SECRET --inbound-agent agent_123 --confirm-mutating
+  bft triage status --org acme --project bridge
+  bft triage chats --org acme --project bridge --provider telegram --id -1002233445566
+  bft triage add --org acme --project bridge --provider telegram --chat -1002233445566 --confirm-mutating
+  bft triage enable --org acme --project bridge --provider telegram --confirm-mutating
+  bft triage pause --org acme --project bridge --provider slack --chat C0123456 --confirm-mutating
+  bft triage timeline --org acme --project bridge
   bft meetings calendar status --org acme --project bridge --limit 20
   bft meetings replay --org acme --project bridge --meeting mtg_123 --request replay-1
   bft meetings replay --org acme --project bridge --meeting mtg_123 --request replay-2 --run-model --confirm-mutating
@@ -259,6 +265,14 @@ func commandSchema() map[string]any {
 			{"name": "slack connects delete", "example": "bft slack connects delete --org acme --project support --connect conn_123 --confirm-mutating --json", "mutates": true},
 			{"name": "meetings calendar status", "example": "bft meetings calendar status --org acme --project support --limit 20 --json", "mutates": false, "bounded": true},
 			{"name": "meetings replay", "example": "bft meetings replay --org acme --project support --meeting mtg_123 --request acceptance-1 --run-model --confirm-mutating --json", "mutates": true, "bounded": true, "delivery_writes": false},
+			{"name": "triage status", "example": "bft triage status --org acme --project support --json", "mutates": false},
+			{"name": "triage chats", "example": "bft triage chats --org acme --project support --provider telegram --json", "mutates": false},
+			{"name": "triage enable", "example": "bft triage enable --org acme --project support --provider telegram --confirm-mutating --json", "mutates": true, "requires_confirm": true},
+			{"name": "triage disable", "example": "bft triage disable --org acme --project support --provider telegram --confirm-mutating --json", "mutates": true, "requires_confirm": true},
+			{"name": "triage add", "example": "bft triage add --org acme --project support --provider telegram --chat -1002233445566 --confirm-mutating --json", "mutates": true, "requires_confirm": true},
+			{"name": "triage pause", "example": "bft triage pause --org acme --project support --provider telegram --chat -1002233445566 --confirm-mutating --json", "mutates": true, "requires_confirm": true},
+			{"name": "triage resume", "example": "bft triage resume --org acme --project support --provider telegram --chat -1002233445566 --confirm-mutating --json", "mutates": true, "requires_confirm": true},
+			{"name": "triage timeline", "example": "bft triage timeline --org acme --project support --json", "mutates": false},
 		},
 	}
 }
@@ -272,7 +286,7 @@ func completionShells() []string {
 }
 
 func completionScript(shell string) (string, bool) {
-	words := "agent agents auth commands completion context compute-node conversations devices feishu help meetings calendar replay onboarding orgs projects schema slack sso update version runners add revoke install-command list rebind show messages send trace delivery redeliver connects create stop disconnect update disable enable delete install status repair remove purge --json --output --quiet --non-interactive --config --url --env --token-env --limit --message-limit --conversation --participant --message --text --filter --org --role --runner --name --alias --request --agent --runtime --device --execute --run-model --confirm-mutating --purge --app-name --app-id --client-secret-env --signing-secret-env --inbound-agent --connect --meeting"
+	words := "agent agents auth commands completion context compute-node conversations devices feishu help meetings calendar replay onboarding orgs projects schema slack sso triage chats pause resume timeline update version runners add revoke install-command list rebind show messages send trace delivery redeliver connects create stop disconnect update disable enable delete install status repair remove purge --json --output --quiet --non-interactive --config --url --env --token-env --limit --message-limit --conversation --participant --message --text --filter --org --role --runner --name --alias --request --agent --runtime --device --execute --run-model --confirm-mutating --purge --app-name --app-id --client-secret-env --signing-secret-env --inbound-agent --connect --meeting --provider --chat --id --kind --cursor"
 	switch shell {
 	case "bash":
 		return `_bft_completion() {
@@ -304,7 +318,7 @@ _bft "$@"
 }
 
 func agentHelpTopics() []string {
-	return []string{"overview", "onboarding", "auth", "compute-node", "feishu", "lark", "runners", "devices", "output"}
+	return []string{"overview", "onboarding", "auth", "compute-node", "feishu", "lark", "triage", "runners", "devices", "output"}
 }
 
 func agentHelp(topic string) (map[string]any, bool) {
@@ -400,6 +414,24 @@ func agentHelp(topic string) (map[string]any, bool) {
 				"bft lark checks --org <org> --project <project> --json",
 			},
 			"next_action": "Run bft lark checks and stop at the first manual Lark gate.",
+		},
+		"triage": {
+			"summary": "Unified triage control plane across Slack, Feishu, Lark, and Telegram.",
+			"rules": []string{
+				"Start with bft triage status --org <org> [--project <project>] to inspect current sources and watched places.",
+				"Pass --connect only when the swarm has more than one source for the same provider.",
+				"Pass --confirm-mutating for enable, disable, add, pause, and resume.",
+				"Timeline output never carries un-audited message text.",
+			},
+			"commands": []string{
+				"bft triage status --org <org> --project <project> --json",
+				"bft triage chats --org <org> --project <project> --provider <slack|feishu|lark|telegram> --json",
+				"bft triage add --org <org> --project <project> --provider <provider> --chat <id> --confirm-mutating --json",
+				"bft triage enable --org <org> --project <project> --provider <provider> --confirm-mutating --json",
+				"bft triage pause --org <org> --project <project> --provider <provider> --chat <id> --confirm-mutating --json",
+				"bft triage timeline --org <org> --project <project> --json",
+			},
+			"next_action": "Run bft triage status --org <org> --project <project> --json.",
 		},
 		"runners": {
 			"summary": "Runner setup needs both install-command generation and a real runner heartbeat.",

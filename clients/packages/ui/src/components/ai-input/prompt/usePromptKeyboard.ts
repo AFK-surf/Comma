@@ -11,7 +11,13 @@ export interface PromptKeyboardOptions extends ForwardedAiInputProps<
   editMenuEnabled: boolean;
   onSubmit: () => void;
   openEditMenu: (pointer: null) => void;
-  voice: Pick<VoiceRecording, "canStartVoiceRecording" | "startVoiceRecording">;
+  voice: Pick<
+    VoiceRecording,
+    | "canStartVoiceRecording"
+    | "isVoiceBusy"
+    | "startVoiceFromShortcut"
+    | "startVoiceRecording"
+  >;
 }
 
 export type PromptKeyboard = ReturnType<typeof usePromptKeyboard>;
@@ -28,7 +34,11 @@ export function usePromptKeyboard({
   onKeyDown,
   onSubmit,
   openEditMenu,
-  voice: { canStartVoiceRecording, startVoiceRecording },
+  voice: {
+    canStartVoiceRecording,
+    isVoiceBusy,
+    startVoiceFromShortcut: triggerShortcut,
+  },
 }: PromptKeyboardOptions) {
   const composingRef = useRef(false);
   const lastCompositionEndAtRef = useRef<number | null>(null);
@@ -36,8 +46,6 @@ export function usePromptKeyboard({
   const startVoiceFromShortcut = useCallback(
     (event: KeyboardEvent<HTMLElement>) => {
       if (
-        !canStartVoiceRecording ||
-        event.repeat ||
         !event.ctrlKey ||
         event.altKey ||
         event.metaKey ||
@@ -48,12 +56,19 @@ export function usePromptKeyboard({
       ) {
         return false;
       }
+      if (isVoiceBusy) {
+        event.preventDefault();
+        return true;
+      }
+      if (!canStartVoiceRecording || event.repeat) {
+        return false;
+      }
 
       event.preventDefault();
-      startVoiceRecording();
+      triggerShortcut(event.currentTarget.ownerDocument.defaultView);
       return true;
     },
-    [canStartVoiceRecording, startVoiceRecording]
+    [canStartVoiceRecording, isVoiceBusy, triggerShortcut]
   );
 
   const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {

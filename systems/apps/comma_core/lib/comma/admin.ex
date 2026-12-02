@@ -962,6 +962,8 @@ defmodule Comma.Admin do
               :invalid_workspace_agent_model,
               :invalid_workspace_agent_role,
               :model_catalog_too_large,
+              :model_not_served,
+              :pay_per_use_required,
               :workspace_invariant,
               :workspace_provisioning,
               :workspace_provisioning_failed,

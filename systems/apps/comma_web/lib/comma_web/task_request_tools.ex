@@ -6,9 +6,16 @@ defmodule CommaWeb.TaskRequestTools do
   server-sealed principal (`CommaWeb.TrustedPrincipal.from_origin/1`):
 
     * a chat user of a provider connect (Slack, ...): the Comma account linked
-      to them (`Comma.ProviderUserLinks`); without one the tools answer
-      `link_required` with a link for the Router to post them, and wait
-      until they link it;
+      to them (`Comma.ProviderUserLinks`); without one a link is sent to them
+      privately and the tools answer `link_required`, without the link, and
+      wait until they confirm it (`CommaWeb.PrivateProviderLinks`);
+    * in a Comma for Teams organization's Group, the member the organization
+      knows the chat user as (`Comma.Ports.CftBridge.resolve_verified_member_binding/1`):
+      a link only where it agrees with that identity, or, for a chat user the
+      organization does not know, once confirmed privately;
+      there the member also reaches their own personal Comma
+      (`kind: "personal_link"`, `Comma.CftPersonalHandoff`), with or without a
+      Team binding;
     * a Comma user, only in their own Workspace's Group: the Workspace owner
       asking their own Router.
 
@@ -25,16 +32,43 @@ defmodule CommaWeb.TaskRequestTools do
   @behaviour SalixIM.Ports.TaskRequests
 
   alias Comma.Ports.CftBridge
-  alias Comma.{ProviderUserLinks, TaskRequests}
-
-  @link_path "/#/settings?category=task-requests&link="
+  alias Comma.{CftPersonalHandoff, ProviderUserLinks, TaskRequests}
+  alias CommaWeb.{PrivateProviderLinks, SwarmTaskRequestTools}
   @source_fields ~w(
     connect_id workspace_id channel_id channel_type thread_ts message_ts chat_id chat_type
     conversation_id message_thread_id message_id root_message_id tenant_key
     is_external external has_external_members has_external_participants is_ext_shared is_shared shared is_org_shared audience_scope
   )
 
+  @doc """
+  The targets the requester may send to. In an organization's Group a member
+  whose organization allows it also reaches their own personal Comma
+  (`kind: "personal_link"`, `Comma.CftPersonalHandoff`), with or without a
+  Team binding; their Team Comma is `kind: "team_workspace"`.
+  """
+  def targets(%{task_request_target_kind: "cft_swarm"} = ctx) do
+    with {:ok, targets} <- SwarmTaskRequestTools.targets(ctx),
+         do: {:ok, %{"status" => "ok", "targets" => targets}}
+  end
+
   def targets(ctx) do
+    case personal_link_targets(ctx) do
+      [] ->
+        listed_targets(ctx)
+
+      personal ->
+        case listed_targets(ctx) do
+          {:ok, %{"targets" => targets} = listed} ->
+            {:ok, %{listed | "targets" => targets ++ personal}}
+
+          # A member with no Team binding has only their personal Comma.
+          _not_bound ->
+            {:ok, %{"status" => "ok", "targets" => personal}}
+        end
+    end
+  end
+
+  defp listed_targets(ctx) do
     with {:ok, resolved} <- resolve_requester(ctx),
          {:ok, own} <- own_targets(resolved, ctx),
          {:ok, targets} <- list_targets_for(resolved) do
@@ -54,17 +88,73 @@ defmodule CommaWeb.TaskRequestTools do
                  "left_today" => max(target["daily_limit"] - target["sent_today"], 0),
                  "accepts_automatically" => target["mode"] == "auto_accept"
                }
-             end)
+             end) ++ swarm_targets(resolved, ctx)
        }}
     else
       {:link_required, _} = link -> link
+      {:link_unavailable, guidance} -> {:ok, guidance}
       other -> other
     end
   end
 
-  def send_request(%{"workspace_id" => workspace_id} = args, ctx)
-      when is_binary(workspace_id) and not is_map_key(args, "grant_id") do
+  defp swarm_targets({:comma, _user, _workspace}, ctx) do
+    case SwarmTaskRequestTools.targets(ctx) do
+      {:ok, targets} -> targets
+      {:error, _} -> []
+    end
+  end
+
+  defp swarm_targets(_requester, _ctx), do: []
+
+  @doc """
+  Sends one request. The target is named one way only: a `target_ref` (with
+  its `kind`, when given), a `workspace_id` or a `grant_id`. Anything mixed
+  or unknown sends nothing (`invalid_task_request`). A `team_workspace`
+  target_ref names only the requester's own Team Comma target in this
+  organization's Group, never another own Workspace. `kind: "cft_swarm"`
+  goes to `CommaWeb.SwarmTaskRequestTools`.
+  """
+  def send_request(%{"kind" => "cft_swarm"} = args, ctx),
+    do: SwarmTaskRequestTools.send_request(args, ctx)
+
+  def send_request(args, ctx) when is_map(args) do
+    case {Enum.filter(~w(target_ref workspace_id grant_id), &Map.has_key?(args, &1)), args} do
+      {["target_ref"], %{"target_ref" => ref}} when is_binary(ref) ->
+        send_target_ref(ref, args, ctx)
+
+      {["workspace_id"], %{"workspace_id" => id}}
+      when is_binary(id) and not is_map_key(args, "kind") ->
+        send_own(id, args, ctx, :any)
+
+      {["grant_id"], %{"grant_id" => id}} when is_binary(id) and not is_map_key(args, "kind") ->
+        send_grant(args, ctx)
+
+      _mixed_or_none ->
+        {:error, :invalid_task_request}
+    end
+  end
+
+  def send_request(_args, _ctx), do: {:error, :invalid_task_request}
+
+  defp send_target_ref(ref, args, ctx) do
+    case {String.split(ref, ":", parts: 2), args["kind"]} do
+      {["personal_link", workspace_id], kind} when kind in [nil, "personal_link"] ->
+        send_personal_link(workspace_id, args, ctx)
+
+      {["team_workspace", workspace_id], kind} when kind in [nil, "team_workspace"] ->
+        send_own(workspace_id, args, ctx, :team_workspace)
+
+      _unknown_or_mismatched ->
+        {:error, :invalid_task_request}
+    end
+  end
+
+  # `:team_workspace`: only the Team Comma target of an organization's Group.
+  defp send_own(workspace_id, args, ctx, named_as) do
     with {:ok, resolved} <- resolve_requester(ctx),
+         true <-
+           (named_as == :any or match?({:cft, _, _, _}, resolved)) ||
+             {:error, :invalid_task_request},
          {:ok, own} <- own_targets(resolved, ctx),
          true <- Enum.any?(own, &(&1["workspace_id"] == workspace_id)) || {:error, :not_found},
          {:ok, sent} <-
@@ -79,10 +169,13 @@ defmodule CommaWeb.TaskRequestTools do
              send_own_opts(resolved, ctx)
            ) do
       {:ok, %{"status" => "sent", "request_status" => sent["status"], "to" => "own_workspace"}}
+    else
+      {:link_unavailable, guidance} -> {:ok, guidance}
+      other -> other
     end
   end
 
-  def send_request(%{"grant_id" => _grant_id} = args, ctx) do
+  defp send_grant(args, ctx) do
     with {:ok, resolved} <- resolve_requester(ctx),
          {:ok, sent} <-
            TaskRequests.send_request(
@@ -104,14 +197,16 @@ defmodule CommaWeb.TaskRequestTools do
        }}
     else
       {:link_required, _} = link -> link
+      {:link_unavailable, guidance} -> {:ok, guidance}
       {:error, :not_found} -> {:error, :no_grant_for_this_requester}
       other -> other
     end
   end
 
-  def send_request(_args, _ctx), do: {:error, :invalid_task_request}
-
   @doc "The Router of the Workspace a request was sent to reports what its sender gets."
+  def report(%{"request_id" => "srq_" <> _} = args, ctx),
+    do: CommaWeb.SwarmTaskRequestReceipts.report(args, ctx)
+
   def report(%{"request_id" => id, "task_id" => task, "content" => content}, %{group_id: group})
       when is_binary(id) and is_binary(task) and is_binary(content) and content != "" do
     with {:ok, %{"kind" => "agent_task"} = record} <-
@@ -134,6 +229,95 @@ defmodule CommaWeb.TaskRequestTools do
   def attach_task(id, group, task_id, status \\ nil),
     do: TaskRequests.attach_router_task(id, group, task_id, status)
 
+  # A member's own personal Comma, from their organization's Group: its
+  # standard Workspaces, while the organization allows it and the member has a
+  # personal link, a role in the Agent Swarm and an internal conversation.
+  defp personal_link_targets(ctx) do
+    with true <- CftPersonalHandoff.enabled?(),
+         {:ok, sender, _ref, _thread} <- resolve_personal_sender(ctx),
+         true <-
+           sender.allow_cft_to_personal == true and is_binary(sender.personal_comma_user_id) and
+             is_binary(sender.project_role) and sender.audience_scope == :internal_only,
+         {:ok, own} <- TaskRequests.own_targets(%{"id" => sender.personal_comma_user_id}) do
+      Enum.map(own, fn target ->
+        %{
+          "kind" => CftPersonalHandoff.kind(),
+          "target_ref" => CftPersonalHandoff.kind() <> ":" <> target["workspace_id"],
+          # The organization's chat learns nothing of the personal account,
+          # not even its Workspace's name.
+          "workspace" => "Personal Comma",
+          "own" => true,
+          "pays" => "personal",
+          "review" =>
+            "waits for the person's review; its result returns here only once they publish it"
+        }
+      end)
+    else
+      _none -> []
+    end
+  end
+
+  defp send_personal_link(workspace_id, args, ctx) do
+    with true <- CftPersonalHandoff.enabled?() || {:error, :cft_to_personal_unavailable},
+         {:ok, sender, origin_ref, origin_thread_id} <- resolve_personal_sender(ctx),
+         account when is_binary(account) <-
+           sender.personal_comma_user_id || {:error, :personal_link_required},
+         %{} = source <- Keyword.get(source(ctx), :source) || {:error, :requester_unknown},
+         {:ok, chat_link} <- chat_link(sender),
+         snapshot =
+           CftPersonalHandoff.snapshot(source, sender, origin_ref, origin_thread_id, chat_link),
+         :ok <- CftPersonalHandoff.verify(snapshot, account),
+         {:ok, sent} <-
+           TaskRequests.send_own_request(
+             %{"id" => account},
+             workspace_id,
+             %{
+               "content" => args["content"],
+               "title" => args["title"],
+               "client_request_id" => request_key(ctx, args)
+             },
+             source: snapshot
+           ) do
+      {:ok,
+       %{
+         "status" => "sent",
+         "request_status" => sent["status"],
+         "to" => "own_personal_comma",
+         "review" => "It waits for the person's review in their personal Comma."
+       }}
+    end
+  end
+
+  # The organization knew the asker only through their privately confirmed
+  # chat link: the request keeps which one, and stands only while it does.
+  # (the one whose account the organization was asked about).
+  defp chat_link(%{identity_source: :chat_link, chat_link_id: id}) when is_binary(id),
+    do: {:ok, id}
+
+  defp chat_link(%{identity_source: :chat_link}), do: {:error, :chat_link_revoked}
+  defp chat_link(%{identity_source: :organization}), do: {:ok, nil}
+  defp chat_link(_sender), do: {:error, :requester_unknown}
+
+  # The member the chat user is in an organization's Group, for their own
+  # personal Comma (`Comma.Ports.CftBridge.resolve_personal_sender/1`).
+  defp resolve_personal_sender(ctx) do
+    origin = ctx[:trusted_origin] || %{}
+
+    with {:provider_user, connect, subject} <- CommaWeb.TrustedPrincipal.from_origin(origin),
+         {params, origin_ref, origin_thread_id, link_id} <-
+           cft_identity(ctx, origin, connect, subject) do
+      case CftBridge.resolve_personal_sender(params) do
+        {:ok, sender} ->
+          {:ok, Map.put(sender, :chat_link_id, link_id), origin_ref, origin_thread_id}
+
+        {:error, _reason} = error ->
+          error
+      end
+    else
+      _not_cft -> {:error, :not_cft_org}
+    end
+  end
+
   defp resolved_user({:cft, binding, _ref, _thread}), do: %{"id" => binding.comma_user_id}
   defp resolved_user({:comma, user, _ws}), do: user
   defp resolved_user({:personal, user}), do: user
@@ -152,7 +336,16 @@ defmodule CommaWeb.TaskRequestTools do
   defp own_targets({:cft, binding, _ref, _thread}, _ctx) do
     with {:ok, own} <-
            TaskRequests.own_targets(%{"id" => binding.comma_user_id}, org_id: binding.org_id) do
-      {:ok, Enum.filter(own, &(&1["workspace_id"] == binding.team_workspace_id))}
+      {:ok,
+       own
+       |> Enum.filter(&(&1["workspace_id"] == binding.team_workspace_id))
+       |> Enum.map(
+         &Map.merge(&1, %{
+           "kind" => "team_workspace",
+           "target_ref" => "team_workspace:" <> &1["workspace_id"],
+           "pays" => "organization"
+         })
+       )}
     end
   end
 
@@ -232,44 +425,70 @@ defmodule CommaWeb.TaskRequestTools do
     end
   end
 
-  defp maybe_resolve_cft_binding(ctx, origin, connect, subject) do
+  # What the organization is asked to know the chat user by, in a Group that
+  # is no Comma Workspace's: `{params, origin_message_ref, origin_thread_id,
+  # confirmed_link_id}` (the id of the privately confirmed link `params`
+  # names, or `nil`), or `nil` outside an organization.
+  defp cft_identity(ctx, origin, connect, subject) do
     group_id = ctx[:group_id]
 
-    if CftBridge.impl() != nil and is_binary(group_id) and
-         match?({:error, :not_found}, Comma.Workspaces.get_by_group(group_id)) do
-      tenant_id = cft_tenant_id(ctx, origin)
+    with true <- CftBridge.impl() != nil and is_binary(group_id),
+         true <- match?({:error, :not_found}, Comma.Workspaces.get_by_group(group_id)),
+         tenant_id when is_binary(tenant_id) and tenant_id != "" <- cft_tenant_id(ctx, origin) do
+      provider_ctx = origin["provider_context"] || %{}
 
-      if is_binary(tenant_id) and tenant_id != "" do
-        provider_ctx = origin["provider_context"] || %{}
+      origin_message_ref = %{
+        "source_message_id" => origin["source_message_id"],
+        "provider" => origin["provider"],
+        "provider_context" => Map.take(provider_ctx, @source_fields)
+      }
 
-        origin_message_ref = %{
-          "source_message_id" => origin["source_message_id"],
-          "provider" => origin["provider"],
-          "provider_context" => Map.take(provider_ctx, @source_fields)
-        }
+      origin_thread_id =
+        provider_ctx["thread_ts"] || provider_ctx["message_thread_id"] ||
+          provider_ctx["root_message_id"]
 
-        origin_thread_id =
-          provider_ctx["thread_ts"] || provider_ctx["message_thread_id"] ||
-            provider_ctx["root_message_id"]
+      # The organization's identity of the chat user decides; their link
+      # only where it agrees (`BridgeForTeams.ChatIdentity`).
+      # One read: the account the organization is asked about and the link
+      # a request keeps are the same row's.
+      {link_id, link_user, link_confirmed} =
+        case ProviderUserLinks.lookup(connect, subject) do
+          {:ok, %{"id" => id, "user_id" => uid, "confirmed" => confirmed}} -> {id, uid, confirmed}
+          :none -> {nil, nil, false}
+        end
 
-        comma_user_id =
-          case ProviderUserLinks.resolve(connect, subject) do
-            {:ok, uid} -> uid
-            _ -> nil
-          end
+      identity =
+        PrivateProviderLinks.identity_params(group_id, connect, origin["provider"], subject)
 
-        case CftBridge.resolve_member_binding(%{
-               org_salix_tenant_id: tenant_id,
-               comma_user_id: comma_user_id,
-               connect_id: connect,
-               provider: origin["provider"],
-               provider_subject_type:
-                 resolve_provider_subject_type(origin, provider_ctx, subject),
-               subject: subject,
-               group_id: group_id,
-               origin_message_ref: origin_message_ref,
-               origin_thread_id: origin_thread_id
-             }) do
+      params =
+        Map.merge(identity, %{
+          org_salix_tenant_id: tenant_id,
+          comma_user_id: link_user,
+          link_confirmed: link_confirmed,
+          connect_id: connect,
+          provider: origin["provider"],
+          provider_subject_type: resolve_provider_subject_type(origin, provider_ctx, subject),
+          subject: subject,
+          group_id: group_id,
+          origin_message_ref: origin_message_ref,
+          origin_thread_id: origin_thread_id
+        })
+
+      {params, origin_message_ref, origin_thread_id, if(link_confirmed, do: link_id)}
+    else
+      _not_cft -> nil
+    end
+  end
+
+  defp maybe_resolve_cft_binding(ctx, origin, connect, subject) do
+    case cft_identity(ctx, origin, connect, subject) do
+      nil ->
+        :not_cft
+
+      {params, origin_message_ref, origin_thread_id, _link_id} ->
+        subject_type = params.provider_subject_type
+
+        case CftBridge.resolve_verified_member_binding(params) do
           {:ok, %{audience_scope: scope}} when scope != :internal_only ->
             {:cft, {:error, :external_audience_forbidden}}
 
@@ -282,6 +501,14 @@ defmodule CommaWeb.TaskRequestTools do
           {:error, :not_cft_org} ->
             :not_cft
 
+          # Not known to the organization, and no privately confirmed link:
+          # confirm one (an older link is confirmed again).
+          {:error, :link_required} ->
+            {:cft,
+             PrivateProviderLinks.request(ctx, origin, connect, subject,
+               subject_type: sealed_subject_type(subject_type)
+             )}
+
           {:error, :bft_subsystem_unavailable} ->
             # Fail closed: never downgrade an org/CFT group into the personal domain when BFT is unreachable.
             {:cft, {:error, :bft_subsystem_unavailable}}
@@ -289,13 +516,12 @@ defmodule CommaWeb.TaskRequestTools do
           {:error, reason} ->
             {:cft, {:error, reason}}
         end
-      else
-        :not_cft
-      end
-    else
-      :not_cft
     end
   end
+
+  # A subject type worth keeping on a link: one an organization identity has.
+  defp sealed_subject_type(type) when type in ~w(open_id union_id user_id), do: type
+  defp sealed_subject_type(_type), do: nil
 
   defp resolve_provider_subject_type(origin, provider_ctx, subject) do
     case Map.fetch(origin, "provider_subject_type") do
@@ -400,8 +626,9 @@ defmodule CommaWeb.TaskRequestTools do
     end
   end
 
-  # `{:ok, user}`, `{:link_required, link}` for an unlinked chat user (the
-  # tool waits for it, `SalixAgent.Tools.TaskRequests`), or an error.
+  # `{:ok, user}`, `{:link_required, link}` for an unlinked chat user sent a
+  # private link (the tool waits for it, `SalixAgent.Tools.TaskRequests`),
+  # `{:link_unavailable, guidance}` when none can be sent, or an error.
   defp requester(ctx) do
     origin = ctx[:trusted_origin] || %{}
 
@@ -421,23 +648,16 @@ defmodule CommaWeb.TaskRequestTools do
             {:ok, %{"id" => user_id}}
 
           :none ->
-            about = chat_account(ctx, origin, connect, subject)
-
-            with {:ok, pending} <-
-                   ProviderUserLinks.start(
-                     provider(origin),
-                     connect,
-                     subject,
-                     get_in(origin, ["provider_context", "sender_name"]) || about["name"],
-                     about
-                   ),
-                 do:
-                   {:link_required,
-                    %{
-                      "link_id" => pending["id"],
-                      "link_url" => link_url(pending["token"]),
-                      "expires_at" => pending["expires_at"]
-                    }}
+            PrivateProviderLinks.request(ctx, origin, connect, subject,
+              subject_type:
+                sealed_subject_type(
+                  resolve_provider_subject_type(
+                    origin,
+                    origin["provider_context"] || %{},
+                    subject
+                  )
+                )
+            )
         end
 
       {:comma_user, subject} ->
@@ -472,7 +692,7 @@ defmodule CommaWeb.TaskRequestTools do
            [
              ctx[:group_id],
              origin["source_message_id"] || origin["message_id"],
-             args["grant_id"] || args["workspace_id"],
+             args["grant_id"] || args["workspace_id"] || args["target_ref"],
              args["content"]
            ],
            "\n"
@@ -480,11 +700,4 @@ defmodule CommaWeb.TaskRequestTools do
        )
        |> Base.url_encode64(padding: false))
   end
-
-  defp provider(origin), do: origin["provider"] || "chat"
-
-  defp link_url(token),
-    do:
-      String.trim_trailing(SystemsRuntime.fetch_env!(:comma_web, :web_cookie_origin), "/") <>
-        @link_path <> token
 end

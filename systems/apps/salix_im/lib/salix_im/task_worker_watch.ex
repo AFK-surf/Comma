@@ -52,8 +52,9 @@ defmodule SalixIM.TaskWorkerWatch do
       one Router notification (`task_worker_stopped`). Both are appended
       with epoch-keyed idempotency keys, so a crash between the decision
       and the append cannot double-send, and a restarted actor recomputes
-      the same decision from the Messages alone. No state is kept outside
-      the Conversation.
+      the same decision from the Messages and the Task's
+      `metadata.task_loop_quiet` (below). No state is kept outside the
+      Conversation.
     * The reminder records the activity `version` of the stop it answered.
       Escalation to the Router requires a stop with a different version:
       the Worker stopped again after the reminder. A restarted actor that
@@ -69,6 +70,21 @@ defmodule SalixIM.TaskWorkerWatch do
       people's Messages give the Worker its work, and a Router note (such as
       a forwarded run result) asks for no reply. A failed Loop read counts as
       running.
+    * A Loop's run wake that the Worker settled on purpose with
+      `end_turn(outcome: "done", no_reply: true)`, in an activation that held
+      only such wakes of this Task, owes no result: the Worker checked and had
+      nothing to report. The Round reports it through the Loop's Task owner
+      port (`SalixAgent.Loops.TaskOwner.quiet/4`), and the Task's owner
+      records the settled wake's `seq` per Worker in the Task's
+      `metadata.task_loop_quiet` (`SalixIM.ConversationActor`). It counts
+      only while every delegation after the Worker's last result, and after
+      the last `task_worker_stopped` for that Worker, is such a wake at or
+      below that `seq`: a person's Message, the Router's command, a lifecycle
+      notice of the Loop or a later wake still owes a result, and a failed
+      write leaves the stop to the reminder as before. A delegation the
+      Router was already told about does not block later quiet runs. The
+      record is Conversation state, so a restarted actor decides the same; it
+      is metadata, not a Message, so it is delivered to and shown to no one.
     * Only `status == "active"` Tasks are watched; a Task the Router has
       already moved on from is left alone.
     * A Worker's child Task that reports to its parent Task
@@ -117,6 +133,7 @@ defmodule SalixIM.TaskWorkerWatch do
   @nudge_type "task_worker_nudge"
   @notify_type "task_worker_stopped"
   @status_type "task_status_pending"
+  @quiet_key "task_loop_quiet"
   @max_attempts 5
   @retry_base_ms 2_000
 
@@ -153,6 +170,23 @@ defmodule SalixIM.TaskWorkerWatch do
   def notify_type, do: @notify_type
   @doc false
   def status_type, do: @status_type
+
+  @doc false
+  def quiet_key, do: @quiet_key
+
+  @doc false
+  # A Loop run wake the Worker may settle silently: the Task's
+  # `task_loop_wake` Message, but not a lifecycle notice of its Loop
+  # (`loop:<id>:lifecycle:...`, paused, exited or failed), which the Worker
+  # reports in the Task (`SalixIM.TaskLoop`).
+  def quiet_wake?(%{"actor_type" => "system", "source_message_id" => source} = message)
+      when is_binary(source) do
+    get_in(message, ["metadata", "message_type"]) == "task_loop_wake" and
+      match?(["loop", _loop_id, _dedup], String.split(source, ":", parts: 3)) and
+      not match?(["loop", _loop_id, "lifecycle:" <> _], String.split(source, ":", parts: 3))
+  end
+
+  def quiet_wake?(_message), do: false
 
   @doc false
   def grace_ms do
@@ -504,7 +538,8 @@ defmodule SalixIM.TaskWorkerWatch do
         worker_participant_id: worker.participant_id,
         worker_agent_id: worker.agent_id,
         primary?: worker.primary?,
-        loop_router_agent_id: if(loop_runs?, do: state.delegator_agent_id)
+        loop_router_agent_id: if(loop_runs?, do: state.delegator_agent_id),
+        quiet_seq: get_in(conversation, ["metadata", @quiet_key, worker.participant_id])
       }
 
       state = retry_unsubscribed_workers(state)
@@ -798,6 +833,26 @@ defmodule SalixIM.TaskWorkerWatch do
       end
     end
 
+    # Every delegation since the Worker's last result, or since the Router
+    # was last told this Worker stopped, is a Loop run wake that the Worker
+    # settled silently, up to the latest one (the epoch).
+    quiet_seq = Map.get(ids, :quiet_seq)
+
+    quiet? = fn ->
+      settled_floor =
+        messages
+        |> Enum.filter(
+          &(replied?.(&1) or (watch_type.(&1) == @notify_type and for_this_worker?.(&1)))
+        )
+        |> Enum.map(seq)
+        |> Enum.max(fn -> 0 end)
+
+      is_integer(quiet_seq) and latest_delegation != nil and quiet_seq >= epoch and
+        delegations
+        |> Enum.filter(&(seq.(&1) > settled_floor))
+        |> Enum.all?(&quiet_wake?/1)
+    end
+
     cond do
       # Nothing given, nothing published: the Worker owes no result.
       delegations == [] and not Enum.any?(messages, by_worker?) ->
@@ -805,6 +860,9 @@ defmodule SalixIM.TaskWorkerWatch do
 
       since.(replied?) ->
         review(messages, epoch, replied?, seq, primary?)
+
+      quiet?.() ->
+        :none
 
       since.(&(watch_type.(&1) == @notify_type and for_this_worker?.(&1))) ->
         :none

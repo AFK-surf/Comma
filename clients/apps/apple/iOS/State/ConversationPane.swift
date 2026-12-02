@@ -749,7 +749,8 @@ final class ConversationPane {
     /// Follows the Group's label catalog (the core's `taskLabels`), once the Task details first open.
     func loadLabelCatalog() async {
         guard let store, labelWatch == nil, isTask else { return }
-        let updates = store.core.subscribe(["topic": "taskLabels", "group": workspace.groupID]) { value -> [TaskLabel]? in
+        let catalogGroup = store.workspace?.groupID ?? workspace.groupID
+        let updates = store.core.subscribe(["topic": "taskLabels", "group": catalogGroup]) { value -> [TaskLabel]? in
             CoreJSON(value: (value as? NSDictionary)?.object("catalog")).decode(TaskLabelCatalog.self)?.labels
         }
         labelWatch = Task { [weak self] in

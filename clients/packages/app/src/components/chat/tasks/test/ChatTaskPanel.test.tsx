@@ -129,6 +129,7 @@ describe("chat task panel", () => {
   it("settles an arriving row only from its own reveal animation", async () => {
     const task: ChatCreatedTask = {
       archiveVersion: 7,
+      groupId: "grp_1",
       conversationId: "cnv_task_arrival",
       messageId: "msg_a1",
       needsAttention: false,
@@ -195,6 +196,7 @@ describe("chat task panel", () => {
   it("settles an arriving row when its reveal animation is cancelled", async () => {
     const task: ChatCreatedTask = {
       archiveVersion: undefined,
+      groupId: "grp_1",
       conversationId: "cnv_task_cancelled_arrival",
       messageId: "msg_a1",
       needsAttention: false,
@@ -225,6 +227,7 @@ describe("chat task panel", () => {
     const user = userEvent.setup();
     const runningTask: ChatCreatedTask = {
       archiveVersion: undefined,
+      groupId: "grp_1",
       conversationId: "cnv_task_active",
       messageId: "msg_a1",
       needsAttention: false,
@@ -303,6 +306,7 @@ describe("chat task panel", () => {
     const onOpen = vi.fn();
     const loopA: ChatCreatedTask = {
       archiveVersion: undefined,
+      groupId: "grp_1",
       conversationId: "cnv_loop_1",
       messageId: undefined,
       needsAttention: false,
@@ -861,6 +865,7 @@ describe("chat task panel", () => {
     ];
     const reviewTask: ChatCreatedTask = {
       archiveVersion: undefined,
+      groupId: "grp_1",
       conversationId: "cnv_review_1",
       messageId: "msg_a2",
       needsAttention: true,
@@ -873,6 +878,7 @@ describe("chat task panel", () => {
     };
     const runningTask: ChatCreatedTask = {
       archiveVersion: undefined,
+      groupId: "grp_1",
       conversationId: "cnv_run_1",
       messageId: "msg_a3",
       needsAttention: false,
@@ -917,6 +923,7 @@ describe("chat task panel", () => {
     const user = userEvent.setup();
     const running: ChatCreatedTask = {
       archiveVersion: undefined,
+      groupId: "grp_1",
       conversationId: "cnv_run",
       messageId: undefined,
       needsAttention: false,
@@ -929,6 +936,7 @@ describe("chat task panel", () => {
     };
     const loop: ChatCreatedTask = {
       archiveVersion: undefined,
+      groupId: "grp_1",
       conversationId: "cnv_loop",
       messageId: undefined,
       needsAttention: false,
@@ -1049,6 +1057,7 @@ describe("chat task panel", () => {
         items={[
           {
             archiveVersion: undefined,
+            groupId: "grp_1",
             conversationId: "cnv_task_paused",
             messageId: undefined,
             needsAttention: false,
@@ -1082,6 +1091,7 @@ describe("chat task panel", () => {
         items={[
           {
             archiveVersion: undefined,
+            groupId: "grp_1",
             conversationId: "cnv_task_loop_active",
             messageId: undefined,
             needsAttention: false,
@@ -1117,6 +1127,7 @@ describe("chat task panel", () => {
     const user = userEvent.setup();
     const task: ChatCreatedTask = {
       archiveVersion: undefined,
+      groupId: "grp_1",
       conversationId: "cnv_task_split",
       messageId: "msg_a1",
       needsAttention: false,
@@ -1160,6 +1171,7 @@ describe("chat task panel", () => {
     const onReveal = vi.fn();
     const task: ChatCreatedTask = {
       archiveVersion: 7,
+      groupId: "grp_1",
       conversationId: "cnv_task_archive",
       messageId: "msg_a1",
       needsAttention: false,

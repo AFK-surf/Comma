@@ -25,6 +25,7 @@ defmodule SalixIM.ProviderConnects.Members do
   Project (owner decision, Jinfei Yang, 2026-11-14; `docs/architecture/DOMAIN_CONCEPTS.md`).
   """
 
+  alias SalixIM.ChatPresence
   alias SalixIM.GroupDirectory
   alias SalixIM.ConnectPeople
   alias SalixStore.{CasRecord, Keys}
@@ -62,9 +63,19 @@ defmodule SalixIM.ProviderConnects.Members do
 
   @doc "Sets the connect's member scope. Returns the connect's public shape."
   def set_scope(tenant_id, group_id, connect_id, scope) when scope in @scopes do
-    write(tenant_id, group_id, connect_id, fn rec, _now ->
-      {:ok, Map.put(rec, "member_scope", scope)}
-    end)
+    write(
+      tenant_id,
+      group_id,
+      connect_id,
+      fn rec, _now ->
+        next = Map.put(rec, "member_scope", scope)
+
+        if member_scope(rec) != scope,
+          do: {:ok, ChatPresence.bump_config_version(next)},
+          else: {:ok, next}
+      end,
+      &ChatPresence.member_scope_changed/1
+    )
   end
 
   def set_scope(_tenant_id, _group_id, _connect_id, _scope), do: {:error, :invalid_member_scope}
@@ -148,7 +159,7 @@ defmodule SalixIM.ProviderConnects.Members do
 
   # ---------------------------------------------------------------------------
 
-  defp write(tenant_id, group_id, connect_id, change) do
+  defp write(tenant_id, group_id, connect_id, change, on_commit \\ fn _ -> :ok end) do
     with {:ok, _group} <- GroupDirectory.get_group(group_id, tenant_id),
          {:ok, _connect} <- connect(tenant_id, group_id, connect_id) do
       key = Keys.ctl_im_connect(group_id, connect_id)
@@ -173,8 +184,12 @@ defmodule SalixIM.ProviderConnects.Members do
         )
 
       case result do
-        {:ok, rec} -> {:ok, SalixIM.ProviderConnects.connect_public(rec)}
-        other -> other
+        {:ok, rec} ->
+          on_commit.(rec)
+          {:ok, SalixIM.ProviderConnects.connect_public(rec)}
+
+        other ->
+          other
       end
     end
   end

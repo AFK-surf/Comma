@@ -313,6 +313,22 @@ defmodule SalixAgent.EventArchive.Emit do
     ArgumentError -> nil
   end
 
+  @doc """
+  Boundary 3 for an external runtime (a CMFT station): the provider response
+  ran on the station, which reports only its raw usage counts for the turn.
+  Identity is explicit: the agent and session the turn belonged to.
+  """
+  def external_usage(agent_id, session_id, usage) when is_map(usage) do
+    safe(fn ->
+      record(:llm_response, %{"kind" => "external_usage", "usage" => usage},
+        agent_id: agent_id,
+        session_id: session_id,
+        tenant_id: tenant_from_agent(agent_id),
+        round_id: nil
+      )
+    end)
+  end
+
   @doc "Boundary 6 — what the loop sent to a user-visible surface."
   def egress(context, session_id, payload, reservation \\ nil) do
     safe(fn -> record(:egress, payload, from_context(context, session_id), reservation) end)

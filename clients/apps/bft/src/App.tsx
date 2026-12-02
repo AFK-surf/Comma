@@ -1,3 +1,4 @@
+import { SettingsBillingPage } from "./SettingsBillingPage";
 import {
   createContext,
   useCallback,
@@ -953,6 +954,16 @@ function OrgSettings({
 
   const t = messages.settings;
   switch (page) {
+    case "billing":
+      return (
+        <OrgRoute title={messages.billing.title}>
+          {(context) =>
+            adminPage(context, "settings", org, (ready) => (
+              <SettingsBillingPage org={org} swarms={ready.projects} />
+            ))
+          }
+        </OrgRoute>
+      );
     case "general":
       return <GeneralSettingsRoute key={org} org={org} page={page} />;
     case "models":

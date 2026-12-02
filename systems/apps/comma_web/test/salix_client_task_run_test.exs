@@ -613,6 +613,8 @@ defmodule CommaWeb.SalixClientTaskRunTest do
         transport_id: "tr-" <> sf_device
       )
 
+    {:ok, _} = SalixStore.StillfailStations.ensure(f.tenant, f.group, sf_device)
+
     sf_conv = task!(f, %{"runs_on" => %{"kind" => "station", "device_id" => sf_device}})
     mac_conv = task!(f, %{"runs_on" => %{"kind" => "station", "device_id" => other_device}})
     cloud_conv = task!(f, %{})

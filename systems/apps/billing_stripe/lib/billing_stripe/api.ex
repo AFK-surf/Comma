@@ -33,7 +33,18 @@ defmodule BillingStripe.API do
   @callback release_subscription_schedule(binary(), map(), keyword()) ::
               {:ok, term()} | {:error, term()}
   @callback preview_invoice(map(), keyword()) :: {:ok, term()} | {:error, term()}
-  @optional_callbacks update_subscription: 3,
+  @callback create_setup_intent(map(), keyword()) :: {:ok, term()} | {:error, term()}
+  @callback create_payment_intent(map(), keyword()) :: {:ok, term()} | {:error, term()}
+  @callback retrieve_payment_method(binary(), map(), keyword()) ::
+              {:ok, term()} | {:error, term()}
+  @callback update_customer(binary(), map(), keyword()) :: {:ok, term()} | {:error, term()}
+  @callback retrieve_customer(binary(), map(), keyword()) :: {:ok, term()} | {:error, term()}
+  @optional_callbacks create_setup_intent: 2,
+                      create_payment_intent: 2,
+                      retrieve_payment_method: 3,
+                      update_customer: 3,
+                      retrieve_customer: 3,
+                      update_subscription: 3,
                       create_subscription_schedule: 2,
                       update_subscription_schedule: 3,
                       release_subscription_schedule: 3,

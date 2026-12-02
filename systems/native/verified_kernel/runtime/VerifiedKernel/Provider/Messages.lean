@@ -30,6 +30,53 @@ value for calls the model did not make. -/
 def geminiCallExtra : Term :=
   obj [("google", obj [("thought_signature", b "skip_thought_signature_validator")])]
 
+/-! ## Bounded call ids
+
+OpenAI Responses refuses a `call_id` longer than 64 characters. A stored call id over that size
+goes to every provider as a digest of itself. A shorter id goes as it is, so no id that a
+provider issued changes. The digest depends on the id alone: a call and its result still pair,
+and a later message never changes an earlier id, so the cached prefix holds. Only the outbound
+copy changes; the transcript keeps the stored id. -/
+
+def maxCallIdSize : Nat := 64
+
+/-- The id that a provider gets for the stored call id `id`. -/
+def boundedCallId (id : Term) : Term :=
+  match id with
+  | .binary raw =>
+    if raw.size ≤ maxCallIdSize then id else
+      .binary ("call_".toUTF8 ++ ((ByteDigest.base64Url (ByteDigest.sha256Bytes raw).toList).take 24).toByteArray)
+  | _ => id
+
+/-- `m` with `f` at `key`, under its text key and its atom key. -/
+def mapAt (key : String) (f : Term → Term) (m : Term) : Term :=
+  match m with
+  | .map entries =>
+    let atomKey := a key
+    let textKey := b key
+    .map (entries.map fun (k, v) => if k == atomKey || k == textKey then (k, f v) else (k, v))
+  | _ => m
+
+def mapItems (f : Term → Term) : Term → Term
+  | .list xs => .list (xs.map f)
+  | value => value
+
+def mapKeys (f : Term → Term) : Term → Term
+  | .map entries => .map (entries.map fun (k, v) => (f k, v))
+  | value => value
+
+/-- `m` with `boundedCallId` at each call id that a request reads: the call that `m` answers,
+its calls, its stored Responses items, and the call extras and reasoning details that follow
+its calls. -/
+def boundedCallIds (m : Term) : Term :=
+  mapAt "provider_meta"
+    (fun metadata =>
+      mapAt "chat_message_extra" (mapAt "reasoning_details" (mapItems (mapAt "id" boundedCallId)))
+        (mapAt callExtraKey (mapKeys boundedCallId)
+          (mapAt "responses_items" (mapItems (mapAt "call_id" boundedCallId)) metadata)))
+    (mapAt "tool_calls" (mapItems (mapAt "id" boundedCallId))
+      (mapAt "tool_use_id" boundedCallId (mapAt "tool_call_id" boundedCallId m)))
+
 /-! ## Runtime messages after the leading context run
 
 For Chat and Responses, a runtime message after the leading context run
@@ -149,11 +196,28 @@ def conversationTurn (m : Term) : KernelM Bool := do
   if role != b "assistant" then return false
   return !(items (field m "tool_calls")).isEmpty || !missing (← str (coalesce [field m "content", b ""]))
 
+/-- A tool result, or an assistant message with calls or text: a message that a
+request sends and that is not a user turn. -/
+def opensWithoutUser (m : Term) : Bool :=
+  openaiRole m == b "tool" || (openaiRole m == b "assistant" &&
+    !((items (field m "tool_calls")).isEmpty && missing (field m "content")))
+
+/-- Whether the loop output holds context with text: a runtime message, or a
+system or summary message with content. Before the first call or turn, the
+output holds only the leading run and messages that send nothing, so this is
+the end-of-loop context check. A pure check of the loop state, so the loop body
+reads neither the history nor the host. -/
+def holdsContext (out : List Term) : Bool :=
+  out.any fun x => openaiRole x == b "runtime" ||
+    (member (openaiRole x) ["system", "summary"] && !missing (field x "content"))
+
 /-- Replace system-authored messages after the leading context run with
 synthetic calls. A runtime message that arrives while
 a tool batch still waits for results follows that batch, so every call keeps
 its results adjacent. Blank system-authored messages are dropped. Without a
-conversation turn, a placeholder user turn follows the leading context.
+conversation turn, a placeholder user turn ends a request with context or a
+call. The placeholder stays in front of the first reply or tool result, so each
+later request keeps the user turn that the first request sent.
 Responses (`reminders := false`) converts only runtime messages. -/
 def syntheticRuntime (messages : List Term) (reminders : Bool := true) (system : Bool := false) :
     KernelM (List Term) := do
@@ -196,6 +260,11 @@ def syntheticRuntime (messages : List Term) (reminders : Bool := true) (system :
       if pending.isEmpty then out := pair ++ out else queued := pair ++ queued
       continue
     if system && member role ["user", "tool"] && after then out := systemReply :: out
+    -- The first reply or result follows the placeholder turn that ended its
+    -- request, under the end-of-loop condition. Zhipu refuses a request with no
+    -- user message. Without context or a call, no request sent that turn.
+    out := if reminders && !turn && opensWithoutUser m && (calls || holdsContext out) then
+      placeholderUser :: out else out
     if ← conversationTurn m then turn := true
     if role == b "tool" then
       out := m :: out
@@ -215,8 +284,7 @@ def syntheticRuntime (messages : List Term) (reminders : Bool := true) (system :
   if turn || !reminders then return result
   let hasContext := (← leading.mapM Content.systemText).any (· != b "")
   if !hasContext && !calls then return result
-  let placeholder := obj [("role", b "user"), ("content", b placeholderTurn)]
-  return leading ++ placeholder :: result.drop leading.length
+  return result ++ [placeholderUser]
 
 /-- An assistant record of a settled `end_turn` keeps no calls; its
 `provider_meta.settled_call` holds the call and its result. Each such record
@@ -443,12 +511,12 @@ structure WireIds where
   /-- The next suffix to try. -/
   suffix : Nat := 2
 
-/-- The first `id__n`, from `n` on, that no call uses. The candidates differ and outnumber the
-issued ids, so the fuel does not run out. -/
+/-- The first `id__n`, from `n` on, that no call uses, bounded as `boundedCallId` bounds a
+stored id. The candidates differ and outnumber the issued ids, so the fuel does not run out. -/
 def freeWireId (issued : Std.HashSet CallKey) (id : Term) : Nat → Nat → KernelM (Term × Nat)
   | _, 0 => fail "invalid_term"
   | n, fuel + 1 => do
-    let wireId ← cat [id, b "__", b (toString n)]
+    let wireId := boundedCallId (← cat [id, b "__", b (toString n)])
     if issued.contains ⟨wireId⟩ then freeWireId issued id (n + 1) fuel else pure (wireId, n + 1)
 
 /-- The wire id of one call. A provider id that a call already uses takes a free suffix. -/

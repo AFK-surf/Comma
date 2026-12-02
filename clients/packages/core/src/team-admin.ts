@@ -138,6 +138,8 @@ const overviewSchema = lazySchema(() =>
               granted_credits: credits.optional(),
               used_credits: credits.optional(),
               remaining_credits: credits.optional(),
+              expiring_credits: credits.optional(),
+              prepaid_credits: credits.optional(),
               default_member_cap_credits: credits.optional(),
             })
             .strip()

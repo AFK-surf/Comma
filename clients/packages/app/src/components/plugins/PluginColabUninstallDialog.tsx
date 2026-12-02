@@ -40,7 +40,7 @@ export function PluginColabUninstallDialog({
         <p className="m-0 text-sm text-primary">
           {messages.plugins_colab_uninstall_description()}
         </p>
-        <div className="flex flex-col gap-xs border-t border-secondary pt-md">
+        <div className="flex flex-col gap-xs">
           <p className="m-0 text-xs text-tertiary">
             {messages.plugins_colab_uninstall_revoke_hint()}
           </p>

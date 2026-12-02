@@ -5,7 +5,7 @@ import type { TeamAdminValue, TeamOrgRole } from "@comma/core-client";
 import { formatDate, type CommaLocale } from "@comma/i18n";
 import type { useCommaMessages } from "@comma/i18n/react";
 import { Button } from "@comma/ui/components/Button";
-import type { BadgeColor } from "@comma/ui/components/Badge";
+import { ArrowUpRightIcon } from "@comma/ui/components/icons";
 import type {
   SettingsPanelItem,
   SettingsPanelSection,
@@ -49,6 +49,7 @@ export function formatCredits(locale: string, credits: number): string {
   return new Intl.NumberFormat(locale, {
     style: "currency",
     currency: "USD",
+    currencyDisplay: "narrowSymbol",
     minimumFractionDigits: credits % 1_000_000 === 0 ? 0 : 2,
     maximumFractionDigits: 2,
   }).format(credits / 1_000_000);
@@ -69,10 +70,25 @@ export function formatDay(
     : null;
 }
 
-/** A value read off the org, right-aligned in the row's control edge; numbers line up in a column. */
-export function TeamFact({ children }: { children: ReactNode }) {
+/**
+ * A value read off the org, right-aligned in the row's control edge; numbers line up in a column. `primary` for the
+ * amount a meter row measures, quiet otherwise.
+ */
+export function TeamFact({
+  children,
+  primary = false,
+}: {
+  children: ReactNode;
+  primary?: boolean;
+}) {
   return (
-    <span className="max-w-72 truncate text-sm text-tertiary tabular-nums">
+    <span
+      className={
+        primary
+          ? "max-w-72 truncate text-sm text-primary tabular-nums"
+          : "max-w-72 truncate text-sm text-tertiary tabular-nums"
+      }
+    >
       {children}
     </span>
   );
@@ -93,29 +109,34 @@ export function factItem(
   };
 }
 
-export function statusItem(
-  id: string,
-  title: string,
-  status: { label: string; color: BadgeColor },
-  extra: Pick<SettingsPanelItem, "description" | "keywords"> = {}
-): SettingsPanelItem {
-  return { id, title, ...extra, status };
-}
-
-/** Used against a total, as Usage and billing draws it: a thin bar that turns red once nothing is left. */
-export function TeamMeterBar({ used, total }: { used: number; total: number }) {
+/**
+ * Used against a total: a thin bar on a visible track. Credits are spent once used reaches the total (red); seats
+ * (`limit: "seats"`) are only full there (amber) and over the limit past it (red).
+ */
+export function TeamMeterBar({
+  used,
+  total,
+  limit = "credits",
+}: {
+  used: number;
+  total: number;
+  limit?: "credits" | "seats";
+}) {
   const percent = total > 0 ? Math.min(100, Math.round((used / total) * 100)) : 0;
-  const exhausted = total > 0 && used >= total;
+  const over = total > 0 && (limit === "seats" ? used > total : used >= total);
+  const full = !over && total > 0 && used >= total;
   return (
     <div
       aria-hidden="true"
-      className="h-1.5 w-full overflow-hidden rounded-full bg-secondary"
+      className="h-1.5 w-full overflow-hidden rounded-full bg-quaternary"
     >
       <div
         className={
-          exhausted
+          over
             ? "h-full rounded-full bg-error-solid"
-            : "h-full rounded-full bg-brand-solid"
+            : full
+              ? "h-full rounded-full bg-warning-solid"
+              : "h-full rounded-full bg-brand-solid"
         }
         style={{ width: `${percent}%` }}
       />
@@ -123,18 +144,31 @@ export function TeamMeterBar({ used, total }: { used: number; total: number }) {
   );
 }
 
-/** A row that states an amount used of a total (`value`, in the control edge) with its bar under it. */
+/**
+ * A row that states an amount used of a total (`value`, in the control edge) with its bar under it. `action` is a
+ * labelled button before the amount, for what fixes a limit that ran out.
+ */
 export function meterItem(
   id: string,
   title: string,
   value: string,
   used: number,
   total: number,
-  extra: Pick<SettingsPanelItem, "description" | "keywords"> = {}
+  {
+    limit,
+    action,
+    ...extra
+  }: Pick<SettingsPanelItem, "description" | "keywords" | "action"> & {
+    limit?: "credits" | "seats";
+  } = {}
 ): SettingsPanelItem {
   return {
-    ...factItem(id, title, value, extra),
-    content: <TeamMeterBar total={total} used={used} />,
+    id,
+    title,
+    ...extra,
+    ...(action ? { action } : {}),
+    control: { type: "custom", content: <TeamFact primary>{value}</TeamFact> },
+    content: <TeamMeterBar limit={limit ?? "credits"} total={total} used={used} />,
   };
 }
 
@@ -142,46 +176,39 @@ export function openExternal(url: string) {
   void openNativePlatformExternalUrl(url).catch(() => undefined);
 }
 
-/** The CFT console, for what Comma does not edit yet. None when the server has no console address. */
-export function consoleSection(
-  ctx: TeamSettingsContext,
-  id: string,
+/** The server's error code of a failed write, if it sent one. */
+export const codeOf = (error: unknown): string | undefined =>
+  typeof error === "object" && error !== null && "code" in error
+    ? String((error as { code: unknown }).code)
+    : undefined;
+
+/** What a refused write of the org says, for the codes every tab shares. */
+export function teamWriteError(m: Messages, code: string | undefined): string {
+  return code === "insufficient_role" || code === "forbidden"
+    ? m.team_settings_save_forbidden()
+    : m.team_settings_save_failed();
+}
+
+/**
+ * The CFT console, for what Comma does not edit yet: a quiet link opposite the page title (the category's
+ * `titleAction`). None when the server has no console address.
+ */
+export function consoleTitleAction(
+  m: Messages,
   url: string | null | undefined,
-  copy: { title?: string; description?: string; label?: string } = {}
-): SettingsPanelSection[] {
-  const { m } = ctx;
-  if (!url) return [];
-  // A member's console shows the org, not its billing or SSO.
-  const admin = ctx.value?.overview?.general.my_role !== "member";
-  return [
-    {
-      id: `${id}.console`,
-      title: "",
-      items: [
-        {
-          id: `${id}.console.open`,
-          title: copy.title ?? m.team_settings_console_title(),
-          description:
-            copy.description ??
-            (admin
-              ? m.team_settings_console_description()
-              : m.team_settings_console_member_description()),
-          control: {
-            type: "custom",
-            content: (
-              <Button
-                hierarchy="secondary-gray"
-                onPress={() => openExternal(url)}
-                size="sm"
-              >
-                {copy.label ?? m.team_settings_open_console()}
-              </Button>
-            ),
-          },
-        },
-      ],
-    },
-  ];
+  label: string = m.team_settings_open_console()
+): ReactNode {
+  if (!url) return undefined;
+  return (
+    <Button
+      hierarchy="link-gray"
+      iconTrailing={<ArrowUpRightIcon className="size-4" />}
+      onPress={() => openExternal(url)}
+      size="sm"
+    >
+      {label}
+    </Button>
+  );
 }
 
 /**
@@ -203,7 +230,7 @@ export function teamStateSections(
           {
             id: `${id}.loading.row`,
             title: m.team_settings_loading(),
-            status: { label: m.team_settings_loading(), color: "gray", loading: true },
+            status: { label: m.common_loading(), color: "gray", loading: true },
           },
         ],
       },
@@ -224,14 +251,7 @@ export function teamStateSections(
           title: forbidden
             ? m.team_settings_load_forbidden()
             : m.team_settings_load_failed(),
-          control: {
-            type: "custom",
-            content: (
-              <Button hierarchy="secondary-gray" onPress={ctx.refresh} size="sm">
-                {m.common_retry()}
-              </Button>
-            ),
-          },
+          control: { type: "button", label: m.common_retry(), onPress: ctx.refresh },
         },
       ],
     },

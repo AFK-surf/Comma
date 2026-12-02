@@ -78,6 +78,15 @@ theorem Prepends.append_cons_cons {α : Type} (d : List α) (x y : α) (xs : Lis
 theorem Prepends.cons_append_cons {α : Type} (x : α) (d : List α) (y : α) (xs : List α) :
     Prepends (x :: (d ++ y :: xs)) xs := ⟨x :: d ++ [y], by simp⟩
 
+theorem Prepends.cons_cons_cons {α : Type} (x y z : α) (xs : List α) : Prepends (x :: y :: z :: xs) xs :=
+  ⟨[x, y, z], rfl⟩
+
+theorem Prepends.append_cons_cons_cons {α : Type} (d : List α) (x y z : α) (xs : List α) :
+    Prepends (d ++ x :: y :: z :: xs) xs := ⟨d ++ [x, y, z], by simp⟩
+
+theorem Prepends.cons_append_cons_cons {α : Type} (x : α) (d : List α) (y z : α) (xs : List α) :
+    Prepends (x :: (d ++ y :: z :: xs)) xs := ⟨x :: d ++ [y, z], by simp⟩
+
 /-- An element of a synthetic runtime call pair, or a placement turn. -/
 def Synthetic (y : Term) : Prop :=
   (∃ m id reminder j ys k, runtimeCall m id reminder j = .ok (ys, k) ∧ y ∈ ys) ∨
@@ -274,6 +283,9 @@ macro_rules
         | exact Prepends.cons_cons _ _ _
         | exact Prepends.append_cons_cons _ _ _ _
         | exact Prepends.cons_append_cons _ _ _ _
+        | exact Prepends.cons_cons_cons _ _ _ _
+        | exact Prepends.append_cons_cons_cons _ _ _ _ _
+        | exact Prepends.cons_append_cons_cons _ _ _ _ _
       all_goals try (syn_pending; done)
       all_goals try (syn_queued; done)
       all_goals try ((intro t; first | rfl | exact t); done)

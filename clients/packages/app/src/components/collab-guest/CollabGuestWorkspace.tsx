@@ -43,7 +43,8 @@ import {
 
 // The thread addresses the conversation it renders; a guest's page has only its link.
 const GUEST_SCOPE = "collab-guest";
-const MENTION_COMMA = /(^|\s)@comma\b/i;
+const MENTION_COMMA =
+  /(?:^|[\s\p{P}\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}])@(?:comma|worker)(?![A-Za-z0-9_])/iu;
 const noop = () => {};
 
 /** Saves the file at `href` under `name`, as a link with `download` would. */
@@ -194,8 +195,8 @@ export function CollabGuestWorkspace({
     [client, messagesList, sessionToken]
   );
 
-  // Comma answers a guest only when named: the guest's own newest line that did not name it gets one chip that does,
-  // as in the app. Not while Comma is replying, nor once the host closed the Task.
+  // Unmentioned guest lines are evaluated asynchronously by the pre-wake gate; keep the chip on the guest's own
+  // newest unmentioned line as an immediate fallback, except while sending or once the host closed the Task.
   const lastMessage = messagesList
     .filter((message) => message.role !== "system")
     .at(-1);

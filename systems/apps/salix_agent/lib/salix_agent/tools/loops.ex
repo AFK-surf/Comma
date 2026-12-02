@@ -23,7 +23,7 @@ defmodule SalixAgent.Tools.Loops do
   (`SalixAgent.Loops.scope/1`). Another scope's Loop reads as missing.
   """
 
-  alias SalixAgent.Loops
+  alias SalixAgent.{FileBackend, Loops}
 
   @default_artifact_path "/loops/main.elf"
 
@@ -37,7 +37,7 @@ defmodule SalixAgent.Tools.Loops do
 
   @sdk_description "Read this before writing a background loop: the exact spinfoam.h header loop.build compiles against, the eBPF target constraints (4 KiB stack, no heap or libc, handle limits), the handle and error model, and the host capability contract with argument and result shapes, plus a minimal example."
 
-  @build_description "Compile a background loop for loop.create. Use this only when a condition must be watched for a long time without spending model turns; do not use it to run a one-off task.\n\nCompile a C background loop with spinfoam's embedded compiler (integer C only: no floating point, no signed division or modulo) and write the ELF into your workspace at `path` (default /loops/main.elf); pass that path to loop.create. Read loop.sdk first for the header and constraints. The program includes \"spinfoam.h\" and defines `SF_MAIN sf_i64 main(void)`; it loops with sf_sleep_ms / sf_event_next, reads its JSON config with sf_config / sf_json_get, calls host capabilities with sf_host_call(name, args_json_handle, timeout_ms), and returns to stop. Host capabilities every loop may call, with no grant step: agent.notify {content, dedup_key} to wake this session (rate limited, use a stable dedup_key per condition), loop.state.put {state} / loop.state.get to checkpoint across restarts (the last checkpoint is passed back as config.state), loop.ack {event_id}, loop.log {message}, loop.next_run {after_ms} for the next time of the loop's trigger, plus read-only Salix tools, the external environment tools (env.exec, env.copy, env.process_*, device.*, ssh.*) and decide (classify runtime data), and composio.execute (read or write through a connected provider), and web.http_request (poll or post to an HTTP JSON API) by their canonical name, under your own tool authorization."
+  @build_description "Compile C for a background Loop and write the ELF to path (default /loops/main.elf). Pass source or source_path. For timed watches, commands and reports, build /.runtime/skills/loop-tasks/scripts/poll.c with source_path and pass the config to loop.create. For a custom Loop read loop.sdk and pass optional headers in files."
 
   @create_description "Create a background loop from an ELF file loop.build wrote into your workspace (`path`) and start it.\n\nThe loop records the file's path and hash; keep the file as long as the loop exists. Give it a name and a JSON config the program reads. The program may call every loop capability by name with no grant step: agent.notify (the only way it wakes this session), the loop.* checkpoint and ack calls, read tools, the external environment tools (env.exec and the other env.*/device.* tools) to act on a connected device, ssh.* tools for remote SSH hosts, decide for typed runtime judgments, composio.execute for connected provider reads and writes, and web.http_request to poll or post to an HTTP JSON API, each under your own tool authorization; never Salix messaging, memory, workspace or schedule writes. It persists across restarts and node moves, resuming from its last loop.state.put checkpoint. Limits: 20 active loops per agent, 100 per group.\n\nOptional trigger: `every_minutes` (5 to 1440), or `cron` (5 fields: minute hour day-of-month month day-of-week) with `timezone` (an IANA name such as Asia/Shanghai; default: the timezone of the request you are serving). The program asks loop.next_run for the time of its next run and waits until then; the host does the clock and timezone math.\n\nInside a Task the loop belongs to that Task: a Task has one loop, and from the Task you manage only that loop. When the Task requested its loop (a Loop Task), the loop already has the requested trigger and limits: pass no trigger, and the server stops the loop at its run limit or end time. Inside a Task, loop.create again replaces the program of the Task's loop and restarts it, keeping its trigger, limits, run count and checkpoint (name and config too when you leave them out): when the loop exits or fails, read loop.get for the reason, fix the program, loop.build and loop.create again in the same Task."
 
@@ -96,6 +96,11 @@ defmodule SalixAgent.Tools.Loops do
           "description" =>
             "The C source of the entry translation unit (main.c). Include \"spinfoam.h\"."
         },
+        "source_path" => %{
+          "type" => "string",
+          "description" =>
+            "Absolute skill or workspace path of the C entry file. Omit source when passing source_path."
+        },
         "files" => %{
           "type" => "object",
           "description" =>
@@ -108,7 +113,8 @@ defmodule SalixAgent.Tools.Loops do
             "Workspace path to write the compiled ELF to (default /loops/main.elf). Use one path per loop."
         }
       },
-      "required" => ["source"]
+      "required" => [],
+      "oneOf" => [%{"required" => ["source"]}, %{"required" => ["source_path"]}]
     }
   end
 
@@ -224,8 +230,7 @@ defmodule SalixAgent.Tools.Loops do
   @doc false
   def build(args, ctx) do
     SalixAgent.CollaborationPolicy.host_command!(ctx)
-    source = arg(args, "source")
-    if source == "", do: raise("'source' is required")
+    source = build_source(args, ctx)
 
     extra = args["files"] || args[:files] || %{}
     unless is_map(extra), do: raise("'files' must be an object of file name to content")
@@ -261,6 +266,36 @@ defmodule SalixAgent.Tools.Loops do
 
       {:error, reason} ->
         raise "loop.build failed: #{inspect(reason)}"
+    end
+  end
+
+  defp build_source(args, ctx) do
+    case {arg(args, "source"), arg(args, "source_path")} do
+      {"", ""} ->
+        raise "provide source or source_path"
+
+      {source, ""} ->
+        source
+
+      {"", path} ->
+        unless String.starts_with?(path, "/") and
+                 (FileBackend.skill_path?(path) or FileBackend.normal_path?(path)) do
+          raise "source_path must be an absolute skill or workspace path"
+        end
+
+        case FileBackend.read(ctx, path) do
+          {:ok, source, false} when is_binary(source) and byte_size(source) > 0 ->
+            if String.valid?(source), do: source, else: raise("source_path must contain UTF-8 C")
+
+          {:error, :not_found} ->
+            raise "no file at source_path #{path}"
+
+          _ ->
+            raise "could not read complete C source at source_path #{path}"
+        end
+
+      {_source, _path} ->
+        raise "provide only one of source and source_path"
     end
   end
 

@@ -283,23 +283,29 @@ defmodule SalixAgent.ScriptRun do
 
   # Results cross into the guest as one 16 KiB JSON value. A larger tool
   # content is cut to fit and marked, so the program can still act on it;
-  # spinfoam would otherwise answer the whole call with SF_LIMIT. The bound
-  # is the encoded envelope, not the raw text: quotes, backslashes and
-  # control characters grow when JSON-encoded.
-  defp bounded_value(value) do
-    reply = %{"ok" => true, "value" => value}
+  # spinfoam would otherwise answer the whole call with SF_LIMIT.
+  defp bounded_value(value), do: bounded_envelope(%{"ok" => true}, "value", value, @value_budget)
 
-    if byte_size(Jason.encode!(reply)) <= @value_budget do
-      reply
+  @doc """
+  `envelope` with `value` under `key`, whose JSON encoding is at most `budget`
+  bytes. A value that fits is returned unchanged. A larger one becomes a
+  valid UTF-8 prefix of its text (a non-string value is JSON-encoded
+  first) that fits, and the envelope gains `"truncated" => true`. The bound
+  is the encoded envelope, not the raw text: quotes, backslashes and control
+  characters grow when JSON-encoded. `SalixAgent.Loops.Capabilities` bounds a
+  Loop's tool results with it as this module bounds a script's.
+  """
+  @spec bounded_envelope(map(), String.t(), term(), pos_integer()) :: map()
+  def bounded_envelope(envelope, key, value, budget) do
+    whole = Map.put(envelope, key, value)
+
+    if byte_size(Jason.encode!(whole)) <= budget do
+      whole
     else
       text = if is_binary(value), do: value, else: Jason.encode!(value)
-      envelope = byte_size(Jason.encode!(%{"ok" => true, "value" => "", "truncated" => true}))
-
-      %{
-        "ok" => true,
-        "value" => encoded_prefix(text, @value_budget - envelope),
-        "truncated" => true
-      }
+      shell = envelope |> Map.put(key, "") |> Map.put("truncated", true)
+      room = max(budget - byte_size(Jason.encode!(shell)), 0)
+      Map.put(shell, key, encoded_prefix(text, room))
     end
   end
 

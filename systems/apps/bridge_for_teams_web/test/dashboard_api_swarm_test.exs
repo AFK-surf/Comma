@@ -236,7 +236,7 @@ defmodule BridgeForTeamsWeb.DashboardAPISwarmTest do
 
       connect_station(org, project, ready, %{
         "tasks" => 2,
-        "task_models" => %{"codex" => ["gpt-5.5"]}
+        "task_models" => %{"codex" => ["gpt-5.6-sol"]}
       })
 
       connect_station(org, project, "device-old-connector", %{})
@@ -247,7 +247,7 @@ defmodule BridgeForTeamsWeb.DashboardAPISwarmTest do
       {:ok, _result} =
         BridgeForTeams.Environments.reconcile_device_projection(projection_page_limit: 100)
 
-      gpt = %{"kind" => "catalog", "model" => "gpt-5.5", "allow_paid" => false}
+      gpt = %{"kind" => "catalog", "model" => "gpt-5.6-sol", "allow_paid" => false}
       {:ok, _org} = BridgeForTeams.Orgs.update_org(org, %{"allowed_models" => [gpt]})
 
       # The tenant has a VM provider: the swarm can have a Cloud VM.
@@ -277,14 +277,14 @@ defmodule BridgeForTeamsWeb.DashboardAPISwarmTest do
                  "kind" => "station",
                  "device_id" => ^ready,
                  "default" => false,
-                 "models" => %{"codex" => ["gpt-5.5"], "claude" => []}
+                 "models" => %{"codex" => ["gpt-5.6-sol"], "claude" => []}
                }
              ] = places
 
       assert [%{"key" => "", "choice" => nil, "label" => default}, platform, offered] = models
       assert default =~ "Swarm default"
       assert platform["choice"] == %{"kind" => "platform", "tier" => "worker"}
-      assert %{"key" => "catalog:gpt-5.5", "choice" => ^gpt} = offered
+      assert %{"key" => "catalog:gpt-5.6-sol", "choice" => ^gpt} = offered
 
       # The swarm's default place is marked.
       {:ok, _place} =
@@ -307,7 +307,7 @@ defmodule BridgeForTeamsWeb.DashboardAPISwarmTest do
       offline = "device-offline"
       offline_run = connect_station(org, project, offline, %{"tasks" => 2})
       {:ok, _} = SalixEnv.Registry.mark_disconnected(offline_run)
-      gpt = %{"kind" => "catalog", "model" => "gpt-5.5", "allow_paid" => false}
+      gpt = %{"kind" => "catalog", "model" => "gpt-5.6-sol", "allow_paid" => false}
       {:ok, _org} = BridgeForTeams.Orgs.update_org(org, %{"allowed_models" => [gpt]})
 
       create = fn extra, status ->
@@ -821,7 +821,7 @@ defmodule BridgeForTeamsWeb.DashboardAPISwarmTest do
       user: admin
     } do
       platform = %{"kind" => "platform", "tier" => "worker"}
-      gpt = %{"kind" => "catalog", "model" => "gpt-5.5", "allow_paid" => false}
+      gpt = %{"kind" => "catalog", "model" => "gpt-5.6-sol", "allow_paid" => false}
       sol = %{"kind" => "catalog", "model" => "gpt-6.1-sol", "allow_paid" => false}
       {:ok, _org} = BridgeForTeams.Orgs.update_org(org, %{"allowed_models" => [gpt]})
       path = swarm_path(org, project, "/settings/task-model")
@@ -840,7 +840,7 @@ defmodule BridgeForTeamsWeb.DashboardAPISwarmTest do
       assert [
                %{"key" => "", "choice" => nil, "disabled" => false},
                %{"key" => "platform:worker", "choice" => ^platform, "disabled" => false},
-               %{"key" => "catalog:gpt-5.5", "choice" => ^gpt, "disabled" => false}
+               %{"key" => "catalog:gpt-5.6-sol", "choice" => ^gpt, "disabled" => false}
              ] = rows
 
       assert %{"error" => %{"code" => "invalid_model"}} =
@@ -857,7 +857,7 @@ defmodule BridgeForTeamsWeb.DashboardAPISwarmTest do
       assert %{"key" => "", "choice" => nil, "disabled" => false} = unset
       assert platform_row["choice"] == platform
 
-      assert %{"task_model" => %{"key" => "catalog:gpt-5.5", "label" => "GPT-5.5"}} =
+      assert %{"task_model" => %{"key" => "catalog:gpt-5.6-sol", "label" => "GPT-5.6 Sol"}} =
                conn |> put(path, %{"model" => gpt}) |> json_response(200) |> data()
 
       assert {:ok, ^gpt} = Projects.default_task_model(project)
@@ -880,7 +880,7 @@ defmodule BridgeForTeamsWeb.DashboardAPISwarmTest do
     # ordinary choice, and every Task that named no model stopped.
     test "a default Task model no enabled account serves is named so and the picker leaves it out",
          %{conn: conn, org: org, project: project} do
-      gpt = %{"kind" => "catalog", "model" => "gpt-5.5", "allow_paid" => false}
+      gpt = %{"kind" => "catalog", "model" => "gpt-5.6-sol", "allow_paid" => false}
       opus = %{"kind" => "catalog", "model" => "claude-opus-5-5", "allow_paid" => false}
       {:ok, org} = BridgeForTeams.Orgs.update_org(org, %{"allowed_models" => [gpt, opus]})
       {:ok, _} = Projects.set_default_task_model(project, opus)
@@ -906,7 +906,7 @@ defmodule BridgeForTeamsWeb.DashboardAPISwarmTest do
                %{"key" => "", "disabled" => false},
                %{"key" => "catalog:claude-opus-5-5", "disabled" => true, "label" => current},
                %{"key" => "platform:worker", "disabled" => false},
-               %{"key" => "catalog:gpt-5.5", "disabled" => false}
+               %{"key" => "catalog:gpt-5.6-sol", "disabled" => false}
              ] = rows
 
       assert current =~ "(current; no enabled account serves it)"
@@ -969,13 +969,13 @@ defmodule BridgeForTeamsWeb.DashboardAPISwarmTest do
       assert {:ok, _} = SalixAgent.AccountPool.delete(tenant, claude["id"], claude["version"])
 
       opus = %{"kind" => "catalog", "model" => "claude-opus-4-8", "allow_paid" => false}
-      gpt = %{"kind" => "catalog", "model" => "gpt-5.5", "allow_paid" => false}
+      gpt = %{"kind" => "catalog", "model" => "gpt-5.6-sol", "allow_paid" => false}
       {:ok, org} = BridgeForTeams.Orgs.update_org(org, %{"allowed_models" => [gpt, opus]})
 
       assert %{"task_model" => %{"models" => rows}} =
                conn |> get(swarm_path(org, project, "/settings")) |> json_response(200) |> data()
 
-      assert ["", "platform:worker", "catalog:gpt-5.5"] = Enum.map(rows, & &1["key"])
+      assert ["", "platform:worker", "catalog:gpt-5.6-sol"] = Enum.map(rows, & &1["key"])
     end
 
     test "archiving waits until every IM connection is disabled", %{

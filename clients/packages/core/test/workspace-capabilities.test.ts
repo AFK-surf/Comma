@@ -22,6 +22,7 @@ describe("Workspace capabilities", () => {
 
   it("keeps organization features and a dedicated browser partition in team workspaces", () => {
     expect([...getWorkspaceCapabilities({ kind: "team" })].toSorted()).toEqual([
+      "cftSwarmRequests",
       "isolatedBrowser",
       "orgPeople",
       "orgPlugins",
@@ -40,7 +41,10 @@ describe("Workspace capabilities", () => {
       expect(standard.has(capability)).toBe(true);
       expect(guest.has(capability)).toBe(false);
     }
-    expect(getWorkspaceCapabilities({})).toBe(standard);
+    expect(standard.has("cftSwarmRequests")).toBe(true);
+    expect(guest.has("cftSwarmRequests")).toBe(false);
+    expect(getWorkspaceCapabilities({}).has("cftSwarmRequests")).toBe(false);
+    expect(getWorkspaceCapabilities({}).has("localDrive")).toBe(true);
     expect(getWorkspaceCapabilities(undefined).size).toBe(0);
     expect(getWorkspaceCapabilities({ kind: "unknown" }).size).toBe(0);
   });

@@ -77,7 +77,7 @@ defmodule BridgeForTeams.DailyBriefSharedSourceTest do
 
         {:ok,
          %{
-           alice.email => slack("UALICE1", ["XP", "鹏哥"]),
+           alice.email => Map.put(slack("UALICE1", ["XP", "鹏哥"]), :title, "iOS Lead"),
            bob.email => slack("UBOB1", ["Bob"])
          }}
       end)
@@ -88,7 +88,12 @@ defmodule BridgeForTeams.DailyBriefSharedSourceTest do
       [alice_member] = Enum.filter(Members.enabled(ctx.org.id), &(&1.user_id == alice.id))
       assert alice_member.slack_user_id == "UALICE1"
       assert alice_member.timezone == "Asia/Shanghai"
-      assert Enum.map(alice_member.aliases, & &1.term) |> Enum.sort() == ["XP", "鹏哥"]
+
+      assert Enum.map(alice_member.aliases, &{&1.kind, &1.term}) |> Enum.sort() == [
+               {"name", "XP"},
+               {"name", "鹏哥"},
+               {"role", "iOS Lead"}
+             ]
 
       {:ok, _} = DailyBrief.put_aliases(alice_member, [%{term: "肖鹏", kind: "name"}])
       assert {:ok, %{linked: 2}} = Members.sync(ctx.settings)
@@ -391,10 +396,95 @@ defmodule BridgeForTeams.DailyBriefSharedSourceTest do
       assert Enum.map(sent_messages, & &1.ts) == ["10.0", "11.0"]
 
       for item <- sent_messages do
-        assert Enum.sort(Map.keys(item)) == [:actor_label, :channel_id, :text, :ts]
+        assert Enum.sort(Map.keys(item)) == [:actor_label, :channel_id, :channel_name, :text, :ts]
+        assert item.channel_name == "edge"
       end
 
       assert picked(result, ctx.alice) == [{"10.0", [:jev_recall], :p1}]
+    end
+
+    test "skips other-user mentions from Jev recall and scopes Jev recall by member role and exclusions",
+         ctx do
+      SystemsRuntime.put_env(
+        :bridge_for_teams_core,
+        :daily_brief_test_jev_recall,
+        {:ok,
+         %{
+           {"C_FIN", "20.0"} => 8_500,
+           {"C_MOBILE", "21.0"} => 8_500,
+           {"C_ALL", "22.0"} => 8_500
+         }}
+      )
+
+      {:ok, _} =
+        DailyBrief.put_aliases(ctx.alice, [
+          %{term: "Alice", kind: "name"},
+          %{term: "iOS Lead", kind: "role"},
+          %{term: "iOS signing certificates", kind: "duty"},
+          %{term: "AWS billing", kind: "exclusion"}
+        ])
+
+      fake(fn
+        :channels, _request ->
+          {:ok,
+           %{
+             workspace_id: "T1",
+             complete?: true,
+             channels: [
+               %{id: "C_FIN", name: "finance-ops"},
+               %{id: "C_MOBILE", name: "mobile-alerts"},
+               %{id: "C_ALL", name: "announcements"}
+             ],
+             gaps: %{}
+           }}
+
+        :read_window, %{channel_id: "C_FIN"} ->
+          {:ok,
+           %{
+             messages: [
+               msg("C_FIN", "20.0", "UCAROL1", "AWS November invoice is due today for finance"),
+               msg("C_FIN", "20.5", "UCAROL1", "<@UDAVE1> please approve this wire transfer")
+             ],
+             next_cursor: nil,
+             has_more?: false
+           }}
+
+        :read_window, %{channel_id: "C_MOBILE"} ->
+          {:ok,
+           %{
+             messages: [
+               msg("C_MOBILE", "21.0", "UCAROL1", "iOS App Store Connect API is failing builds")
+             ],
+             next_cursor: nil,
+             has_more?: false
+           }}
+
+        :read_window, %{channel_id: "C_ALL"} ->
+          {:ok,
+           %{
+             messages: [
+               msg("C_ALL", "22.0", "UCAROL1", "<!channel> Company-wide release freeze at 18:00")
+             ],
+             next_cursor: nil,
+             has_more?: false
+           }}
+
+        :member_threads, _request ->
+          {:ok, %{threads: [], complete?: true}}
+      end)
+
+      alice = Repo.preload(ctx.alice, :aliases, force: true)
+      assert {:ok, result} = SharedSource.read(ctx.settings, @window, members: [alice])
+
+      assert_received {:salix, :jev_recall, %{messages: sent_messages}}
+      # Message 20.5 explicitly mentions <@UDAVE1> so it is never sent to Jev recall.
+      assert Enum.map(sent_messages, & &1.ts) == ["20.0", "21.0", "22.0"]
+
+      # Finance AWS invoice is blocked; domain-matching iOS outage and <!channel> broadcast pass.
+      assert picked(result, alice) == [
+               {"21.0", [:jev_recall], :p1},
+               {"22.0", [:jev_recall], :p1}
+             ]
     end
   end
 
@@ -450,6 +540,36 @@ defmodule BridgeForTeams.DailyBriefSharedSourceTest do
       assert Classifier.reasons(msg("C", "3", "UX1", "找鹏哥确认"), member) == [:alias]
     end
 
+    test "single-character CJK aliases require non-letter boundaries so they do not match ordinary words" do
+      member =
+        Classifier.member(
+          "UME1",
+          [%{term: "明", kind: "name"}, %{term: "陈明", kind: "name"}],
+          []
+        )
+
+      assert Classifier.reasons(msg("C", "1", "UX1", "明天早上发版说明已经写好了"), member) == []
+      assert Classifier.reasons(msg("C", "2", "UX1", "找陈明确认下"), member) == [:alias]
+      assert Classifier.reasons(msg("C", "3", "UX1", "明，今天能上线吗？"), member) == [:alias]
+      assert Classifier.reasons(msg("C", "4", "UX1", "@明 看一下这个方案"), member) == [:alias]
+    end
+
+    test "Focus ignores short casual chatter when promoting current-window channels" do
+      counts =
+        BridgeForTeams.DailyBrief.Focus.window_channel_counts([
+          msg("C_PLAT", "1.0", "UALICE1", "哈哈早安"),
+          msg("C_PLAT", "2.0", "UALICE1", "赞同"),
+          msg("C_PLAT", "3.0", "UALICE1", "辛苦啦"),
+          msg("C_PLAT", "4.0", "UALICE1", "ok!"),
+          msg("C_PLAT", "5.0", "UALICE1", ":thumbsup:"),
+          msg("C_IOS", "6.0", "UALICE1", "我来查一下 iOS 1.8 签名证书报错"),
+          msg("C_IOS", "7.0", "UALICE1", "PR #412 已经合入，准备打新包"),
+          msg("C_IOS", "8.0", "UALICE1", "TestFlight 构建上传成功，等审核")
+        ])
+
+      assert counts == %{"UALICE1" => %{"C_IOS" => 3}}
+    end
+
     test "a bot counts when it mentions the member or replies in their thread" do
       member =
         Classifier.member("UME1", [%{term: "XP", kind: "name"}], [
@@ -489,6 +609,45 @@ defmodule BridgeForTeams.DailyBriefSharedSourceTest do
 
       assert Classifier.reasons(dropped, member) == []
       assert Classifier.tier(Classifier.reasons(dropped, member)) == nil
+    end
+
+    test "strips natural Chinese duty and exclusion affixes for Jev recall scoping" do
+      member =
+        Classifier.member(
+          "ou_chenmin",
+          [
+            %{term: "陈敏", kind: "name"},
+            %{term: "负责支付结算和对账服务", kind: "duty"},
+            %{term: "不负责财务报销和发薪审批", kind: "exclusion"}
+          ],
+          []
+        )
+
+      pay_outage =
+        msg("oc_ops", "om_1", "ou_other", "线上支付结算超时告警持续 10 分钟，请尽快排查")
+        |> Map.put(:jev_recall_bp, 8_500)
+
+      reconcile_issue =
+        msg("oc_ops", "om_2", "ou_other", "银联通道对账差异排查今天中午前需要结论")
+        |> Map.put(:jev_recall_bp, 8_500)
+
+      finance_excl =
+        msg("oc_fin", "om_3", "ou_other", "12 月财务报销单据今天下午 5 点截止审批")
+        |> Map.put(:jev_recall_bp, 8_500)
+
+      payroll_excl =
+        msg("oc_fin", "om_4", "ou_other", "本月发薪日调整通知")
+        |> Map.put(:jev_recall_bp, 8_500)
+
+      generic_service =
+        msg("oc_ops", "om_5", "ou_other", "线上服务配置更新完成")
+        |> Map.put(:jev_recall_bp, 8_500)
+
+      assert Classifier.reasons(pay_outage, member) == [:jev_recall]
+      assert Classifier.reasons(reconcile_issue, member) == [:jev_recall]
+      assert Classifier.reasons(finance_excl, member) == []
+      assert Classifier.reasons(payroll_excl, member) == []
+      assert Classifier.reasons(generic_service, member) == []
     end
   end
 

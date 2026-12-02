@@ -205,6 +205,21 @@ defmodule SalixAgent.Decide do
     )
   end
 
+  @doc """
+  Lightweight pre-wake classification for unmentioned Collaborative Task
+  messages. Recorded with `settlement: "record"` so the gate stays attributed
+  in metering without charging host credits, and bounded by `deadline`
+  (monotonic ms).
+  """
+  def collaboration_wake_gate_call(args, ctx, deadline) when is_integer(deadline) do
+    run(args, ctx, deadline,
+      entrypoint: "collaboration_wake_gate",
+      actor_type: "system",
+      settlement: "record",
+      deadline: deadline
+    )
+  end
+
   defp run(args, ctx, deadline, metering) do
     started = SystemsClock.monotonic_time()
 

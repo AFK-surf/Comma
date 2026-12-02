@@ -31,6 +31,7 @@ defmodule CommaWeb.StationEndpoints do
     "/v1/comma/stations/enroll",
     "/v1/comma/stations/connect",
     "/v1/comma/stations/notify",
+    "/v1/comma/stations/mcp",
     # The ticket in the query authorizes the client relay socket.
     "/v1/comma/station-relay"
   ]

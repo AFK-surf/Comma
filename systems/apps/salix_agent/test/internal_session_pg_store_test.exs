@@ -1427,7 +1427,7 @@ defmodule SalixAgent.InternalSessionPGStoreTest do
     events = Enum.map(1..130, &%{"type" => "assistant", "message_id" => &1, "content" => "old"})
     assert {:ok, _} = PG.commit_revision(initial, 1, events)
     {:ok, blocker} = Postgrex.start_link(pg_connection_opts())
-    on_exit(fn -> if Process.alive?(blocker), do: GenServer.stop(blocker) end)
+    on_exit(fn -> stop_if_alive(blocker) end)
     Postgrex.query!(blocker, "BEGIN", [])
     Postgrex.query!(blocker, "LOCK TABLE salix_session_sources IN ACCESS EXCLUSIVE MODE", [])
     %{rows: [[blocker_pid]]} = Postgrex.query!(blocker, "SELECT pg_backend_pid()", [])
@@ -1624,5 +1624,11 @@ defmodule SalixAgent.InternalSessionPGStoreTest do
       end
 
     PG.input_revision(resident, epoch, entry)
+  end
+
+  defp stop_if_alive(pid) when is_pid(pid) do
+    GenServer.stop(pid)
+  catch
+    :exit, _ -> :ok
   end
 end

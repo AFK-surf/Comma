@@ -415,16 +415,39 @@ defmodule SalixAgent.InternalSessionFleet do
     end
   end
 
+  @doc "See `SalixAgent.InternalSessionActor.absorb_external_input/2`."
+  def absorb_external_input(agent_id, session_id, opts \\ [])
+      when is_binary(agent_id) and is_binary(session_id) do
+    timeout = Keyword.get(opts, :timeout, :infinity)
+
+    with :ok <- SalixAgent.Control.ensure_not_stopped(agent_id),
+         {:ok, pid} <- ensure_started(agent_id, session_id, process_on_init: false) do
+      InternalSessionActor.absorb_external_input(pid, timeout)
+    end
+  end
+
+  @doc "See `SalixAgent.InternalSessionActor.ack_external_input/3`."
+  def ack_external_input(agent_id, session_id, bound, opts \\ [])
+      when is_binary(agent_id) and is_binary(session_id) and is_map(bound) do
+    timeout = Keyword.get(opts, :timeout, :infinity)
+
+    with :ok <- SalixAgent.Control.ensure_not_stopped(agent_id),
+         {:ok, pid} <- ensure_started(agent_id, session_id, process_on_init: false) do
+      InternalSessionActor.ack_external_input(pid, bound, timeout)
+    end
+  end
+
   @spec execute_tool(String.t(), String.t(), String.t(), map(), keyword()) ::
           {:ok, map()} | {:error, term()}
   def execute_tool(agent_id, session_id, tool_name, attrs, opts \\ [])
       when is_binary(agent_id) and is_binary(session_id) and is_binary(tool_name) and
              is_map(attrs) do
     timeout = Keyword.get(opts, :timeout, :infinity)
+    source_message_ids = Keyword.get(opts, :source_message_ids, [])
 
     with :ok <- SalixAgent.Control.ensure_not_stopped(agent_id),
          {:ok, pid} <- ensure_started(agent_id, session_id) do
-      InternalSessionActor.execute_tool(pid, tool_name, attrs, timeout)
+      InternalSessionActor.execute_tool(pid, tool_name, attrs, timeout, source_message_ids)
     end
   end
 

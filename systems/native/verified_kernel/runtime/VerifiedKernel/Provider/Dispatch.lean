@@ -33,6 +33,10 @@ def run : Term → Term → KernelM Term
   | .atom "config", .tuple [overrides, apiKey, authToken] => Request.config overrides apiKey authToken
   | .atom "encoded_body", .tuple [.binary protocol, cfg, .list messages, .list tools, .binary mode] =>
     Request.encodedBody (String.fromUTF8! protocol) cfg messages tools (String.fromUTF8! mode)
+  | .atom "invalidated_thinking_boundary", .tuple [.binary protocol, cfg, .list messages] =>
+    pure (Request.invalidatedThinkingBoundary (String.fromUTF8! protocol) cfg messages)
+  | .atom "strip_encoded_anthropic_thinking", .tuple [cfg, .binary body] =>
+    Request.stripEncodedAnthropicThinking cfg (.binary body)
   | .atom "endpoint", .tuple [.binary protocol, cfg, .binary mode] => Request.endpoint (String.fromUTF8! protocol) cfg (String.fromUTF8! mode)
   | .atom "site_anthropic", .tuple [cfg, messages, system, temperature, topP, .binary mode] =>
     Request.siteAnthropic cfg messages system temperature topP (String.fromUTF8! mode)
@@ -53,9 +57,12 @@ def run : Term → Term → KernelM Term
   | .atom "transport_error", .tuple [protocol, reason] => pure (Error.transport (providerName protocol) reason)
   | .atom "retry", .tuple [status, seen, .integer attempts] =>
     pure (retry status seen attempts)
-  | .atom "anthropic_parts", .tuple [.list messages, model] => Messages.anthropicParts (Messages.settledTurns false messages) model
-  | .atom "chat_messages", .tuple [.list messages, model] => Messages.chat (Messages.settledTurns false messages) model
-  | .atom "responses_parts", .list messages => Messages.responsesParts (Messages.settledTurns true messages)
+  | .atom "anthropic_parts", .tuple [.list messages, model] =>
+    Messages.anthropicParts ((Messages.settledTurns false messages).map Messages.boundedCallIds) model
+  | .atom "chat_messages", .tuple [.list messages, model] =>
+    Messages.chat ((Messages.settledTurns false messages).map Messages.boundedCallIds) model
+  | .atom "responses_parts", .list messages =>
+    Messages.responsesParts ((Messages.settledTurns true messages).map Messages.boundedCallIds)
   | .atom "tools", .tuple [.binary protocol, .list tools] => return list (← tools.mapM (toolSpec (String.fromUTF8! protocol)))
   | .atom "cache", .tuple [system, tools, messages, enabled, trailing] => pure (Request.cache system tools messages enabled trailing)
   | .atom "parse_anthropic", .tuple [resp, model] => Response.anthropic resp model

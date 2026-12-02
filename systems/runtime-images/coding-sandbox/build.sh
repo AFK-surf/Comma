@@ -20,7 +20,7 @@ context=$(mktemp -d)
 trap 'rm -rf -- "$context"' EXIT
 mkdir -p "$context/systems/runtime-images/station" "$context/systems/runtime-images/coding-sandbox"
 cp systems/runtime-images/station/{apt-package-recovery.mjs,entrypoint.sh,initialize-access.mjs,silk2wav,file-tools-packages,file-tools-requirements.txt} "$context/systems/runtime-images/station/"
-cp systems/runtime-images/coding-sandbox/{comma-display.service,comma-station.service,comma-station-start,tmp.mount,docker-daemon.json,native-build-packages,browser-mcp.json} "$context/systems/runtime-images/coding-sandbox/"
+cp systems/runtime-images/coding-sandbox/{comma-display.service,comma-station.service,comma-station-start,cmft-station.service,cmft-station-start,tmp.mount,docker-daemon.json,native-build-packages,browser-mcp.json} "$context/systems/runtime-images/coding-sandbox/"
 
 args=()
 for pair in \
@@ -49,6 +49,16 @@ done
   --build-arg "PACKAGE_SNAPSHOT=$(lock_value packageSnapshot)" \
   --build-arg "ELAN_TARBALL=$(lock_value elanAmd64.tarball)" --build-arg "ELAN_INTEGRITY=$(lock_value elanAmd64.integrity)" \
   --build-arg "PLAYWRIGHT_MCP_TARBALL=$(lock_value playwrightMcp.tarball)" \
-  --build-arg "PLAYWRIGHT_MCP_INTEGRITY=$(lock_value playwrightMcp.integrity)" -t comma-coding-sandbox:amd64 "$context"
+  --build-arg "PLAYWRIGHT_MCP_INTEGRITY=$(lock_value playwrightMcp.integrity)" \
+  --build-arg "STILLFAIL_STATION_TARBALL=$(lock_value stillfailStation.tarball)" \
+  --build-arg "STILLFAIL_STATION_SHA256=$(lock_value stillfailStation.sha256)" \
+  --build-arg "JUICEFS_VERSION=$(lock_value juicefs.version)" \
+  --build-arg "JUICEFS_AMD64_TARBALL=$(lock_value juicefs.amd64.tarball)" \
+  --build-arg "JUICEFS_AMD64_SHA256=$(lock_value juicefs.amd64.sha256)" \
+  --build-arg "JUICEFS_AMD64_BINARY_SHA256=$(lock_value juicefs.amd64.binarySha256)" \
+  --build-arg "JUICEFS_ARM64_TARBALL=$(lock_value juicefs.arm64.tarball)" \
+  --build-arg "JUICEFS_ARM64_SHA256=$(lock_value juicefs.arm64.sha256)" \
+  --build-arg "JUICEFS_ARM64_BINARY_SHA256=$(lock_value juicefs.arm64.binarySha256)" \
+  -t comma-coding-sandbox:amd64 "$context"
 
 systems/runtime-images/export-sandbox-image.sh "$out" comma-coding-sandbox:amd64

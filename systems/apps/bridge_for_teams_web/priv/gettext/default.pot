@@ -2790,6 +2790,11 @@ msgstr ""
 
 #: lib/bridge_for_teams_web/controllers/dashboard_swarm_stillfail.ex
 #, elixir-autogen, elixir-format
+msgid "This Agent Swarm already has the maximum number of still.fail connections."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_stillfail.ex
+#, elixir-autogen, elixir-format
 msgid "This Agent Swarm has no such still.fail station."
 msgstr ""
 
@@ -2800,12 +2805,12 @@ msgstr ""
 
 #: lib/bridge_for_teams_web/controllers/dashboard_lark_suite_triage.ex
 #, elixir-autogen, elixir-format
-msgid "Feishu / Lark triage enabled for this connection."
+msgid "Group chat triage enabled for this connection."
 msgstr ""
 
 #: lib/bridge_for_teams_web/controllers/dashboard_lark_suite_triage.ex
 #, elixir-autogen, elixir-format
-msgid "Feishu / Lark triage paused for this connection."
+msgid "Group chat triage paused for this connection."
 msgstr ""
 
 #: lib/bridge_for_teams_web/controllers/dashboard_lark_suite_triage.ex
@@ -2845,7 +2850,7 @@ msgstr ""
 
 #: lib/bridge_for_teams_web/controllers/dashboard_lark_suite_triage.ex
 #, elixir-autogen, elixir-format
-msgid "Feishu / Lark triage"
+msgid "Group chat triage"
 msgstr ""
 
 #: lib/bridge_for_teams_web/controllers/dashboard_lark_suite_triage.ex
@@ -3377,4 +3382,34 @@ msgstr ""
 #: lib/bridge_for_teams_web/controllers/dashboard_members.ex
 #, elixir-autogen, elixir-format
 msgid "Couldn't update credit cap."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_personal_links.ex
+#, elixir-autogen, elixir-format
+msgid "This link request is no longer valid. Start again from Comma."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_personal_links.ex
+#, elixir-autogen, elixir-format
+msgid "No personal Comma account is linked here."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_personal_links.ex
+#, elixir-autogen, elixir-format
+msgid "This Comma account belongs to another member of the organization."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_personal_links.ex
+#, elixir-autogen, elixir-format
+msgid "Each switch is on or off."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_personal_links.ex
+#, elixir-autogen, elixir-format
+msgid "This could not be done just now. Nothing has changed."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_personal_links.ex
+#, elixir-autogen, elixir-format
+msgid "Linking a personal Comma account is not available yet."
 msgstr ""

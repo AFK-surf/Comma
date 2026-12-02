@@ -1,0 +1,292 @@
+/* ---- Tasks list rows ------------------------------------------------ */
+/* Chips sit between the title and the date at the compact 22px height
+   (Figma list rows), whole while the row is wide: the title truncates first. */
+[data-slot="task-list-item"]
+  [data-slot="task-list-item-badges"]
+  .comma-task-label-chip {
+  padding-block: 0;
+}
+
+/* Below the list's --container-lg the row cannot fit title, chips and date.
+   The chips then give way too: they stack with an overlap, each truncates,
+   and labels past the second fold into "+N labels" — the squeezed row still
+   reads as chips, never as a bare ellipsis. Container queries accept no
+   var(), so the theme's --container-lg (640px) is written out. */
+@container tasks-list (width < 640px) {
+  /* The title keeps a readable share; only then do the chips give way. Without
+     this floor the flex algorithm empties the basis-0 title before the
+     auto-basis chips shrink at all. */
+  [data-slot="task-list-item"] [data-slot="task-list-item-main"] {
+    min-width: var(--spacing-11xl);
+  }
+
+  /* The stack clips at its edge rather than running under the date. */
+  [data-slot="task-list-item"] [data-slot="task-list-item-badges"] {
+    min-width: 0;
+    flex-shrink: 1;
+    overflow: hidden;
+  }
+
+  /* Each chip keeps a readable floor — dot plus a few letters — and gives up
+     the rest; a chip cut to one letter says nothing. */
+  [data-slot="task-list-item"]
+    [data-slot="task-list-item-badges"]
+    .comma-task-label-chip {
+    min-width: var(--spacing-7xl);
+    max-width: var(--spacing-8xl);
+    background: var(--color-bg-primary);
+  }
+
+  /* The pull request chip stays whole: its number is all it says. */
+  [data-slot="task-list-item"]
+    [data-slot="task-list-item-badges"]
+    .comma-task-pull-request-chip {
+    flex-shrink: 0;
+    max-width: none;
+  }
+
+  [data-slot="task-list-item"]
+    [data-slot="task-list-item-badges"]
+    .comma-task-label-chip
+    + .comma-task-label-chip {
+    margin-inline-start: calc(-1 * var(--spacing-lg));
+  }
+
+  [data-slot="task-list-item"]
+    [data-slot="task-list-item-badges"]
+    .comma-task-label-chip-text:not(.comma-task-label-chip-text-middle) {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  [data-slot="task-list-item"]
+    [data-slot="task-list-item-badges"]
+    [data-chip="label"]:nth-child(n + 3) {
+    display: none;
+  }
+
+  [data-slot="task-list-item"]
+    [data-slot="task-list-item-badges"]
+    .comma-task-chip-more {
+    display: inline-flex;
+  }
+}
+
+/* Chips that act on press: on a card they are spans inside the card's own
+   button opening the Tasks page narrowed to their label or platform; in the
+   properties panel real buttons opening the label picker. */
+.comma-task-label-chip[data-interactive="true"] {
+  cursor: pointer;
+}
+
+button.comma-task-label-chip {
+  background: transparent;
+  /* The button's UA font family only; size and leading stay the chip's. */
+  font-family: inherit;
+  outline: none;
+}
+
+button.comma-task-label-chip:focus-visible {
+  box-shadow: var(--shadow-focus-gray);
+}
+
+.comma-task-label-chip[data-interactive="true"]:hover {
+  background: var(--color-bg-quaternary-hover);
+}
+
+.comma-task-label-chip[data-interactive="true"]:active {
+  transform: scale(var(--motion-scale-tactile-pressed));
+}
+
+/* Task card platform & host chip: 16px brand/machine mark with 6px leading
+   inset and 8px trailing inset so square icons never crowd the rounded border. */
+.comma-task-platform-chip {
+  padding: var(--spacing-xxs) var(--spacing-md) var(--spacing-xxs) var(--spacing-sm);
+}
+
+.comma-task-platform-chip svg {
+  width: var(--spacing-xl);
+  height: var(--spacing-xl);
+}
+
+/* The pull request chip: its state mark (the pull request icons, 16px) sits where the colour mark does, tinted by
+   state as the Task panel's pull request card is. */
+.comma-task-pull-request-chip {
+  padding-inline-start: var(--spacing-sm);
+}
+
+.comma-task-pull-request-chip svg {
+  width: var(--spacing-xl);
+  height: var(--spacing-xl);
+}
+
+.comma-task-pull-request-chip [data-state="open"] {
+  color: var(--color-fg-success-primary);
+}
+
+.comma-task-pull-request-chip [data-state="merged"] {
+  color: var(--color-purple-500);
+}
+
+.comma-task-pull-request-chip [data-state="closed"] {
+  color: var(--color-fg-error-primary);
+}
+
+.comma-task-pull-request-chip [data-state="draft"] {
+  color: var(--color-text-tertiary);
+}
+
+/* A Loop type uses the label chip with its trigger icon where the colour mark
+   sits; the glyph's own margin takes 2px of the 8px inset. */
+.comma-task-schedule-chip {
+  padding-inline-start: var(--spacing-sm);
+}
+
+.comma-task-schedule-chip svg {
+  width: var(--spacing-xl);
+  height: var(--spacing-xl);
+  flex-shrink: 0;
+  color: var(--color-fg-quaternary);
+}
+
+/* The calendar alone: a round mark at the row chip's 22px height, never
+   stretched to a squeezed row's chip floor. */
+[data-slot="task-list-item"]
+  [data-slot="task-list-item-badges"]
+  .comma-task-schedule-chip-icon,
+[data-slot="task-list-item"]
+  [data-slot="task-list-item-badges"]
+  .comma-task-request-chip-icon {
+  min-width: auto;
+  padding: var(--spacing-xxs);
+}
+
+/* The avatar alone has no chip border: the avatar itself fills the bordered
+   chip's 22px box. It covers the chip's hover fill, so a hover draws a ring
+   of that fill around it instead. */
+[data-slot="task-list-item"]
+  [data-slot="task-list-item-badges"]
+  .comma-task-request-chip-icon {
+  padding: 0;
+  border: 0;
+}
+
+[data-slot="task-list-item"]
+  [data-slot="task-list-item-badges"]
+  .comma-task-request-chip-icon[data-interactive="true"]:hover:not(:focus-visible) {
+  box-shadow: 0 0 0 var(--spacing-xxs) var(--color-bg-quaternary-hover);
+}
+
+[data-slot="task-list-item"]
+  [data-slot="task-list-item-badges"]
+  .comma-task-request-chip-icon
+  .comma-user-avatar
+  > :is(img, span) {
+  width: calc(
+    var(--spacing-xl) + 2 * (var(--spacing-xxs) + var(--border-width-default))
+  );
+  height: calc(
+    var(--spacing-xl) + 2 * (var(--spacing-xxs) + var(--border-width-default))
+  );
+  font-size: var(--text-micro);
+}
+
+/* A chip arrives on the menu clock with a strong ease-out from a barely
+   smaller size — never from nothing — and leaves faster than it came, the
+   moment it is unchecked in the picker (the write follows). Transitions, not keyframes:
+   a chip that is removed and re-added mid-flight retargets smoothly. */
+.comma-task-label-chip {
+  opacity: 1;
+  transform: none;
+  transition:
+    opacity var(--motion-duration-menu-enter) var(--motion-easing-smooth-out),
+    transform var(--motion-duration-menu-enter) var(--motion-easing-smooth-out),
+    background-color var(--motion-duration-feedback-in) var(--motion-easing-smooth-out);
+
+  @starting-style {
+    opacity: 0;
+    transform: scale(var(--motion-scale-menu-enter));
+  }
+}
+
+.comma-task-label-chip[data-leaving="true"] {
+  opacity: 0;
+  transform: scale(var(--motion-scale-menu-exit));
+  transition-duration: var(--motion-duration-menu-exit);
+  pointer-events: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .comma-task-label-chip {
+    transition: opacity var(--motion-duration-menu-enter) linear;
+    transform: none;
+
+    @starting-style {
+      transform: none;
+    }
+  }
+
+  .comma-task-label-chip[data-leaving="true"] {
+    transform: none;
+  }
+}
+
+/* Figma "add label": a 24px round hit area around the 20px small plus; the
+   circle only shows on hover, press and keyboard focus. */
+.comma-task-panel-add-label {
+  display: inline-flex;
+  width: var(--spacing-3xl);
+  height: var(--spacing-3xl);
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  padding: var(--spacing-xxs);
+  border: 0;
+  border-radius: var(--radius-full);
+  background: transparent;
+  color: var(--color-text-quaternary);
+  cursor: pointer;
+  outline: none;
+  transition:
+    background-color var(--motion-duration-state-change) var(--motion-easing-smooth-out),
+    color var(--motion-duration-state-change) var(--motion-easing-smooth-out),
+    transform var(--motion-duration-press-recoil) var(--motion-easing-press-recoil);
+}
+
+.comma-task-panel-add-label[data-pressed] {
+  transform: scale(var(--motion-scale-pressed));
+  transition-duration: var(--motion-duration-press-travel);
+  transition-timing-function: var(--motion-easing-press-travel);
+}
+
+.comma-task-panel-add-label svg {
+  width: var(--spacing-xl);
+  height: var(--spacing-xl);
+}
+
+.comma-task-panel-add-label[data-hovered],
+.comma-task-panel-add-label[data-pressed],
+.comma-task-panel-add-label[data-focus-visible] {
+  background: var(--color-bg-quaternary-hover);
+  color: var(--color-text-primary);
+}
+
+.comma-task-panel-add-label[data-disabled] {
+  cursor: default;
+  opacity: 0.5;
+}
+
+/* With no label on the Task, the add button names its action beside the
+   plus and wears a label chip's outline and height: its edge lines up with
+   the section title, as a label chip's does. */
+.comma-task-panel-add-label[data-labeled] {
+  width: auto;
+  height: auto;
+  gap: var(--spacing-xxs);
+  padding: var(--spacing-xxs) var(--spacing-lg) var(--spacing-xxs) var(--spacing-xs);
+  border: var(--border-width-default) solid var(--color-border-primary);
+  font-family: inherit;
+  font-size: var(--text-sm);
+  font-weight: var(--font-weight-medium);
+  line-height: var(--text-sm--line-height);
+}

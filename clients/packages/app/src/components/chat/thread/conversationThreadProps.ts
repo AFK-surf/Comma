@@ -4,7 +4,7 @@ import type { CommaConversationKind } from "@comma/core/api-schemas";
 import type { ConversationFileSource } from "../../../runtime-files/fileSources";
 import type {
   ChatAssistantDraft,
-  ChatConversationRef,
+  ResolvedConversationRef,
   ChatImagePreviewRef,
   ChatMessage,
   LocalFilePreview,
@@ -52,7 +52,9 @@ export type ConversationThreadProps = {
    * the public Task Share page.
    */
   onOpenAttachment?: ((source: ConversationFileSource) => void) | undefined;
-  onOpenConversationRef?: ((conversationRef: ChatConversationRef) => void) | undefined;
+  onOpenConversationRef?:
+    | ((conversationRef: ResolvedConversationRef) => void)
+    | undefined;
   onOutgoingAnimationComplete?: ((launchId: number) => void) | undefined;
   onPreviewLocalFile?:
     | ((

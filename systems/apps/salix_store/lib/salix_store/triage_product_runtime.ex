@@ -225,6 +225,114 @@ defmodule SalixStore.TriageProductRuntime do
 
   def settle_investigation_context(_, _, _), do: {:error, :invalid}
 
+  @max_group_triage_candidates 3
+  @max_context_subject_chars 160
+  @max_context_value_chars 2_000
+
+  @doc """
+  Records durable `project_fact` and `decision` context candidates learned by
+  group triage (`SalixIM.GroupTriage`) into the Swarm's shared
+  `triage_context_entries` table.
+
+  Every candidate is attributed to `knowledge_scope: "project"` with
+  `scope_owner: %{"kind" => "project", "id" => project_id}` so `subject_key`
+  matches Slack triage's project-scoped entries. Activation follows the exact
+  same automatic rules as Slack triage: `explicit` candidates with no active
+  entry on that `subject_key` activate automatically, matching active entries
+  reinforce their evidence without mutating values or evicting original
+  provenance, and `inferred` or conflicting values land as `proposed`.
+  """
+  @spec record_group_triage_context(String.t(), String.t(), String.t(), [map()]) ::
+          {:ok, map()} | {:error, :invalid | :unavailable}
+  def record_group_triage_context(project_id, agent_id, batch_id, candidates)
+      when is_binary(project_id) and is_binary(agent_id) and is_binary(batch_id) and
+             is_list(candidates) do
+    cond do
+      not (nonempty?(project_id) and nonempty?(agent_id) and nonempty?(batch_id)) ->
+        {:error, :invalid}
+
+      candidates == [] ->
+        {:ok,
+         %{"candidate_count" => 0, "active_count" => 0, "proposed_count" => 0, "entries" => []}}
+
+      length(candidates) > @max_group_triage_candidates or
+          not Enum.all?(candidates, &valid_group_triage_candidate?/1) ->
+        {:error, :invalid}
+
+      true ->
+        obligation_id = "group-triage:" <> batch_id
+
+        Repo.transaction(fn ->
+          entries =
+            Enum.map(candidates, fn candidate ->
+              normalized =
+                candidate
+                |> Map.take(~w(kind subject value confidence source_refs source_attribution))
+                |> Map.put("knowledge_scope", "project")
+                |> Map.put("scope_owner", %{"kind" => "project", "id" => project_id})
+
+              apply_context_candidate(project_id, agent_id, obligation_id, normalized, %{})
+            end)
+
+          %{
+            "candidate_count" => length(entries),
+            "active_count" => Enum.count(entries, &(&1["state"] == "active")),
+            "proposed_count" => Enum.count(entries, &(&1["state"] == "proposed")),
+            "entries" => entries
+          }
+        end)
+        |> case do
+          {:ok, summary} -> {:ok, summary}
+          {:error, _reason} -> {:error, :unavailable}
+        end
+    end
+  rescue
+    _exception -> {:error, :unavailable}
+  catch
+    :exit, _reason -> {:error, :unavailable}
+  end
+
+  def record_group_triage_context(_project_id, _agent_id, _batch_id, _candidates),
+    do: {:error, :invalid}
+
+  defp valid_group_triage_candidate?(
+         %{
+           "kind" => kind,
+           "subject" => subject,
+           "value" => value,
+           "confidence" => confidence,
+           "source_refs" => source_refs
+         } = candidate
+       )
+       when kind in ["project_fact", "decision"] and confidence in ["explicit", "inferred"] and
+              is_binary(subject) and is_binary(value) and is_list(source_refs) and
+              source_refs != [] do
+    trimmed_subject = String.trim(subject)
+    trimmed_value = String.trim(value)
+
+    trimmed_subject != "" and
+      String.length(trimmed_subject) <= @max_context_subject_chars and
+      trimmed_value != "" and
+      String.length(trimmed_value) <= @max_context_value_chars and
+      length(source_refs) <= 10 and
+      Enum.all?(source_refs, &(is_binary(&1) and nonempty?(&1) and byte_size(&1) <= 512)) and
+      valid_source_attribution?(candidate["source_attribution"], source_refs)
+  end
+
+  defp valid_group_triage_candidate?(_candidate), do: false
+
+  defp valid_source_attribution?(nil, _source_refs), do: true
+
+  defp valid_source_attribution?(attribution, source_refs) when is_list(attribution) do
+    length(attribution) <= 10 and
+      Enum.all?(attribution, fn
+        %{"source_ref" => ref} when is_binary(ref) -> ref in source_refs
+        _other -> false
+      end)
+  end
+
+  defp valid_source_attribution?(_other, _source_refs), do: false
+
   @doc "Returns bounded recent product outcomes for one project without raw provider payloads."
   @spec recent_outcomes(String.t(), keyword()) ::
           {:ok, [map()]} | {:error, :invalid | :unavailable}
@@ -762,14 +870,20 @@ defmodule SalixStore.TriageProductRuntime do
     limit = Keyword.get(opts, :limit, 50)
     query = Keyword.get(opts, :query)
     entry_ids = Keyword.get(opts, :entry_ids, [])
+    kinds = Keyword.get(opts, :kinds)
+    knowledge_scopes = Keyword.get(opts, :knowledge_scopes)
 
-    if Keyword.keys(opts) -- [:limit, :query, :entry_ids] == [] and nonempty?(project_id) and
+    if Keyword.keys(opts) -- [:limit, :query, :entry_ids, :kinds, :knowledge_scopes] == [] and
+         nonempty?(project_id) and
          is_list(entry_ids) and length(entry_ids) <= 20 and
          Enum.all?(entry_ids, &(nonempty?(&1) and byte_size(&1) <= 256)) and
+         valid_context_filter?(kinds, ~w(project_fact decision follow_up)) and
+         valid_context_filter?(knowledge_scopes, ~w(project person unattributed)) and
          (is_nil(query) or (is_binary(query) and byte_size(query) <= 2_048)) and
          is_integer(limit) and limit in 1..@max_recent do
-      with {:ok, pinned} <- read_pinned_context(project_id, entry_ids),
-           {:ok, relevant} <- read_active_context(project_id, limit, query) do
+      with {:ok, pinned} <- read_pinned_context(project_id, entry_ids, kinds, knowledge_scopes),
+           {:ok, relevant} <-
+             read_active_context(project_id, limit, query, kinds, knowledge_scopes) do
         {:ok, (pinned ++ relevant) |> Enum.uniq_by(& &1.entry_id) |> Enum.take(limit)}
       end
     else
@@ -781,9 +895,17 @@ defmodule SalixStore.TriageProductRuntime do
 
   def list_active_context(_project_id, _opts), do: {:error, :invalid}
 
-  defp read_pinned_context(_project_id, []), do: {:ok, []}
+  defp valid_context_filter?(nil, _allowed), do: true
 
-  defp read_pinned_context(project_id, entry_ids) do
+  defp valid_context_filter?(values, allowed) when is_list(values) and values != [] do
+    Enum.all?(values, &(&1 in allowed))
+  end
+
+  defp valid_context_filter?(_values, _allowed), do: false
+
+  defp read_pinned_context(_project_id, [], _kinds, _scopes), do: {:ok, []}
+
+  defp read_pinned_context(project_id, entry_ids, kinds, scopes) do
     case Repo.query(
            """
            SELECT entry_id, kind, state, payload, next_check_at, resolved_at,
@@ -791,16 +913,18 @@ defmodule SalixStore.TriageProductRuntime do
                   extract(epoch FROM updated_at) * 1000
            FROM triage_context_entries
            WHERE project_id = $1 AND state = 'active' AND entry_id = ANY($2::text[])
+             AND ($3::text[] IS NULL OR kind = ANY($3::text[]))
+             AND ($4::text[] IS NULL OR payload->>'knowledge_scope' = ANY($4::text[]))
            ORDER BY entry_id
            """,
-           [project_id, entry_ids]
+           [project_id, entry_ids, kinds, scopes]
          ) do
       {:ok, %{rows: rows}} -> {:ok, Enum.map(rows, &context_row/1)}
       {:error, _reason} -> {:error, :unavailable}
     end
   end
 
-  defp read_active_context(project_id, limit, nil) do
+  defp read_active_context(project_id, limit, nil, kinds, scopes) do
     case Repo.query(
            """
            SELECT entry_id, kind, state, payload, next_check_at, resolved_at,
@@ -809,10 +933,12 @@ defmodule SalixStore.TriageProductRuntime do
            FROM triage_context_entries
            WHERE project_id = $1
              AND state = 'active'
+             AND ($3::text[] IS NULL OR kind = ANY($3::text[]))
+             AND ($4::text[] IS NULL OR payload->>'knowledge_scope' = ANY($4::text[]))
            ORDER BY updated_at DESC, entry_id DESC
            LIMIT $2
            """,
-           [project_id, limit]
+           [project_id, limit, kinds, scopes]
          ) do
       {:ok, %{rows: rows}} -> {:ok, Enum.map(rows, &context_row/1)}
       {:error, _reason} -> {:error, :unavailable}
@@ -826,9 +952,9 @@ defmodule SalixStore.TriageProductRuntime do
   # so the planner estimates `&&` against the GIN index on `search_terms`. An
   # entry then needs at least two matching terms, or one when the query has
   # only one.
-  defp read_active_context(project_id, limit, query) do
+  defp read_active_context(project_id, limit, query, kinds, scopes) do
     with {:ok, terms} <- query_terms(query) do
-      read_matching_context(project_id, limit, terms)
+      read_matching_context(project_id, limit, terms, kinds, scopes)
     end
   end
 
@@ -853,9 +979,9 @@ defmodule SalixStore.TriageProductRuntime do
     end
   end
 
-  defp read_matching_context(_project_id, _limit, []), do: {:ok, []}
+  defp read_matching_context(_project_id, _limit, [], _kinds, _scopes), do: {:ok, []}
 
-  defp read_matching_context(project_id, limit, terms) do
+  defp read_matching_context(project_id, limit, terms, kinds, scopes) do
     case Repo.query(
            """
            SELECT entry_id, kind, state, payload, next_check_at, resolved_at,
@@ -868,10 +994,12 @@ defmodule SalixStore.TriageProductRuntime do
                 ) AS matched
            WHERE project_id = $1 AND state = 'active' AND search_terms && $3::text[]
              AND matched.hits >= LEAST(2, cardinality($3::text[]))
+             AND ($4::text[] IS NULL OR kind = ANY($4::text[]))
+             AND ($5::text[] IS NULL OR payload->>'knowledge_scope' = ANY($5::text[]))
            ORDER BY matched.hits DESC, updated_at DESC, entry_id DESC
            LIMIT $2
            """,
-           [project_id, limit, terms]
+           [project_id, limit, terms, kinds, scopes]
          ) do
       {:ok, %{rows: rows}} -> {:ok, Enum.map(rows, &context_row/1)}
       {:error, _reason} -> {:error, :unavailable}
@@ -1506,7 +1634,8 @@ defmodule SalixStore.TriageProductRuntime do
 
   defp reinforce_context(active, source_refs, obligation_id, candidate) do
     old_refs = active.payload["source_refs"] || []
-    refs = (old_refs ++ source_refs) |> Enum.uniq() |> Enum.sort() |> Enum.take(20)
+    new_refs = source_refs |> Enum.uniq() |> Enum.reject(&(&1 in old_refs)) |> Enum.sort()
+    refs = Enum.take(old_refs ++ new_refs, 20)
 
     payload =
       active.payload

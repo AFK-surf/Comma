@@ -1,0 +1,19 @@
+[Unit]
+Description=CMFT managed Pion station
+After=sbx-firstboot.service network-online.target comma-display.service
+Wants=network-online.target comma-display.service
+ConditionPathExists=|/run/sbx/secrets/CMFT_ENROLL_TOKEN
+ConditionPathExists=|/home/comma/.stillfail/mesh/cloud.json
+
+[Service]
+User=comma
+Group=comma
+Environment=DISPLAY=:99 CHROMIUM_BIN=/usr/bin/chromium
+Environment=STILLFAIL_MANAGED_PROFILES=1
+EnvironmentFile=-/etc/sbx/env
+ExecStart=/usr/local/bin/cmft-station-start
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

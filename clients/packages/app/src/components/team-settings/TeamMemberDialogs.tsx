@@ -1,6 +1,7 @@
 // Settings › Team Workspace › Members: the dialogs of the member writes. Each one makes one `teamAdmin.*` call; the
 // core reads the org and the shown member page again after it, so the page shows what the server now holds.
 import { useCall, type TeamAdminMember, type TeamOrgRole } from "@comma/core-client";
+import { Avatar } from "@comma/ui/components/avatar";
 import { Button } from "@comma/ui/components/Button";
 import { Collapse, CollapseContent } from "@comma/ui/components/collapse";
 import { Dialog } from "@comma/ui/components/dialog";
@@ -16,9 +17,9 @@ import {
   memberWriteError,
   pendingSync,
   validEmail,
-  writeCode,
 } from "./teamMembers";
 import {
+  codeOf,
   roleLabel,
   type Messages,
   type TeamSettingsContext,
@@ -38,7 +39,7 @@ function useWrite(m: Messages) {
       if (pendingSync(answer)) toast.info(m.team_settings_member_pending_sync());
       done(answer);
     } catch (failure) {
-      setError(memberWriteError(m, writeCode(failure)));
+      setError(memberWriteError(m, codeOf(failure)));
     } finally {
       setPending(false);
     }
@@ -58,26 +59,29 @@ function ErrorLine({ error }: { error: string | undefined }) {
 function MemberCard({ member }: { member: TeamAdminMember }) {
   const name = memberName(member);
   return (
-    <div className="flex flex-col gap-xxs rounded-xl border-[0.5px] border-primary bg-main-panel-item-bg px-lg py-md">
-      <span className="truncate text-sm font-medium text-primary">{name}</span>
-      {member.email && member.email !== name ? (
-        <span className="truncate text-sm text-tertiary">{member.email}</span>
-      ) : null}
+    <div className="flex min-w-0 items-center gap-md">
+      <span aria-hidden="true" className="inline-flex shrink-0">
+        <Avatar name={name} size="sm" />
+      </span>
+      <div className="flex min-w-0 flex-col">
+        <span className="truncate text-sm font-medium text-primary" title={name}>
+          {name}
+        </span>
+        {member.email && member.email !== name ? (
+          <span className="truncate text-xs text-tertiary" title={member.email}>
+            {member.email}
+          </span>
+        ) : null}
+      </div>
     </div>
   );
 }
 
 function Effects({ items }: { items: string[] }) {
   return (
-    <ul className="m-0 flex list-none flex-col gap-sm p-0">
+    <ul className="m-0 flex list-disc flex-col gap-xs ps-xl text-sm text-secondary marker:text-fg-quaternary">
       {items.map((item) => (
-        <li key={item} className="flex gap-sm text-sm text-secondary">
-          <span
-            aria-hidden="true"
-            className="mt-2 size-1 shrink-0 rounded-full bg-fg-quaternary"
-          />
-          <span className="min-w-0">{item}</span>
-        </li>
+        <li key={item}>{item}</li>
       ))}
     </ul>
   );

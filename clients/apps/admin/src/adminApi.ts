@@ -3,7 +3,7 @@
 // `AdminApiError` with the server's status and code; a 401, or a 409 naming the session, also goes back to the auth
 // service. A success is decoded through its schema (adminSchemas.ts): a strict endpoint rejects undeclared fields, a
 // lenient one drops them. Interrupting a request aborts its fetch.
-import { Context, Deferred, Effect, Layer, Schema } from "effect";
+import { Context, Deferred, Effect, Layer, Option, Schema } from "effect";
 import {
   AdminApiError,
   AdminFetch,
@@ -78,6 +78,23 @@ export type AgentVmmOverview = typeof S.AgentVmmOverview.Type;
 export type AgentVmmNode = typeof S.AgentVmmNode.Type;
 export type AgentVmmEnvironment = typeof S.AgentVmmEnvironment.Type;
 export type AgentVmmCommandResult = typeof S.AgentVmmCommandResult.Type;
+export type CmftExecutionMode = typeof S.CmftExecutionMode.Type;
+export type CmftSandbox = typeof S.CmftSandbox.Type;
+export type CmftProject = typeof S.CmftProject.Type;
+export type CmftWorkspaceMode = typeof S.CmftWorkspaceMode.Type;
+export type CmftBoundWorkspace = typeof S.CmftBoundWorkspace.Type;
+export type CmftWorkspaceDevice = typeof S.CmftWorkspaceDevice.Type;
+export type CmftWorkspaceList = typeof S.CmftWorkspaceList.Type;
+export type CmftQuotaWindow = typeof S.CmftQuotaWindow.Type;
+export type CmftAccountQuota = typeof S.CmftAccountQuota.Type;
+export type CmftSubscriptionAccount = typeof S.CmftSubscriptionAccountView.Type;
+export type CmftSubscriptionPool = typeof S.CmftSubscriptionPoolView.Type;
+export interface CmftPoolsSnapshot {
+  readonly accounts: ReadonlyArray<CmftSubscriptionAccount>;
+  readonly pools: ReadonlyArray<CmftSubscriptionPool>;
+}
+export type CmftRefreshAccountResult = typeof S.CmftRefreshAccountResult.Type;
+export type CmftSandboxAction = "start" | "stop" | "restart" | "sync";
 export type FreeRouterPolicy = typeof S.FreeRouterPolicy.Type;
 export type GuestModePolicy = typeof S.GuestModePolicy.Type;
 export type GuestModeSettings = Pick<
@@ -196,9 +213,109 @@ export interface AdminPage<T> {
   nextCursor?: string;
 }
 
+/** An audited CMFT command: the operator's reason and the key its retries share. */
+export interface CmftCommand {
+  readonly idempotencyKey: string;
+  readonly reason: string;
+}
+
+export interface CreateCmftSandboxInput {
+  readonly image?: string;
+  readonly size?: string;
+}
+
+export type CmftProvider = "anthropic" | "openai" | "gemini";
+export type CmftAuthKind = "oauth_token" | "api_key" | "session_json";
+
+export interface CreateCmftAccountInput {
+  readonly authKind: CmftAuthKind;
+  readonly credential: string;
+  readonly enabled?: boolean;
+  readonly label: string;
+  readonly provider: string;
+  readonly sandboxId?: string;
+}
+
+export interface UpdateCmftAccountInput {
+  readonly authKind?: CmftAuthKind;
+  readonly credential?: string;
+  readonly enabled?: boolean;
+  readonly label?: string;
+}
+
 type Request<A> = Effect.Effect<A, AdminRequestError>;
 
 export interface AdminApiShape {
+  listCmftProjects(options?: { orgId?: string }): Request<ReadonlyArray<CmftProject>>;
+  getCmftProject(projectId: string): Request<CmftProject>;
+  setCmftProjectMode(
+    projectId: string,
+    input: {
+      cmftConfig?: Readonly<Record<string, unknown>>;
+      executionMode: CmftExecutionMode;
+      force?: boolean;
+    },
+    command: CmftCommand
+  ): Request<CmftProject>;
+  createCmftSandbox(
+    projectId: string,
+    input: CreateCmftSandboxInput,
+    command: CmftCommand
+  ): Request<CmftSandbox>;
+  controlCmftSandbox(
+    sandboxId: string,
+    action: CmftSandboxAction,
+    command: CmftCommand
+  ): Request<CmftSandbox>;
+  deleteCmftSandbox(sandboxId: string, command: CmftCommand): Request<CmftSandbox>;
+  listCmftWorkspaces(projectId: string): Request<CmftWorkspaceList>;
+  /** A new one-time connect line (`comma <server> <token>`); it holds a secret, so callers keep it out of URLs and logs. */
+  createCmftWorkspaceConnectLine(
+    projectId: string,
+    command: CmftCommand
+  ): Request<string>;
+  bindCmftWorkspace(
+    projectId: string,
+    input: { deviceId: string; mode: CmftWorkspaceMode },
+    command: CmftCommand
+  ): Request<CmftProject>;
+  setCmftWorkspaceMode(
+    projectId: string,
+    mode: CmftWorkspaceMode,
+    command: CmftCommand
+  ): Request<CmftProject>;
+  unbindCmftWorkspace(projectId: string, command: CmftCommand): Request<CmftProject>;
+  readonly listCmftPools: Request<CmftPoolsSnapshot>;
+  createCmftPool(
+    input: { description?: string; name: string; provider: string },
+    command: CmftCommand
+  ): Request<CmftSubscriptionPool>;
+  updateCmftPool(
+    poolId: string,
+    input: { description?: string; name?: string },
+    command: CmftCommand
+  ): Request<CmftSubscriptionPool>;
+  deleteCmftPool(poolId: string, command: CmftCommand): Request<void>;
+  createCmftAccount(
+    poolId: string,
+    input: CreateCmftAccountInput,
+    command: CmftCommand
+  ): Request<CmftSubscriptionAccount>;
+  updateCmftAccount(
+    accountId: string,
+    input: UpdateCmftAccountInput,
+    command: CmftCommand
+  ): Request<CmftSubscriptionAccount>;
+  assignCmftAccount(
+    accountId: string,
+    sandboxId: string | null,
+    command: CmftCommand
+  ): Request<CmftSubscriptionAccount>;
+  refreshCmftAccount(
+    accountId: string,
+    command: CmftCommand
+  ): Request<CmftRefreshAccountResult>;
+  deleteCmftAccount(accountId: string, command: CmftCommand): Request<void>;
   readonly getFreeRouterModels: Request<FreeRouterPolicy>;
   updateFreeRouterModels(
     policy: FreeRouterPolicy,
@@ -332,7 +449,7 @@ interface Endpoint<A> {
   readonly body?: unknown;
   /** `error`: a field the schema does not declare fails the answer. `ignore`: it is dropped. */
   readonly excess: Excess;
-  readonly method?: "GET" | "PATCH" | "POST" | "PUT";
+  readonly method?: "DELETE" | "GET" | "PATCH" | "POST" | "PUT";
   readonly path: string;
   readonly schema: Schema.Decoder<A>;
 }
@@ -415,6 +532,177 @@ export const AdminApiLive = Layer.effect(
     ) => request({ ...init, excess: "ignore", path, schema });
 
     const api: AdminApiShape = {
+      listCmftProjects: (options = {}) =>
+        allCmftPages(
+          (offset) =>
+            lenient(
+              `/v1/comma/admin/cmft/projects${queryString({
+                limit: cmftPageSize,
+                offset,
+                org_id: options.orgId,
+              })}`,
+              S.CmftProjectList
+            ).pipe(
+              Effect.map((list) => ({ hasMore: list.has_more, items: list.projects }))
+            ),
+          (project) => project.project_id
+        ),
+      getCmftProject: (projectId) =>
+        lenient(`${cmftProject(projectId)}`, S.CmftProject),
+      setCmftProjectMode: (projectId, input, command) =>
+        lenient(`${cmftProject(projectId)}/mode`, S.CmftProject, {
+          body: {
+            ...cmftCommandBody(command, `cmft-set-project-mode:${projectId}`),
+            ...(input.cmftConfig !== undefined
+              ? { cmft_config: input.cmftConfig }
+              : {}),
+            execution_mode: input.executionMode,
+            ...(input.force !== undefined ? { force: input.force } : {}),
+          },
+          method: "PUT",
+        }),
+      createCmftSandbox: (projectId, input, command) =>
+        lenient(`${cmftProject(projectId)}/sandboxes`, S.CmftSandbox, {
+          body: {
+            ...cmftCommandBody(command, `cmft-create-sandbox:${projectId}`),
+            ...(input.image ? { image: input.image } : {}),
+            ...(input.size ? { size: input.size } : {}),
+          },
+          method: "POST",
+        }),
+      controlCmftSandbox: (sandboxId, action, command) =>
+        lenient(`${cmftSandbox(sandboxId)}/${action}`, S.CmftSandbox, {
+          body: cmftCommandBody(command, `cmft-${action}-sandbox:${sandboxId}`),
+          method: "POST",
+        }),
+      deleteCmftSandbox: (sandboxId, command) =>
+        lenient(cmftSandbox(sandboxId), S.CmftSandbox, {
+          body: cmftCommandBody(command, `cmft-delete-sandbox:${sandboxId}`),
+          method: "DELETE",
+        }),
+      listCmftWorkspaces: (projectId) =>
+        lenient(`${cmftProject(projectId)}/workspaces`, S.CmftWorkspaceList),
+      createCmftWorkspaceConnectLine: (projectId, command) =>
+        lenient(
+          `${cmftProject(projectId)}/workspaces/connect_line`,
+          S.CmftConnectLine,
+          {
+            body: cmftCommandBody(
+              command,
+              `cmft-create-workspace-connect-line:${projectId}`
+            ),
+            method: "POST",
+          }
+        ).pipe(Effect.map((line) => line.command)),
+      bindCmftWorkspace: (projectId, input, command) =>
+        lenient(`${cmftProject(projectId)}/workspace`, S.CmftProject, {
+          body: {
+            ...cmftCommandBody(command, `cmft-bind-workspace:${projectId}`),
+            device_id: input.deviceId,
+            mode: input.mode,
+          },
+          method: "PUT",
+        }),
+      setCmftWorkspaceMode: (projectId, mode, command) =>
+        lenient(`${cmftProject(projectId)}/workspace/mode`, S.CmftProject, {
+          body: {
+            ...cmftCommandBody(command, `cmft-set-workspace-mode:${projectId}`),
+            mode,
+          },
+          method: "PUT",
+        }),
+      unbindCmftWorkspace: (projectId, command) =>
+        lenient(`${cmftProject(projectId)}/workspace`, S.CmftProject, {
+          body: cmftCommandBody(command, `cmft-unbind-workspace:${projectId}`),
+          method: "DELETE",
+        }),
+      listCmftPools: Effect.suspend(() =>
+        allCmftPages(
+          (offset) =>
+            lenient(
+              `/v1/comma/admin/cmft/pools${queryString({ limit: cmftPageSize, offset })}`,
+              S.CmftPoolList
+            ).pipe(
+              Effect.map((list) => ({ hasMore: list.has_more, items: list.pools }))
+            ),
+          (pool) => pool.id
+        ).pipe(
+          Effect.map((pools) => ({
+            accounts: pools.flatMap((pool) => (pool.accounts ?? []).map(cmftAccount)),
+            pools: pools.map(
+              ({ accounts: _accounts, ...pool }): CmftSubscriptionPool => pool
+            ),
+          }))
+        )
+      ),
+      createCmftPool: (input, command) =>
+        lenient("/v1/comma/admin/cmft/pools", S.CmftSubscriptionPool, {
+          body: {
+            ...cmftCommandBody(command, "cmft-create-pool"),
+            ...(input.description ? { description: input.description } : {}),
+            name: input.name,
+            provider: input.provider,
+          },
+          method: "POST",
+        }),
+      updateCmftPool: (poolId, input, command) =>
+        lenient(cmftPool(poolId), S.CmftSubscriptionPool, {
+          body: {
+            ...cmftCommandBody(command, `cmft-update-pool:${poolId}`),
+            ...(input.description !== undefined
+              ? { description: input.description }
+              : {}),
+            ...(input.name !== undefined ? { name: input.name } : {}),
+          },
+          method: "PATCH",
+        }),
+      deleteCmftPool: (poolId, command) =>
+        lenient(cmftPool(poolId), S.CmftOkResult, {
+          body: cmftCommandBody(command, `cmft-delete-pool:${poolId}`),
+          method: "DELETE",
+        }).pipe(Effect.asVoid),
+      createCmftAccount: (poolId, input, command) =>
+        lenient(`${cmftPool(poolId)}/accounts`, S.CmftSubscriptionAccount, {
+          body: {
+            ...cmftCommandBody(command, `cmft-add-account:${poolId}`),
+            auth_kind: input.authKind,
+            credential: input.credential,
+            ...(input.enabled !== undefined ? { enabled: input.enabled } : {}),
+            label: input.label,
+            provider: input.provider,
+            ...(input.sandboxId ? { sandbox_id: input.sandboxId } : {}),
+          },
+          method: "POST",
+        }).pipe(Effect.map(cmftAccount)),
+      updateCmftAccount: (accountId, input, command) =>
+        lenient(cmftAccountPath(accountId), S.CmftSubscriptionAccount, {
+          body: {
+            ...cmftCommandBody(command, `cmft-update-account:${accountId}`),
+            ...(input.authKind !== undefined ? { auth_kind: input.authKind } : {}),
+            ...(input.credential !== undefined ? { credential: input.credential } : {}),
+            ...(input.enabled !== undefined ? { enabled: input.enabled } : {}),
+            ...(input.label !== undefined ? { label: input.label } : {}),
+          },
+          method: "PATCH",
+        }).pipe(Effect.map(cmftAccount)),
+      assignCmftAccount: (accountId, sandboxId, command) =>
+        lenient(`${cmftAccountPath(accountId)}/assign`, S.CmftSubscriptionAccount, {
+          body: {
+            ...cmftCommandBody(command, `cmft-assign-account:${accountId}`),
+            sandbox_id: sandboxId,
+          },
+          method: "PUT",
+        }).pipe(Effect.map(cmftAccount)),
+      refreshCmftAccount: (accountId, command) =>
+        lenient(`${cmftAccountPath(accountId)}/refresh`, S.CmftRefreshAccountResult, {
+          body: cmftCommandBody(command, `cmft-refresh-account:${accountId}`),
+          method: "POST",
+        }),
+      deleteCmftAccount: (accountId, command) =>
+        lenient(cmftAccountPath(accountId), S.CmftOkResult, {
+          body: cmftCommandBody(command, `cmft-delete-account:${accountId}`),
+          method: "DELETE",
+        }).pipe(Effect.asVoid),
       executeAgentVmmCommand: (
         tenantId,
         action,
@@ -835,6 +1123,86 @@ function page<T>(value: {
 
 function user(id: string) {
   return `/v1/comma/admin/users/${encodeURIComponent(id)}`;
+}
+
+const cmftRoot = "/v1/comma/admin/cmft";
+const cmftProject = (id: string) => `${cmftRoot}/projects/${encodeURIComponent(id)}`;
+const cmftSandbox = (id: string) => `${cmftRoot}/sandboxes/${encodeURIComponent(id)}`;
+const cmftPool = (id: string) => `${cmftRoot}/pools/${encodeURIComponent(id)}`;
+const cmftAccountPath = (id: string) =>
+  `${cmftRoot}/accounts/${encodeURIComponent(id)}`;
+
+/** The audit envelope every CMFT command carries; `confirmation` names the exact target the server expects. */
+function cmftCommandBody(command: CmftCommand, confirmation: string) {
+  return {
+    confirmation,
+    idempotency_key: command.idempotencyKey,
+    reason: command.reason,
+  };
+}
+
+/** The server's largest CMFT page. */
+const cmftPageSize = 100;
+/** Pages read before a list stops: 2,000 items, far above any one operator's Swarms or pools. */
+const cmftMaxPages = 20;
+
+/**
+ * Every item of a paged CMFT list, in server order: it follows `has_more` from offset 0 and keeps the first copy of
+ * an item a page boundary shift repeats. It stops at `cmftMaxPages` so a server that never ends cannot loop it.
+ */
+function allCmftPages<A, E>(
+  readPage: (
+    offset: number
+  ) => Effect.Effect<
+    { readonly hasMore: boolean | undefined; readonly items: ReadonlyArray<A> },
+    E
+  >,
+  idOf: (item: A) => string
+): Effect.Effect<ReadonlyArray<A>, E> {
+  return Effect.suspend(() => {
+    const seen = new Set<string>();
+    const items: A[] = [];
+    const next = (
+      offset: number,
+      pagesRead: number
+    ): Effect.Effect<ReadonlyArray<A>, E> =>
+      readPage(offset).pipe(
+        Effect.flatMap((result) => {
+          for (const item of result.items) {
+            const id = idOf(item);
+            if (!seen.has(id)) {
+              seen.add(id);
+              items.push(item);
+            }
+          }
+          return result.hasMore === true &&
+            result.items.length > 0 &&
+            pagesRead + 1 < cmftMaxPages
+            ? next(offset + result.items.length, pagesRead + 1)
+            : Effect.succeed(items);
+        })
+      );
+    return next(0, 0);
+  });
+}
+
+const decodeCmftQuota = Schema.decodeUnknownOption(S.CmftAccountQuota);
+
+/** An account with its reported quota, or none when the station has not reported one it can read. */
+function cmftAccount(
+  wire: typeof S.CmftSubscriptionAccount.Type
+): CmftSubscriptionAccount {
+  const { quota: raw, ...account } = wire;
+  if (
+    raw === null ||
+    typeof raw !== "object" ||
+    Array.isArray(raw) ||
+    Object.keys(raw).length === 0
+  ) {
+    return account;
+  }
+  const quota = decodeCmftQuota(raw);
+  return Option.isSome(quota) ? { ...account, quota: quota.value } : account;
 }
 
 function queryString(values: Record<string, string | number | undefined>) {

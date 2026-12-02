@@ -1,0 +1,44 @@
+.ai-input-voice-preview {
+  transition: opacity var(--motion-duration-state-change)
+    var(--motion-easing-smooth-out);
+}
+
+@starting-style {
+  .ai-input-voice-preview {
+    opacity: 0;
+  }
+}
+
+.ai-input-voice-transcribing-label {
+  animation: ai-input-voice-transcribing-pulse var(--motion-duration-loading-shine)
+    var(--motion-loop-skeleton-shimmer) infinite alternate;
+}
+
+@keyframes ai-input-voice-transcribing-pulse {
+  from {
+    opacity: 0.6;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+:root[data-comma-reduced-motion="true"] .ai-input-voice-preview {
+  transition: none !important;
+}
+
+:root[data-comma-reduced-motion="true"] .ai-input-voice-transcribing-label {
+  animation: none !important;
+  opacity: 0.85;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ai-input-voice-preview {
+    transition: none !important;
+  }
+
+  .ai-input-voice-transcribing-label {
+    animation: none !important;
+    opacity: 0.85;
+  }
+}

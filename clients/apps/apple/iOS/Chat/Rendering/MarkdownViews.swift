@@ -24,7 +24,7 @@ struct MarkdownBubbles: View {
         MarkdownTree.slots(tree, style: style) { key in
             guard let index = MarkdownTree.partIndex(key), parts.indices.contains(index) else { return nil }
             switch parts[index] {
-            case .task(let id, let title, let section, let unavailable):
+            case .task(let id, _, let title, let section, let unavailable):
                 return unavailable ? .words(String(localized: "Task unavailable"))
                     : .task(id: id, title: title ?? String(localized: "Task"), bucket: section.map { TaskBucket(section: $0) })
             case .interactive: return nil

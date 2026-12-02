@@ -116,7 +116,7 @@ Group Stations and Task sandboxes share execution and connection authorization. 
   Device `dev-sbx-<task>` is stable. Commands, credentials, account profiles and the platform model need the current authorized Workload connection; old-generation and terminal connections get none.
 - Creation: placement checks a coding Task's repository through the Group's GitHub binding, and the live-sandbox limit: the Workspace's admin override or `SALIX_L4ES_MAX_SANDBOXES` (default 5).
   A `starting` Workload reserves the sandbox. Creation uses `SALIX_L4ES_IMAGE`, node labels `SALIX_L4ES_LABELS` (none yet), its connect credential and, for coding Tasks, a GitHub grant and the owner's git identity.
-  Its Station connects, accepts the Task and checks out a coding Task's branch before the first turn.
+  Its Station connects, gets accounts, then the Task, and checks out a coding Task's branch before the first turn.
 - Calls: L4ES takes a 300-second assertion from `CommaWeb.Coding.L4ESAssertions`. Before a create or terminal, Salix makes non-viewers L4ES members, who sign in with Comma.
 - Checks: each node takes at most 20 Workloads per 15 seconds, with a 2-minute lease. Ready ones: each 5 minutes.
   A turn without follow-up puts the Task in review; a follow-up makes it active. The sandbox stops after 3 idle minutes in review or ended, else 2 hours, even with local work.

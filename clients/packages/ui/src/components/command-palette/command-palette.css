@@ -1,12 +1,7 @@
 .comma-command-palette-overlay {
-  background-color: var(--color-alpha-black-10);
   opacity: 1;
   transition: opacity var(--motion-duration-menu-enter)
     var(--motion-easing-surface-smooth-out);
-}
-
-[data-theme="Dark mode"] .comma-command-palette-overlay {
-  background-color: var(--color-alpha-black-30);
 }
 
 .comma-command-palette-modal {

@@ -253,15 +253,19 @@ export function AppSettingsRoute({
   // menu links straight to Routines). Local state still owns the
   // selection afterwards, so clicking another category does not fight the URL.
   const linkedCategoryId = useLinkedSettingsParam("category");
+  // The modal raised on a category (`openSettings(category)`: the account
+  // menu's team Members) opens there the same way, without leaving the route.
+  const { category: requestedCategoryId, closeSettings } = useCommaSettingsOverlay();
+  const openedCategoryId = linkedCategoryId ?? requestedCategoryId;
   // `&profile=<id>` with the models category opens that Profile, as a funding
   // stop's fix does for the key that ran out.
   const linkedProfileId = useLinkedSettingsParam("profile");
   const [selectedCategoryId, setActiveCategoryId] = useState(
-    () => linkedCategoryId ?? "general"
+    () => openedCategoryId ?? "general"
   );
   useEffect(() => {
-    if (linkedCategoryId) setActiveCategoryId(linkedCategoryId);
-  }, [linkedCategoryId]);
+    if (openedCategoryId) setActiveCategoryId(openedCategoryId);
+  }, [openedCategoryId]);
   const m = useCommaMessages();
   const clientSettings = useCommaClientSettings();
   const activeWorkspace = useActiveWorkspace();
@@ -333,7 +337,6 @@ export function AppSettingsRoute({
       })
       .finally(() => setGuestSignUpPending(false));
   };
-  const { closeSettings } = useCommaSettingsOverlay();
   // The palette opened over Settings renders inside the modal, so its focus
   // scope nests in the modal's rather than contending with it.
   const commandPalette = useOptionalCommandPalette();

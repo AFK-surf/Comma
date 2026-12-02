@@ -190,7 +190,7 @@ internal class TaskFilesSheet(
         MediaSource.MessageAttachment(file.conversation, file.message, file.index, null))
 
     private suspend fun download(file: TaskFile): File? {
-        val download = MediaGraph.get(activity).files.download(attachment(file)) ?: return null
+        val download = MediaGraph.get(activity).files.download(attachment(file), model.groupId) ?: return null
         download.start()
         val end = withTimeoutOrNull(DOWNLOAD_WAIT_MS) {
             download.state.first { it is MediaDownloadState.Ready || it is MediaDownloadState.Failed }

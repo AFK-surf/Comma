@@ -1,0 +1,544 @@
+/* The card behind the status bubble: a row per Task. Rows are divided by a
+   full-width rule, and the hover fill sits inside the row. Every row keeps
+   three single lines, so loading steps never change the card's height.
+   When Tasks come or go, the card eases to its new height; while it moves,
+   content that has outgrown it stays inside, and the logs still reach out
+   to the side. */
+.comma-chat-activity-card {
+  position: relative;
+  width: 340px;
+  max-width: 100%;
+  transition: height var(--motion-duration-spatial-move)
+    var(--motion-easing-surface-smooth-out);
+}
+
+.comma-chat-activity-card[data-resizing="true"] {
+  overflow-y: clip;
+}
+
+.comma-chat-activity-card-body {
+  display: grid;
+  padding: var(--spacing-xs);
+}
+
+.comma-chat-activity-card-heading {
+  padding: var(--spacing-sm) var(--spacing-md) var(--spacing-xs);
+  color: var(--color-text-primary);
+  font-size: var(--text-sm);
+  font-weight: var(--font-weight-semibold);
+}
+
+.comma-chat-activity-card-rows {
+  display: grid;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+/* Each row reaches the card's edges, so the pointer leaves it straight into
+   its log. */
+.comma-chat-activity-card-rows > li {
+  margin-inline: calc(-1 * var(--spacing-xs));
+  padding-inline: var(--spacing-xs);
+}
+
+.comma-chat-activity-card-rows > li:not(:first-child) {
+  margin-top: var(--spacing-xs);
+  padding-top: var(--spacing-xs);
+  border-top: 1px solid var(--color-border-secondary);
+}
+
+.comma-chat-activity-card-row {
+  display: grid;
+  gap: var(--spacing-xxs);
+  min-width: 0;
+  padding: var(--spacing-sm) var(--spacing-md);
+  border-radius: var(--radius-lg);
+  color: inherit;
+  text-align: start;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.comma-chat-activity-card-row:hover,
+.comma-chat-activity-card-row:focus-visible {
+  outline: none;
+  background: var(--color-bg-secondary);
+}
+
+.comma-chat-activity-card-who,
+.comma-chat-activity-card-step {
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-sm);
+  min-width: 0;
+}
+
+.comma-chat-activity-card-avatar {
+  width: 18px;
+  height: 18px;
+  flex: none;
+  border: 0.5px solid var(--color-border-secondary);
+  border-radius: var(--radius-full);
+  background: var(--color-bg-tertiary);
+}
+
+/* A Worker is the mark of its model's maker on a plain disc. */
+.comma-worker-model-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  border: 0.5px solid var(--color-border-primary);
+  border-radius: var(--radius-full);
+  background: var(--color-bg-primary);
+  color: var(--color-text-primary);
+}
+
+/* The logo fills the disc as far as its corners allow, so it reads at the
+   size of the Comma mark beside it. */
+.comma-worker-model-mark > :is(svg, img) {
+  width: 85%;
+  height: 85%;
+}
+
+/* Official-model Workers share Comma's glyph with the Router; render the
+   Worker's Comma mark in dark gray so it reads distinctly from the Router's
+   primary-foreground brand mark in both light and dark themes. */
+.comma-worker-model-mark:is(:not([data-model-vendor]), [data-model-vendor="comma"]) {
+  color: var(--color-gray-true-500);
+}
+
+.comma-chat-activity-card-meta,
+.comma-chat-activity-card-title,
+.comma-chat-activity-step-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.comma-chat-activity-card-meta {
+  color: var(--color-text-tertiary);
+  font-size: var(--text-sm);
+}
+
+.comma-chat-activity-card-title {
+  color: var(--color-text-primary);
+  font-size: var(--text-sm);
+  font-weight: var(--font-weight-medium);
+}
+
+.comma-chat-activity-card-step {
+  color: var(--color-text-quaternary);
+  font-size: var(--text-sm);
+  /* The row gap is 2px; the step line sits 4px under the title. */
+  margin-top: calc(var(--spacing-xs) - var(--spacing-xxs));
+}
+
+.comma-chat-activity-step-text {
+  flex: 1;
+}
+
+.comma-chat-activity-step-text time {
+  margin-inline-end: 6px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Stands in for a part of a row that is not known yet, at the height of its text. */
+.comma-chat-activity-card-placeholder {
+  display: inline-block;
+  width: 72px;
+  height: 10px;
+  border-radius: var(--radius-full);
+  background: var(--color-bg-tertiary);
+  vertical-align: middle;
+}
+
+.comma-chat-activity-card-chevron {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  color: var(--color-text-tertiary);
+}
+
+/* The Worker's step while it works: the shared loading shine
+   (`.comma-shine`) from quaternary to secondary. It covers only the words,
+   in a box that hugs them, so it crosses them at one pace however wide the
+   line is. The box truncates the words itself: on the card's one line, after
+   the time, and in the log at two lines. */
+.comma-chat-activity-step-words > [data-shimmer="true"] {
+  --comma-shiny-text-base: var(--color-text-quaternary);
+  --comma-shiny-text-highlight: var(--color-text-secondary);
+
+  max-width: 100%;
+  overflow: hidden;
+}
+
+.comma-chat-activity-step-text[data-step="true"] {
+  display: flex;
+  align-items: baseline;
+}
+
+.comma-chat-activity-step-text[data-step="true"] > time {
+  flex: none;
+}
+
+.comma-chat-activity-step-text[data-step="true"] > .comma-chat-activity-step-words {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.comma-chat-activity-step-text .comma-chat-activity-step-words > [data-shimmer="true"] {
+  display: inline-block;
+  text-overflow: ellipsis;
+  vertical-align: top;
+}
+
+.comma-chat-activity-log-steps .comma-chat-activity-step-words > [data-shimmer="true"] {
+  display: -webkit-box;
+  width: fit-content;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+/* A row's log opens beside the card while the row is hovered or focused,
+   level with the card's bottom, and grows up, as the card does above its
+   bubble. It enters like the card, and another row's log gives way at once.
+   Its outer box is transparent and spans the gap and the card's height, so
+   the pointer crosses straight into it from any row; the frame carries the
+   surface. */
+.comma-chat-activity-log {
+  position: absolute;
+  bottom: 0;
+  left: 100%;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  box-sizing: border-box;
+  width: calc(300px + var(--spacing-md));
+  min-height: 100%;
+  padding-inline-start: var(--spacing-md);
+  visibility: hidden;
+  opacity: 0;
+  transform: scale(var(--motion-scale-menu-enter));
+  transform-origin: bottom left;
+  /* It lingers a moment, so a pointer cutting a corner does not close it. */
+  transition:
+    opacity 0s linear 150ms,
+    transform 0s linear 150ms,
+    visibility 0s linear 150ms;
+}
+
+.comma-chat-activity-log[data-side="start"] {
+  right: 100%;
+  left: auto;
+  padding-inline: 0 var(--spacing-md);
+  transform-origin: bottom right;
+}
+
+.comma-chat-activity-card-item:hover > .comma-chat-activity-log,
+.comma-chat-activity-card-item:focus-within > .comma-chat-activity-log {
+  visibility: visible;
+  opacity: 1;
+  transform: scale(1);
+  transition:
+    opacity var(--motion-duration-hover-card-enter)
+      var(--motion-easing-surface-smooth-out),
+    transform var(--motion-duration-hover-card-enter)
+      var(--motion-easing-surface-smooth-out),
+    visibility 0s;
+}
+
+.comma-chat-activity-card-rows:has(
+    > .comma-chat-activity-card-item:is(:hover, :focus-within)
+  )
+  > .comma-chat-activity-card-item:not(:hover, :focus-within)
+  > .comma-chat-activity-log {
+  transition: none;
+}
+
+/* Tall enough for every listed step, wrapped or not, unless the window's
+   top comes first; then it scrolls. Its height eases as steps come. */
+.comma-chat-activity-log-scroll {
+  flex: none;
+  border: 0.5px solid var(--color-border-primary);
+  border-radius: var(--radius-xl);
+  background: var(--color-bg-popup-primary);
+  box-shadow: var(--shadow-lg);
+}
+
+.comma-chat-activity-log-frame {
+  max-height: min(440px, var(--comma-activity-log-room, 440px));
+  transition: height var(--motion-duration-spatial-move)
+    var(--motion-easing-surface-smooth-out);
+}
+
+.comma-chat-activity-log-steps {
+  display: grid;
+  gap: var(--spacing-xs);
+  margin: 0;
+  padding: var(--spacing-sm);
+  list-style: none;
+}
+
+/* A step's words hang beside its time and keep to two lines. A new step
+   rises in. */
+.comma-chat-activity-log-steps > li {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  column-gap: 6px;
+  padding: var(--spacing-xs) var(--spacing-sm);
+  color: var(--color-text-tertiary);
+  font-size: 13px;
+  line-height: 18px;
+  transition:
+    opacity var(--motion-duration-hover-card-enter)
+      var(--motion-easing-surface-smooth-out),
+    translate var(--motion-duration-hover-card-enter)
+      var(--motion-easing-surface-smooth-out);
+}
+
+@starting-style {
+  .comma-chat-activity-log-steps > li {
+    opacity: 0;
+    translate: 0 var(--spacing-xs);
+  }
+}
+
+.comma-chat-activity-log-steps > li[data-failed="true"] {
+  color: var(--color-text-error-primary);
+}
+
+.comma-chat-activity-log-steps time {
+  color: var(--color-text-quaternary);
+  font-variant-numeric: tabular-nums;
+}
+
+.comma-chat-activity-log-steps .comma-chat-activity-step-words {
+  display: -webkit-box;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.comma-chat-activity-log-steps .comma-chat-activity-step-words:only-child {
+  grid-column: 1 / -1;
+}
+
+/* Without motion, heights and steps change at once, the log only fades,
+   and the step in progress holds still. */
+@media (prefers-reduced-motion: reduce) {
+  .comma-chat-activity-card,
+  .comma-chat-activity-log-frame,
+  .comma-chat-activity-log-steps > li {
+    transition: none;
+  }
+
+  .comma-chat-activity-log {
+    transform: none;
+  }
+
+  .comma-chat-activity-card-item:hover > .comma-chat-activity-log,
+  .comma-chat-activity-card-item:focus-within > .comma-chat-activity-log {
+    transition:
+      opacity var(--motion-duration-hover-card-enter)
+        var(--motion-easing-surface-smooth-out),
+      visibility 0s;
+  }
+}
+
+:root[data-comma-reduced-motion="true"] .comma-chat-activity-card,
+:root[data-comma-reduced-motion="true"] .comma-chat-activity-log-frame,
+:root[data-comma-reduced-motion="true"] .comma-chat-activity-log-steps > li {
+  transition: none;
+}
+
+:root[data-comma-reduced-motion="true"] .comma-chat-activity-log {
+  transform: none;
+}
+
+:root[data-comma-reduced-motion="true"]
+  .comma-chat-activity-card-item:hover
+  > .comma-chat-activity-log,
+:root[data-comma-reduced-motion="true"]
+  .comma-chat-activity-card-item:focus-within
+  > .comma-chat-activity-log {
+  transition:
+    opacity var(--motion-duration-hover-card-enter)
+      var(--motion-easing-surface-smooth-out),
+    visibility 0s;
+}
+
+.comma-chat-activity-card-more {
+  margin: 0;
+  padding: var(--spacing-xs) var(--spacing-md);
+  color: var(--color-text-tertiary);
+  font-size: 12px;
+}
+
+.comma-chat-channel-logos {
+  display: flex;
+  align-items: center;
+  flex: none;
+}
+
+/* A solid brand disc reads larger than the Comma mark on its light disc, so
+   the channel logo is drawn smaller to look the same size. */
+.comma-chat-channel-logo {
+  --comma-chat-channel-logo-size: calc(var(--spacing-xl) + var(--spacing-xxs));
+  width: var(--comma-chat-channel-logo-size);
+  height: var(--comma-chat-channel-logo-size);
+  margin-right: -1px;
+}
+
+.comma-chat-channel-logo img {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.comma-chat-channel-comma {
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border: 0.5px solid var(--color-border-secondary);
+  border-radius: var(--radius-full);
+  background: var(--color-base-white);
+  box-shadow: var(--shadow-xs);
+}
+
+.comma-chat-channel-comma img {
+  width: 14.266px;
+  height: 14.266px;
+}
+
+.comma-chat-thinking-bubble[data-working-provider="wechat"] {
+  --comma-channel-shimmer-color: #00e06f;
+}
+
+.comma-chat-thinking-bubble[data-working-provider="telegram"] {
+  --comma-channel-shimmer-color: #29a8e9;
+}
+
+/* Signal blue, as in SignalProviderLogo and the website's --signal-blue. */
+.comma-chat-thinking-bubble[data-working-provider="signal"] {
+  --comma-channel-shimmer-color: #3b45fd;
+}
+
+/* Figma: a 16px diagonal band with a 3px blur. Reuse the shared sweep and
+   its offscreen, visibility and reduced-motion handling; only the band's
+   layer changes colour. */
+.comma-chat-thinking-bubble[data-working-provider]
+  .comma-ai-activity-text-summary[data-shimmer="true"][data-shimmer-ready="true"]::after {
+  background-image: linear-gradient(
+    140deg,
+    transparent calc(50% - 14px),
+    var(--comma-channel-shimmer-color) calc(50% - 5px),
+    var(--comma-channel-shimmer-color) calc(50% + 5px),
+    transparent calc(50% + 14px)
+  );
+}
+
+@keyframes comma-chat-thinking-breathe {
+  0%,
+  100% {
+    transform: scale(-1, 1);
+  }
+  50% {
+    transform: scale(-1.025, 1.025);
+  }
+}
+
+.comma-chat-activity-slot[data-active="false"] .comma-chat-thinking-bubble::before,
+.comma-chat-activity-slot:not([data-state="active"])
+  .comma-chat-thinking-bubble::before,
+:root[data-comma-reduced-motion="true"] .comma-chat-thinking-bubble::before {
+  animation: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .comma-chat-thinking-bubble::before {
+    animation: none;
+  }
+}
+
+.comma-chat-activity-line {
+  flex: 1;
+  min-width: 0;
+  max-width: 744px;
+}
+
+/* Long summaries never wrap or change the one reserved line's height.
+   The complete per-participant state is available on the group's title. */
+.comma-chat-activity-line .comma-ai-activity-summary-shell,
+.comma-chat-activity-line .comma-ai-activity-summary-shell > [aria-live],
+.comma-chat-activity-line .comma-ai-activity-text,
+.comma-chat-activity-line .comma-ai-activity-text-layer {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.comma-chat-activity-line .comma-ai-activity-text-summary {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Error copy belongs to the notice card and must grow it; only active status
+   copy uses the one-line ellipsis contract above. */
+.comma-chat-activity-line[data-status="failed"] .comma-ai-activity-text-summary {
+  overflow: visible;
+  text-overflow: clip;
+  white-space: normal;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .comma-chat-activity-slot,
+  .comma-chat-activity-row,
+  .comma-chat-activity-avatars,
+  .comma-chat-activity-avatar {
+    transition: none;
+  }
+}
+
+:root[data-comma-reduced-motion="true"] .comma-chat-activity-slot,
+:root[data-comma-reduced-motion="true"] .comma-chat-activity-row,
+:root[data-comma-reduced-motion="true"] .comma-chat-activity-avatars,
+:root[data-comma-reduced-motion="true"] .comma-chat-activity-avatar {
+  transition: none;
+}
+
+.comma-chat-composer-zone {
+  display: flex;
+  flex: none;
+  justify-content: center;
+  padding: var(--spacing-none) 24px 16px;
+}
+
+.comma-chat-new-pill {
+  position: absolute;
+  left: 50%;
+  bottom: 16px;
+  transform: translateX(-50%);
+  border: 1px solid var(--color-border-primary);
+  border-radius: 999px;
+  background: var(--color-bg-primary);
+  box-shadow: var(--shadow-md);
+  padding: 6px 12px;
+  color: var(--color-text-secondary);
+  font-size: 0.8125rem;
+  font-weight: 500;
+}
+
+@media (hover: none) {
+  .comma-chat-message-actions {
+    opacity: 1;
+    transform: none;
+  }
+}

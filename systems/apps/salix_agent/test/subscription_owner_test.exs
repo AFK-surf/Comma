@@ -98,7 +98,7 @@ defmodule SalixAgent.SubscriptionOwnerTest do
       end
     end)
 
-    choice = %{"kind" => "catalog", "model" => "gpt-5.5", "allow_paid" => false}
+    choice = %{"kind" => "catalog", "model" => "gpt-5.6-sol", "allow_paid" => false}
     {:ok, media} = SalixAgent.ModelChoice.media(choice, tenant)
     assert media["image_config"]["model"] == "gpt-image-2"
     assert media["image_config"]["provider_config"] == %{"account_pool" => "codex"}
@@ -149,7 +149,7 @@ defmodule SalixAgent.SubscriptionOwnerTest do
     account(SalixStore.Ids.new_tenant_id())
     server(fn _ -> flunk("must not use another tenant's credentials") end)
 
-    choice = %{"kind" => "catalog", "model" => "gpt-5.5", "allow_paid" => false}
+    choice = %{"kind" => "catalog", "model" => "gpt-5.6-sol", "allow_paid" => false}
     {:ok, media} = SalixAgent.ModelChoice.media(choice, tenant)
     refute Map.has_key?(media["image_config"], "account_pool_tenant")
 
@@ -739,7 +739,7 @@ defmodule SalixAgent.SubscriptionOwnerTest do
 
   defp config(tenant) do
     {:ok, c} =
-      AccountPool.resolve_config(%{"account_pool" => "codex", "model" => "gpt-5.5"}, tenant)
+      AccountPool.resolve_config(%{"account_pool" => "codex", "model" => "gpt-5.6-sol"}, tenant)
 
     c
   end
@@ -1275,28 +1275,30 @@ defmodule SalixAgent.SubscriptionOwnerTest do
   test "reauthorization guidance respects tenant, pin, disabled account and model policy", %{
     tenant: tenant
   } do
-    a = account(tenant, %{"status" => "login", "disabled_models" => ["gpt-5.5"]})
+    a = account(tenant, %{"status" => "login", "disabled_models" => ["gpt-5.6-sol"]})
 
     assert {:ok, nil} =
-             Store.reauthorization_account(tenant, "codex", "gpt-5.5", a["id"], "gpt-5.5")
+             Store.reauthorization_account(tenant, "codex", "gpt-5.6-sol", a["id"], "gpt-5.6-sol")
 
     assert {:ok, nil} =
              Store.reauthorization_account(
                SalixStore.Ids.new_tenant_id(),
                "codex",
-               "gpt-5.5",
+               "gpt-5.6-sol",
                a["id"],
                nil
              )
 
-    assert {:ok, nil} = Store.reauthorization_account(tenant, "codex", "gpt-5.5", Store.id(), nil)
+    assert {:ok, nil} =
+             Store.reauthorization_account(tenant, "codex", "gpt-5.6-sol", Store.id(), nil)
 
     {:ok, _} =
       Store.apply_background(tenant, a["id"], fn _ -> true end, fn record ->
         Map.merge(record, %{"disabled_models" => [], "disabled" => true})
       end)
 
-    assert {:ok, nil} = Store.reauthorization_account(tenant, "codex", "gpt-5.5", a["id"], nil)
+    assert {:ok, nil} =
+             Store.reauthorization_account(tenant, "codex", "gpt-5.6-sol", a["id"], nil)
   end
 
   defp model_request(opts) do
@@ -1337,7 +1339,7 @@ defmodule SalixAgent.SubscriptionOwnerTest do
 
           assert {:ok, _} =
                    opts["transport"].("subscription://worker/v1/responses",
-                     json: %{"model" => "gpt-5.5"}
+                     json: %{"model" => "gpt-5.6-sol"}
                    )
 
           {:final, "ok", %{}}
@@ -1410,7 +1412,7 @@ defmodule SalixAgent.SubscriptionOwnerTest do
     _foreign =
       account(SalixStore.Ids.new_tenant_id(), %{"quota" => quota.([window.(100, 0.001, 10_080)])})
 
-    assert {:ok, [first, second]} = Store.candidates(tenant, "codex", "gpt-5.5")
+    assert {:ok, [first, second]} = Store.candidates(tenant, "codex", "gpt-5.6-sol")
     assert first["id"] == urgent["id"]
     assert second["id"] == regular["id"]
 
@@ -1418,7 +1420,7 @@ defmodule SalixAgent.SubscriptionOwnerTest do
              Store.update(tenant, Map.put(urgent, "disabled", true), urgent["version"])
 
     assert {:error, :conflict} = Store.update(tenant, urgent, urgent["version"])
-    assert {:ok, [remaining]} = Store.candidates(tenant, "codex", "gpt-5.5")
+    assert {:ok, [remaining]} = Store.candidates(tenant, "codex", "gpt-5.6-sol")
     assert remaining["id"] == regular["id"]
     assert disabled["disabled"]
   end

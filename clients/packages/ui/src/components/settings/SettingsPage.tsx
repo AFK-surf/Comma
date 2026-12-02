@@ -324,6 +324,7 @@ export const SettingsPage = ({
               className="min-w-0"
               sections={Array.from(activeCategory?.sections ?? [])}
               surface="embedded"
+              compact={activeCategory?.compact ?? false}
               title={activeCategory ? categoryTitle(activeCategory) : ""}
               {...(activeCategory?.titleAction !== undefined
                 ? { titleAction: activeCategory.titleAction }

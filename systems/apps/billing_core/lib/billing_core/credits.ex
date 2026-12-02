@@ -6,6 +6,7 @@ defmodule BillingCore.Credits do
   `tla/billing/StripeCredits.tla`.
   """
 
+  alias BillingCore.TeamWorkspacePools
   alias BillingCore.Entitlements.Policy
 
   @active_status "active"
@@ -27,6 +28,16 @@ defmodule BillingCore.Credits do
     action = attrs.payment_action
 
     repo.transaction(fn ->
+      pool? = TeamWorkspacePools.team_pool_account?(account)
+
+      if pool? do
+        Ecto.Adapters.SQL.query!(
+          repo,
+          "SELECT id FROM billing_accounts WHERE id = $1 FOR NO KEY UPDATE",
+          [account]
+        )
+      end
+
       [[original, remaining, expires_at, status, raw]] =
         Ecto.Adapters.SQL.query!(
           repo,
@@ -41,9 +52,15 @@ defmodule BillingCore.Credits do
       disputes = metadata["stripe_disputes"] || %{}
 
       disputes =
-        if action.type == :dispute,
-          do: Map.put(disputes, action.id, action.status),
-          else: disputes
+        if action.type == :dispute do
+          current = disputes[action.id]
+          # A provider snapshot can reach the journal after a later snapshot.
+          if pool? and current in ["won", "lost"],
+            do: disputes,
+            else: Map.put(disputes, action.id, action.status)
+        else
+          disputes
+        end
 
       revoke = (action.type == :refund and action.full) or "lost" in Map.values(disputes)
 
@@ -97,6 +114,9 @@ defmodule BillingCore.Credits do
         "UPDATE credit_grants SET metadata = $3, status = $4, updated_at = now() WHERE id = $1 AND billing_account_id = $2",
         [grant_id, account, metadata, new_status]
       )
+
+      if pool?,
+        do: TeamWorkspacePools.recompute_pool_balance!(repo, account, SystemsClock.utc_now())
 
       result
     end)

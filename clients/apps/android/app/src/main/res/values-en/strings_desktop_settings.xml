@@ -376,6 +376,7 @@
     <string name="ds_usage_available">Available credits</string>
     <string name="ds_usage_balances">Credit balances</string>
     <string name="ds_usage_cycle">Cycle usage</string>
+    <string name="ds_usage_end">Credits end</string>
     <string name="ds_usage_expire">Credits expire</string>
     <string name="ds_usage_grant_other">Credits</string>
     <string name="ds_usage_grant_pack">Credit pack</string>

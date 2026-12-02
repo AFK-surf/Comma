@@ -475,6 +475,51 @@ defmodule SalixIM.ProviderObservations do
     end
   end
 
+  @doc false
+  def coverage_seed_page(%{"provider" => provider, "connect_id" => connect_id}, cursor, limit)
+      when provider in ["qq", "telegram"] and limit in 1..100 do
+    {prefix, key_for} =
+      case provider do
+        "qq" ->
+          {Keys.ctl_im_qq_chats_prefix(connect_id), &Keys.ctl_im_qq_chat(connect_id, &1)}
+
+        "telegram" ->
+          {Keys.ctl_im_telegram_chats_prefix(connect_id),
+           &Keys.ctl_im_telegram_chat(connect_id, &1)}
+      end
+
+    list_opts = [max_keys: limit]
+
+    list_opts =
+      if cursor, do: Keyword.put(list_opts, :continuation_token, cursor), else: list_opts
+
+    with {:ok, %{objects: objects, next: next}} <- S3.list(prefix, list_opts),
+         true <- length(objects) <= limit and (is_nil(next) or (next != cursor and objects != [])) do
+      Enum.reduce_while(objects, {:ok, []}, fn %{key: key}, {:ok, rows} ->
+        case CasRecord.get(key, :invalid_observation_record) do
+          {:ok, %{"connect_id" => ^connect_id, "chat_id" => id} = row}
+          when is_binary(id) and id != "" ->
+            if key_for.(id) == key,
+              do: {:cont, {:ok, [row | rows]}},
+              else: {:halt, {:error, :invalid_observation_record}}
+
+          {:error, reason} ->
+            {:halt, {:error, reason}}
+
+          _ ->
+            {:halt, {:error, :invalid_observation_record}}
+        end
+      end)
+      |> case do
+        {:ok, rows} -> {:ok, rows, next}
+        {:error, _} = error -> error
+      end
+    else
+      false -> {:error, :invalid_pagination}
+      {:error, _} = error -> error
+    end
+  end
+
   defp scan_records(prefix) do
     with {:ok, %{objects: objects, next: nil}} when length(objects) <= @scan_max_records <-
            S3.list(prefix, max_keys: @scan_max_records) do

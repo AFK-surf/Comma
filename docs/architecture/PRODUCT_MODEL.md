@@ -84,7 +84,8 @@ Human acceptance remains a separate, version-checked operation. A completed stat
 Tasks retain their identity, history, source authority, and participant-owned Sessions.
 See [Tasks](../salix/tasks-background-execution.md).
 
-Delegated work that repeats or keeps watching something becomes one [Loop Task](DOMAIN_CONCEPTS.md#loop-tasks).
+Each [Loop Task](DOMAIN_CONCEPTS.md#loop-tasks) has one cadence and one delivery commitment.
+Split a frequent change watch and a scheduled report into separate Loop Tasks.
 Examples are "every morning at 9", "every 6 hours, 5 times" and "watch PR #12, handle each new comment, stop when it is merged".
 The Router passes `loop` in the same `task.create` call. It never creates one Task for each run and never uses `schedule` for this work.
 It never calls `loop.build` or `loop.create` itself: the Task's Worker runs the work with one Background Loop in the Task.

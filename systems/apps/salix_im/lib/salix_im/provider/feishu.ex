@@ -6,6 +6,7 @@ defmodule SalixIM.Provider.Feishu do
   import SalixIM.Provider.Util
 
   alias SalixIM.MessageRenderer.Input
+  alias SalixIM.Provider.LarkSuite.{Messages, Region}
 
   alias SalixIM.Provider.Feishu.{
     API,
@@ -22,6 +23,8 @@ defmodule SalixIM.Provider.Feishu do
 
   alias SalixIM.Provider.{DocAccess, OperationRegistry}
   alias SalixIM.{Diagnostics, FeishuFiles, ProviderConnects, ProviderObservations}
+
+  @region Region.feishu()
 
   @max_page_size 50
   @chat_search_types ~w(private external public_joined public_not_joined)
@@ -51,12 +54,7 @@ defmodule SalixIM.Provider.Feishu do
   def reply_card(connect, message_id, card, uuid, reply_in_thread?)
       when is_binary(message_id) and is_map(card) and is_binary(uuid) do
     with :ok <- ensure_connected(connect) do
-      API.post(connect, "/im/v1/messages/#{segment(message_id)}/reply", %{
-        "msg_type" => "interactive",
-        "content" => Jason.encode!(card),
-        "reply_in_thread" => reply_in_thread?,
-        "uuid" => uuid
-      })
+      Messages.post_reply_card(connect, message_id, card, uuid, reply_in_thread?, @region)
     end
   end
 
@@ -65,15 +63,8 @@ defmodule SalixIM.Provider.Feishu do
   reply address with this read before the first post.
   """
   @spec message_chat_id(map(), String.t()) :: {:ok, String.t()} | {:error, term()}
-  def message_chat_id(connect, message_id) do
-    with :ok <- ensure_connected(connect),
-         {:ok, message} <- raw_message(connect, message_id) do
-      case str(message["chat_id"]) do
-        "" -> {:error, "Feishu get-message response did not contain a chat_id"}
-        chat_id -> {:ok, chat_id}
-      end
-    end
-  end
+  def message_chat_id(connect, message_id),
+    do: Messages.message_chat_id(connect, message_id, @region)
 
   @doc """
   The chat and the thread of one exact message: `"chat_id"`, `"thread_id"`
@@ -81,33 +72,13 @@ defmodule SalixIM.Provider.Feishu do
   thread hand-over checks its address with this read.
   """
   @spec message_address(map(), String.t()) :: {:ok, map()} | {:error, term()}
-  def message_address(connect, message_id) do
-    with :ok <- ensure_connected(connect),
-         {:ok, message} <- raw_message(connect, message_id) do
-      case str(message["chat_id"]) do
-        "" ->
-          {:error, "Feishu get-message response did not contain a chat_id"}
-
-        chat_id ->
-          {:ok,
-           %{
-             "chat_id" => chat_id,
-             "thread_id" => str(message["thread_id"]),
-             "root_id" => str(message["root_id"])
-           }}
-      end
-    end
-  end
+  def message_address(connect, message_id),
+    do: Messages.message_address(connect, message_id, @region)
 
   @doc "Replace the content of one interactive card that this app sent."
   @spec update_card(map(), String.t(), map()) :: {:ok, map()} | {:error, term()}
-  def update_card(connect, message_id, card) when is_binary(message_id) and is_map(card) do
-    with :ok <- ensure_connected(connect) do
-      API.patch(connect, "/im/v1/messages/#{segment(message_id)}", %{
-        "content" => Jason.encode!(card)
-      })
-    end
-  end
+  def update_card(connect, message_id, card),
+    do: Messages.update_card(connect, message_id, card, @region)
 
   @doc """
   Who one person of this app's tenant is, for a person to recognise the
@@ -344,6 +315,16 @@ defmodule SalixIM.Provider.Feishu do
 
     emit_outbound_diagnostic(connect, "feishu.forward_message", params, result)
     result
+  end
+
+  # `compact: true` answers with message metadata only, a page of at most
+  # 30 (`SalixIM.Provider.LarkSuite.Message.compact_result/1`).
+  defp do_call(agent_id, connect, api, %{"compact" => _} = params)
+       when api in ~w(feishu.get_chat_history feishu.get_thread_replies feishu.get_message) do
+    with {:ok, compact?, params} <- Message.compact_request(params) do
+      result = do_call(agent_id, connect, api, params)
+      if compact?, do: Message.compact_result(result), else: result
+    end
   end
 
   defp do_call(_agent_id, connect, "feishu.get_chat_history", params),
@@ -818,42 +799,14 @@ defmodule SalixIM.Provider.Feishu do
   defp hide_mobile(%{"mobile_visible" => false} = user), do: Map.delete(user, "mobile")
   defp hide_mobile(user), do: user
 
-  defp raw_message(connect, message_id) do
-    with {:ok, [message | _carried]} <- raw_message_items(connect, message_id),
-         do: {:ok, message}
-  end
+  defp raw_message(connect, message_id),
+    do: Messages.raw_message(connect, message_id, @region)
 
-  defp raw_message_items(connect, message_id) do
-    with :ok <- require_value(message_id, "message_id"),
-         {:ok, data} <-
-           API.get(connect, "/im/v1/messages/#{segment(message_id)}", %{
-             card_msg_content_type: "raw_card_content",
-             with_sender_name: true
-           }) do
-      case data do
-        %{"items" => [message | _] = items} when is_map(message) ->
-          {:ok, Enum.filter(items, &is_map/1)}
+  defp raw_message_items(connect, message_id),
+    do: Messages.raw_message_items(connect, message_id, @region)
 
-        %{"message_id" => _} = message ->
-          {:ok, [message]}
-
-        _ ->
-          {:error, "Feishu get-message response did not contain a message"}
-      end
-    end
-  end
-
-  defp find_attachment(message, file_key, resource_type) do
-    Message.attachments(message)
-    |> Enum.find(fn attachment ->
-      attachment["file_key"] == str(file_key) and
-        attachment["resource_type"] == resource_type
-    end)
-    |> case do
-      nil -> {:error, "Feishu message does not contain the requested #{resource_type} resource"}
-      attachment -> {:ok, attachment}
-    end
-  end
+  defp find_attachment(message, file_key, resource_type),
+    do: Messages.find_attachment(message, file_key, resource_type, @region)
 
   defp normalize_message(connect, signing_key, message) do
     message

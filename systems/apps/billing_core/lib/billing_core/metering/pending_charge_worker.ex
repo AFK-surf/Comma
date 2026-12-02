@@ -72,7 +72,8 @@ defmodule BillingCore.Metering.PendingChargeWorker do
             " charged=#{charged}" <>
             " backed_off=#{Map.get(summary, :backed_off_count, 0)}" <>
             " failed=#{Map.get(summary, :failed_count, 0)}" <>
-            " pending=#{pending} expired=#{expired}"
+            " pending=#{pending} expired=#{expired}" <>
+            " waived=#{Map.get(summary, :waived_count, 0)}"
         )
 
         BillingTelemetry.emit_operation(
@@ -108,7 +109,8 @@ defmodule BillingCore.Metering.PendingChargeWorker do
   defp update_stuck_sweeps(state, summary) do
     no_progress? =
       Map.get(summary, :selected_count, 0) > 0 and
-        Map.get(summary, :charged_count, 0) + Map.get(summary, :expired_count, 0) == 0
+        Map.get(summary, :charged_count, 0) + Map.get(summary, :expired_count, 0) +
+          Map.get(summary, :waived_count, 0) == 0
 
     stuck_sweeps = if no_progress?, do: state.stuck_sweeps + 1, else: 0
 

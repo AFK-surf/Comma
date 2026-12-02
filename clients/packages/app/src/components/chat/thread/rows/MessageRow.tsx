@@ -4,7 +4,7 @@ import { plainTextWithLinks } from "@comma/ui/components/markdown-stream/plainTe
 import { memo, useCallback, useContext, type Ref } from "react";
 import {
   QUICK_CHAT_MESSAGE_TYPE,
-  type ChatConversationRef,
+  type ResolvedConversationRef,
   type ChatImagePreviewRef,
   type ChatMessage,
   type LocalFilePreview,
@@ -75,7 +75,9 @@ export const MessageRow = memo(function MessageRow({
   onAnchorOutgoingTurn?: ((turnKey: string) => void) | undefined;
   onDiscard: (clientRequestId: string) => void;
   onOutgoingAnimationComplete?: ((launchId: number) => void) | undefined;
-  onOpenConversationRef?: ((conversationRef: ChatConversationRef) => void) | undefined;
+  onOpenConversationRef?:
+    | ((conversationRef: ResolvedConversationRef) => void)
+    | undefined;
   onPreviewLocalFile?:
     | ((previewRef: ChatImagePreviewRef) => Promise<LocalFilePreview | undefined>)
     | undefined;

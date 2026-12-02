@@ -9,7 +9,7 @@ import {
 } from "../../chat-sidebar/ChatSidebarContext";
 import { isMailPreviewLink, isStillfailChatLink } from "../../links/useLinkPreview";
 import { useActiveWorkspace, useFollowWorkspace } from "../../activeWorkspace";
-import type { ChatConversationRef } from "@comma/core/chat";
+import type { ResolvedConversationRef } from "@comma/core/chat";
 import { useConversation } from "./useConversation";
 import { ConversationView, type ConversationViewActions } from "./ConversationView";
 import { useWorkspaceSkills } from "../useWorkspaceSkills";
@@ -61,13 +61,13 @@ export function ConversationRoute() {
   useRegisterChatSidebarHost(host);
 
   const handleOpenConversationRef = useCallback(
-    (conversationRef: ChatConversationRef) => {
+    (conversationRef: ResolvedConversationRef) => {
       if (conversationRef.kind !== "agent_task") return;
       openChat(
         { conversationId, groupId, workspaceId },
         {
           conversationId: conversationRef.conversationId,
-          groupId: conversationRef.groupId ?? groupId,
+          groupId: conversationRef.groupId,
           kind: "agent_task",
           title: conversationRef.title,
           workspaceId,
@@ -216,7 +216,10 @@ export function ConversationRoute() {
   const isMember =
     memberships != null &&
     memberships.some(
-      (item) => item.status === "active" && item.task.id === conversationId
+      (item) =>
+        item.status === "active" &&
+        item.task.group_id === groupId &&
+        item.task.id === conversationId
     );
   // A hosted Collaborative Task's isolated Group (including any sandbox child
   // Tasks created inside it) appears under this workspace in the account's own

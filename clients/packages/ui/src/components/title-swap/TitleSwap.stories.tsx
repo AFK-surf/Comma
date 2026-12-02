@@ -1,6 +1,6 @@
 import { useState } from "react";
 import type { Meta, StoryObj } from "@storybook/react-vite";
-import { Button, TaskCard, TaskListItem, TitleSwap } from "../index";
+import { Button, InlineTask, TaskCard, TaskListItem, TitleSwap } from "../index";
 import {
   contentTaskIconStates,
   sidebarRunIconStates,
@@ -44,6 +44,21 @@ export const AgentRenamesTasks: Story = {
         <Button onPress={() => setBatch((current) => 1 - current)}>
           Agent renames Tasks
         </Button>
+        <p className="text-sm text-secondary">
+          Inline mention:{" "}
+          <InlineTask
+            link={<a aria-label={`Open ${titles[1]!}`} href="#t2" />}
+            showHoverPreview={false}
+            titleIdentity={ids[1]!}
+            task={{
+              activityStatus: "working",
+              id: ids[1]!,
+              statusBucket: "in_progress",
+              title: titles[1]!,
+              updatedAt: Date.UTC(2026, 7, 13),
+            }}
+          />
+        </p>
         <div className="flex flex-wrap items-start gap-xl">
           <div className="flex w-[260px] flex-col gap-xxs rounded-xl bg-primary p-md">
             {ids.map((id, index) => (

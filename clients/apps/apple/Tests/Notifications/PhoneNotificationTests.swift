@@ -110,6 +110,50 @@ extension PhoneNotificationTests {
         XCTAssertNil(NativeNotificationRoute(invalid))
     }
 
+    func testTaskRequestAndCollaborationInvitePayloadsParseAndRejectMissingIdentifiers() throws {
+        let requestPayload: [AnyHashable: Any] = [
+            "type": "task_request", "session_id": "phone-session", "workspace_id": "w1",
+            "group_id": "g1", "request_id": "trq_123"
+        ]
+        let requestRoute = try XCTUnwrap(NativeNotificationRoute(requestPayload))
+        XCTAssertEqual(requestRoute.destination, .taskRequest("trq_123"))
+        XCTAssertNil(requestRoute.destination.conversationID)
+        var missingRequest = requestPayload
+        missingRequest.removeValue(forKey: "request_id")
+        XCTAssertNil(NativeNotificationRoute(missingRequest))
+
+        let invitePayload: [AnyHashable: Any] = [
+            "type": "collaboration_invite", "session_id": "phone-session", "workspace_id": "w1",
+            "group_id": "g1", "collaboration_id": "tcb_456"
+        ]
+        let inviteRoute = try XCTUnwrap(NativeNotificationRoute(invitePayload))
+        XCTAssertEqual(inviteRoute.destination, .collaborationInvite("tcb_456"))
+        XCTAssertNil(inviteRoute.destination.conversationID)
+        var missingInvite = invitePayload
+        missingInvite.removeValue(forKey: "collaboration_id")
+        XCTAssertNil(NativeNotificationRoute(missingInvite))
+    }
+
+    func testCrossWorkspaceForegroundAlertRequiresActiveSessionAuthority() async {
+        let core = FakeCore()
+        core.on("notifications.registerDevice") { _ in ["id": "reg-1", "status": "active"] }
+        let channel = CoreDeviceNotificationChannel(core: core, sessionID: "session", accountID: "account") { true }
+        let controller = TaskNotificationController(origin: "https://notifications.example.invalid",
+            bundleID: "surf.comma.ios.dev", environment: .sandbox, locale: "en-US",
+            preferences: TaskAlertsScreenshotPreferences(), system: TaskAlertsScreenshotSystem())
+        controller.setContext(sessionID: "session", accountID: "account", workspace: Workspace(id: "w1", groupID: "g1", name: ""))
+        controller.attach(channel)
+        await controller.settle()
+        controller.intent = true
+        await controller.settle()
+
+        XCTAssertFalse(controller.allowsForegroundAlert(sessionID: "session", workspaceID: "w2", groupID: "g2"))
+        XCTAssertTrue(controller.allowsForegroundAlert(sessionID: "session", workspaceID: "w2", groupID: "g2",
+                                                       requireMatchingWorkspace: false, requireMatchingGroup: false))
+        XCTAssertFalse(controller.allowsForegroundAlert(sessionID: "other-session", workspaceID: "w2", groupID: "g2",
+                                                        requireMatchingWorkspace: false, requireMatchingGroup: false))
+    }
+
     /// Old: a failed POST waited forever for another token event. New: foreground/Retry uses the cached token.
     func testPushToStartRetriesTheSameTokenAfterRegistrationFailure() async throws {
         let probe = ActivityRegistrationProbe()

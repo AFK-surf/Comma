@@ -40,7 +40,6 @@ describe("BFT navigation spec", () => {
       "meetings",
       "daily-brief",
       "triage",
-      "lark-triage",
       "data-policy",
       "health",
       "runners",
@@ -54,15 +53,16 @@ describe("BFT navigation spec", () => {
     ]);
     const triage = nav.find((item) => item.id === "triage");
     expect(triage?.children.map((child) => [child.label, child.href])).toEqual([
-      ["Overview", "/orgs/acme/triage"],
-      ["Timeline", "/orgs/acme/triage/timeline"],
+      ["Slack overview", "/orgs/acme/triage"],
+      ["Slack timeline", "/orgs/acme/triage/timeline"],
       ["Knowledge", "/orgs/acme/triage/knowledge"],
+      ["Group chats", "/orgs/acme/lark-triage"],
+      ["Group chat timeline", "/orgs/acme/lark-triage/timeline"],
     ]);
-    const larkTriage = nav.find((item) => item.id === "lark-triage");
-    expect(larkTriage?.children.map((child) => [child.label, child.href])).toEqual([
-      ["Overview", "/orgs/acme/lark-triage"],
-      ["Timeline", "/orgs/acme/lark-triage/timeline"],
-    ]);
+    // A group chat page keeps the one Triage entry open.
+    expect(triage && isNavItemActive(triage, "/orgs/acme/lark-triage/timeline")).toBe(
+      true
+    );
     const meetings = nav.find((item) => item.id === "meetings");
     expect(meetings?.children.map((child) => [child.label, child.href])).toEqual([
       ["Upcoming", "/orgs/acme/meetings"],
@@ -71,10 +71,10 @@ describe("BFT navigation spec", () => {
     ]);
     // The palette lists sub-pages but not the "General", "Upcoming" and
     // "Overview" duplicates of their parent.
-    expect(flattenNav(nav)).toHaveLength(12 + 1 + 3 + 2 + 2 + 1);
+    expect(flattenNav(nav)).toHaveLength(12 + 1 + 4 + 2 + 2 + 1);
   });
 
-  it("lists the four Settings pages", () => {
+  it("lists the Settings pages", () => {
     const nav = buildOrgNav({
       org: "acme",
       capabilities: { ...allOff, settings: true },
@@ -83,11 +83,14 @@ describe("BFT navigation spec", () => {
     const settings = nav.find((item) => item.id === "settings");
     expect(settings?.children.map((child) => [child.label, child.href])).toEqual([
       ["General", "/orgs/acme/settings"],
+      ["Billing & audit", "/orgs/acme/settings/billing"],
       ["AI models", "/orgs/acme/settings/models"],
       ["Single sign-on", "/orgs/acme/settings/sso"],
       ["Integrations", "/orgs/acme/settings/integrations"],
     ]);
-    const integrations = settings?.children[3];
+    const integrations = settings?.children.find(
+      (item) => item.id === "settings:integrations"
+    );
     expect(
       integrations && isNavLinkActive(integrations, "/orgs/acme/settings/integrations/")
     ).toBe(true);

@@ -1,0 +1,1172 @@
+/* Dual-bubble sticky dock pinned above the composer:
+   1. Left focus strip surfaces the top-priority pending confirmation card
+      (Question / AgentRequest / Label proposal) or Needs Review / Escalated /
+      Failed Task, with a stacked peek and +N toggle when more items wait.
+   2. Right compact pill summarizes running Tasks and standing Loops.
+   Popovers float above the bar (position: absolute), so opening or closing
+   either popover never changes the dock's height in the flex column or
+   triggers a transcript scrollport resize cascade. */
+.comma-chat-task-panel {
+  --comma-chat-task-row-block: calc(
+    var(--text-sm--line-height) + 2 * var(--spacing-xs)
+  );
+  --comma-chat-dock-attention-bg: var(--color-ai-input-panel-bg-input);
+  --comma-chat-dock-attention-bg-hover: var(--color-bg-primary);
+  --comma-chat-dock-attention-border: var(--color-border-primary);
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  margin-block-end: var(--spacing-md);
+}
+
+.comma-chat-dock-bar {
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-sm);
+  min-width: 0;
+}
+
+.comma-chat-dock-tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+.comma-chat-dock-focus-wrap {
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.comma-chat-dock-focus {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-sm);
+  min-block-size: calc(var(--spacing-3xl) + var(--spacing-lg));
+  padding-block: var(--spacing-xs);
+  padding-inline: var(--spacing-md) var(--spacing-xs);
+  border: var(--border-width-default) solid var(--comma-chat-dock-attention-border);
+  border-radius: var(--radius-xl);
+  background: var(--comma-chat-dock-attention-bg);
+  box-shadow: var(--shadow-xs);
+  transition: background-color var(--motion-duration-feedback-out)
+    var(--motion-easing-smooth-out);
+}
+
+.comma-chat-dock-focus:hover,
+.comma-chat-dock-focus:has([data-focus-visible]),
+.comma-chat-dock-focus:has([aria-expanded="true"]) {
+  background: var(--comma-chat-dock-attention-bg-hover);
+}
+
+.comma-chat-dock-focus-main {
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  align-items: center;
+  gap: var(--spacing-sm);
+  border: 0;
+  background: transparent;
+  padding: 0;
+  text-align: start;
+  cursor: pointer;
+}
+
+/* The whole bubble answers: the main button's hit area covers the bubble,
+   and only the real buttons in the actions row sit above it. */
+.comma-chat-dock-focus-main::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: var(--radius-xl);
+}
+
+.comma-chat-dock-focus:has(.comma-chat-dock-focus-main:hover) .comma-chat-dock-cta {
+  background: var(--color-bg-secondary-hover);
+}
+
+.comma-chat-dock-focus-main[data-focus-visible] {
+  outline: none;
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-focus-gray);
+}
+
+.comma-chat-dock-dot {
+  flex: none;
+  inline-size: var(--spacing-sm);
+  block-size: var(--spacing-sm);
+  border-radius: var(--radius-full);
+  background: var(--color-bg-brand-solid);
+}
+
+.comma-chat-dock-card-row .comma-chat-dock-dot {
+  inline-size: var(--spacing-md);
+  block-size: var(--spacing-md);
+}
+
+.comma-chat-dock-focus-glyph {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  inline-size: var(--spacing-xl);
+  block-size: var(--spacing-xl);
+}
+
+.comma-chat-dock-focus-glyph svg {
+  inline-size: var(--spacing-xl);
+  block-size: var(--spacing-xl);
+}
+
+/* An item's kind or status, quiet text after its title. */
+.comma-chat-dock-kicker {
+  flex: none;
+  color: var(--color-text-quaternary);
+  font-size: var(--text-sm);
+  line-height: var(--text-sm--line-height);
+  white-space: nowrap;
+}
+
+.comma-chat-dock-kicker[data-tone="error"] {
+  color: var(--color-text-error-primary);
+}
+
+.comma-chat-dock-focus-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--color-text-primary);
+  font-size: var(--text-sm);
+  font-weight: var(--font-weight-medium);
+  line-height: var(--text-sm--line-height);
+}
+
+.comma-chat-dock-focus-actions {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: var(--spacing-xs);
+  pointer-events: none;
+}
+
+.comma-chat-dock-focus-actions button {
+  pointer-events: auto;
+}
+
+.comma-chat-dock-countdown {
+  color: var(--color-text-warning-primary);
+  font-size: var(--text-xs);
+  font-weight: var(--font-weight-medium);
+  font-variant-numeric: tabular-nums;
+  line-height: var(--text-xs--line-height);
+  padding-inline-end: var(--spacing-xxs);
+  white-space: nowrap;
+}
+
+.comma-chat-dock-countdown[data-soon="true"] {
+  color: var(--color-text-error-primary);
+}
+
+.comma-chat-dock-cta {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  block-size: var(--spacing-3xl);
+  padding-inline: var(--spacing-md);
+  border: var(--border-width-default) solid var(--color-border-primary);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-primary);
+  color: var(--color-text-primary);
+  font-size: var(--text-xs);
+  font-weight: var(--font-weight-medium);
+  line-height: var(--text-xs--line-height);
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color var(--motion-duration-feedback-out) var(--motion-easing-smooth-out),
+    border-color var(--motion-duration-feedback-out) var(--motion-easing-smooth-out);
+}
+
+.comma-chat-dock-more-btn {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: var(--spacing-xxs);
+  block-size: var(--spacing-3xl);
+  padding-inline: var(--spacing-sm);
+  border: var(--border-width-default) solid var(--comma-chat-dock-attention-border);
+  border-radius: var(--radius-full);
+  background: var(--color-bg-primary);
+  color: var(--color-text-secondary);
+  font-size: var(--text-xs);
+  font-weight: var(--font-weight-semibold);
+  line-height: var(--text-xs--line-height);
+  cursor: pointer;
+  transition:
+    background-color var(--motion-duration-feedback-out) var(--motion-easing-smooth-out),
+    color var(--motion-duration-feedback-out) var(--motion-easing-smooth-out);
+}
+
+.comma-chat-dock-more-btn:hover,
+.comma-chat-dock-more-btn[aria-expanded="true"] {
+  background: var(--color-bg-secondary-hover);
+  color: var(--color-text-primary);
+}
+
+.comma-chat-dock-more-btn[data-focus-visible] {
+  outline: none;
+  box-shadow: var(--shadow-focus-gray);
+}
+
+.comma-chat-dock-focus[data-arriving="true"] {
+  animation: comma-chat-task-item-reveal var(--motion-duration-icon-swap)
+    var(--motion-easing-smooth-out) backwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .comma-chat-dock-focus[data-arriving="true"] {
+    animation-duration: 0s;
+  }
+}
+
+/* Single attention task: keep the bar clean at rest and reveal Dismiss / Reveal / Archive on hover or focus. */
+.comma-chat-dock-focus[data-single-task="true"] {
+  padding-inline-end: var(--spacing-md);
+}
+
+.comma-chat-dock-single-actions {
+  position: absolute;
+  inset-block: 0;
+  inset-inline-end: 0;
+  z-index: 1;
+  isolation: isolate;
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-xxs);
+  padding-inline-start: var(--spacing-3xl);
+  padding-inline-end: var(--spacing-xs);
+  pointer-events: none;
+}
+
+.comma-chat-dock-single-actions button {
+  flex: none;
+  pointer-events: auto;
+  opacity: 0;
+}
+
+@media (hover: hover) {
+  .comma-chat-dock-focus[data-single-task="true"]:hover
+    .comma-chat-dock-single-actions::before,
+  .comma-chat-dock-focus[data-single-task="true"]:has([data-focus-visible])
+    .comma-chat-dock-single-actions::before,
+  .comma-chat-dock-focus[data-single-task="true"]:has([aria-expanded="true"])
+    .comma-chat-dock-single-actions::before {
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    border-start-end-radius: calc(var(--radius-xl) - var(--border-width-default));
+    border-end-end-radius: calc(var(--radius-xl) - var(--border-width-default));
+    background: var(--comma-chat-dock-attention-bg-hover);
+    content: "";
+    mask-image: linear-gradient(to right, transparent, black var(--spacing-3xl));
+  }
+}
+
+.comma-chat-dock-focus[data-single-task="true"]:hover
+  .comma-chat-dock-single-actions
+  button,
+.comma-chat-dock-focus[data-single-task="true"]:has([data-focus-visible])
+  .comma-chat-dock-single-actions
+  button,
+.comma-chat-dock-focus[data-single-task="true"]:has([aria-expanded="true"])
+  .comma-chat-dock-single-actions
+  button {
+  opacity: 1;
+}
+
+@media (hover: none) {
+  .comma-chat-dock-focus[data-single-task="true"] {
+    padding-inline-end: var(--spacing-xs);
+  }
+
+  .comma-chat-dock-single-actions {
+    position: static;
+    padding-inline: 0;
+  }
+
+  .comma-chat-dock-single-actions button {
+    opacity: 1;
+  }
+}
+
+/* Right bubble: compact Active Tasks pill. */
+.comma-chat-dock-active-pill {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: var(--spacing-sm);
+  min-block-size: calc(var(--spacing-3xl) + var(--spacing-lg));
+  padding-inline: var(--spacing-md);
+  border: var(--border-width-default) solid var(--color-border-primary);
+  border-radius: var(--radius-xl);
+  background: var(--color-ai-input-panel-bg-input);
+  box-shadow: var(--shadow-xs);
+  color: var(--color-text-secondary);
+  font-size: var(--text-sm);
+  font-weight: var(--font-weight-medium);
+  line-height: var(--text-sm--line-height);
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color var(--motion-duration-feedback-out) var(--motion-easing-smooth-out),
+    color var(--motion-duration-feedback-out) var(--motion-easing-smooth-out);
+}
+
+.comma-chat-dock-active-pill:hover,
+.comma-chat-dock-active-pill[aria-expanded="true"] {
+  background: var(--color-bg-primary);
+  color: var(--color-text-primary);
+}
+
+.comma-chat-dock-active-pill[data-focus-visible] {
+  outline: none;
+  box-shadow: var(--shadow-focus-gray);
+}
+
+.comma-chat-dock-pill-icon {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  inline-size: var(--spacing-xl);
+  block-size: var(--spacing-xl);
+}
+
+.comma-chat-dock-pill-icon svg {
+  inline-size: var(--spacing-xl);
+  block-size: var(--spacing-xl);
+}
+
+.comma-chat-dock-chevron {
+  flex: none;
+  inline-size: var(--spacing-xl);
+  block-size: var(--spacing-xl);
+  color: var(--color-text-quaternary);
+  transition: rotate var(--motion-duration-disclosure-turn)
+    var(--motion-easing-smooth-out);
+}
+
+.comma-chat-dock-more-btn[aria-expanded="true"] .comma-chat-dock-chevron,
+.comma-chat-dock-active-pill[aria-expanded="true"] .comma-chat-dock-chevron {
+  rotate: 180deg;
+}
+
+/* Floating popover anchored above the dock bar; zero layout shift for transcript. */
+.comma-chat-dock-popover {
+  position: absolute;
+  inset-block-end: calc(100% + var(--spacing-md));
+  inset-inline: 0;
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacing-xs);
+  border: var(--border-width-default) solid var(--color-border-primary);
+  border-radius: var(--radius-2xl);
+  background: var(--color-bg-popup-secondary);
+  box-shadow: var(--shadow-lg);
+  padding: var(--spacing-md);
+  transform-origin: bottom center;
+  animation: comma-chat-dock-popover-enter var(--motion-duration-panel-enter)
+    var(--motion-easing-smooth-out) backwards;
+}
+
+@keyframes comma-chat-dock-popover-enter {
+  from {
+    opacity: 0;
+    translate: 0 var(--spacing-sm);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .comma-chat-dock-popover {
+    animation: none;
+  }
+}
+
+.comma-chat-dock-popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--spacing-md);
+  padding: var(--spacing-xxs) var(--spacing-xs) var(--spacing-sm);
+  border-block-end: var(--border-width-default) solid var(--color-border-secondary);
+}
+
+.comma-chat-dock-popover-title {
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-sm);
+  color: var(--color-text-primary);
+  font-size: var(--text-xs);
+  font-weight: var(--font-weight-semibold);
+  line-height: var(--text-xs--line-height);
+}
+
+.comma-chat-dock-head-alert-icon {
+  inline-size: var(--spacing-xl);
+  block-size: var(--spacing-xl);
+  color: var(--color-yellow-500);
+}
+
+.comma-chat-dock-popover-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  inline-size: var(--spacing-3xl);
+  block-size: var(--spacing-3xl);
+  border: 0;
+  border-radius: var(--radius-full);
+  background: transparent;
+  color: var(--color-text-quaternary);
+  cursor: pointer;
+}
+
+.comma-chat-dock-popover-close:hover {
+  background: var(--color-bg-secondary-hover);
+  color: var(--color-text-primary);
+}
+
+.comma-chat-dock-popover-close svg {
+  inline-size: var(--spacing-xl);
+  block-size: var(--spacing-xl);
+}
+
+.comma-chat-dock-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacing-xxs);
+}
+
+.comma-chat-dock-section-label {
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-xs);
+  padding: var(--spacing-xs) var(--spacing-md) var(--spacing-xxs);
+  color: var(--color-text-quaternary);
+  font-size: var(--text-micro);
+  font-weight: var(--font-weight-medium);
+  line-height: var(--text-micro--line-height);
+}
+
+.comma-chat-dock-card-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacing-xxs);
+  max-block-size: calc(4 * (var(--comma-chat-task-row-block) + var(--spacing-xxs)));
+  overflow-y: auto;
+  scrollbar-width: none;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.comma-chat-dock-card-list::-webkit-scrollbar {
+  display: none;
+}
+
+.comma-chat-dock-card-row {
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-sm);
+  inline-size: 100%;
+  block-size: var(--comma-chat-task-row-block);
+  border: 0;
+  border-radius: var(--radius-md);
+  background: transparent;
+  padding: var(--spacing-xs);
+  text-align: start;
+  cursor: pointer;
+  transition: background-color var(--motion-duration-feedback-out)
+    var(--motion-easing-smooth-out);
+}
+
+.comma-chat-dock-card-row:hover {
+  background: var(--color-bg-secondary);
+}
+
+.comma-chat-dock-card-row[data-focus-visible] {
+  outline: none;
+  box-shadow: var(--shadow-focus-gray);
+}
+
+.comma-chat-dock-card-icon-warn {
+  color: var(--color-fg-warning-primary);
+}
+
+.comma-chat-dock-card-icon-brand {
+  color: var(--color-fg-brand-primary);
+}
+
+.comma-chat-dock-card-trailing {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  margin-inline-start: auto;
+  padding-inline-start: var(--spacing-sm);
+}
+
+/* Only the rows near the scrollport are mounted; the rows box is as tall as
+   the whole list and each mounted row is placed inside it. */
+.comma-chat-task-panel-list {
+  position: relative;
+  /* Five rows, their gaps, and the inset under the header. */
+  max-block-size: calc(5 * (var(--comma-chat-task-row-block) + var(--spacing-xxs)));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: none;
+}
+
+.comma-chat-task-panel-list[data-compact="true"] {
+  max-block-size: calc(4 * (var(--comma-chat-task-row-block) + var(--spacing-xxs)));
+}
+
+.comma-chat-task-panel-list::-webkit-scrollbar {
+  display: none;
+}
+
+/* Expanding opens the box at once and the list arrives into it. */
+.comma-chat-task-panel-list[data-arrival="expand"] {
+  animation: comma-chat-task-list-expand var(--motion-duration-state-change)
+    var(--motion-easing-smooth-out) backwards;
+}
+
+@keyframes comma-chat-task-list-expand {
+  from {
+    opacity: 0;
+    translate: 0 -4px;
+  }
+}
+
+/* Wears the row tokens so the list can read them in pixels: its block size is
+   one row, its inline size one row gap. */
+.comma-chat-task-panel-probe {
+  position: absolute;
+  visibility: hidden;
+  pointer-events: none;
+  inline-size: var(--spacing-xxs);
+  block-size: var(--comma-chat-task-row-block);
+}
+
+.comma-chat-task-panel-rows {
+  position: relative;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.comma-chat-task-panel-row {
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline: 0;
+}
+
+/* The row's hover tint as a colour of its own. The row wears it, and so does
+   the backing of the actions laid over the row's trailing edge; registered, the
+   tint itself transitions, so the two never disagree part-way through the fade. */
+@property --comma-chat-task-item-tint {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: transparent;
+}
+
+.comma-chat-task-item {
+  /* Containing block for the row's stretched press target. */
+  position: relative;
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: var(--spacing-xs);
+  /* Fixed row height: the list's window and its five-row cap are computed
+     from it. It equals the content height, so nothing changes at rest. */
+  block-size: var(--comma-chat-task-row-block);
+  border-radius: var(--radius-md);
+  background: var(--comma-chat-task-item-tint);
+  padding: var(--spacing-xs);
+  transition: --comma-chat-task-item-tint var(--motion-duration-feedback-out)
+    var(--motion-easing-smooth-out);
+}
+
+.comma-chat-task-item[data-arriving="true"] {
+  animation: comma-chat-task-item-reveal var(--motion-duration-icon-swap)
+    var(--motion-easing-smooth-out) backwards;
+  animation-delay: calc(
+    var(--comma-chat-task-arrival, 0) * var(--motion-duration-reveal-stagger)
+  );
+}
+
+.comma-chat-task-item:hover,
+.comma-chat-task-item:has([data-focus-visible]),
+.comma-chat-task-item:has([aria-expanded="true"]) {
+  --comma-chat-task-item-tint: var(--color-bg-secondary);
+}
+
+.comma-chat-task-item:has(> .comma-chat-task-item-row[data-focus-visible]) {
+  box-shadow: var(--shadow-focus-gray);
+}
+
+.comma-chat-task-item-row {
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  align-items: center;
+  gap: var(--spacing-sm);
+  block-size: 100%;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  text-align: start;
+  cursor: pointer;
+}
+
+.comma-chat-task-item-row::before {
+  position: absolute;
+  inset: 0;
+  content: "";
+}
+
+.comma-chat-task-item-row[data-focus-visible] {
+  outline: none;
+}
+
+@keyframes comma-chat-task-item-reveal {
+  from {
+    opacity: 0;
+    translate: 0 calc(var(--motion-distance-reveal-item) / -2);
+    scale: var(--motion-scale-reveal-item);
+    filter: blur(var(--motion-blur-menu-enter));
+  }
+}
+
+.comma-chat-task-item-icon {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  inline-size: var(--spacing-2xl);
+  block-size: var(--spacing-2xl);
+}
+
+.comma-chat-task-item-icon svg {
+  inline-size: var(--spacing-xl);
+  block-size: var(--spacing-xl);
+}
+
+.comma-chat-task-item-dot {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  margin-inline: calc(var(--spacing-sm) / -2);
+  inline-size: 0;
+  opacity: 0;
+  transition:
+    inline-size var(--task-list-item-dot-duration) var(--task-list-item-dot-easing),
+    opacity calc(var(--task-list-item-dot-duration) * 0.75)
+      var(--task-list-item-dot-easing);
+}
+
+.comma-chat-task-item-dot[data-state="visible"] {
+  inline-size: calc(var(--spacing-md) + var(--spacing-sm));
+  opacity: 1;
+}
+
+.comma-chat-task-item-dot-inner {
+  flex: none;
+  inline-size: var(--spacing-md);
+  block-size: var(--spacing-md);
+  border-radius: var(--radius-full);
+  background: var(--color-bg-brand-solid);
+}
+
+.comma-chat-task-item-title {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--color-text-primary);
+  font-size: var(--text-sm);
+  line-height: var(--text-sm--line-height);
+}
+
+.comma-chat-task-item-status {
+  flex: none;
+  color: var(--color-text-quaternary);
+  font-size: var(--text-sm);
+  line-height: var(--text-sm--line-height);
+}
+
+.comma-chat-task-item-actions {
+  position: absolute;
+  inset-block: 0;
+  inset-inline-end: 0;
+  isolation: isolate;
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-xxs);
+  padding-inline-start: var(--spacing-3xl);
+  padding-inline-end: var(--spacing-xs);
+  pointer-events: none;
+}
+
+@media (hover: hover) {
+  .comma-chat-task-item:hover .comma-chat-task-item-actions::before,
+  .comma-chat-task-item:has([data-focus-visible]) .comma-chat-task-item-actions::before,
+  .comma-chat-task-item:has([aria-expanded="true"])
+    .comma-chat-task-item-actions::before {
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    border-start-end-radius: var(--radius-md);
+    border-end-end-radius: var(--radius-md);
+    background:
+      linear-gradient(
+        var(--comma-chat-task-item-tint),
+        var(--comma-chat-task-item-tint)
+      ),
+      var(--color-bg-popup-secondary);
+    content: "";
+    mask-image: linear-gradient(to right, transparent, black var(--spacing-3xl));
+  }
+}
+
+.comma-chat-task-item-actions button {
+  flex: none;
+  pointer-events: auto;
+  opacity: 0;
+}
+
+.comma-chat-task-item-action {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  border: 0;
+  border-radius: var(--radius-full);
+  background: transparent;
+  padding-block: var(--spacing-xxs);
+  padding-inline: var(--spacing-md);
+  font-size: var(--text-xs);
+  font-weight: 500;
+  line-height: var(--text-xs--line-height);
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    color var(--motion-duration-feedback-out) var(--motion-easing-smooth-out),
+    background-color var(--motion-duration-feedback-out) var(--motion-easing-smooth-out);
+}
+
+.comma-chat-task-item-action[data-focus-visible] {
+  outline: none;
+  box-shadow: var(--shadow-focus-gray);
+}
+
+.comma-chat-task-item-dismiss {
+  color: var(--color-text-tertiary);
+}
+
+.comma-chat-task-item-action:hover {
+  background: var(--color-sidebar-bg-item);
+}
+
+.comma-chat-task-item-dismiss:hover {
+  color: var(--color-text-primary);
+}
+
+.comma-chat-task-item-reveal {
+  color: var(--color-button-secondary-fg);
+}
+
+.comma-chat-task-item:hover .comma-chat-task-item-actions button,
+.comma-chat-task-item:has([data-focus-visible]) .comma-chat-task-item-actions button,
+.comma-chat-task-item:has([aria-expanded="true"]) .comma-chat-task-item-actions button {
+  opacity: 1;
+}
+
+@media (hover: none) {
+  .comma-chat-task-item-actions {
+    position: static;
+    margin-inline-start: auto;
+    padding-inline-start: 0;
+  }
+
+  .comma-chat-task-item-actions button {
+    opacity: 1;
+  }
+}
+
+/* The timestamp labels the turn rather than being one of its rows, so it keeps
+   the wider separation from the content below it while the rows themselves sit
+   at the tighter turn gap. */
+.comma-chat-conversation-timestamp {
+  margin-inline-start: calc(-1 * var(--comma-chat-avatar-gutter));
+  margin-block-end: calc(var(--spacing-xl) - var(--comma-chat-turn-row-gap));
+  align-self: center;
+  color: var(--color-text-quaternary);
+  font-size: var(--text-sm);
+  line-height: var(--text-sm--line-height);
+  text-align: center;
+}
+
+/* An agent message the agent sent on its own opens its timestamp inside the
+   turn it joins; it keeps the separation a timestamp opening a turn has. */
+.comma-chat-conversation-timestamp:not(:first-child) {
+  margin-block-start: calc(
+    var(--comma-chat-message-gap) - var(--comma-chat-turn-row-gap)
+  );
+}
+
+/* "New" takes the time's place in the newest timestamp of what the agent sent
+   on its own. It is text on the timestamp's line, so it comes and goes
+   without moving the transcript. */
+.comma-chat-conversation-timestamp-new {
+  color: var(--color-fg-brand-primary);
+  font-weight: var(--font-weight-medium);
+}
+
+/* The brand foreground is too dim to read on the dark canvas; the dark scale
+   brightens its brand ink, the colour a brand Badge's label takes there. */
+[data-theme="Dark mode"] .comma-chat-conversation-timestamp-new {
+  color: var(--color-utility-brand-700);
+}
+
+/* A New timestamp spans the column between two brand rules. Equal outer
+   tracks keep its text where every other timestamp's is. */
+.comma-chat-conversation-timestamp[data-new="true"] {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: center;
+  align-self: stretch;
+  column-gap: var(--spacing-lg);
+}
+
+.comma-chat-conversation-timestamp[data-new="true"]::before,
+.comma-chat-conversation-timestamp[data-new="true"]::after {
+  content: "";
+  height: var(--border-width-default);
+  background: var(--color-border-brand);
+}
+
+/* The rule starts where the messages do, not in the avatar gutter. */
+.comma-chat-conversation-timestamp[data-new="true"]::before {
+  margin-inline-start: var(--comma-chat-avatar-gutter);
+}
+
+/* A reply line runs down through the row (MessageReplyLines), and the rule
+   starts a gap past it instead of crossing it. Beside a Router that shows no
+   identity, the line is 13px into the bubbles, at their text inset. Otherwise
+   it is on the avatars' centre, 12px from the column's edge: before the rule
+   when the gutter is wide, under it when a narrow column has none. */
+.comma-chat-conversation-timestamp[data-reply-line="bubble"]::before {
+  margin-inline-start: calc(var(--comma-chat-avatar-gutter) + 13px + var(--spacing-lg));
+}
+
+.comma-chat-conversation-timestamp[data-reply-line="gutter"]::before {
+  margin-inline-start: max(var(--comma-chat-avatar-gutter), 12px + var(--spacing-lg));
+}
+
+.comma-chat-conversation-timestamp[data-outgoing-entry="true"] {
+  animation: comma-chat-outgoing-timestamp 220ms linear 50ms both;
+}
+
+@keyframes comma-chat-outgoing-timestamp {
+  from {
+    opacity: 0;
+  }
+
+  to {
+    opacity: 1;
+  }
+}
+
+.comma-chat-message-failed .comma-chat-user-bubble {
+  box-shadow: inset 0 0 0 1px var(--color-border-error);
+}
+
+/* A task request that was declined never became a live Task: step the sent
+   bubble down from the active brand fill to a quiet neutral surface so it no
+   longer reads as an in-flight message. */
+.comma-chat-message-declined .comma-chat-user-bubble {
+  --comma-chat-user-bubble-background: var(--color-bg-tertiary);
+  --comma-chat-user-bubble-foreground: var(--color-text-secondary);
+  box-shadow: inset 0 0 0 var(--border-width-default) var(--color-border-primary);
+}
+
+/* Two-line notice under a declined request bubble: pin the 20px icon to the
+   title line instead of centering it across the title and detail. */
+.comma-task-request-declined-notice {
+  align-items: flex-start;
+}
+
+/* The frame is the shared chat notice card (`.comma-chat-notice-card`); the row
+   only adds how it attaches to the message above it and how it arrives. A
+   widget that failed to show attaches to its text answer the same way. */
+.comma-chat-failed-row,
+.comma-chat-widget-failure {
+  margin-top: var(--spacing-md);
+  opacity: 1;
+  transform: translateY(0);
+  transition:
+    opacity 200ms cubic-bezier(0.23, 1, 0.32, 1),
+    transform 200ms cubic-bezier(0.23, 1, 0.32, 1);
+
+  @starting-style {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .comma-chat-failed-row,
+  .comma-chat-widget-failure {
+    transition: none;
+  }
+}
+
+/* The out-of-credits send failure: the send-failure row's frame and arrival,
+   with a heading line added above its explanation. Three rows, so the icon
+   pins to the heading instead of floating in the middle of the card. */
+.comma-chat-out-of-credits {
+  align-items: flex-start;
+}
+
+/* 2px under the heading (the frame's content gap), so the two read as one
+   statement; 6px of its own below puts the actions 8px away. */
+.comma-chat-out-of-credits-detail {
+  margin-block-end: var(--spacing-sm);
+  color: var(--color-text-tertiary);
+}
+
+.comma-chat-link-button {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  color: var(--color-text-brand-primary);
+  font: inherit;
+}
+
+.comma-chat-empty,
+.comma-chat-route-state,
+.comma-chat-terminal-state {
+  display: flex;
+  min-height: 240px;
+  flex: 1;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 24px;
+  color: var(--color-text-tertiary);
+  text-align: center;
+}
+
+.comma-chat-empty {
+  gap: var(--spacing-lg);
+  /* The column's start padding is the message avatar gutter. This mark is
+     not a message, so span that gutter and center on the chat panel. */
+  width: calc(100% + var(--comma-chat-avatar-gutter));
+  margin-inline-start: calc(-1 * var(--comma-chat-avatar-gutter));
+}
+
+/* Held back while the first-launch onboarding covers the product: hidden at
+   once, then faded back in as the onboarding leaves. */
+.comma-chat-empty[data-onboarding-hold] {
+  opacity: 0;
+}
+
+.comma-chat-empty:not([data-onboarding-hold]) {
+  transition: opacity var(--motion-duration-dialog-enter)
+    var(--motion-easing-smooth-out);
+}
+
+.comma-chat-column
+  > .comma-chat-empty
+  ~ .comma-chat-activity-slot[data-active="false"] {
+  display: none;
+}
+
+.comma-chat-empty-mark {
+  /* Illustration size from Figma; the theme has no 72px size token. */
+  width: 4.5rem;
+  height: 4.5rem;
+  flex: none;
+  color: var(--color-bg-quaternary);
+}
+
+.comma-chat-empty-copy {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--spacing-xxs);
+  font-size: var(--text-sm);
+  letter-spacing: var(--text-sm--letter-spacing);
+  line-height: var(--text-sm--line-height);
+}
+
+.comma-chat-empty-copy h2,
+.comma-chat-empty-copy p {
+  margin: 0;
+  font-size: inherit;
+  line-height: inherit;
+}
+
+.comma-chat-empty-copy h2 {
+  color: var(--color-text-primary);
+  font-size: var(--text-lg);
+  font-weight: var(--font-weight-medium);
+  letter-spacing: var(--text-lg--letter-spacing);
+  line-height: var(--text-lg--line-height);
+}
+
+.comma-chat-empty-copy p {
+  color: var(--color-text-quaternary);
+  font-weight: var(--font-weight-regular);
+}
+
+.comma-chat-activity-slot {
+  /* Reserve one line for the entire group, never one per participant. */
+  height: 40px;
+  min-height: 40px;
+  min-width: 0;
+  flex: none;
+  padding: 0;
+}
+
+/* Hide only the contents. Thinking always owns the same line and flex gap. */
+.comma-chat-activity-slot[data-active="false"] {
+  visibility: hidden;
+}
+
+/* An error is a notice card rather than a one-line participant status. Let its
+   shared 44px frame (and any wrapped copy) define the slot's block size. */
+.comma-chat-activity-slot[data-state="error"] {
+  height: auto;
+}
+
+.comma-chat-activity-slot[data-reserve-space="true"]:not(:first-child) {
+  margin-block-start: calc(var(--spacing-xl) - var(--comma-chat-turn-row-gap));
+}
+
+.comma-chat-activity-row {
+  display: flex;
+  min-height: 32px;
+  min-width: 0;
+  align-items: center;
+  gap: var(--spacing-md);
+  opacity: 1;
+}
+
+.comma-chat-activity-row:has(> .comma-chat-activity-avatars) {
+  margin-inline-start: calc(-1 * var(--comma-chat-avatar-gutter));
+}
+
+.comma-chat-activity-slot[data-active="false"] .comma-chat-activity-row {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.comma-chat-activity-avatars {
+  position: relative;
+  flex: none;
+  width: max(0px, calc(24px + (var(--comma-status-count) - 1) * 16px));
+  height: 24px;
+  transition: width var(--motion-duration-state-change) var(--motion-easing-smooth-out);
+}
+
+.comma-chat-activity-avatar {
+  position: absolute;
+  inset: 0 auto auto 0;
+  margin: 4px;
+  outline: 2px solid var(--color-bg-primary);
+  transform: translateX(calc(var(--comma-status-index) * 16px));
+  transition:
+    transform var(--motion-duration-state-change) var(--motion-easing-smooth-out),
+    opacity var(--motion-duration-state-change) var(--motion-easing-smooth-out);
+}
+
+.comma-chat-activity-content {
+  min-width: 0;
+  flex: 1;
+}
+
+.comma-chat-thinking-bubble {
+  position: relative;
+  isolation: isolate;
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-sm);
+  width: fit-content;
+  min-width: 0;
+  max-width: 100%;
+  height: 40px;
+  padding: 10px 13px;
+  --comma-chat-tail-background: var(--color-markdown-bg-message);
+}
+
+.comma-chat-thinking-bubble::before {
+  transform: scaleX(-1);
+  animation: comma-chat-thinking-breathe 3.6s var(--motion-loop-thinking-breathe)
+    infinite;
+}
+
+.comma-chat-thinking-logo {
+  display: block;
+  width: 16px;
+  height: 16px;
+  flex: none;
+}
+
+.comma-chat-thinking-logo .comma-logo-animation {
+  width: 100%;
+  height: 100%;
+}
+
+/* Worker avatars sit inside the bubble, as the channel capsule does, so the
+   bubble keeps the reply column's edge. Beside them the Router's mark is one
+   more still disc. A ring in the bubble colour separates each disc from the
+   one before it. A white disc reads smaller than the solid Comma mark of a
+   bubble without Workers, so it is drawn 2px larger to look the same size. */
+.comma-chat-thinking-worker {
+  width: 18px;
+  height: 18px;
+  flex: none;
+  outline: 1.5px solid var(--comma-chat-tail-background);
+}
+
+.comma-chat-thinking-worker + .comma-chat-thinking-worker {
+  margin-inline-start: calc(-1 * var(--spacing-sm) - 4px);
+}
+
+/* With Task details the bubble is the Task's link. It keeps the bubble's look. */
+.comma-chat-thinking-bubble[data-interactive="true"] {
+  margin: 0;
+  border: 0;
+  border-radius: 20px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.comma-chat-thinking-bubble[data-interactive="true"]:focus-visible {
+  outline: none;
+  box-shadow: var(--shadow-focus-gray);
+}

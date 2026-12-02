@@ -9,6 +9,7 @@ defmodule BillingCore.Charges do
   """
 
   alias BillingCore.{Pricing, State, Time}
+  alias BillingCore.Metering.PricingBackfill
 
   @type charge_result ::
           {:ok, map(), State.t()}
@@ -46,9 +47,10 @@ defmodule BillingCore.Charges do
   end
 
   defp do_charge_meter_event(%{state: %State{} = state} = event) do
-    with {:ok, normalized} <- normalize_event(event) do
-      key = event_key(normalized)
+    key = {event[:billing_account_id], event[:source_key]}
 
+    with {:ok, facts} <- persisted_facts(state, event, key),
+         {:ok, normalized} <- normalize_event(facts) do
       case Map.fetch(state.charged_events, key) do
         {:ok, charge} ->
           {:ok, Map.put(charge, :idempotent, true), state}
@@ -56,10 +58,42 @@ defmodule BillingCore.Charges do
         :error ->
           charge_new_event(state, normalized, key)
       end
+    else
+      {:expired, pending} ->
+        charge =
+          pending
+          |> Map.take([:billing_account_id, :source_key, :provider, :sku, :quantity, :metered_at])
+          |> Map.merge(%{
+            status: :expired_unpriced,
+            pricing_status: :expired_unpriced,
+            calculated_credits: 0,
+            charged_credits: 0,
+            idempotent: true
+          })
+
+        {:ok, charge, state}
+
+      {:error, _reason} = error ->
+        error
     end
   end
 
   defp do_charge_meter_event(_event), do: {:error, :missing_state}
+
+  # A retry of L4ES usage that is still pending is charged on the facts kept
+  # when it was first metered, as the pending replay would charge it.
+  defp persisted_facts(state, event, key) do
+    with %{} = pending <- Map.get(state.pending_meter_charges, key),
+         true <- Pricing.fenced?(pending) do
+      case Map.get(pending, :status, :pending) do
+        :expired_unpriced -> {:expired, pending}
+        :pending -> {:ok, PricingBackfill.pending_event(pending, event)}
+        _ -> {:ok, event}
+      end
+    else
+      _ -> {:ok, event}
+    end
+  end
 
   defp charge_outcome({:ok, _charge, _state}), do: :ok
   defp charge_outcome({:pending, _charge, _state}), do: :unavailable
@@ -153,22 +187,54 @@ defmodule BillingCore.Charges do
       end
     else
       {:error, :missing_pricing} -> pending_charge(state, event, key)
+      {:error, :before_pricing} -> waived_charge(state, event, key)
     end
+  end
+
+  # Usage before its SKU's charging start (`Pricing.billable/5`): no credits
+  # and no ledger entry, and no pending charge left to replay. It is kept with
+  # the charged events, so a retry of the same source key stays waived.
+  defp waived_charge(state, event, key) do
+    charge =
+      event
+      |> Map.take([:billing_account_id, :source_key, :provider, :sku, :quantity, :metered_at])
+      |> Map.merge(%{
+        status: :waived_pre_pricing,
+        pricing_status: :waived_pre_pricing,
+        calculated_credits: 0,
+        charged_credits: 0,
+        idempotent: false
+      })
+
+    {:ok, charge,
+     %{
+       state
+       | charged_events: Map.put(state.charged_events, key, charge),
+         pending_meter_charges: Map.delete(state.pending_meter_charges, key)
+     }}
   end
 
   defp price_event(state, %{meter_components: components} = event) when is_list(components) do
     components
     |> Enum.reduce_while({:ok, [], 0.0}, fn component, {:ok, priced, total} ->
       component = Map.merge(Map.take(event, [:resource_kind, :provider, :sku]), component)
+      lookup = Pricing.lookup_component(event, component)
 
-      case Pricing.resolve_component(
-             state.pricing_catalog,
-             event.billing_account_id,
-             Pricing.lookup_component(event, component),
-             event.metered_at
-           ) do
-        {:ok, price} ->
-          quantity = Map.fetch!(component, :quantity)
+      resolved =
+        Pricing.resolve_component(
+          state.pricing_catalog,
+          event.billing_account_id,
+          lookup,
+          Pricing.priced_at(event)
+        )
+
+      resolved
+      |> Pricing.billable(event, component[:quantity], component[:meter_unit], fn ->
+        Pricing.charging_start(state.pricing_catalog, event.billing_account_id, lookup)
+      end)
+      |> case do
+        {:ok, quantity} ->
+          {:ok, price} = resolved
           credits = quantity_to_credits(quantity, price)
 
           priced_component =
@@ -179,10 +245,10 @@ defmodule BillingCore.Charges do
               :sku,
               :component,
               :name,
-              :meter_unit,
-              :quantity
+              :meter_unit
             ])
             |> Map.merge(%{
+              quantity: quantity,
               pricing_version: Map.get(price, :version),
               usd_micros_per_unit: Map.get(price, :usd_micros_per_unit),
               calculated_credits: credits
@@ -190,27 +256,47 @@ defmodule BillingCore.Charges do
 
           {:cont, {:ok, [priced_component | priced], total + credits}}
 
-        {:error, :missing_pricing} ->
+        :before_pricing ->
+          {:cont, {:ok, priced, total}}
+
+        :missing_pricing ->
           {:halt, {:error, :missing_pricing}}
       end
     end)
     |> case do
+      {:ok, [], _total} when components != [] -> {:error, :before_pricing}
       {:ok, priced, total} -> {:ok, Enum.reverse(priced), total}
       {:error, _} = error -> error
     end
   end
 
   defp price_event(state, event) do
-    with {:ok, pricing} <-
-           Pricing.resolve(
-             state.pricing_catalog,
-             event.billing_account_id,
-             event.provider,
-             event.sku,
-             event.metered_at
-           ) do
-      calculated = quantity_to_credits(event.quantity, pricing)
-      {:ok, [Map.merge(Map.take(event, [:provider, :sku, :quantity]), pricing)], calculated}
+    resolved =
+      Pricing.resolve(
+        state.pricing_catalog,
+        event.billing_account_id,
+        event.provider,
+        event.sku,
+        Pricing.priced_at(event)
+      )
+
+    component = Map.take(event, [:provider, :sku])
+
+    case Pricing.billable(resolved, event, event[:quantity], event[:meter_unit], fn ->
+           Pricing.charging_start(state.pricing_catalog, event.billing_account_id, component)
+         end) do
+      {:ok, quantity} ->
+        {:ok, pricing} = resolved
+        calculated = quantity_to_credits(quantity, pricing)
+
+        priced = event |> Map.take([:provider, :sku]) |> Map.merge(pricing)
+        {:ok, [Map.put(priced, :quantity, quantity)], calculated}
+
+      :before_pricing ->
+        {:error, :before_pricing}
+
+      :missing_pricing ->
+        {:error, :missing_pricing}
     end
   end
 
@@ -225,16 +311,7 @@ defmodule BillingCore.Charges do
   defp pending_charge(state, event, key) do
     pending =
       event
-      |> Map.take([
-        :resource_kind,
-        :billing_account_id,
-        :source_key,
-        :provider,
-        :sku,
-        :quantity,
-        :metered_at,
-        :meter_components
-      ])
+      |> pending_facts()
       |> Map.merge(%{
         status: :pending,
         pricing_status: :missing_pricing,
@@ -247,6 +324,32 @@ defmodule BillingCore.Charges do
     }
 
     {:pending, pending, next_state}
+  end
+
+  defp pending_facts(event) do
+    if Pricing.fenced?(event) do
+      PricingBackfill.without_runtime(event)
+    else
+      event
+      |> Map.take([
+        :resource_kind,
+        :billing_account_id,
+        :source_key,
+        :provider,
+        :sku,
+        :quantity,
+        :metered_at,
+        :meter_unit,
+        :interval_start_ms,
+        :interval_start,
+        :interval_end_ms,
+        :interval_end,
+        :started_at,
+        :ended_at,
+        :sample_window_seconds,
+        :meter_components
+      ])
+    end
   end
 
   defp consume_grants(grants, account_id, required, at, resource_kind) do
@@ -334,6 +437,14 @@ defmodule BillingCore.Charges do
            :sku,
            :quantity,
            :metered_at,
+           :meter_unit,
+           :interval_start_ms,
+           :interval_start,
+           :interval_end_ms,
+           :interval_end,
+           :started_at,
+           :ended_at,
+           :sample_window_seconds,
            :meter_components,
            :typed_sink,
            :owner_snapshot,
@@ -352,8 +463,6 @@ defmodule BillingCore.Charges do
         {:error, {:missing_field, field}}
     end
   end
-
-  defp event_key(event), do: {event.billing_account_id, event.source_key}
 
   defp emit_charge_event(event, charge) do
     case charge_typed_sink(event) do

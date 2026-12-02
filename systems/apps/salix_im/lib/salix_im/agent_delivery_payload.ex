@@ -138,7 +138,7 @@ defmodule SalixIM.AgentDeliveryPayload do
            ),
          "delivery_billing_context" =>
            Keyword.get(opts, :billing_context) ||
-             router_billing_context(group, router_agent, metadata)
+             provider_router_billing_context(group, router_agent, metadata, opts)
        }}
     end
   end
@@ -338,6 +338,15 @@ defmodule SalixIM.AgentDeliveryPayload do
     end
   end
 
+  defp provider_router_billing_context(group, router_agent, metadata, opts) do
+    context = router_billing_context(group, router_agent, metadata)
+
+    case {context, opts[:swarm_request_bft_user_id]} do
+      {%{}, user} when is_binary(user) -> Map.put(context, "bft_user_id", user)
+      _ -> context
+    end
+  end
+
   def router_billing_context(group, router_agent, metadata \\ %{}) do
     metadata = if is_map(metadata), do: metadata, else: %{}
     owner = group |> map_value("billing_owner", %{}) |> stringify()
@@ -385,7 +394,8 @@ defmodule SalixIM.AgentDeliveryPayload do
     |> Map.merge(%{
       "salix_agent_id" => agent["agent_id"],
       "entrypoint" => "conversation_message",
-      "conversation_id" => conversation["conversation_id"]
+      "conversation_id" => conversation["conversation_id"],
+      "bft_user_id" => SalixIM.TaskRequesterRefs.swarm_request_bft_user_id(conversation)
     })
     |> reject_blank()
   end

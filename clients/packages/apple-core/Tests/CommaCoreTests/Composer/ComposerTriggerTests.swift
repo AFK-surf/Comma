@@ -52,15 +52,24 @@ struct ComposerTriggerTests {
         #expect(String(text[try #require(ComposerTrigger.match(in: text, selection: nil)).range]) == "@ta")
     }
 
-    @Test func ideographicSpaceCountsAsWhitespace() {
+    @Test func ideographicSpaceAndCJKTextOpenMention() {
         #expect(match("你好\u{3000}@任")?.query == "任")
-        #expect(match("你好@任") == nil)
+        #expect(match("你好@任")?.query == "任")
+        #expect(match("你好＠任")?.query == "任")
+        #expect(match("你好，@任")?.query == "任")
+        #expect(match("（@任")?.query == "任")
+        #expect(match("こんにちは@任")?.query == "任")
+        #expect(match("(@任")?.query == "任")
+        #expect(match("是/否") == nil)
+        #expect(match("是／否") == nil)
     }
 
     @Test func ignoresTriggerInsideAWord() {
         #expect(match("a/b") == nil)
         #expect(match("x@y") == nil)
         #expect(match("mail me at x@y.com") == nil)
+        #expect(match("user.@comma.ai") == nil)
+        #expect(match("https://medium.com/@user") == nil)
     }
 
     @Test func spaceClosesTheMenu() {

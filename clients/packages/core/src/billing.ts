@@ -37,6 +37,7 @@ import {
 } from "./comma/schemas.ts";
 import type {
   BillingChangePreview,
+  BillingGrant,
   BillingPlan,
   BillingReturn,
   BillingStore,
@@ -131,36 +132,57 @@ const CYCLE_GRANTS = new Set(["subscription_cycle", "redeem_subscription_cycle"]
 export function planUsage(summary: BillingSummary): PlanUsage | null {
   let total = 0;
   let remaining = 0;
-  let resetsAt: string | null = null;
-  let resetsAtMs = Number.POSITIVE_INFINITY;
-  let redeemed = false;
+  let activeGrant: BillingGrant | null = null;
+  let activeExpiryMs = Number.POSITIVE_INFINITY;
+  let fallbackGrant: BillingGrant | null = null;
+  let fallbackExpiryMs = Number.POSITIVE_INFINITY;
   for (const grant of summary.active_grants) {
     if (!CYCLE_GRANTS.has(grant.source_type)) continue;
     if (grant.original_credits === undefined) return null;
     total += grant.original_credits;
     remaining += grant.remaining_credits;
     const expiry = grant.expires_at ? Date.parse(grant.expires_at) : Number.NaN;
-    if (expiry < resetsAtMs) {
-      resetsAtMs = expiry;
-      resetsAt = grant.expires_at ?? null;
-      redeemed = grant.source_type === "redeem_subscription_cycle";
+    if (expiry < fallbackExpiryMs) {
+      fallbackExpiryMs = expiry;
+      fallbackGrant = grant;
+    }
+    if (grant.remaining_credits > 0 && expiry < activeExpiryMs) {
+      activeExpiryMs = expiry;
+      activeGrant = grant;
     }
   }
   if (total <= 0) return null;
-  const metadata = summary.active_subscription?.source_metadata;
-  const periodEnd = metadata?.current_period_end;
+  const chosenGrant = activeGrant ?? fallbackGrant;
+  const resetsAt = chosenGrant?.expires_at ?? null;
+  const resetsAtMs = activeGrant ? activeExpiryMs : fallbackExpiryMs;
   return {
     usedPercent: Math.round(Math.max(0, Math.min(1, 1 - remaining / total)) * 100),
     resetsAt,
-    // A redeemed code's subscription has one period: nothing renews it. An annual plan's monthly grant expires
-    // before the subscription ends: its credits reset then.
-    ends:
-      redeemed ||
-      (metadata?.cancel_at_period_end === true &&
-        typeof periodEnd === "number" &&
-        resetsAtMs >= periodEnd * 1000),
+    ends: cycleEnds(chosenGrant, resetsAtMs, summary),
     otherCredits: Math.max(0, summary.current_credits - remaining),
   };
+}
+
+function cycleEnds(
+  grant: BillingGrant | null,
+  resetsAtMs: number,
+  summary: BillingSummary
+): boolean | null {
+  if (!grant) return false;
+  // A redeemed subscription may be monthly (1 cycle) or annual (12 monthly cycles).
+  // Use its server-reported next-cycle fact when present; otherwise leave unknown (null)
+  // so clients show only this batch's expiry date instead of claiming reset or end.
+  if (grant.source_type === "redeem_subscription_cycle") {
+    return typeof grant.has_next_cycle === "boolean" ? !grant.has_next_cycle : null;
+  }
+  const metadata = summary.active_subscription?.source_metadata;
+  const periodEnd = metadata?.current_period_end;
+  // An annual plan's monthly grant expires before the subscription ends: its credits reset then.
+  return (
+    metadata?.cancel_at_period_end === true &&
+    typeof periodEnd === "number" &&
+    resetsAtMs >= periodEnd * 1000
+  );
 }
 
 function threshold(percent: number): CreditWarning["threshold"] | undefined {
@@ -199,6 +221,7 @@ function summaryShape(summary: BillingSummary): string {
       .map((grant) => [
         grant.id,
         grant.expires_at ?? null,
+        grant.has_next_cycle ?? null,
         grant.package_code,
         grant.package_version,
         grant.remaining_credits,

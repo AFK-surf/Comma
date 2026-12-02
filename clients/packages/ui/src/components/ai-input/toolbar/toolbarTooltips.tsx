@@ -22,31 +22,51 @@ export const VoiceInputTooltip = ({
   </Tooltip>
 );
 
-export const SendInputTooltip = ({
-  sendLabel,
+export const PrimaryActionTooltip = ({
+  isDisabled = false,
+  mode,
   newLineLabel,
+  sendLabel,
+  voicePrefix,
+  voiceSuffix,
   children,
 }: {
-  sendLabel: string;
+  isDisabled?: boolean;
+  mode: "send" | "voice";
   newLineLabel: string;
+  sendLabel: string;
+  voicePrefix: string;
+  voiceSuffix: string;
   children: ReactNode;
-}) => (
-  <Tooltip
-    content={sendLabel}
-    placement="top"
-    rows={[
-      {
-        label: sendLabel,
-        shortcut: "↩",
-        shortcutLabel: "Enter",
-      },
-      {
-        label: newLineLabel,
-        shortcut: ["⇧", "↩"],
-        shortcutLabel: "Shift Enter",
-      },
-    ]}
-  >
-    {children}
-  </Tooltip>
-);
+}) =>
+  mode === "voice" ? (
+    <Tooltip
+      content={voicePrefix}
+      isDisabled={isDisabled}
+      placement="top"
+      shortcut={VOICE_INPUT_SHORTCUT}
+      suffix={voiceSuffix}
+    >
+      {children}
+    </Tooltip>
+  ) : (
+    <Tooltip
+      content={sendLabel}
+      isDisabled={isDisabled}
+      placement="top"
+      rows={[
+        {
+          label: sendLabel,
+          shortcut: "↩",
+          shortcutLabel: "Enter",
+        },
+        {
+          label: newLineLabel,
+          shortcut: ["⇧", "↩"],
+          shortcutLabel: "Shift Enter",
+        },
+      ]}
+    >
+      {children}
+    </Tooltip>
+  );

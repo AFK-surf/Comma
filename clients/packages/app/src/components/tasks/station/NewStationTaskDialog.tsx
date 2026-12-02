@@ -1,10 +1,12 @@
 import type {
+  CloudTaskModel,
   CodingRepo,
   PluginStation,
   SandboxTaskRun,
   StationProfile,
   TaskRequestRun,
   TaskRequestTarget,
+  TaskModelSelection,
 } from "@comma/core/contract";
 import { SANDBOX_TASK_RUNTIMES } from "@comma/core/contract";
 import { useCall, useTopic } from "@comma/core-client";
@@ -101,6 +103,14 @@ const defaultSandboxRuns: SandboxTaskRun[] = SANDBOX_TASK_RUNTIMES.map((runtime)
 const BUILTIN_MODEL_KEY = "builtin";
 const cloudModelKey = (model: { id: string | null }) =>
   model.id === null ? BUILTIN_MODEL_KEY : `model:${model.id}`;
+/** Whether `model` is the workspace's own choice for cloud Tasks (not merely the first in the list). */
+const isCloudWorkspaceDefault = (
+  model: CloudTaskModel,
+  selection: TaskModelSelection | undefined
+) =>
+  selection?.kind === "builtin"
+    ? model.id === null
+    : selection?.kind === "catalog" && model.id === selection.model;
 const sandboxRunKey = (run: SandboxTaskRun) =>
   `${run.runtime}\t${run.accountId ?? ""}\t${run.model ?? ""}`;
 
@@ -569,6 +579,7 @@ export function NewStationTaskDialog({
     };
   }, [call, chosenRepo, inSandbox, request, workspace]);
   const cloudModels = shownModels?.cloudTaskModels ?? [];
+  const cloudSelection = shownModels?.agents?.task_model.selection;
   const [cloudModel, setCloudModel] = useState<string>();
   const chosenCloudModel =
     cloudModels.find((m) => cloudModelKey(m) === cloudModel) ?? cloudModels[0];
@@ -818,6 +829,10 @@ export function NewStationTaskDialog({
           id: cloudModelKey(m),
           label: m.id === null ? messages.station_task_builtin_model() : m.name,
           leading: <ModelVendorIcon vendor={m.id === null ? "comma" : m.vendor} />,
+          // The workspace's own choice is marked, as the station and sandbox lists mark theirs.
+          ...(isCloudWorkspaceDefault(m, cloudSelection)
+            ? { subtitle: messages.station_task_workspace_default() }
+            : {}),
         }))
       : inStillfail
         ? stillfailRuns.map((r) =>

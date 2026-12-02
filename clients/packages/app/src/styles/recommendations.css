@@ -1,0 +1,989 @@
+.comma-recommendations {
+  display: flex;
+  min-height: 0;
+  flex: 1;
+  flex-direction: column;
+}
+
+/* Matches the Tasks rail header box so both rail titles share a centre line
+   in the empty state, where each header is the first child of its rail. */
+.comma-recommendations-heading {
+  display: flex;
+  min-height: var(--comma-icon-button-size);
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--spacing-md);
+  padding: var(--spacing-none) var(--spacing-xs);
+}
+
+/* One line beside the refresh control: a long status gives way with an
+   ellipsis, the control keeps its box. */
+.comma-recommendations-heading h2 {
+  overflow: hidden;
+  min-width: 0;
+  margin: 0;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--color-text-tertiary);
+  font-size: var(--text-sm);
+  font-weight: var(--font-weight-medium);
+  letter-spacing: var(--text-sm--letter-spacing);
+  line-height: var(--text-sm--line-height);
+}
+
+.comma-recommendations-scroll {
+  min-height: 0;
+  flex: 1;
+}
+
+.comma-recommendations-content {
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacing-lg);
+  padding: 0 var(--spacing-xs) var(--spacing-xl);
+}
+
+/* Every card cleared: the content fills the rail, so the copy sits in the
+   middle of the room the cards left and the burst has the whole rail. */
+.comma-recommendations-content-cleared {
+  min-height: 100%;
+}
+
+.comma-routines-cleared {
+  display: flex;
+  min-height: 0;
+  flex: 1;
+  align-items: center;
+  justify-content: center;
+  padding: var(--spacing-4xl) var(--spacing-md);
+}
+
+.comma-routines-cleared-copy {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--spacing-md);
+  text-align: center;
+}
+
+.comma-routines-cleared-mark {
+  width: var(--spacing-3xl);
+  height: var(--spacing-3xl);
+  color: var(--color-text-tertiary);
+}
+
+.comma-routines-cleared-title {
+  margin: 0;
+  color: var(--color-text-tertiary);
+  font-size: var(--text-sm);
+  font-weight: var(--font-weight-medium);
+  letter-spacing: var(--text-sm--letter-spacing);
+  line-height: var(--text-sm--line-height);
+  text-wrap: balance;
+}
+
+/* Celebrated, the mark pops in from half its size, never seen at that size
+   (its opacity follows its scale), and the line fades in with it. */
+.comma-routines-cleared[data-celebrating="true"] .comma-routines-cleared-mark {
+  animation: comma-routines-cleared-pop var(--motion-duration-routine-cleared-enter)
+    var(--motion-easing-press-recoil) backwards;
+}
+
+.comma-routines-cleared[data-celebrating="true"] .comma-routines-cleared-title {
+  animation: comma-routines-cleared-fade var(--motion-duration-routine-cleared-enter)
+    var(--motion-easing-smooth-out) backwards;
+}
+
+@keyframes comma-routines-cleared-pop {
+  from {
+    opacity: 0;
+    transform: scale(var(--motion-scale-routine-cleared-mark));
+  }
+}
+
+@keyframes comma-routines-cleared-fade {
+  from {
+    opacity: 0;
+  }
+}
+
+/* The burst's stage is the whole content, which is the whole rail while it is
+   cleared. It clips the pieces, so a throw never adds to what the rail
+   scrolls. The content positions it (ScrollArea content is positioned). */
+.comma-routines-cleared-burst {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+/* A piece of paper. Until its flight starts it waits unseen at its popper. */
+.comma-routines-confetti {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: var(--spacing-sm);
+  height: var(--spacing-lg);
+  border-radius: var(--radius-xxs);
+  background: currentColor;
+  opacity: 0;
+  will-change: transform, opacity;
+}
+
+.comma-routines-confetti[data-kind="dot"] {
+  height: var(--spacing-sm);
+  border-radius: var(--radius-full);
+}
+
+.comma-routines-confetti[data-kind="ribbon"] {
+  width: var(--spacing-4xl);
+  background: none;
+}
+
+.comma-routines-confetti[data-kind="ribbon"] > svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.comma-routines-confetti[data-tone="0"] {
+  color: var(--color-utility-blue-300);
+}
+
+.comma-routines-confetti[data-tone="1"] {
+  color: var(--color-utility-pink-300);
+}
+
+.comma-routines-confetti[data-tone="2"] {
+  color: var(--color-utility-warning-300);
+}
+
+.comma-routines-confetti[data-tone="3"] {
+  color: var(--color-utility-success-300);
+}
+
+.comma-routines-confetti[data-tone="4"] {
+  color: var(--color-utility-purple-300);
+}
+
+.comma-routines-confetti[data-tone="5"] {
+  color: var(--color-utility-orange-300);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .comma-routines-cleared[data-celebrating="true"] .comma-routines-cleared-mark,
+  .comma-routines-cleared[data-celebrating="true"] .comma-routines-cleared-title {
+    animation: none;
+  }
+}
+
+:root[data-comma-reduced-motion="true"]
+  .comma-routines-cleared[data-celebrating="true"]
+  .comma-routines-cleared-mark,
+:root[data-comma-reduced-motion="true"]
+  .comma-routines-cleared[data-celebrating="true"]
+  .comma-routines-cleared-title {
+  animation: none;
+}
+
+/* The greeting, then the Routines heading a step under it. The greeting is
+   the Home screen's title; the heading keeps the Tasks rail's header box. */
+.comma-recommendations-header {
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacing-xl);
+  padding-top: var(--spacing-sm);
+}
+
+.comma-recommendations-greeting {
+  margin: 0;
+  color: var(--color-text-primary);
+  font-size: var(--text-lg);
+  font-weight: var(--font-weight-semibold);
+  line-height: var(--text-lg--line-height);
+}
+
+/* The heading's own inset is the rail's when it stands alone; under the
+   greeting it shares the content's. */
+.comma-recommendations-header > .comma-recommendations-heading {
+  padding-inline: var(--spacing-none);
+}
+
+/* A source card only groups its rows: each row is a card of its own in the
+   rail's column, at the column's own gap. */
+.comma-recommendation-card {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: var(--spacing-lg);
+}
+
+/* A source whose rows all left, such as rows for Tasks that ended, takes no
+   place in the column. */
+.comma-recommendation-card:empty {
+  display: none;
+}
+
+/* A Routine row as a card: the task, the quoted source words as its
+   evidence, then the source. The whole card stages the row. */
+.comma-recommendation-task-card {
+  position: relative;
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: var(--spacing-md);
+  border: var(--border-width-0-5) solid var(--color-border-primary);
+  border-radius: var(--radius-xl);
+  background: var(--color-bg-popup-secondary);
+  box-shadow: var(--shadow-xs);
+  color: var(--color-text-primary);
+  padding: var(--spacing-lg);
+  font: inherit;
+  font-size: var(--text-sm);
+  line-height: var(--text-sm--line-height);
+  text-align: left;
+}
+
+button.comma-recommendation-task-card,
+.comma-recommendation-text-item-action {
+  cursor: pointer;
+}
+
+button.comma-recommendation-task-card:hover,
+button.comma-recommendation-task-card:focus-visible,
+.comma-recommendation-text-item:hover,
+.comma-recommendation-text-item:has(
+  > .comma-recommendation-text-item-action:focus-visible
+) {
+  background: var(--color-bg-secondary-hover);
+}
+
+/* The full-bleed button under a text card's words carries its press, so the
+   card presses the way a button does. Wide cards step down to a 0.99 scale so
+   their edges travel ~2px rather than wobbling the whole paragraph. */
+button.comma-recommendation-task-card {
+  --button-press-scale: 0.99;
+}
+
+.comma-recommendation-text-item {
+  --button-press-scale: 0.99;
+  scale: 1;
+  transition:
+    background-color var(--button-state-duration) var(--button-state-easing),
+    scale var(--button-press-out-duration) var(--button-press-easing);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .comma-recommendation-text-item:has(> .comma-recommendation-text-item-action:active) {
+    scale: var(--button-press-scale);
+    transition-duration: var(--button-state-duration), var(--button-press-in-duration);
+    transition-timing-function:
+      var(--button-state-easing), var(--button-press-in-easing);
+  }
+}
+
+.comma-recommendation-text-item-action {
+  position: absolute;
+  z-index: 0;
+  inset: 0;
+  border: 0;
+  border-radius: inherit;
+  background: transparent;
+}
+
+/* The card's words let a press through to the card; its links, chips and
+   dismiss control take their own. */
+.comma-recommendation-text-item
+  > :not(.comma-recommendation-text-item-action, .comma-recommendation-row-dismiss) {
+  position: relative;
+  z-index: 1;
+  pointer-events: none;
+}
+
+.comma-recommendation-text-item :is(a, button, [data-slot="task-archive-menu"]) {
+  pointer-events: auto;
+}
+
+.comma-hover-card.comma-recommendation-prompt-hover-card {
+  padding: var(--spacing-sm) var(--spacing-md);
+}
+
+/* Inline-link preview: source thumbnail tile + label + destination. */
+.comma-recommendation-link-preview {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: var(--spacing-md);
+  color: var(--color-text-primary);
+  font-size: var(--text-sm);
+  line-height: var(--text-sm--line-height);
+}
+
+.comma-recommendation-link-preview-thumb {
+  display: grid;
+  width: var(--spacing-5xl);
+  height: var(--spacing-5xl);
+  flex: 0 0 auto;
+  border-radius: var(--radius-md);
+  background: var(--color-bg-quaternary);
+  place-items: center;
+}
+
+.comma-recommendation-link-preview-thumb svg,
+.comma-recommendation-link-preview-thumb img {
+  width: var(--spacing-2xl);
+  height: var(--spacing-2xl);
+  object-fit: contain;
+}
+
+.comma-recommendation-link-preview-thumb svg[data-provider-logo="github"] {
+  color: var(--color-alpha-black-90);
+}
+
+.comma-recommendation-link-preview-body {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: var(--spacing-xxs);
+}
+
+.comma-recommendation-link-preview-body strong {
+  overflow: hidden;
+  font-weight: var(--font-weight-medium);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.comma-recommendation-link-preview-url {
+  overflow: hidden;
+  color: var(--color-text-tertiary);
+  font-size: var(--text-xs);
+  line-height: var(--text-xs--line-height);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Rich inline-link previews (Figma 1211-13555 … 1211-13953): GitHub pull
+   request, Linear issue, Notion page and public Google Calendar event share
+   one card — a tinted state pill (or plain status text) and a short
+   reference with the time on the right, the single-line title, then the
+   provider mark, the person's avatar and name, and facts as chips. */
+/* Same surface (radius, hairline border, shadow) as every other hover card —
+   the generic link card and the routine prompt card included. */
+.comma-hover-card.comma-recommendation-rich-link-hover-card {
+  width: var(--container-xs);
+  max-width: calc(100vw - var(--spacing-xl) * 2);
+  padding: var(--spacing-md);
+}
+
+.comma-recommendation-link-card {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: var(--spacing-md);
+  color: var(--color-text-primary);
+  font-size: var(--text-sm);
+  line-height: var(--text-sm--line-height);
+}
+
+.comma-recommendation-link-card-meta {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: var(--spacing-md);
+  color: var(--color-text-quaternary);
+}
+
+.comma-web-link-preview-image {
+  width: 100%;
+  max-height: calc(var(--container-xs) / 2);
+  object-fit: cover;
+  border-radius: var(--radius-md);
+}
+
+.comma-web-link-preview-icon {
+  width: var(--spacing-xl);
+  height: var(--spacing-xl);
+  object-fit: contain;
+}
+
+.comma-web-link-preview-description {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+}
+
+.comma-recommendation-link-card-ref {
+  flex: 1 1 auto;
+  overflow: hidden;
+  min-width: 0;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.comma-recommendation-link-card-time {
+  flex: 0 0 auto;
+  margin-inline-start: auto;
+  white-space: nowrap;
+}
+
+/* State pill: 18px glyph + name, tinted per state (gray by default). */
+.comma-recommendation-link-card-state {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: var(--spacing-xs);
+  padding: var(--spacing-xxs) var(--spacing-lg) var(--spacing-xxs) var(--spacing-md);
+  border-radius: var(--radius-full);
+  background: var(--color-bg-quaternary);
+  color: var(--color-text-tertiary);
+  white-space: nowrap;
+}
+
+.comma-recommendation-link-card-state-icon {
+  display: inline-grid;
+  width: calc(var(--spacing-xl) + var(--spacing-xxs));
+  height: calc(var(--spacing-xl) + var(--spacing-xxs));
+  flex: 0 0 auto;
+  place-items: center;
+}
+
+.comma-recommendation-link-card-state-icon svg {
+  width: 100%;
+  height: 100%;
+}
+
+.comma-recommendation-link-card-state[data-state="open"],
+.comma-recommendation-link-card-state[data-state="completed"],
+.comma-recommendation-link-card-state[data-state="confirmed"] {
+  background: var(--comma-badge-success-bg);
+  color: var(--color-utility-success-700);
+}
+
+.comma-recommendation-link-card-state[data-state="merged"] {
+  background: var(--comma-badge-purple-bg);
+  color: var(--color-utility-purple-700);
+}
+
+.comma-recommendation-link-card-state[data-state="closed"],
+.comma-recommendation-link-card-state[data-state="cancelled"],
+.comma-recommendation-link-card-state[data-state="canceled"] {
+  background: var(--comma-badge-error-bg);
+  color: var(--color-utility-error-700);
+}
+
+.comma-recommendation-link-card-state[data-state="started"],
+.comma-recommendation-link-card-state[data-state="tentative"],
+.comma-recommendation-link-card-state[data-state="review"] {
+  background: var(--comma-badge-warning-bg);
+  color: var(--color-utility-warning-700);
+}
+
+.comma-recommendation-link-card-body {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: var(--spacing-lg);
+}
+
+.comma-recommendation-link-card-stack {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: var(--spacing-xxs);
+}
+
+.comma-recommendation-link-card-title {
+  display: block;
+  overflow: hidden;
+  min-width: 0;
+  color: var(--color-text-primary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.comma-recommendation-link-card-detail {
+  overflow: hidden;
+  min-width: 0;
+  color: var(--color-text-tertiary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Like -title but plain weight, wrapping and clamped to three lines — a
+   Slack message excerpt rather than a one-line document title. */
+.comma-recommendation-link-card-excerpt {
+  display: -webkit-box;
+  overflow: hidden;
+  min-width: 0;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  line-clamp: 3;
+  color: var(--color-text-primary);
+  overflow-wrap: anywhere;
+}
+
+.comma-recommendation-link-card-emoji {
+  margin-inline-end: var(--spacing-xs);
+}
+
+.comma-recommendation-link-card-facts {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: var(--spacing-md);
+}
+
+/* Loading placeholder for a rich link card (Figma 1305-12956): the card's own
+   rows with a bar where each line of copy will land. The bars ride the app's
+   one "still working" sweep — the same 40/50/60% ramp, 400% travel, duration
+   token and keyframes as .comma-shiny-text, moved on the compositor — but on
+   their own two colours. A crest tinted from the copy colour carries thin
+   glyphs and washes out on a solid block, so the bar names its own ends
+   instead: fg-senary crests over the resting quaternary fill, lifting in dark
+   and shading in light because both ends are theme tokens. Every bar shines on
+   one beat. Paint containment clips the crest layer to the bar. */
+.comma-recommendation-link-card-bar {
+  --comma-link-card-bar-fill: var(--color-bg-quaternary);
+  --comma-link-card-bar-crest: var(--color-fg-senary);
+
+  height: var(--spacing-xl);
+  flex: 0 0 auto;
+  border-radius: var(--radius-xs);
+  background-color: var(--comma-link-card-bar-fill);
+  contain: paint;
+}
+
+.comma-recommendation-link-card-bar::after {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 400%;
+  background-image: linear-gradient(
+    90deg,
+    transparent 40%,
+    var(--comma-link-card-bar-crest) 50%,
+    transparent 60%
+  );
+  content: "";
+  animation: comma-shiny-text-shine var(--motion-duration-loading-shine)
+    steps(var(--comma-loading-shine-steps)) infinite;
+}
+
+/* Bar widths are Figma 1305-12956's bars over the card's --container-xs
+   width; the title bar fills the row. */
+.comma-recommendation-link-card-bar[data-bar="state"],
+.comma-recommendation-link-card-bar[data-bar="time"] {
+  width: 19%;
+}
+
+.comma-recommendation-link-card-bar[data-bar="detail"] {
+  width: 74%;
+}
+
+.comma-recommendation-link-card-bar[data-bar="person"] {
+  width: 24%;
+}
+
+.comma-recommendation-link-card-bar[data-bar="chip"] {
+  width: 21%;
+}
+
+.comma-recommendation-link-card-bar[data-bar="time"],
+.comma-recommendation-link-card-bar[data-bar="chip"] {
+  margin-inline-start: auto;
+}
+
+/* The loaded card resolves over the skeleton it replaces: a short blur-fade
+   (entering, strong ease-out) masks the bars-to-text swap so it reads as one
+   card settling rather than two objects trading places. Only real cards carry
+   data-kind — the skeleton's own first paint is the popover's enter, and a
+   cached re-hover replays inside that enter, so nothing animates twice. */
+.comma-recommendation-link-card[data-kind] {
+  transition:
+    opacity var(--motion-duration-state-change) var(--motion-easing-smooth-out),
+    filter var(--motion-duration-state-change) var(--motion-easing-smooth-out),
+    transform var(--motion-duration-state-change) var(--motion-easing-smooth-out);
+}
+
+@starting-style {
+  .comma-recommendation-link-card[data-kind] {
+    opacity: 0;
+    transform: translateY(var(--spacing-xxs));
+    filter: blur(var(--spacing-xxs));
+  }
+}
+
+.comma-recommendation-link-card-person {
+  display: inline-flex;
+  min-width: 0;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: var(--spacing-xs);
+  color: var(--color-text-tertiary);
+}
+
+.comma-recommendation-link-card-person[data-gap="sm"] {
+  gap: var(--spacing-sm);
+}
+
+.comma-recommendation-link-card-person-name {
+  overflow: hidden;
+  min-width: 0;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Provider mark: a 20px disc with a 14px logo, tucked 1px under the avatar. */
+.comma-recommendation-link-card-mark {
+  display: inline-grid;
+  width: var(--spacing-2xl);
+  height: var(--spacing-2xl);
+  flex: 0 0 auto;
+  place-items: center;
+  border-radius: var(--radius-full);
+  background: var(--color-bg-quaternary);
+}
+
+.comma-recommendation-link-card-person > .comma-recommendation-link-card-mark {
+  margin-inline-end: calc(-1 * var(--border-width-default) - var(--spacing-xs));
+}
+
+.comma-recommendation-link-card-mark svg,
+.comma-recommendation-link-card-mark img {
+  width: calc(var(--spacing-lg) + var(--spacing-xxs));
+  height: calc(var(--spacing-lg) + var(--spacing-xxs));
+}
+
+.comma-recommendation-link-card-avatar {
+  flex: 0 0 auto;
+}
+
+.comma-recommendation-link-card-chips {
+  display: inline-flex;
+  flex: 0 0 auto;
+  margin-inline-start: auto;
+  gap: var(--spacing-xs);
+}
+
+.comma-recommendation-link-card-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--spacing-xxs);
+  padding: var(--spacing-xxs) var(--spacing-xs);
+  border-radius: var(--radius-xs);
+  background: var(--color-bg-quaternary);
+  color: var(--color-text-quaternary);
+  white-space: nowrap;
+}
+
+.comma-recommendation-link-card-chip[data-tone="diff"] {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.comma-recommendation-link-card-chip[data-tone="diff"] [data-tone="additions"] {
+  color: var(--color-text-success-primary);
+}
+
+.comma-recommendation-link-card-chip[data-tone="diff"] [data-tone="deletions"] {
+  color: var(--color-text-error-primary);
+}
+
+/* A row's prose wraps like the card's title it is; its chips stay inline. */
+.comma-recommendation-text-item-content .markdown-stream {
+  line-height: var(--text-sm--line-height);
+}
+
+.comma-recommendation-text-item-content p {
+  margin: 0;
+}
+
+.comma-recommendation-media-item-body {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: var(--spacing-md);
+}
+
+.comma-recommendation-media-item-body > span {
+  min-width: 0;
+}
+
+.comma-recommendation-media-item img {
+  width: var(--spacing-4xl);
+  height: var(--spacing-4xl);
+  flex: 0 0 auto;
+  border-radius: var(--radius-md);
+  object-fit: cover;
+}
+
+.comma-recommendation-media-item strong {
+  display: block;
+  font-weight: var(--font-weight-medium);
+}
+
+.comma-recommendation-media-item small {
+  display: block;
+  color: var(--color-text-tertiary);
+  font-size: var(--text-sm);
+  line-height: var(--text-sm--line-height);
+}
+
+.comma-recommendation-inline {
+  display: inline;
+  border: 0;
+  color: var(--color-markdown-text-link);
+  padding: 0;
+  font: inherit;
+  cursor: pointer;
+}
+
+/* The label is baseline-aligned so the chip's own baseline is the label's, not
+   the icon's bottom edge: that is what puts the chip text on the prose baseline
+   instead of a hand-tuned vertical-align nudge. The icon centres itself in the
+   line box on top of that. */
+.comma-recommendation-inline-source {
+  display: inline-flex;
+  align-items: baseline;
+  gap: calc(var(--spacing-sm) / 2);
+  max-width: 100%;
+  border-radius: var(--radius-xs);
+  background: var(--color-bg-quaternary);
+  color: var(--color-text-tertiary);
+  padding: 0 var(--spacing-xxs);
+  font-size: var(--text-sm);
+  line-height: var(--text-sm--line-height);
+  letter-spacing: var(--text-sm--letter-spacing);
+  white-space: nowrap;
+}
+
+/* A chip label longer than its line truncates instead of widening it: the
+   ellipsis is the label span's own. */
+.comma-recommendation-inline-source > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.comma-recommendation-inline-source:hover {
+  background: var(--color-bg-tertiary);
+}
+
+.comma-recommendation-inline-source img,
+.comma-recommendation-inline-source svg {
+  width: var(--spacing-xl);
+  height: var(--spacing-xl);
+  flex: 0 0 auto;
+  align-self: center;
+  object-fit: contain;
+}
+
+/* Product marks sit on a constant-white tile so they stay legible on the
+   quaternary chip in both themes; the half-xxs inset yields a 14px glyph. */
+.comma-recommendation-inline-source svg[data-provider-logo="github"],
+.comma-recommendation-inline-source svg[data-provider-logo="linear"],
+.comma-recommendation-inline-source svg[data-provider-logo="notion"],
+.comma-recommendation-inline-source svg[data-provider-logo="slack"] {
+  box-sizing: border-box;
+  border-radius: var(--radius-xs);
+  background: var(--color-base-white);
+  padding: calc(var(--spacing-xxs) / 2);
+}
+
+/* Monochrome marks draw with currentColor; pin them dark on the white tile. */
+.comma-recommendation-inline-source svg[data-provider-logo="github"],
+.comma-recommendation-inline-source svg[data-provider-logo="notion"] {
+  color: var(--color-alpha-black-90);
+}
+
+.comma-recommendation-inline-source svg[data-provider-logo="google-calendar"] {
+  border-radius: var(--radius-xxs);
+  background: var(--color-base-white);
+}
+
+.comma-recommendation-inline-source svg[data-provider-logo="google-drive"] {
+  box-sizing: border-box;
+  border-radius: var(--radius-xxs);
+  background: var(--color-base-white);
+  padding: var(--spacing-xxs);
+}
+
+/* The dismiss control sits in the card's top-trailing corner, over the card's
+   own press target; the title leaves it room. */
+.comma-recommendation-row-dismiss {
+  position: absolute;
+  z-index: 2;
+  top: var(--spacing-sm);
+  right: var(--spacing-sm);
+  display: flex;
+  width: var(--spacing-3xl);
+  height: var(--spacing-3xl);
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--color-text-quaternary);
+  cursor: pointer;
+}
+
+.comma-recommendation-row-dismiss svg {
+  width: var(--spacing-xl);
+  height: var(--spacing-xl);
+}
+
+.comma-recommendation-row-dismiss:hover,
+.comma-recommendation-row-dismiss:focus-visible {
+  background: var(--color-bg-quaternary);
+  color: var(--color-text-primary);
+}
+
+/* Where a pointer can hover, the control shows only while it is over the card
+   or focus is inside it; a touch screen keeps it in view. */
+.comma-recommendation-row-dismiss {
+  --button-press-scale: 0.94;
+}
+
+@media (hover: hover) {
+  .comma-recommendation-row-dismiss {
+    opacity: 0;
+    transition:
+      opacity var(--motion-duration-icon-swap) var(--motion-easing-smooth-out),
+      background-color var(--button-state-duration) var(--button-state-easing),
+      color var(--button-state-duration) var(--button-state-easing),
+      scale var(--button-press-current-duration) var(--button-press-current-easing);
+  }
+
+  .comma-recommendation-text-item:hover .comma-recommendation-row-dismiss,
+  .comma-recommendation-text-item:focus-within .comma-recommendation-row-dismiss {
+    opacity: 1;
+  }
+}
+
+.comma-recommendation-text-item:has(> .comma-recommendation-row-dismiss)
+  .comma-recommendation-task-objective {
+  padding-inline-end: var(--spacing-2xl);
+}
+
+.comma-recommendations-stale {
+  margin: 0;
+  color: var(--color-text-tertiary);
+  font-size: var(--text-xs);
+  line-height: var(--text-xs--line-height);
+}
+
+/* Empty / generating rail states: centered in the rail like the Tasks rail's
+   "No tasks", with a short stack of app marks above one line of copy. */
+.comma-recommendations-empty-state {
+  display: flex;
+  min-height: 0;
+  flex: 1;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--spacing-md);
+  padding: var(--spacing-lg) var(--spacing-md);
+  text-align: center;
+  transition: opacity var(--motion-duration-icon-swap) var(--motion-easing-smooth-out);
+}
+
+@starting-style {
+  .comma-recommendations-empty-state {
+    opacity: 0;
+  }
+}
+
+/* The app marks fade out towards both ends of the row (eased, not linear),
+   as if the stack continued under the surface — a mask keeps the fade exactly
+   the colour of whatever background the rail sits on. */
+.comma-recommendations-empty-logos {
+  --comma-recommendations-empty-logos-fade: linear-gradient(
+    to right,
+    transparent 0%,
+    rgb(0 0 0 / 0.08) 6%,
+    rgb(0 0 0 / 0.3) 12%,
+    rgb(0 0 0 / 0.62) 18%,
+    rgb(0 0 0 / 0.88) 24%,
+    #000 30%,
+    #000 70%,
+    rgb(0 0 0 / 0.88) 76%,
+    rgb(0 0 0 / 0.62) 82%,
+    rgb(0 0 0 / 0.3) 88%,
+    rgb(0 0 0 / 0.08) 94%,
+    transparent 100%
+  );
+
+  display: flex;
+  align-items: center;
+  padding-inline: var(--spacing-md);
+  mask-image: var(--comma-recommendations-empty-logos-fade);
+  -webkit-mask-image: var(--comma-recommendations-empty-logos-fade);
+}
+
+/* Every mark sits on the same 20px circular tile (hairline border + shadow-xs,
+   Figma 1204:13293) so the stack reads as one row of app avatars. Every brand
+   uses the same inset, so all marks render at one size — GitHub's. */
+.comma-recommendations-empty-logos > * {
+  box-sizing: border-box;
+  width: var(--spacing-2xl);
+  height: var(--spacing-2xl);
+  flex: 0 0 auto;
+  border-radius: var(--radius-full);
+  background: var(--color-bg-primary);
+  box-shadow:
+    inset 0 0 0 var(--border-width-0-5) var(--color-border-primary),
+    var(--shadow-xs);
+  object-fit: contain;
+  padding: var(--spacing-xxs);
+}
+
+[data-theme="Dark mode"] .comma-recommendations-empty-logos > * {
+  background: var(--color-bg-tertiary);
+}
+
+/* Not `* + *`: a sibling combinator over universal compounds makes Chromium
+   restyle the whole parent subtree on every element insertion anywhere in the
+   document — each sent message restyled the entire transcript. */
+.comma-recommendations-empty-logos > :not(:first-child) {
+  margin-left: calc(-1 * var(--spacing-xxs));
+}
+
+/* GitHub's mark is a currentColor silhouette; it follows the tile it sits on. */
+.comma-recommendations-empty-logos svg[data-provider-logo="github"] {
+  color: var(--color-alpha-black-90);
+}
+
+[data-theme="Dark mode"]
+  .comma-recommendations-empty-logos
+  svg[data-provider-logo="github"] {
+  color: var(--color-alpha-white-90);
+}
+
+.comma-recommendations-reconnect {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--spacing-md);
+  padding: var(--spacing-xs);
+}
+
+.comma-recommendations-empty-copy {
+  margin: 0;
+  color: var(--color-text-quaternary);
+  font-size: var(--text-sm);
+  font-weight: var(--font-weight-regular);
+  letter-spacing: var(--text-sm--letter-spacing);
+  line-height: var(--text-sm--line-height);
+  text-wrap: balance;
+}
+
+/* "Generating your briefing…" takes its sweep from the shared .comma-shiny-text
+   rule in @comma/ui, so the Greet rail, the Task workspace loading heading, and
+   the running Task card's progress line all shine identically. */
+
+@media (prefers-reduced-motion: reduce) {
+  .comma-home-rail .comma-home-rail-surface {
+    transform: none;
+  }
+}

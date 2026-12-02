@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from "react";
+import { uiClock, type CancelUiTimer } from "../../clock";
 
 /**
  * A native surface — an Electron `WebContentsView`, such as the browser in the
@@ -8,21 +9,74 @@ import { useSyncExternalStore } from "react";
  * `toastObstructionRight` solves that for overlays that can step aside: a
  * surface publishes how far in from the window's right edge it reaches and the
  * toast stack anchors clear of it. An overlay that owns the whole window —
- * a media preview, a lightbox — has nowhere to step. Those claim suppression
- * instead, and the surface hides itself for as long as the claim is held.
+ * a media preview, a lightbox, a modal dialog — has nowhere to step. Those
+ * claim suppression instead, and the surface swaps to a DOM stand-in and hides
+ * itself for as long as the claim is held.
  *
- * Claims are keyed so overlays that open and close independently can each hold
- * one, and listeners are notified only when the resolved state flips.
+ * Because capturing the stand-in and hiding the native view are asynchronous
+ * across Electron processes, surfaces also report when they are composited
+ * visible on screen. While any claim is held and at least one native surface
+ * has not finished hiding yet, `data-native-surface-hiding="true"` on `:root`
+ * holds entering overlays invisible and pauses their enter animation until the
+ * native surface is gone (failing open after `NATIVE_SURFACE_HIDE_TIMEOUT_MS`
+ * so a stalled capture can never strand an overlay invisible).
  */
+export const NATIVE_SURFACE_HIDE_TIMEOUT_MS = 400;
+
 const claims = new Set<string>();
-const listeners = new Set<() => void>();
+const visibleSurfaces = new Set<string>();
+const suppressedListeners = new Set<() => void>();
+const hidingListeners = new Set<() => void>();
 let suppressed = false;
+let hiding = false;
+let hideTimedOut = false;
+let cancelHideTimeout: CancelUiTimer | undefined;
+
+const syncDocumentHidingAttribute = (nextHiding: boolean) => {
+  if (typeof document === "undefined") return;
+  if (nextHiding) {
+    document.documentElement.dataset.nativeSurfaceHiding = "true";
+  } else {
+    delete document.documentElement.dataset.nativeSurfaceHiding;
+  }
+};
+
+const clearHideTimeout = () => {
+  cancelHideTimeout?.();
+  cancelHideTimeout = undefined;
+};
 
 const publish = () => {
-  const next = claims.size > 0;
-  if (next === suppressed) return;
-  suppressed = next;
-  for (const listener of listeners) listener();
+  const nextSuppressed = claims.size > 0;
+  if (!nextSuppressed || visibleSurfaces.size === 0) {
+    clearHideTimeout();
+    hideTimedOut = false;
+  }
+  const nextHiding = nextSuppressed && visibleSurfaces.size > 0 && !hideTimedOut;
+  if (nextHiding && !hiding) {
+    clearHideTimeout();
+    cancelHideTimeout = uiClock.after(NATIVE_SURFACE_HIDE_TIMEOUT_MS, () => {
+      cancelHideTimeout = undefined;
+      hideTimedOut = true;
+      publish();
+    });
+  } else if (!nextHiding) {
+    clearHideTimeout();
+  }
+
+  const suppressedChanged = nextSuppressed !== suppressed;
+  const hidingChanged = nextHiding !== hiding;
+  suppressed = nextSuppressed;
+  hiding = nextHiding;
+  if (hidingChanged) {
+    syncDocumentHidingAttribute(nextHiding);
+  }
+  if (suppressedChanged) {
+    for (const listener of suppressedListeners) listener();
+  }
+  if (hidingChanged) {
+    for (const listener of hidingListeners) listener();
+  }
 };
 
 /** Reports that `claimId` covers the window and native surfaces must hide. */
@@ -38,12 +92,38 @@ export const releaseNativeSurfaceSuppression = (claimId: string) => {
   publish();
 };
 
+/** Reports that native surface `surfaceId` is composited visible above the DOM. */
+export const markNativeSurfaceVisible = (surfaceId: string) => {
+  if (visibleSurfaces.has(surfaceId)) return;
+  visibleSurfaces.add(surfaceId);
+  publish();
+};
+
+/** Reports that native surface `surfaceId` is no longer visible above the DOM. */
+export const markNativeSurfaceHidden = (surfaceId: string) => {
+  if (!visibleSurfaces.delete(surfaceId)) return;
+  publish();
+};
+
 export const isNativeSurfaceSuppressed = () => suppressed;
 
-const subscribe = (listener: () => void) => {
-  listeners.add(listener);
+/**
+ * Whether an overlay has claimed suppression while a live native surface is
+ * still finishing its stand-in handoff and hide IPC.
+ */
+export const isNativeSurfaceHiding = () => hiding;
+
+const subscribeSuppressed = (listener: () => void) => {
+  suppressedListeners.add(listener);
   return () => {
-    listeners.delete(listener);
+    suppressedListeners.delete(listener);
+  };
+};
+
+const subscribeHiding = (listener: () => void) => {
+  hidingListeners.add(listener);
+  return () => {
+    hidingListeners.delete(listener);
   };
 };
 
@@ -52,4 +132,11 @@ const subscribe = (listener: () => void) => {
  * Server snapshots read `false`: there is no native surface to hide there.
  */
 export const useNativeSurfaceSuppressed = () =>
-  useSyncExternalStore(subscribe, isNativeSurfaceSuppressed, () => false);
+  useSyncExternalStore(subscribeSuppressed, isNativeSurfaceSuppressed, () => false);
+
+/**
+ * Whether overlays are waiting for live native surfaces to finish hiding.
+ * Server snapshots read `false`: there is no native surface to hide there.
+ */
+export const useNativeSurfaceHiding = () =>
+  useSyncExternalStore(subscribeHiding, isNativeSurfaceHiding, () => false);

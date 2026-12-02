@@ -1,7 +1,8 @@
-// Settings › Team Workspace › Permissions: what each role of the org may do (the viewer's own column as the server
-// says it now), and the org model policy. An owner or admin edits the policy here: which models members may use, and
-// the default Router and Task models, saved together with `teamAdmin.updateModels`. A member reads only that owners
-// and admins set it (the server sends a member no policy).
+// Settings › Team Workspace › Permissions: what each role of the org may do, and the org model policy. An owner or
+// admin edits the policy here: which models members may use, and the default Router and Task models, saved together
+// with `teamAdmin.updateModels` from the Save opposite the page title. A member reads only that owners and admins set
+// it (the server sends a member no policy).
+import { settingsCompactButtonClassName } from "@comma/ui/components/settings-panel";
 import {
   useCall,
   useTopic,
@@ -27,7 +28,7 @@ import type {
 } from "@comma/ui/components/settings-panel";
 import { toast } from "@comma/ui/components/toast";
 import { cx } from "@comma/ui/components/utils";
-import { useMemo, useState } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import { CommaProductMark } from "../CommaProductMark";
 import {
   allowsPaid,
@@ -42,12 +43,12 @@ import {
   type ModelPolicyDraft,
 } from "./teamModelPolicyDraft";
 import {
-  consoleSection,
+  codeOf,
   factItem,
-  formatCount,
   roleLabel,
   teamCategoryIds,
   teamStateSections,
+  teamWriteError,
   type Messages,
   type TeamSettingsContext,
 } from "./teamSettingsPrimitives";
@@ -55,7 +56,7 @@ import {
 const modelLabel = (m: Messages, option: TeamAdminModelOption | null) =>
   option
     ? (option.label ?? option.key ?? m.team_settings_none())
-    : m.team_settings_platform_default();
+    : m.settings_providers_builtin();
 
 /** What a refused policy save says, by the server's code. */
 export function modelPolicySaveError(m: Messages, code: string | undefined): string {
@@ -66,25 +67,17 @@ export function modelPolicySaveError(m: Messages, code: string | undefined): str
       return m.team_settings_models_invalid();
     case "models_unavailable":
       return m.team_settings_models_unavailable();
-    case "insufficient_role":
-    case "forbidden":
-      return m.team_settings_save_forbidden();
     default:
-      return m.team_settings_save_failed();
+      return teamWriteError(m, code);
   }
 }
-
-const codeOf = (error: unknown) =>
-  typeof error === "object" && error !== null && "code" in error
-    ? String((error as { code: unknown }).code)
-    : undefined;
 
 const roles: TeamOrgRole[] = ["owner", "admin", "member"];
 
 /** A cell of the role table: a check or a dash, read out as its word. */
 function RoleMark({ yes, label }: { yes: boolean; label: string }) {
   return (
-    <span className="inline-flex" data-slot="role-mark">
+    <span className="inline-flex align-middle" data-slot="role-mark">
       {yes ? (
         <CheckLargeIcon aria-hidden className="size-4 text-fg-success-primary" />
       ) : (
@@ -96,8 +89,8 @@ function RoleMark({ yes, label }: { yes: boolean; label: string }) {
 }
 
 /**
- * The org's roles side by side. Each row names a capability and the roles that have it; the viewer's column shows
- * what the server says their role may do now.
+ * The org's roles side by side: each row names a capability and the roles that have it. The viewer's own column
+ * shows what the server says their role may do now (the only owner may not leave).
  */
 function RoleMatrix({
   m,
@@ -126,11 +119,7 @@ function RoleMatrix({
       roles: ["owner", "admin"],
       live: capabilities.can_manage_members,
     },
-    {
-      id: "admins",
-      label: m.team_settings_cap_appoint_admins(),
-      roles: ["owner"],
-    },
+    { id: "admins", label: m.team_settings_cap_appoint_admins(), roles: ["owner"] },
     {
       id: "models",
       label: m.team_settings_can_manage_models(),
@@ -145,64 +134,60 @@ function RoleMatrix({
     },
   ];
   return (
-    <table className="mx-xs w-[calc(100%-2*var(--spacing-xs))] table-fixed border-collapse text-sm">
-      <thead>
-        <tr>
-          <th
-            className="w-[46%] pb-sm text-left font-normal text-quaternary"
-            scope="col"
-          >
-            <span className="sr-only">{m.team_settings_capabilities()}</span>
-          </th>
-          {roles.map((entry) => (
-            <th
-              className={cx(
-                "pb-sm text-center",
-                entry === role
-                  ? "font-medium text-primary"
-                  : "font-normal text-tertiary"
-              )}
-              key={entry}
-              scope="col"
-            >
-              {entry === role
-                ? m.team_settings_role_you({ role: roleLabel(m, entry) })
-                : roleLabel(m, entry)}
+    // The stack row's inset plus xs lines the table up with the copy of the other cards' rows.
+    <div className="px-xs">
+      <table className="w-full table-fixed border-collapse text-sm">
+        <thead>
+          <tr>
+            <th className="w-1/2 pb-sm text-left" scope="col">
+              <span className="sr-only">{m.team_settings_capabilities()}</span>
             </th>
-          ))}
-        </tr>
-      </thead>
-      <tbody>
-        {rows.map((row) => (
-          <tr className="border-t-[0.5px] border-secondary" key={row.id}>
-            <th
-              className="py-xs pr-md text-left font-normal text-secondary"
-              scope="row"
-            >
-              {row.label}
-            </th>
-            {roles.map((entry) => {
-              const yes =
-                entry === role && row.live !== undefined
-                  ? row.live
-                  : row.roles.includes(entry);
-              return (
-                <td className="py-xs" key={entry}>
-                  <span className="flex justify-center">
+            {roles.map((entry) => (
+              <th
+                className={cx(
+                  "pb-sm text-center text-xs font-medium",
+                  entry === role ? "text-primary" : "text-quaternary"
+                )}
+                key={entry}
+                scope="col"
+              >
+                {entry === role
+                  ? m.team_settings_role_you({ role: roleLabel(m, entry) })
+                  : roleLabel(m, entry)}
+              </th>
+            ))}
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((row) => (
+            <tr className="border-t border-secondary" key={row.id}>
+              <th
+                className="py-md pr-md text-left font-normal text-secondary"
+                scope="row"
+              >
+                {row.label}
+              </th>
+              {roles.map((entry) => {
+                const yes =
+                  entry === role && row.live !== undefined
+                    ? row.live
+                    : row.roles.includes(entry);
+                return (
+                  <td className="py-md text-center" key={entry}>
                     <RoleMark
                       label={
                         yes ? m.team_settings_allowed() : m.team_settings_not_allowed()
                       }
                       yes={yes}
                     />
-                  </span>
-                </td>
-              );
-            })}
-          </tr>
-        ))}
-      </tbody>
-    </table>
+                  </td>
+                );
+              })}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
   );
 }
 
@@ -227,7 +212,7 @@ export function useTeamSettingsPermissionsTab(
   ctx: TeamSettingsContext,
   shown: boolean
 ): SettingsCategoryDefinition {
-  const { m, locale } = ctx;
+  const { m } = ctx;
   const call = useCall();
   const overview = ctx.value?.overview;
   const policy = overview?.permissions.model_policy ?? null;
@@ -250,6 +235,7 @@ export function useTeamSettingsPermissionsTab(
   const [saveError, setSaveError] = useState<string>();
 
   const base = {
+    compact: true,
     id: teamCategoryIds.permissions,
     icon: "team-permissions" as const,
     label: m.team_settings_permissions(),
@@ -267,49 +253,29 @@ export function useTeamSettingsPermissionsTab(
   const state = teamStateSections(ctx, "team.permissions");
   if (state || !overview) return { ...base, sections: state ?? [] };
 
-  const { permissions, general } = overview;
-  const caps = permissions.capabilities;
+  const { permissions } = overview;
 
   const roleSection: SettingsPanelSection = {
     id: "team.permissions.roles",
     title: m.team_settings_roles(),
-    ...(caps.is_sole_owner ? { description: m.team_settings_sole_owner_hint() } : {}),
+    ...(permissions.capabilities.is_sole_owner
+      ? { note: m.team_settings_sole_owner_hint() }
+      : {}),
     items: [
       {
         id: "team.permissions.matrix",
         title: m.team_settings_capabilities(),
         layout: "stack",
-        content: <RoleMatrix capabilities={caps} m={m} role={permissions.my_role} />,
+        content: (
+          <RoleMatrix
+            capabilities={permissions.capabilities}
+            m={m}
+            role={permissions.my_role}
+          />
+        ),
       },
     ],
   };
-
-  const organization: SettingsPanelSection[] =
-    permissions.department_count !== null || permissions.search_grant_count !== null
-      ? [
-          {
-            id: "team.permissions.organization",
-            title: m.team_settings_organization(),
-            items: [
-              factItem(
-                "team.permissions.departments",
-                m.team_settings_departments(),
-                formatCount(locale, permissions.department_count ?? 0)
-              ),
-              factItem(
-                "team.permissions.search-grants",
-                m.team_settings_search_grants(),
-                formatCount(locale, permissions.search_grant_count ?? 0)
-              ),
-            ],
-          },
-        ]
-      : [];
-  const consoleRows = consoleSection(
-    ctx,
-    "team.permissions",
-    general.cft_dashboard_url
-  );
 
   // A member, or a policy the viewer may not change: what it is, read-only.
   if (!policy || !editable) {
@@ -323,17 +289,25 @@ export function useTeamSettingsPermissionsTab(
               "team.permissions.models.allowed",
               m.team_settings_allowed_models(),
               allowedModels.length === 0
-                ? m.team_settings_all_models()
-                : m.team_settings_models_count({
-                    count: formatCount(locale, allowedModels.length),
-                  }),
-              allowedModels.length > 0
-                ? {
-                    description: allowedModels
-                      .map((option) => modelLabel(m, option))
-                      .join(", "),
-                  }
-                : {}
+                ? m.team_settings_models_scope_all()
+                : m.team_settings_models_scope_list()
+            ),
+            // The catalog is not read here, so a model shows the generic mark.
+            ...allowedModels.map(
+              (option): SettingsPanelItem => ({
+                id: `team.permissions.models.allowed.${optionKey(option)}`,
+                title: modelLabel(m, option),
+                density: "dense",
+                icon: <ModelVendorIcon vendor="other" />,
+                ...(allowsPaid(option)
+                  ? {
+                      status: {
+                        label: m.team_settings_model_paid(),
+                        color: "gray" as const,
+                      },
+                    }
+                  : {}),
+              })
             ),
             factItem(
               "team.permissions.models.router",
@@ -360,7 +334,7 @@ export function useTeamSettingsPermissionsTab(
         };
     return {
       ...base,
-      sections: [roleSection, policySection, ...organization, ...consoleRows],
+      sections: [roleSection, policySection],
     };
   }
 
@@ -386,13 +360,16 @@ export function useTeamSettingsPermissionsTab(
       setEdit(null);
       toast.success(m.team_settings_models_saved());
     } catch (failure) {
-      setSaveError(modelPolicySaveError(m, codeOf(failure)));
+      const message = modelPolicySaveError(m, codeOf(failure));
+      setSaveError(message);
+      toast.error(message);
     } finally {
       setSaving(false);
     }
   };
 
   const catalogLoading = !models || (!models.catalog && !models.error);
+  const catalogFailed = !!models?.error && !catalog;
   const listedModels = new Set(
     current.allowed.map(choiceModel).filter((id): id is string => id !== undefined)
   );
@@ -410,22 +387,24 @@ export function useTeamSettingsPermissionsTab(
     autoNote: m.settings_providers_picker_auto_note(),
     allowPaid: m.settings_providers_allow_paid(),
     allowPaidHint: m.settings_providers_allow_paid_on(),
+    allowPaidAuto: m.settings_providers_allow_paid_auto(),
   };
 
   const allowedRow = (option: TeamAdminModelOption): SettingsPanelItem => {
     const model = byId.get(choiceModel(option) ?? "");
     const paid = allowsPaid(option);
     const label = modelLabel(m, option);
-    const notes = [
-      paid ? m.team_settings_model_paid() : m.team_settings_model_subscription(),
-      ...(catalog && !model ? [m.team_settings_model_outside_catalog()] : []),
-    ];
     return {
       id: `team.permissions.models.allowed.${optionKey(option)}`,
       title: label,
       density: "dense",
       icon: <ModelVendorIcon vendor={model?.vendor ?? "other"} />,
-      description: notes.join(" · "),
+      ...(catalog && !model
+        ? { description: m.team_settings_model_outside_catalog() }
+        : {}),
+      ...(paid
+        ? { status: { label: m.team_settings_model_paid(), color: "gray" as const } }
+        : {}),
       control: {
         type: "menu",
         label: m.team_settings_model_actions({ model: label }),
@@ -435,6 +414,7 @@ export function useTeamSettingsPermissionsTab(
             ? [
                 {
                   id: "paid",
+                  group: "paid",
                   label: paid
                     ? m.team_settings_model_subscription_only()
                     : m.team_settings_model_allow_paid(),
@@ -444,6 +424,7 @@ export function useTeamSettingsPermissionsTab(
             : []),
           {
             id: "remove",
+            group: "remove",
             label: m.common_remove(),
             tone: "destructive" as const,
             onPress: () =>
@@ -459,9 +440,35 @@ export function useTeamSettingsPermissionsTab(
     };
   };
 
+  const addModel: ReactNode = current.all ? undefined : (
+    <ModelPicker
+      accountsFor={() => []}
+      chooseAccount={false}
+      disabled={!catalog || addable.length === 0}
+      label={m.team_settings_models_add()}
+      labels={pickerLabels}
+      models={addable}
+      onChange={(next) => {
+        const model = byId.get(next.model?.replace(/^catalog:/, "") ?? "");
+        if (model)
+          change((draft) => ({
+            ...draft,
+            allowed: [...draft.allowed, catalogChoice(model)],
+          }));
+      }}
+      trigger={{
+        label: m.team_settings_models_add(),
+        icon: <PlusSmallIcon className="size-4" />,
+        ...(catalogLoading ? { loading: m.common_loading() } : {}),
+      }}
+      value={{ model: null, effort: null, profile: null, allowPaid: false }}
+    />
+  );
+
   const scopeSection: SettingsPanelSection = {
     id: "team.permissions.models",
     title: m.team_settings_model_policy(),
+    ...(addModel ? { titleAction: addModel } : {}),
     description: current.all
       ? m.team_settings_models_scope_all_hint()
       : m.team_settings_models_scope_list_hint(),
@@ -469,6 +476,7 @@ export function useTeamSettingsPermissionsTab(
       {
         id: "team.permissions.models.scope",
         title: m.team_settings_allowed_models(),
+        ...(saveError ? { errorMessage: saveError } : {}),
         control: {
           type: "segmented",
           value: current.all ? "all" : "list",
@@ -480,52 +488,16 @@ export function useTeamSettingsPermissionsTab(
         },
       },
       ...(current.all ? [] : current.allowed.map(allowedRow)),
-      ...(current.all
-        ? []
-        : [
+      ...(problems.emptyList
+        ? [
             {
-              id: "team.permissions.models.add",
-              title: current.allowed.length
-                ? m.team_settings_models_count({
-                    count: formatCount(locale, current.allowed.length),
-                  })
-                : m.team_settings_models_none_chosen(),
-              ...(problems.emptyList
-                ? { description: m.team_settings_models_empty() }
-                : {}),
+              id: "team.permissions.models.empty",
+              title: m.team_settings_models_none_chosen(),
               density: "dense" as const,
-              controlLeading: (
-                <ModelPicker
-                  builtin={{
-                    label: catalogLoading
-                      ? m.team_settings_models_catalog_loading()
-                      : m.team_settings_models_add(),
-                    icon: <PlusSmallIcon className="size-4 shrink-0 text-tertiary" />,
-                  }}
-                  chooseAccount={false}
-                  closeOnPick
-                  disabled={!catalog || addable.length === 0}
-                  labels={pickerLabels}
-                  label={m.team_settings_models_add()}
-                  models={addable}
-                  offerBuiltin={false}
-                  onChange={(next) => {
-                    const model = byId.get(next.model?.replace(/^catalog:/, "") ?? "");
-                    if (model)
-                      change((draft) => ({
-                        ...draft,
-                        allowed: [...draft.allowed, catalogChoice(model)],
-                      }));
-                  }}
-                  accountsFor={() => []}
-                  value={{ model: null, effort: null, profile: null, allowPaid: false }}
-                />
-              ),
-              ...(models?.error && !catalog
-                ? { errorMessage: m.team_settings_models_catalog_failed() }
-                : {}),
+              errorMessage: m.team_settings_models_empty(),
             },
-          ]),
+          ]
+        : []),
     ],
   };
 
@@ -556,12 +528,14 @@ export function useTeamSettingsPermissionsTab(
               model: modelLabel(m, value),
             }),
           }
-        : {}),
+        : catalogFailed
+          ? { errorMessage: m.team_settings_models_catalog_failed() }
+          : {}),
       controlLeading: (
         <ModelPicker
           accountsFor={() => []}
           builtin={{
-            label: m.team_settings_platform_default(),
+            label: m.settings_providers_builtin(),
             icon: <CommaProductMark className="size-4 shrink-0" />,
           }}
           chooseAccount={false}
@@ -571,7 +545,7 @@ export function useTeamSettingsPermissionsTab(
                 currentIcon: <ModelVendorIcon vendor={valueModel?.vendor ?? "other"} />,
               }
             : {})}
-          disabled={saving}
+          disabled={saving || (current.all && (catalogLoading || !catalog))}
           label={title}
           labels={pickerLabels}
           models={options}
@@ -589,6 +563,7 @@ export function useTeamSettingsPermissionsTab(
             profile: null,
             allowPaid: false,
           }}
+          width="fixed"
         />
       ),
     };
@@ -612,47 +587,37 @@ export function useTeamSettingsPermissionsTab(
         current.task,
         problems.task
       ),
-      ...(changes || saveError
-        ? [
-            {
-              id: "team.permissions.models.save",
-              title: m.team_settings_unsaved(),
-              description: m.team_settings_unsaved_hint(),
-              ...(saveError ? { errorMessage: saveError } : {}),
-              controlLeading: (
-                <>
-                  <Button
-                    hierarchy="secondary-gray"
-                    isDisabled={saving}
-                    onPress={reset}
-                    size="sm"
-                  >
-                    {m.team_settings_reset()}
-                  </Button>
-                  <Button
-                    hierarchy="primary"
-                    isDisabled={saving || blocked || !changes}
-                    onPress={() => void save()}
-                    size="sm"
-                  >
-                    {m.settings_profile_save()}
-                  </Button>
-                </>
-              ),
-            },
-          ]
-        : []),
     ],
   };
 
+  // One Reset and Save pair opposite the page title, while there is something to save or a save failed.
+  const titleAction: ReactNode =
+    changes || saveError ? (
+      <div className="flex items-center gap-md">
+        <Button
+          hierarchy="secondary-gray"
+          className={settingsCompactButtonClassName}
+          isDisabled={saving}
+          onPress={reset}
+          size="sm"
+        >
+          {m.team_settings_reset()}
+        </Button>
+        <Button
+          hierarchy="primary"
+          isDisabled={saving || blocked || !changes}
+          className={settingsCompactButtonClassName}
+          onPress={() => void save()}
+          size="sm"
+        >
+          {m.settings_profile_save()}
+        </Button>
+      </div>
+    ) : undefined;
+
   return {
     ...base,
-    sections: [
-      roleSection,
-      scopeSection,
-      defaultsSection,
-      ...organization,
-      ...consoleRows,
-    ],
+    ...(titleAction ? { titleAction } : {}),
+    sections: [roleSection, scopeSection, defaultsSection],
   };
 }

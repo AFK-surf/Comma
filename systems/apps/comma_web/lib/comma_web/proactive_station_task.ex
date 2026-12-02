@@ -187,10 +187,22 @@ defmodule CommaWeb.ProactiveStationTask do
       handoff_since = now - @handoff_max_age_ms
       matters = matters(conversation, owner)
       level = MailInteraction.stillfail_notification_level(conversation, owner)
-      device_emails = SalixEnv.StillfailDevices.owner_emails_by_device(ctx.group_id)
-      cas_by_device = SalixEnv.StillfailDevices.task_say_cas_by_device(ctx.group_id)
-      read_file_by_device = SalixEnv.StillfailDevices.task_read_file_by_device(ctx.group_id)
-      owner_active? = owner_active_in_stillfail?(ctx.group_id, now)
+
+      %{
+        owner_emails: device_emails,
+        owner_active_at: owner_active_at,
+        task_say_cas: cas_by_device,
+        task_read_file: read_file_by_device
+      } =
+        case SalixEnv.StillfailDevices.list_metadata(ctx.group_id) do
+          {:ok, meta} ->
+            meta
+
+          _ ->
+            %{owner_emails: %{}, owner_active_at: %{}, task_say_cas: %{}, task_read_file: %{}}
+        end
+
+      owner_active? = owner_active_in_stillfail?(owner_active_at, now)
       locale = Comma.Accounts.locale(owner)
 
       concerning =
@@ -281,9 +293,8 @@ defmodule CommaWeb.ProactiveStationTask do
     end
   end
 
-  defp owner_active_in_stillfail?(group_id, now) do
-    group_id
-    |> SalixEnv.StillfailDevices.owner_active_at_by_device()
+  defp owner_active_in_stillfail?(owner_active_at, now) when is_map(owner_active_at) do
+    owner_active_at
     |> Map.values()
     |> Enum.any?(fn ts ->
       is_integer(ts) and now - ts < @presence_active_window_ms and ts <= now + @max_clock_skew_ms

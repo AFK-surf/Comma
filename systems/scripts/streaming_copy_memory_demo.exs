@@ -331,9 +331,12 @@ defmodule StreamingCopyMemoryDemo do
   end
 
   defp sample(os_pids) when is_list(os_pids) do
+    per_connector = Enum.map(os_pids, &rss_kb/1)
+
     %{
       beam: :erlang.memory(:total),
-      connector_rss_kb: os_pids |> Enum.map(&rss_kb/1) |> Enum.sum()
+      connector_rss_kb: Enum.sum(per_connector),
+      connector_rss_per_kb: per_connector
     }
   end
 
@@ -342,13 +345,23 @@ defmodule StreamingCopyMemoryDemo do
     peak_beam = samples |> Enum.map(& &1.beam) |> Enum.max()
     peak_rss = samples |> Enum.map(& &1.connector_rss_kb) |> Enum.max()
 
+    max_per_connector_delta =
+      first.connector_rss_per_kb
+      |> Enum.with_index()
+      |> Enum.map(fn {baseline_kb, idx} ->
+        peak_kb = samples |> Enum.map(&Enum.at(&1.connector_rss_per_kb, idx)) |> Enum.max()
+        max(peak_kb - baseline_kb, 0)
+      end)
+      |> Enum.max(fn -> 0 end)
+
     IO.puts(
       "#{label}: samples=#{length(samples)} " <>
         "beam_baseline=#{first.beam} beam_peak=#{peak_beam} " <>
         "beam_delta=#{peak_beam - first.beam} " <>
         "connector_rss_baseline_kb=#{first.connector_rss_kb} " <>
         "connector_rss_peak_kb=#{peak_rss} " <>
-        "connector_rss_delta_kb=#{peak_rss - first.connector_rss_kb}"
+        "connector_rss_delta_kb=#{peak_rss - first.connector_rss_kb} " <>
+        "connector_rss_max_delta_kb=#{max_per_connector_delta}"
     )
   end
 

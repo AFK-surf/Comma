@@ -110,7 +110,10 @@ defmodule SalixIM.ConversationMessage do
       |> Map.put("platform_message", attrs[:platform_message])
       |> Map.reject(fn {_key, value} -> is_nil(value) end)
 
-    message = Map.put(message, "request_fingerprint", request_fingerprint(message))
+    message =
+      message
+      |> Map.put("request_fingerprint", request_fingerprint(message))
+      |> stamp_comma_owner_interaction(attrs)
 
     message =
       case attrs[:default_delivery_filter] do
@@ -132,6 +135,15 @@ defmodule SalixIM.ConversationMessage do
       _ -> message
     end
   end
+
+  # Only the authorized Comma Home append supplies this server-side option.
+  # Keep it outside caller metadata in both the Message and its durable delivery.
+  defp stamp_comma_owner_interaction(%{"actor_type" => "user"} = message, %{
+         comma_owner_interaction: true
+       }),
+       do: Map.put(message, "owner_comma_interaction_v1", true)
+
+  defp stamp_comma_owner_interaction(message, _attrs), do: message
 
   @spec validate_content(String.t(), term()) :: {:ok, list()} | {:error, term()}
   def validate_content("app_event", nil), do: {:ok, []}
@@ -270,7 +282,8 @@ defmodule SalixIM.ConversationMessage do
   defp internal_event?("mail." <> _action), do: true
 
   defp internal_event?(event_type),
-    do: event_type in ~w(provider.output provider.status provider.message message.redelivery)
+    do:
+      event_type in ~w(provider.output provider.status provider.message message.redelivery collaboration.wake)
 
   def visible_text(message) do
     if internal_delivery?(message), do: "", else: text_content(message["content"])
@@ -592,6 +605,11 @@ defmodule SalixIM.ConversationMessage do
         [] -> delivery
         refs -> Map.put(delivery, @owner_inline_task_refs_v1_field, refs)
       end
+
+    delivery =
+      if message["owner_comma_interaction_v1"] == true,
+        do: Map.put(delivery, "owner_comma_interaction_v1", true),
+        else: delivery
 
     # Product-managed Task kinds (such as desktop meetings) travel on the delivery
     # so the Router can identify the Task even before reading its full history.

@@ -4,6 +4,7 @@ import {
   useRef,
   useState,
   type HTMLAttributes,
+  type Key,
   type ReactElement,
   type ReactNode,
   type RefObject,
@@ -14,6 +15,7 @@ import { Menu, MenuItem, MenuPopover } from "../menu";
 import { suspendHoverCards } from "../hover-card/HoverCard";
 import type { TaskArchiveAction } from "../task-workspace/TaskArchiveMenu";
 import { HoverCard } from "../hover-card";
+import { TitleSwap } from "../title-swap";
 import {
   TaskSummaryCard,
   taskNeutralIcon,
@@ -41,6 +43,12 @@ export interface InlineTaskProps {
   previewBoundaryRef?: RefObject<Element | null> | undefined;
   onOpenChange?: ((open: boolean) => void) | undefined;
   showHoverPreview?: boolean | undefined;
+  /**
+   * Stable identity for animated title swaps, matching `TaskCard` and
+   * `TaskListItem`. Omit or pass `undefined` while rendering a placeholder so
+   * hydration into the first real title does not animate.
+   */
+  titleIdentity?: Key | undefined;
   task: TaskSummaryViewModel;
   unavailable?: boolean | undefined;
   unavailableLabel?: string | undefined;
@@ -62,6 +70,7 @@ export function InlineTask({
   previewBoundaryRef,
   showHoverPreview = true,
   task,
+  titleIdentity,
   unavailable = false,
   unavailableLabel,
 }: InlineTaskProps) {
@@ -90,7 +99,11 @@ export function InlineTask({
         <span aria-hidden className="comma-inline-task-icon">
           {taskStatusIcon("archived")}
         </span>
-        <span className="comma-inline-task-title">{task.title}</span>
+        <TitleSwap
+          className="comma-inline-task-title"
+          identity={titleIdentity}
+          text={task.title}
+        />
       </span>
     );
   }
@@ -138,7 +151,11 @@ export function InlineTask({
             loopStanding: task.loopStanding,
           })}
         </span>
-        <span className="comma-inline-task-title">{task.title}</span>
+        <TitleSwap
+          className="comma-inline-task-title"
+          identity={titleIdentity}
+          text={task.title}
+        />
       </>
     ),
   });

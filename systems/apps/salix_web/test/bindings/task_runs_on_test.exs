@@ -51,6 +51,7 @@ defmodule Salix.Bindings.TaskRunsOnTest do
   end
 
   test "a standalone Task accepts a catalog choice without changing its Worker", %{scope: scope} do
+    SalixAgent.TestSupport.subscription!(scope.tenant_id, "codex")
     choice = %{"kind" => "catalog", "model" => "gpt-5.6-sol", "reasoning_effort" => "medium"}
     assert {:ok, before} = SalixAgent.Control.get_record(scope.agent_id)
 
@@ -61,6 +62,15 @@ defmodule Salix.Bindings.TaskRunsOnTest do
 
     assert {:error, _} =
              AgentConversations.session_model(scope, Map.put(choice, "model", "unknown-model"))
+  end
+
+  # 698e, 2026-11-21: Tasks named a model no account of the workspace served
+  # and each stopped at its first round. The Task now is not made.
+  test "a standalone Task refuses a catalog model no account of the workspace serves", %{
+    scope: scope
+  } do
+    choice = %{"kind" => "catalog", "model" => "gpt-5.6-sol"}
+    assert {:error, :model_not_served} = AgentConversations.session_model(scope, choice)
   end
 
   test "standalone model selection cannot use another tenant's Group or replace a missing Bridge owner",

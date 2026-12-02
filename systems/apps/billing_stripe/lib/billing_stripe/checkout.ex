@@ -22,8 +22,8 @@ defmodule BillingStripe.Checkout do
 
   defp do_create_session(attrs) do
     with {:ok, config} <- config(),
-         {:ok, provider_price_id} <- provider_price_id(attrs),
-         {:ok, mode} <- checkout_mode(attrs) do
+         {:ok, mode} <- checkout_mode(attrs),
+         {:ok, line_item} <- line_item(attrs, mode) do
       idempotency_key = required(attrs, :idempotency_key)
       metadata = metadata(attrs, mode)
 
@@ -32,15 +32,14 @@ defmodule BillingStripe.Checkout do
           mode: stripe_mode(mode),
           success_url: required(attrs, :success_url),
           cancel_url: required(attrs, :cancel_url),
-          line_items: [
-            %{price: provider_price_id, quantity: attrs[:quantity] || attrs["quantity"] || 1}
-          ],
+          line_items: if(line_item, do: [line_item]),
+          payment_method_types: attrs[:payment_method_types] || attrs["payment_method_types"],
           customer: attrs[:customer_id] || attrs["customer_id"],
           client_reference_id: required(attrs, :billing_account_id),
           metadata: metadata,
           expires_at: attrs[:expires_at] || attrs["expires_at"]
         }
-        |> put_provider_metadata(mode, metadata)
+        |> put_provider_metadata(mode, metadata, attrs)
         |> Enum.reject(fn {_key, value} -> is_nil(value) or value == "" end)
         |> Map.new()
 
@@ -53,15 +52,28 @@ defmodule BillingStripe.Checkout do
 
   defp checkout_mode(attrs) do
     case attrs[:mode] || attrs["mode"] || "subscription" do
-      mode when mode in ["subscription", "payment"] -> {:ok, mode}
+      mode when mode in ["subscription", "payment", "setup"] -> {:ok, mode}
       _ -> {:error, :invalid_checkout_mode}
     end
   end
 
-  defp provider_price_id(attrs) do
+  defp line_item(_attrs, "setup"), do: {:ok, nil}
+
+  defp line_item(attrs, mode) do
+    price = attrs[:provider_price_id] || attrs["provider_price_id"]
+    cents = attrs[:amount_cents] || attrs["amount_cents"]
+    name = attrs[:product_name] || attrs["product_name"]
+
     cond do
-      is_binary(attrs[:provider_price_id] || attrs["provider_price_id"]) ->
-        {:ok, attrs[:provider_price_id] || attrs["provider_price_id"]}
+      is_binary(price) ->
+        {:ok, %{price: price, quantity: attrs[:quantity] || attrs["quantity"] || 1}}
+
+      mode == "payment" and is_integer(cents) and cents > 0 and is_binary(name) ->
+        {:ok,
+         %{
+           quantity: 1,
+           price_data: %{unit_amount: cents, currency: "usd", product_data: %{name: name}}
+         }}
 
       true ->
         {:error, :provider_price_required}
@@ -74,9 +86,13 @@ defmodule BillingStripe.Checkout do
       "surface" => required(attrs, :surface),
       "product_owner_type" => required(attrs, :product_owner_type),
       "product_owner_id" => required(attrs, :product_owner_id),
-      "package_code" => required(attrs, :package_code),
-      "package_version" => required(attrs, :package_version)
+      "package_code" => attrs[:package_code] || attrs["package_code"],
+      "package_version" => attrs[:package_version] || attrs["package_version"]
     }
+    |> Enum.reject(fn {_key, value} -> is_nil(value) end)
+    |> Map.new()
+    |> then(&Map.merge(attrs[:metadata] || attrs["metadata"] || %{}, &1))
+    |> require_catalog_metadata(attrs, mode)
     |> then(fn metadata ->
       if mode == "subscription",
         do: Map.put(metadata, "subscription_checkout_key", required(attrs, :idempotency_key)),
@@ -101,12 +117,30 @@ defmodule BillingStripe.Checkout do
 
   defp stripe_mode("subscription"), do: :subscription
   defp stripe_mode("payment"), do: :payment
+  defp stripe_mode("setup"), do: :setup
 
-  defp put_provider_metadata(params, "subscription", metadata),
+  defp require_catalog_metadata(metadata, attrs, mode) do
+    if mode == "subscription" or
+         is_binary(attrs[:provider_price_id] || attrs["provider_price_id"]) do
+      required(attrs, :package_code)
+      required(attrs, :package_version)
+    end
+
+    metadata
+  end
+
+  defp put_provider_metadata(params, "subscription", metadata, _attrs),
     do: Map.put(params, :subscription_data, %{metadata: metadata})
 
-  defp put_provider_metadata(params, "payment", metadata),
-    do: Map.put(params, :payment_intent_data, %{metadata: metadata})
+  defp put_provider_metadata(params, "setup", metadata, _attrs),
+    do: Map.put(params, :setup_intent_data, %{metadata: metadata})
+
+  defp put_provider_metadata(params, "payment", metadata, attrs) do
+    data = %{metadata: metadata}
+    usage = attrs[:setup_future_usage] || attrs["setup_future_usage"]
+    data = if usage == "off_session", do: Map.put(data, :setup_future_usage, usage), else: data
+    Map.put(params, :payment_intent_data, data)
+  end
 
   defp stringify_metadata(metadata) do
     Map.new(metadata, fn {key, value} -> {key, to_string(value)} end)

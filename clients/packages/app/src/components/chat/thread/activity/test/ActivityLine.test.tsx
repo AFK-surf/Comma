@@ -482,12 +482,14 @@ describe("ParticipantStatusSlot", () => {
     };
     const weekly: ActivityFocusTask = {
       conversationId: "task_weekly",
+      groupId: "group",
       statusBucket: "in_progress",
       title: "整理本周周报",
       worker: codex,
     };
     const billing: ActivityFocusTask = {
       conversationId: "task_billing",
+      groupId: "group",
       statusBucket: "in_progress",
       title: "核对 Q3 账单",
       worker: {
@@ -535,7 +537,9 @@ describe("ParticipantStatusSlot", () => {
             {
               activity: waitFrame,
               participantStatus: following,
-              focus: focusOf("following", [{ conversationId: weekly.conversationId }]),
+              focus: focusOf("following", [
+                { conversationId: weekly.conversationId, groupId: weekly.groupId },
+              ]),
             },
             locale
           )
@@ -815,7 +819,7 @@ describe("ParticipantStatusSlot", () => {
             workingConversationIds: ["task_unseen", "task_billing", "task_queued"],
           },
           focus: focusOf("following", [
-            { conversationId: "task_unseen" },
+            { conversationId: "task_unseen", groupId: "group" },
             loading,
             queued,
           ]),

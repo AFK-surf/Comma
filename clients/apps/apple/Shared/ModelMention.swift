@@ -1,3 +1,4 @@
+import CommaCore
 import Foundation
 
 /// A model picked from the router chat's @ menu, to start a Task with it and the rest of the message (desktop
@@ -91,9 +92,10 @@ struct ModelMention: Hashable, Sendable {
 }
 
 /// Where picked `@label`s sit in a draft, by `TaskMention.links`' rules, for labels of any kind: the `@` starts the
-/// text or follows whitespace, and the label ends the text or is followed by neither a letter nor a digit. Longer
-/// labels are tried first, so "@GPT 5.5 review" is not read as "@GPT 5.5"; equal labels go in the order given. Each is
-/// used once. The pane matches its Tasks and models in one pass with it, so neither kind takes the other's place.
+/// text or follows a character allowed before `@` (`ComposerTrigger.canPrecedeMention`), and the label ends the text
+/// or is followed by neither a letter nor a digit. Longer labels are tried first, so "@GPT 5.5 review" is not read as
+/// "@GPT 5.5"; equal labels go in the order given. Each is used once. The pane matches its Tasks and models in one
+/// pass with it, so neither kind takes the other's place.
 enum MentionLabels {
     /// Each label found, in text order: its range from the `@`, and its index in `labels`.
     static func links(in text: String, labels: [String]) -> [(range: Range<String.Index>, slot: Int)] {
@@ -102,17 +104,17 @@ enum MentionLabels {
             labels[a].count != labels[b].count ? labels[a].count > labels[b].count : a < b
         }
         var links: [(range: Range<String.Index>, slot: Int)] = []
-        var index = text.startIndex, afterWhitespace = true
+        var index = text.startIndex, canStartMention = true
         while index < text.endIndex, !unused.isEmpty {
             let character = text[index], next = text.index(after: index)
-            if character == "@", afterWhitespace,
+            if character == "@", canStartMention,
                let position = unused.firstIndex(where: { end(of: labels[$0], at: next, in: text) != nil }),
                let stop = end(of: labels[unused[position]], at: next, in: text) {
                 links.append((index..<stop, unused.remove(at: position)))
-                index = stop; afterWhitespace = false
+                index = stop; canStartMention = false
                 continue
             }
-            index = next; afterWhitespace = character.isWhitespace
+            index = next; canStartMention = ComposerTrigger.canPrecedeMention(character)
         }
         return links
     }

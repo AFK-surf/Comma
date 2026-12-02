@@ -596,11 +596,12 @@ defmodule BridgeForTeams.TeamWorkspaceBindingsTest do
       # Durable outbox row remains pending for crash/offline recovery
       assert [outbox] =
                Repo.all(
-                 from r in ReconcileOutbox,
+                 from(r in ReconcileOutbox,
                    where:
                      r.aggregate == "team_workspace_binding" and
                        r.aggregate_id == ^binding.id and r.op == "team_workspace_sync" and
                        r.status == "pending"
+                 )
                )
 
       assert outbox.payload["binding_version"] == 2
@@ -2249,6 +2250,302 @@ defmodule BridgeForTeams.TeamWorkspaceBindingsTest do
   end
 
   describe "CFT <-> Team Workspace bridge (live Salix audience_scope, receipt verification, RBAC)" do
+    test "the organization's identity of a chat user decides; a link that disagrees is an identity conflict",
+         %{org: org, owner: owner, member: member} do
+      {:ok, colleague} =
+        Accounts.create_user(%{
+          email: "carol-#{SystemsRuntime.Proc.unique_integer([:positive])}@acme.test",
+          name: "Carol"
+        })
+
+      {:ok, _} = Memberships.put_org_member(org.id, colleague.id, "member")
+      {:ok, project} = Projects.create_project(org.id, %{name: "Ops Swarm", slug: "ops-swarm"})
+      {:ok, _} = Memberships.put_project_member(project.id, member.id, "user")
+
+      bind! = fn user, comma_user_id ->
+        {:ok, binding, :bound} =
+          TeamWorkspaceBindings.bind_member(org, user.id, "#{comma_user_id}@example.com",
+            comma_user_id: comma_user_id,
+            actor_user_id: owner.id
+          )
+
+        {:ok, _} =
+          TeamWorkspaceBridge.accept_member_binding(%{
+            comma_user_id: comma_user_id,
+            binding_id: binding.id,
+            binding_version: 1
+          })
+
+        binding
+      end
+
+      alice_binding = bind!.(member, "cu_alice_own")
+      carol_binding = bind!.(colleague, "cu_carol_own")
+      alice_binding_id = alice_binding.id
+      carol_binding_id = carol_binding.id
+
+      {:ok, _} =
+        %OrgSsoIdentity{}
+        |> OrgSsoIdentity.changeset(%{
+          org_id: org.id,
+          user_id: member.id,
+          provider: "feishu",
+          provider_subject_type: "open_id",
+          provider_subject: "ou_alice_own"
+        })
+        |> Repo.insert()
+
+      StubSalixClient.put_connects(project.salix_group_id, [
+        %{"connect_id" => "conn_fs", "provider" => "feishu", "member_scope" => "organization"},
+        %{"connect_id" => "conn_sl", "provider" => "slack", "member_scope" => "organization"},
+        %{"connect_id" => "conn_sl_ext", "provider" => "slack", "member_scope" => "external"},
+        %{
+          "connect_id" => "conn_fs_off",
+          "provider" => "feishu",
+          "member_scope" => "organization",
+          "disabled_at" => 1_796_000_000_000
+        }
+      ])
+
+      {:ok, _} =
+        %OrgSsoIdentity{}
+        |> OrgSsoIdentity.changeset(%{
+          org_id: org.id,
+          user_id: member.id,
+          provider: "feishu",
+          provider_subject_type: "user_id",
+          provider_subject: "a1b2c3"
+        })
+        |> Repo.insert()
+
+      feishu = %{
+        org_salix_tenant_id: org.salix_tenant_id,
+        group_id: project.salix_group_id,
+        connect_id: "conn_fs",
+        provider: "feishu",
+        provider_subject_type: nil,
+        subject: "ou_alice_own",
+        comma_user_id: nil,
+        origin_message_ref: %{
+          "group_id" => project.salix_group_id,
+          "provider" => "feishu",
+          "context" => %{"connect_id" => "conn_fs", "chat_id" => "oc_room"}
+        },
+        origin_thread_id: nil
+      }
+
+      resolve = &TeamWorkspaceBridge.resolve_verified_member_binding/1
+
+      # The SSO identity alone names Alice; a link to her own account agrees.
+      assert {:ok, %{binding_id: ^alice_binding_id}} = resolve.(feishu)
+
+      assert {:ok, %{binding_id: ^alice_binding_id}} =
+               resolve.(%{feishu | comma_user_id: "cu_alice_own"})
+
+      # A link naming another account never overrides her, confirmed or not: a
+      # colleague's account, or one no member is bound to.
+      for account <- ["cu_carol_own", "cu_unknown"], confirmed <- [true, false] do
+        assert {:error, :identity_conflict} =
+                 resolve.(Map.merge(feishu, %{comma_user_id: account, link_confirmed: confirmed}))
+      end
+
+      # Confirming such a link is refused, and the organization audits it.
+      link = Map.take(feishu, [:org_salix_tenant_id, :group_id, :connect_id, :provider, :subject])
+
+      assert {:error, :identity_conflict} =
+               TeamWorkspaceBridge.verify_provider_link(
+                 Map.put(link, :comma_user_id, "cu_carol_own")
+               )
+
+      assert Repo.exists?(
+               from(a in AuditLog,
+                 where:
+                   a.org_id == ^org.id and a.action == "cft.chat_link.confirm" and
+                     a.result == "denied" and a.actor_user_id == ^member.id
+               )
+             )
+
+      member_id = member.id
+
+      assert {:ok, %{member_user_id: ^member_id}} =
+               TeamWorkspaceBridge.verify_provider_link(
+                 Map.put(link, :comma_user_id, "cu_alice_own")
+               )
+
+      # A chat user the organization does not know: a link from before, not
+      # confirmed privately, is not their identity; a confirmed one is.
+      stranger = %{feishu | subject: "ou_not_in_org", comma_user_id: "cu_carol_own"}
+      assert {:error, :link_required} = resolve.(stranger)
+      assert {:error, :link_required} = resolve.(Map.put(stranger, :link_confirmed, false))
+
+      assert {:ok, %{binding_id: ^carol_binding_id}} =
+               resolve.(Map.put(stranger, :link_confirmed, true))
+
+      assert {:ok, %{member_user_id: nil}} =
+               TeamWorkspaceBridge.verify_provider_link(
+                 Map.merge(link, %{subject: "ou_not_in_org", comma_user_id: "cu_carol_own"})
+               )
+
+      # Slack: a full member's email names the member (case-insensitively).
+      slack = %{
+        feishu
+        | connect_id: "conn_sl",
+          provider: "slack",
+          subject: "U_ALICE",
+          origin_message_ref: %{
+            "group_id" => project.salix_group_id,
+            "provider" => "slack",
+            "context" => %{"connect_id" => "conn_sl", "channel_id" => "C_ROOM"}
+          }
+      }
+
+      assert {:error, :link_required} = resolve.(slack)
+
+      assert {:ok, %{binding_id: ^alice_binding_id}} =
+               resolve.(Map.put(slack, :verified_email, String.upcase(member.email)))
+
+      assert {:error, :identity_conflict} =
+               resolve.(
+                 Map.merge(slack, %{
+                   verified_email: member.email,
+                   comma_user_id: "cu_carol_own",
+                   link_confirmed: true
+                 })
+               )
+
+      # An external connect's people are not the organization's: their email
+      # names no member.
+      assert {:error, :link_required} =
+               resolve.(
+                 Map.merge(slack, %{connect_id: "conn_sl_ext", verified_email: member.email})
+               )
+
+      # A Feishu user_id has no prefix: only its sealed kind finds the member.
+      user_id_subject = %{feishu | subject: "a1b2c3", comma_user_id: "cu_carol_own"}
+
+      assert {:error, :identity_conflict} =
+               resolve.(Map.put(user_id_subject, :provider_subject_type, "user_id"))
+
+      assert {:error, :identity_conflict} =
+               TeamWorkspaceBridge.verify_provider_link(
+                 Map.merge(link, %{
+                   subject: "a1b2c3",
+                   provider_subject_type: "user_id",
+                   comma_user_id: "cu_carol_own"
+                 })
+               )
+
+      # Without its kind it cannot be told: refused, never "not a member".
+      assert {:error, :identity_unavailable} = resolve.(user_id_subject)
+
+      # An identity that cannot be read is refused, never taken for "not a
+      # member": Comma could not read it, or the connect is gone or disabled.
+      for unread <- [
+            Map.put(feishu, :identity_unavailable, true),
+            %{feishu | connect_id: "conn_gone"},
+            %{feishu | connect_id: "conn_fs_off"}
+          ] do
+        assert {:error, :identity_unavailable} = resolve.(unread)
+
+        assert {:error, :identity_unavailable} =
+                 TeamWorkspaceBridge.verify_provider_link(
+                   unread
+                   |> Map.take([
+                     :org_salix_tenant_id,
+                     :group_id,
+                     :connect_id,
+                     :provider,
+                     :subject
+                   ])
+                   |> Map.merge(%{
+                     comma_user_id: "cu_alice_own",
+                     identity_unavailable: Map.get(unread, :identity_unavailable, false)
+                   })
+                 )
+      end
+    end
+
+    test "a member whose user stopped is refused at both chat entries, never taken for an unknown chat user",
+         %{org: org, owner: owner, member: member} do
+      {:ok, project} = Projects.create_project(org.id, %{name: "Stop Swarm", slug: "stop-swarm"})
+
+      {:ok, binding, :bound} =
+        TeamWorkspaceBindings.bind_member(org, member.id, "alice-work@example.com",
+          comma_user_id: "cu_alice_work",
+          actor_user_id: owner.id
+        )
+
+      {:ok, _} =
+        TeamWorkspaceBridge.accept_member_binding(%{
+          comma_user_id: "cu_alice_work",
+          binding_id: binding.id,
+          binding_version: 1
+        })
+
+      # Her private account is her personal link.
+      {:ok, _} =
+        BridgeForTeams.Schema.OrgMembership
+        |> Repo.get_by!(org_id: org.id, user_id: member.id)
+        |> BridgeForTeams.Schema.OrgMembership.personal_link_changeset(
+          "cu_alice_private",
+          SystemsClock.utc_now()
+        )
+        |> Repo.update()
+
+      {:ok, _} =
+        %OrgSsoIdentity{}
+        |> OrgSsoIdentity.changeset(%{
+          org_id: org.id,
+          user_id: member.id,
+          provider: "feishu",
+          provider_subject_type: "open_id",
+          provider_subject: "ou_alice_stop"
+        })
+        |> Repo.insert()
+
+      StubSalixClient.put_connects(project.salix_group_id, [
+        %{"connect_id" => "conn_fs", "provider" => "feishu", "member_scope" => "organization"}
+      ])
+
+      params = %{
+        org_salix_tenant_id: org.salix_tenant_id,
+        group_id: project.salix_group_id,
+        connect_id: "conn_fs",
+        provider: "feishu",
+        provider_subject_type: "open_id",
+        subject: "ou_alice_stop",
+        comma_user_id: "cu_alice_private",
+        link_confirmed: true,
+        origin_message_ref: %{
+          "group_id" => project.salix_group_id,
+          "provider" => "feishu",
+          "context" => %{"connect_id" => "conn_fs", "chat_id" => "oc_room"}
+        },
+        origin_thread_id: nil
+      }
+
+      member_id = member.id
+
+      assert {:ok, %{member_user_id: ^member_id}} =
+               TeamWorkspaceBridge.verify_provider_link(params)
+
+      Repo.update_all(
+        from(u in BridgeForTeams.Schema.User, where: u.id == ^member.id),
+        set: [status: "disabled"]
+      )
+
+      assert {:error, :member_inactive} = TeamWorkspaceBridge.verify_provider_link(params)
+
+      assert {:error, :member_inactive} =
+               TeamWorkspaceBridge.resolve_verified_member_binding(params)
+
+      assert {:error, :member_inactive} =
+               TeamWorkspaceBridge.resolve_verified_member_binding(%{
+                 params
+                 | comma_user_id: "cu_alice_work"
+               })
+    end
+
     test "resolve_member_binding & verify_receipt_delivery use live Salix member_scope and ConversationAudience",
          %{org: org, owner: owner, member: member} do
       {:ok, colleague} =
@@ -2387,8 +2684,9 @@ defmodule BridgeForTeams.TeamWorkspaceBindingsTest do
                  origin_thread_id: "1700000.0001"
                })
 
-      # 0b. Unknown provider_subject_type is strictly rejected (never drops type filter)
-      assert {:error, :not_bound} =
+      # 0b. Unknown provider_subject_type is strictly rejected (never drops type filter):
+      # an id whose kind cannot be told is refused, never taken for "not a member".
+      assert {:error, :identity_unavailable} =
                TeamWorkspaceBridge.resolve_member_binding(%{
                  org_salix_tenant_id: org.salix_tenant_id,
                  comma_user_id: nil,
@@ -2423,6 +2721,7 @@ defmodule BridgeForTeams.TeamWorkspaceBindingsTest do
                TeamWorkspaceBridge.resolve_member_binding(%{
                  org_salix_tenant_id: org.salix_tenant_id,
                  comma_user_id: "cu_alice_bridge",
+                 link_confirmed: true,
                  connect_id: "conn_slack_org",
                  provider_subject_type: nil,
                  subject: nil,
@@ -2444,6 +2743,7 @@ defmodule BridgeForTeams.TeamWorkspaceBindingsTest do
                TeamWorkspaceBridge.resolve_member_binding(%{
                  org_salix_tenant_id: org.salix_tenant_id,
                  comma_user_id: "cu_alice_bridge",
+                 link_confirmed: true,
                  connect_id: "conn_slack_org",
                  provider_subject_type: nil,
                  subject: nil,
@@ -2465,6 +2765,7 @@ defmodule BridgeForTeams.TeamWorkspaceBindingsTest do
                TeamWorkspaceBridge.resolve_member_binding(%{
                  org_salix_tenant_id: org.salix_tenant_id,
                  comma_user_id: "cu_alice_bridge",
+                 link_confirmed: true,
                  connect_id: "conn_org",
                  provider_subject_type: nil,
                  subject: nil,
@@ -2486,6 +2787,7 @@ defmodule BridgeForTeams.TeamWorkspaceBindingsTest do
                TeamWorkspaceBridge.resolve_member_binding(%{
                  org_salix_tenant_id: org.salix_tenant_id,
                  comma_user_id: "cu_alice_bridge",
+                 link_confirmed: true,
                  connect_id: "conn_org",
                  provider_subject_type: nil,
                  subject: nil,
@@ -2501,6 +2803,7 @@ defmodule BridgeForTeams.TeamWorkspaceBindingsTest do
                TeamWorkspaceBridge.resolve_member_binding(%{
                  org_salix_tenant_id: org.salix_tenant_id,
                  comma_user_id: "cu_alice_bridge",
+                 link_confirmed: true,
                  connect_id: "conn_telegram",
                  provider_subject_type: nil,
                  subject: nil,
@@ -2516,6 +2819,7 @@ defmodule BridgeForTeams.TeamWorkspaceBindingsTest do
                TeamWorkspaceBridge.resolve_member_binding(%{
                  org_salix_tenant_id: org.salix_tenant_id,
                  comma_user_id: "cu_alice_bridge",
+                 link_confirmed: true,
                  connect_id: "conn_org",
                  provider_subject_type: nil,
                  subject: nil,
@@ -2531,6 +2835,7 @@ defmodule BridgeForTeams.TeamWorkspaceBindingsTest do
                TeamWorkspaceBridge.resolve_member_binding(%{
                  org_salix_tenant_id: org.salix_tenant_id,
                  comma_user_id: "cu_alice_bridge",
+                 link_confirmed: true,
                  connect_id: "conn_org",
                  provider_subject_type: nil,
                  subject: nil,
@@ -2545,6 +2850,7 @@ defmodule BridgeForTeams.TeamWorkspaceBindingsTest do
                TeamWorkspaceBridge.resolve_member_binding(%{
                  org_salix_tenant_id: org.salix_tenant_id,
                  comma_user_id: "cu_alice_bridge",
+                 link_confirmed: true,
                  connect_id: "conn_org",
                  provider_subject_type: nil,
                  subject: nil,
@@ -2560,6 +2866,7 @@ defmodule BridgeForTeams.TeamWorkspaceBindingsTest do
                TeamWorkspaceBridge.resolve_member_binding(%{
                  org_salix_tenant_id: org.salix_tenant_id,
                  comma_user_id: "cu_alice_bridge",
+                 link_confirmed: true,
                  connect_id: "conn_org",
                  provider_subject_type: nil,
                  subject: nil,
@@ -2589,6 +2896,7 @@ defmodule BridgeForTeams.TeamWorkspaceBindingsTest do
                TeamWorkspaceBridge.resolve_member_binding(%{
                  org_salix_tenant_id: org.salix_tenant_id,
                  comma_user_id: "cu_alice_bridge",
+                 link_confirmed: true,
                  connect_id: "conn_org",
                  provider_subject_type: nil,
                  subject: nil,
@@ -2803,6 +3111,102 @@ defmodule BridgeForTeams.TeamWorkspaceBindingsTest do
       assert delivery.payload["billing_context"]["surface"] == "bridge"
       assert delivery.payload["source_message_id"] == "msg_idem_1"
       assert Keyword.get(delivery.opts, :source_message_id) == "msg_idem_1"
+    end
+
+    test "a member with no Team binding is still the member asking for their own personal Comma",
+         %{org: org, member: member} do
+      {:ok, project} = Projects.create_project(org.id, %{name: "Home Swarm", slug: "home-swarm"})
+      {:ok, _} = Memberships.put_project_member(project.id, member.id, "user")
+
+      {:ok, _} =
+        %OrgSsoIdentity{}
+        |> OrgSsoIdentity.changeset(%{
+          org_id: org.id,
+          user_id: member.id,
+          provider: "feishu",
+          provider_subject_type: "open_id",
+          provider_subject: "ou_alice_home"
+        })
+        |> Repo.insert()
+
+      {1, _} =
+        from(m in BridgeForTeams.Schema.OrgMembership,
+          where: m.org_id == ^org.id and m.user_id == ^member.id
+        )
+        |> Repo.update_all(set: [personal_comma_user_id: "cu_alice_private"])
+
+      {1, _} =
+        from(o in BridgeForTeams.Schema.Organization, where: o.id == ^org.id)
+        |> Repo.update_all(set: [allow_cft_to_personal: true])
+
+      StubSalixClient.put_connects(project.salix_group_id, [
+        %{"connect_id" => "conn_home", "provider" => "feishu", "member_scope" => "organization"}
+      ])
+
+      StubSalixClient.put_audience("conn_home", "oc_home", {:ok, :internal_only})
+
+      params = %{
+        org_salix_tenant_id: org.salix_tenant_id,
+        group_id: project.salix_group_id,
+        connect_id: "conn_home",
+        provider: "feishu",
+        provider_subject_type: "open_id",
+        subject: "ou_alice_home",
+        comma_user_id: nil,
+        link_confirmed: false,
+        origin_message_ref: %{
+          "group_id" => project.salix_group_id,
+          "provider" => "feishu",
+          "context" => %{"connect_id" => "conn_home", "chat_id" => "oc_home"}
+        },
+        origin_thread_id: nil
+      }
+
+      # The Team path still wants a Team binding.
+      assert {:error, :not_bound} = TeamWorkspaceBridge.resolve_verified_member_binding(params)
+
+      member_id = member.id
+      project_id = project.id
+
+      assert {:ok,
+              %{
+                bft_user_id: ^member_id,
+                personal_comma_user_id: "cu_alice_private",
+                allow_cft_to_personal: true,
+                project_id: ^project_id,
+                project_role: "user",
+                identity_source: :organization,
+                audience_scope: :internal_only,
+                team_binding: nil
+              }} = BridgeForTeams.PersonalBridge.resolve_personal_sender(params)
+
+      # A link naming another account than hers never overrides her.
+      assert {:error, :identity_conflict} =
+               BridgeForTeams.PersonalBridge.resolve_personal_sender(%{
+                 params
+                 | comma_user_id: "cu_someone_else",
+                   link_confirmed: true
+               })
+
+      # A chat user the organization does not know is the member only through
+      # a privately confirmed link to her personal account.
+      unknown = %{params | subject: "ou_not_in_sso", comma_user_id: "cu_alice_private"}
+
+      assert {:error, :link_required} =
+               BridgeForTeams.PersonalBridge.resolve_personal_sender(unknown)
+
+      assert {:ok, %{bft_user_id: ^member_id, identity_source: :chat_link}} =
+               BridgeForTeams.PersonalBridge.resolve_personal_sender(%{
+                 unknown
+                 | link_confirmed: true
+               })
+
+      assert {:error, :not_member} =
+               BridgeForTeams.PersonalBridge.resolve_personal_sender(%{
+                 unknown
+                 | comma_user_id: "cu_nobody",
+                   link_confirmed: true
+               })
     end
   end
 end

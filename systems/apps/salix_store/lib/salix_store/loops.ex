@@ -108,6 +108,9 @@ defmodule SalixStore.Loops do
 
   @summary_fields Row.__schema__(:fields) -- [:pending_events]
 
+  # What the Task feed shows of a Task's Loop (`SalixStore.TaskFeed.sync_loop!/3`).
+  @task_feed_fields ~w(group_id task_conversation_id trigger)
+
   @doc false
   def summary_fields, do: @summary_fields
 
@@ -681,14 +684,20 @@ defmodule SalixStore.Loops do
         Repo.rollback(:not_found)
 
       %Row{} = row ->
-        case fun.(to_record(row)) do
+        current = to_record(row)
+
+        case fun.(current) do
           {:ok, record} ->
             updates = record |> row_map() |> Map.drop([:id]) |> Map.to_list()
 
             {1, _} =
               Repo.update_all(from(r in Row, where: r.id == ^id), [set: updates], log: false)
 
-            maybe_sync_task_feed_loop!(record)
+            # The Task feed shows only the Loop's Task and trigger kind: a
+            # write of counters or the checkpoint leaves it as it is.
+            if Map.take(record, @task_feed_fields) != Map.take(current, @task_feed_fields),
+              do: maybe_sync_task_feed_loop!(record)
+
             record
 
           {:unchanged, record} ->

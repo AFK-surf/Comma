@@ -42,7 +42,8 @@ defmodule BridgeForTeams.DailyBrief.DeliveryWorker do
         |> then(&if(shared, do: Keyword.put(&1, :shared, shared), else: &1))
 
       try do
-        Delivery.deliver(settings, member, deliver_opts)
+        if Delivery.renew_claim(settings, member, now),
+          do: Delivery.deliver(settings, member, deliver_opts)
       rescue
         exception ->
           Logger.error(

@@ -41,6 +41,7 @@ defmodule SalixIM.ConversationAudience do
   alias SalixIM.Provider.Feishu.API, as: FeishuAPI
   alias SalixIM.Provider.Lark.API, as: LarkAPI
   alias SalixIM.Provider.Slack.API, as: SlackAPI
+  alias SalixIM.Provider.Slack.AudiencePlacement
   alias SalixIM.ProviderConnects
 
   @type scope :: %{tenant_id: String.t(), group_id: String.t(), connect_id: String.t()}
@@ -50,15 +51,6 @@ defmodule SalixIM.ConversationAudience do
   @slack_user_limit 20
   @chat_member_page_size 100
   @chat_member_page_limit div(@member_limit, @chat_member_page_size)
-
-  @table :salix_im_conversation_audience_slack_users
-  @slots 4096
-  @ttl_ms 60_000
-
-  @doc false
-  def create_table! do
-    SystemsRuntime.ETS.new(@table, [:named_table, :public, :set, read_concurrency: true])
-  end
 
   @doc """
   The audience of conversation `scope_id` of the connect in `scope`.
@@ -155,55 +147,11 @@ defmodule SalixIM.ConversationAudience do
   end
 
   defp slack_placement(connect, user_id) do
-    key =
-      {connect["tenant_id"], connect["group_id"], connect["connect_id"],
-       connect["connect_generation"], connect["workspace_id"], connect["enterprise_id"], user_id}
-
-    slot = :erlang.phash2(key, @slots)
-    now = SystemsClock.monotonic_time(:millisecond)
-
-    case cached(slot) do
-      [{^slot, ^key, expires_at, placement}] when expires_at > now ->
-        placement
-
-      _miss ->
-        placement = connect |> slack_user(user_id) |> slack_user_placement(connect, user_id)
-        # Fixed slots bound memory. A collision evicts an entry, never its key
-        # check. An inconclusive answer is asked again on the next call.
-        if placement in [:internal, :external], do: keep({slot, key, now + @ttl_ms, placement})
-        placement
-    end
-  end
-
-  # The placement of one `users.info` record in the connect's own workspace.
-  defp slack_user_placement(%{"id" => user_id} = user, connect, user_id) do
-    cond do
-      user["deleted"] == true ->
-        :unknown
-
-      Enum.any?(~w(is_restricted is_ultra_restricted is_stranger), &(user[&1] == true)) ->
-        :external
-
-      not own_workspace?(connect, user) ->
-        :external
-
-      user["is_invited_user"] == true ->
-        :unknown
-
-      true ->
-        :internal
-    end
-  end
-
-  defp slack_user_placement(_user, _connect, _user_id), do: :unknown
-
-  defp own_workspace?(connect, user) do
-    workspace = text(connect["workspace_id"])
-    enterprise = text(connect["enterprise_id"])
-    enterprise_user = if is_map(user["enterprise_user"]), do: user["enterprise_user"], else: %{}
-
-    (workspace != "" and user["team_id"] == workspace) or
-      (enterprise != "" and enterprise_user["enterprise_id"] == enterprise)
+    AudiencePlacement.lookup_user(connect, user_id)
+  rescue
+    exception -> slack_failure("users.info", exception)
+  catch
+    _kind, _reason -> nil
   end
 
   defp slack_channel(connect, channel_id) do
@@ -224,34 +172,9 @@ defmodule SalixIM.ConversationAudience do
     _kind, _reason -> nil
   end
 
-  defp slack_user(connect, user_id) do
-    case SlackAPI.request_form(SlackAPI.installation(connect), "users.info", user: user_id) do
-      %{"user" => %{} = user} -> user
-      _other -> nil
-    end
-  rescue
-    exception -> slack_failure("users.info", exception)
-  catch
-    _kind, _reason -> nil
-  end
-
   defp slack_failure(method, exception) do
     Logger.debug("conversation audience: slack #{method} failed: #{Exception.message(exception)}")
     nil
-  end
-
-  defp cached(slot) do
-    case SystemsRuntime.ETS.whereis(@table) do
-      :undefined -> []
-      table -> SystemsRuntime.ETS.lookup(table, slot)
-    end
-  end
-
-  defp keep(entry) do
-    case SystemsRuntime.ETS.whereis(@table) do
-      :undefined -> :ok
-      table -> SystemsRuntime.ETS.insert(table, entry)
-    end
   end
 
   # ---------------------------------------------------------------------------
@@ -351,7 +274,4 @@ defmodule SalixIM.ConversationAudience do
   end
 
   defp present?(value), do: is_binary(value) and String.trim(value) != ""
-
-  defp text(value) when is_binary(value), do: String.trim(value)
-  defp text(_value), do: ""
 end

@@ -219,7 +219,7 @@ runtime_fixtures =
             record["connector_run_id"],
             &Map.put(&1, "capabilities", %{
               "tasks" => 2,
-              "task_models" => %{"codex" => ["gpt-5.5"]}
+              "task_models" => %{"codex" => ["gpt-5.6-sol"]}
             })
           )
 

@@ -72,7 +72,7 @@ defmodule SalixWeb.StationHostedTasks do
 
   @impl true
   def workspace_names(group_id) do
-    with {:ok, devices, _more?} <- SalixEnv.StillfailDevices.first_page(group_id) do
+    with {:ok, devices} <- SalixEnv.StillfailDevices.list(group_id) do
       {:ok,
        for(
          %{"id" => id, "name" => name} when is_binary(name) <- devices,

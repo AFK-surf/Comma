@@ -2,6 +2,7 @@ import { taskStatusBucket } from "@comma/i18n";
 import { useMemo } from "react";
 import { useTopic } from "@comma/core-client";
 import { useTaskSummariesState } from "../../../tasks/useTaskArchive";
+import { resolveTaskRef, type TaskRef } from "@comma/core/chat";
 import type { ChatMessage, ChatParticipantStatus } from "@comma/core/chat";
 import { useChatCreatedTasks } from "../../tasks/useChatCreatedTasks";
 import {
@@ -78,10 +79,15 @@ export function useActivityFocus({
       target && !settled
         ? target.tasks.filter((task) => task.statusBucket)
         : (target?.tasks ?? []);
-    return tasks.slice(0, MAX_FOCUS_TASK_FEEDS).map((task) => ({
-      conversationId: task.conversationId,
-      groupId: task.groupId ?? titles.get(task.conversationId)?.groupId ?? groupId,
-    }));
+    return tasks.slice(0, MAX_FOCUS_TASK_FEEDS).map((task) =>
+      resolveTaskRef(
+        {
+          ...task,
+          groupId: task.groupId ?? titles.get(task.conversationId)?.groupId,
+        },
+        groupId
+      )
+    );
   }, [groupId, settled, target, titles]);
   const workers = useGroupedTaskParticipantFeeds(feedTasks);
   const focus = useMemo(
@@ -137,7 +143,7 @@ function useTaskTitles(
 }
 
 function useGroupedTaskParticipantFeeds(
-  tasks: readonly { conversationId: string; groupId: string }[]
+  tasks: readonly TaskRef[]
 ): ReadonlyMap<string, ActivityFocusWorker | null> {
   // MAX_FOCUS_TASK_FEEDS is 2, so focused Tasks span at most two Groups.
   const groups = useMemo(() => {

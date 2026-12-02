@@ -182,6 +182,17 @@ describe("the Codex driver", { concurrency: true }, () => {
     assert.equal(classifyCodexError({ serverOverloaded: null }), "rate_limit");
   });
 
+  test("a key its model endpoint refuses with 401 (no codexErrorInfo) fails as auth; another status stays the model's", async () => {
+    const d = driver();
+    const { events, push, until } = listen();
+    const session = await d.open(options(profile()), push);
+    await session.prompt("fail:key");
+    await until(ended(1));
+    const refused = 'unexpected status 401 Unauthorized: {"error":"unauthorized"}, url: https://salix.example/v1/station-llm/responses, cf-ray: 0-SEA';
+    assert.deepEqual(outcome(events), { kind: "failed", reason: "auth", message: refused });
+    assert.equal(classifyCodexError(null, "unexpected status 400 Bad Request: {}, url: https://salix.example/v1/station-llm/responses"), "model");
+  });
+
   // Its login lasting days, or about to run out (0: as a lent login whose end is not known).
   for (const until of [4_102_444_800_000, 0]) {
     test(`a borrowed login refused (no codexErrorInfo) fails as auth; the next thread opened starts the app-server on a login lent anew${until === 0 ? " (one about to run out)" : ""}`, async () => {

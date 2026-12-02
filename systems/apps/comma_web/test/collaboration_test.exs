@@ -1381,6 +1381,103 @@ defmodule CommaWeb.CollaborationTest do
     |> expect_status(404)
   end
 
+  test "cancelling or archiving a collaborative task hides pending invites and blocks joining" do
+    host = person("cancel-inv-host", workspace: true)
+    grant_credits!(host.workspace)
+    pending = person("cancel-inv-pending", workspace: true)
+    joined = person("cancel-inv-joined", workspace: true)
+    linked!(host, pending)
+    linked!(host, joined)
+
+    start = "/v1/comma/workspaces/#{host.workspace["id"]}/collaborations"
+
+    %{"task" => %{"id" => task_id, "group_id" => group_id}} =
+      req(host, :post, start,
+        json: started([pending.user["id"], joined.user["id"]], "req-cancel-inv")
+      )
+      |> expect_status(201)
+
+    %{"data" => [pending_invite]} =
+      req(pending, :get, "/v1/comma/collaborations") |> expect_status(200)
+
+    %{"data" => [joined_invite]} =
+      req(joined, :get, "/v1/comma/collaborations") |> expect_status(200)
+
+    # One invitee joins before cancellation; the other leaves the invite unanswered.
+    req(joined, :post, "/v1/comma/collaborations/#{joined_invite["id"]}/accept")
+    |> expect_status(200)
+
+    :ok = Comma.Collaborations.subscribe(pending.user)
+
+    host_task = "/v1/comma/groups/#{group_id}/conversations/#{task_id}"
+    %{"updated_at" => cancel_version} = req(host, :get, host_task) |> expect_status(200)
+
+    req(host, :post, "#{host_task}/status",
+      json: %{"status" => "cancelled", "expected_updated_at" => cancel_version}
+    )
+    |> expect_status(200)
+
+    # Pending invitee is notified in real time, no longer sees the invite, and cannot join.
+    assert_received :collaborations_changed
+
+    %{"data" => pending_after_cancel} =
+      req(pending, :get, "/v1/comma/collaborations") |> expect_status(200)
+
+    refute Enum.any?(pending_after_cancel, &(&1["id"] == pending_invite["id"]))
+
+    req(pending, :post, "/v1/comma/collaborations/#{pending_invite["id"]}/accept")
+    |> expect_status(409)
+
+    # Already-active member still keeps their membership in the list.
+    %{"data" => joined_after_cancel} =
+      req(joined, :get, "/v1/comma/collaborations") |> expect_status(200)
+
+    assert Enum.any?(
+             joined_after_cancel,
+             &(&1["id"] == joined_invite["id"] and &1["status"] == "active")
+           )
+
+    # Reopening the cancelled task restores the unanswered invite.
+    req(host, :post, "#{host_task}/messages",
+      json: %{
+        "message" => %{"type" => "text", "text" => "@Worker reopen for invite"},
+        "client_request_id" => "h-reopen-inv"
+      }
+    )
+    |> expect_status(202)
+
+    %{"data" => pending_after_reopen} =
+      req(pending, :get, "/v1/comma/collaborations") |> expect_status(200)
+
+    assert Enum.any?(pending_after_reopen, &(&1["id"] == pending_invite["id"]))
+
+    # Completing keeps the unanswered invite visible; archiving hides it and blocks joining.
+    %{"updated_at" => complete_version} = req(host, :get, host_task) |> expect_status(200)
+
+    req(host, :post, "#{host_task}/status",
+      json: %{"status" => "completed", "expected_updated_at" => complete_version}
+    )
+    |> expect_status(200)
+
+    %{"data" => pending_after_complete} =
+      req(pending, :get, "/v1/comma/collaborations") |> expect_status(200)
+
+    assert Enum.any?(pending_after_complete, &(&1["id"] == pending_invite["id"]))
+
+    %{"updated_at" => archive_version} = req(host, :get, host_task) |> expect_status(200)
+
+    req(host, :post, "#{host_task}/archive", json: %{"expected_updated_at" => archive_version})
+    |> expect_status(200)
+
+    %{"data" => pending_after_archive} =
+      req(pending, :get, "/v1/comma/collaborations") |> expect_status(200)
+
+    refute Enum.any?(pending_after_archive, &(&1["id"] == pending_invite["id"]))
+
+    req(pending, :post, "/v1/comma/collaborations/#{pending_invite["id"]}/accept")
+    |> expect_status(409)
+  end
+
   defp started(people, request_id),
     do: %{
       "people" => people,

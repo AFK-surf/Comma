@@ -305,6 +305,14 @@ it('sends a catalog model whose id is "default" as that model, not as the built-
   await flush();
 
   await user().click(screen.getByRole("button", { name: "Model" }));
+  // The workspace's own choice is marked as its default; the others are not.
+  const menu = within(screen.getByRole("menu"));
+  expect(menu.getByRole("menuitemradio", { name: /Comma built-in/ })).toHaveTextContent(
+    "Workspace default"
+  );
+  expect(
+    menu.getByRole("menuitemradio", { name: "My endpoint" })
+  ).not.toHaveTextContent("Workspace default");
   await user().click(screen.getByRole("menuitemradio", { name: "My endpoint" }));
   await user().type(
     screen.getByRole("textbox", { name: "What should it do?" }),

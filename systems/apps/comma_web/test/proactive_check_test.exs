@@ -26,6 +26,69 @@ defmodule CommaWeb.ProactiveCheckTest do
     assert candidate("slack", %{})["minutesAgo"] == 0
   end
 
+  test "only Gmail promotion rescues are excluded from obligation handoffs and reserve spending" do
+    item = %{"id" => "offer", "relationship" => "mentions_your_work"}
+
+    answer = %{
+      "id" => "offer",
+      "decision" => "interrupt",
+      "role" => "act",
+      "link" => "portrait",
+      "cost" => "The offer cannot be recovered after it expires",
+      "reversible" => false,
+      "message" => "The offer needs your approval."
+    }
+
+    gmail = Map.put(item, "toolkit", "gmail")
+    outlook = Map.put(item, "toolkit", "outlook")
+
+    assert {:ok, {:settle, "briefing", assessment}} =
+             ProactiveCheck.decide(answer, gmail, @now)
+
+    assert {:ok, {:handoff, outlook, "The offer needs your approval."}} =
+             ProactiveCheck.decide(answer, outlook, @now)
+
+    gmail = Map.merge(gmail, %{"assessment" => assessment, "role" => "act"})
+    refute ProactiveCheck.reserve_eligible?(gmail, @now)
+    assert ProactiveCheck.reserve_eligible?(outlook, @now)
+  end
+
+  test "Slack mention syntax in another provider does not trigger Slack participation rules" do
+    item = %{
+      "id" => "review",
+      "toolkit" => "github",
+      "relationship" => "posted_where_your_work_is",
+      "recipient" => "UOWNER",
+      "title" => "<@UREVIEWER> please review",
+      "linked" => [
+        %{
+          "kind" => "slack_thread",
+          "replies" => 1,
+          "owner_in_thread" => false,
+          "human_participants" => ["UREVIEWER"]
+        }
+      ]
+    }
+
+    identity = %{"accounts" => [%{"toolkit" => "slack", "userId" => "UOWNER"}]}
+    input = ProactiveCheck.attention_input([item], [], [], @now, [], nil, identity)
+    assert %{"candidates" => [candidate]} = input
+    refute Map.has_key?(candidate, "mentionedOthers")
+    refute Map.has_key?(candidate, "addressedToOthersOnly")
+    refute Map.has_key?(candidate, "uninvolvedOtherThread")
+    refute Map.has_key?(candidate, "unaddressedGroupMessage")
+
+    answer = %{
+      "id" => "review",
+      "decision" => "interrupt",
+      "link" => "named",
+      "message" => "The review needs your approval."
+    }
+
+    assert {:ok, {:handoff, _, "The review needs your approval."}} =
+             ProactiveCheck.decide(answer, item, @now, [], member_identity: identity)
+  end
+
   test "pull request link evidence preserves draft status and Routine excludes settled terminal outcomes" do
     matter = %{
       "url" => "https://github.com/acme/cue/pull/4973",
@@ -266,6 +329,53 @@ defmodule CommaWeb.ProactiveCheckTest do
     assert Enum.any?(portrait, &String.contains?(&1, "维护核心支付服务"))
     assert Enum.any?(portrait, &String.contains?(&1, "上线 1.0.5 计费修复"))
     assert Enum.count(portrait, &String.contains?(&1, "兴趣项")) >= 3
+  end
+
+  test "pregate_request prioritizes candidate-matched and newest duties ahead of stale older entries and preserves full Chinese guards" do
+    statements =
+      [
+        %{"text" => "关于你 · 职责: 接收 Sentry 每日自动汇总邮件和每周异常趋势简报。 · 2026-11-18"},
+        %{"text" => "关于你 · 职责: 收到 PagerDuty 非值班抄送的测试环境磁盘水位日报。 · 2026-11-14"}
+      ] ++
+        for(
+          i <- 1..10,
+          do: %{"text" => "关于你 · 进行中: 旧项目跟进 #{i} · 2026-11-0#{rem(i, 9) + 1}"}
+        ) ++
+        for(
+          i <- 1..4,
+          do: %{"text" => "关于你 · 职责: 早期旧职责 #{i} · 2026-11-0#{i}"}
+        ) ++
+        [
+          %{
+            "text" => "关于你 · 不归你: 所有 AWS 账单优化、预留实例续费和云成本巡检已全部转交运维团队，完全不归你负责，不要提醒。 · 2026-12-01"
+          },
+          %{
+            "text" =>
+              "关于你 · 职责: 维护 acme/desktop-shell 的 Windows 自动更新与代码签名服务。 · 2026-12-01 · watch: repo:acme/desktop-shell, term:desktop-shell, #desktop-dev"
+          },
+          %{
+            "text" => "关于你 · 职责: 负责核心网关发布审批流程。 · 2026-12-02 · watch: term:gateway-release"
+          }
+        ]
+
+    req =
+      ProactiveCheck.pregate_request(
+        %{
+          "title" => "desktop-shell 自动更新签名服务全挂了",
+          "excerpt" => "新版本推送卡死，谁负责这块快看下",
+          "facts" => %{"channelName" => "desktop-dev"}
+        },
+        statements,
+        nil
+      )
+
+    portrait = req["state"]["portrait"]
+    assert length(portrait) == 12
+    refute Enum.any?(portrait, &String.contains?(&1, "Sentry"))
+    refute Enum.any?(portrait, &String.contains?(&1, "PagerDuty"))
+    assert Enum.any?(portrait, &String.contains?(&1, "desktop-shell"))
+    assert Enum.any?(portrait, &String.contains?(&1, "核心网关发布审批"))
+    assert Enum.any?(portrait, &String.contains?(&1, "完全不归你负责，不要提醒。"))
   end
 
   test "RecommendationRenderer.content classifies account-level provider errors separately from item-level permanent errors" do
@@ -661,6 +771,15 @@ defmodule CommaWeb.ProactiveCheckTest do
              ProactiveCheck.decide(feishu_answer, feishu_matter, @now)
 
     assert feishu_cleaned == "Ada 在 Comma 研发群 点名你，原消息见 [飞书](#{feishu_url})。"
+
+    assert Comma.ProviderDisplay.display_names(matter) == %{
+             "channels" => %{"C0BEVT4QPC7" => "comma-ios"},
+             "users" => %{"UCATS" => "catsjuice", "UOWNER" => "peng"}
+           }
+
+    assert Comma.ProviderDisplay.display_names(feishu_matter) == %{
+             "lark_chats" => %{"oc_launch" => "Comma 研发群"}
+           }
 
     targets = CommaWeb.ProactiveEvidence.targets(matter)
 
@@ -1093,6 +1212,481 @@ defmodule CommaWeb.ProactiveCheckTest do
     # Missing member identity fails open.
     assert {:ok, {:handoff, _item, _msg}} =
              ProactiveCheck.decide(interrupt_answer, matter, @now, [], member_identity: nil)
+  end
+
+  test "uninvolved_other_thread allows portrait-term-grounded urgent or deadline handoffs and parses date-only due" do
+    identity = %{
+      "name" => "Lin Wei",
+      "email" => "linwei@example.com",
+      "accounts" => [%{"toolkit" => "slack", "userId" => "UOWNER", "name" => "linwei"}]
+    }
+
+    matter =
+      %{
+        "id" => "i-implicit-handoff",
+        "toolkit" => "slack",
+        "relationship" => "posted_where_your_work_is",
+        "recipient" => "UOWNER",
+        "title" => "Whoever owns the Windows shell needs to check before today's release cut",
+        "excerpt" => "Whoever owns the Windows shell needs to check before today's release cut",
+        "linked" => [
+          %{
+            "kind" => "slack_thread",
+            "channel" => "#desktop-dev",
+            "replies" => 2,
+            "starter" => "Li Qiang",
+            "human_participants" => ["Li Qiang", "Han Zhou"],
+            "owner_in_thread" => false,
+            "owner_replied" => false,
+            "latest" => [
+              %{
+                "from" => "Han Zhou",
+                "text" => "Only acme/desktop-shell Windows build crashes on wake"
+              },
+              %{
+                "from" => "Li Qiang",
+                "text" =>
+                  "Whoever owns the Windows shell needs to check before today's release cut"
+              }
+            ]
+          }
+        ]
+      }
+      |> ProactiveCheck.attach_portrait_terms(["desktop-shell", "FluxNote"])
+
+    assert matter["matchedPortraitTerms"] == ["desktop-shell"]
+
+    deadline_handoff = %{
+      "id" => "i-implicit-handoff",
+      "decision" => "interrupt",
+      "role" => "act",
+      "link" => "portrait",
+      "reversible" => true,
+      "due" => "2026-12-02",
+      "cost" => "Release cut today is blocked on desktop-shell owner",
+      "message" => "Li Qiang 在 #desktop-dev 提到 desktop-shell 阻塞今天发版。"
+    }
+
+    assert {:ok, {:handoff, handoff_item, _msg}} =
+             ProactiveCheck.decide(deadline_handoff, matter, @now, [], member_identity: identity)
+
+    assert get_in(handoff_item, ["assessment", "due"]) == "2026-12-02T23:59:59Z"
+
+    # Reversible undated portrait interrupt on an uninvolved thread stays vetoed.
+    undated_reversible = Map.put(deadline_handoff, "due", nil)
+
+    assert {:ok, {:settle, "briefing", vetoed}} =
+             ProactiveCheck.decide(undated_reversible, matter, @now, [],
+               member_identity: identity
+             )
+
+    assert vetoed["reason"] =~ "other participant"
+
+    # Without matchedPortraitTerms, even a dated portrait interrupt stays vetoed.
+    unmatched = Map.delete(matter, "matchedPortraitTerms")
+
+    assert {:ok, {:settle, "briefing", unmatched_vetoed}} =
+             ProactiveCheck.decide(deadline_handoff, unmatched, @now, [],
+               member_identity: identity
+             )
+
+    assert unmatched_vetoed["reason"] =~ "other participant"
+  end
+
+  test "unaddressed watched-channel Slack messages project unaddressedGroupMessage and veto reversible undated chatter" do
+    identity = %{
+      "name" => "Alex Chen",
+      "email" => "alex@example.com",
+      "accounts" => [%{"toolkit" => "slack", "userId" => "UOWNER", "name" => "alex"}]
+    }
+
+    matter = %{
+      "id" => "i-open-group",
+      "toolkit" => "slack",
+      "relationship" => "posted_where_your_work_is",
+      "recipient" => "UOWNER",
+      "title" => "Do you all need one of these? Costs a few hundred a year",
+      "excerpt" => "Do you all need one of these? Costs a few hundred a year",
+      "linked" => [
+        %{
+          "kind" => "slack_channel_after",
+          "channel" => "#project-alpha",
+          "messages" => 0,
+          "owner_replied" => false,
+          "first" => []
+        }
+      ]
+    }
+
+    earlier = [
+      %{
+        "id" => "m3",
+        "key" => "slack:relay",
+        "subject" => "Relay discussion",
+        "urgency" => "high",
+        "decision" => "notify",
+        "reason" => "Earlier notification",
+        "changedAt" => "2026-12-01T17:10:00Z"
+      }
+    ]
+
+    assert %{"candidates" => [projected]} =
+             ProactiveCheck.attention_input([matter], [], [], @now, earlier, nil, identity)
+
+    assert projected["unaddressedGroupMessage"] == true
+    refute Map.has_key?(projected, "addressedToOthersOnly")
+    refute Map.has_key?(projected, "uninvolvedOtherThread")
+
+    # Reversible undated interrupt/ask settles as briefing even with stale `continues`.
+    for decision <- ~w(interrupt ask) do
+      answer = %{
+        "id" => "i-open-group",
+        "continues" => "m3",
+        "decision" => decision,
+        "role" => "act",
+        "link" => "portrait",
+        "reversible" => true,
+        "due" => nil,
+        "cost" => "Teammate waiting on input",
+        "message" => "Teammate asked in #project-alpha whether you need this."
+      }
+
+      assert {:ok, {:settle, "briefing", vetoed}} =
+               ProactiveCheck.decide(answer, matter, @now, earlier, member_identity: identity)
+
+      assert vetoed["role"] == "reference"
+      assert vetoed["link"] == "watch"
+      assert vetoed["reason"] =~ "does not address this member"
+    end
+
+    # Claiming `link: "named"` on an unaddressed group message is always vetoed,
+    # even when `reversible: false` and `due` is populated.
+    named_claim = %{
+      "id" => "i-open-group",
+      "decision" => "interrupt",
+      "role" => "act",
+      "link" => "named",
+      "reversible" => false,
+      "due" => "2026-09-12T13:00:00Z",
+      "cost" => "Directly asked you",
+      "message" => "Someone asked you directly."
+    }
+
+    assert {:ok, {:settle, "briefing", vetoed_named}} =
+             ProactiveCheck.decide(named_claim, matter, @now, [], member_identity: identity)
+
+    assert vetoed_named["role"] == "reference"
+    assert vetoed_named["link"] == "watch"
+
+    # Irreversible live failure (e.g. outage) with portrait link still routes.
+    outage_answer = %{
+      "id" => "i-open-group",
+      "decision" => "interrupt",
+      "role" => "act",
+      "link" => "portrait",
+      "reversible" => false,
+      "due" => nil,
+      "cost" => "Production users are seeing 500 errors now",
+      "message" => "Production login is returning 500s in #project-alpha."
+    }
+
+    assert {:ok, {:handoff, _item, _msg}} =
+             ProactiveCheck.decide(outage_answer, matter, @now, [], member_identity: identity)
+
+    # Explicit deadline with portrait link still routes.
+    deadline_answer = %{
+      "id" => "i-open-group",
+      "decision" => "interrupt",
+      "role" => "act",
+      "link" => "portrait",
+      "reversible" => true,
+      "due" => "2026-09-12T15:00:00Z",
+      "cost" => "Release cut closes in 3 hours",
+      "message" => "Release cut closes at 15:00 UTC."
+    }
+
+    assert {:ok, {:handoff, _item, _msg}} =
+             ProactiveCheck.decide(deadline_answer, matter, @now, [], member_identity: identity)
+
+    # Direct continuation of the member's own Home conversation still routes.
+    conv_answer = %{
+      "id" => "i-open-group",
+      "decision" => "interrupt",
+      "role" => "act",
+      "link" => "conversation",
+      "reversible" => true,
+      "due" => nil,
+      "cost" => "Follow-up to what you asked Comma in Home",
+      "message" => "Follow-up in #project-alpha on the item you asked about."
+    }
+
+    assert {:ok, {:handoff, _item, _msg}} =
+             ProactiveCheck.decide(conv_answer, matter, @now, [], member_identity: identity)
+
+    # Non-obligation `signal` still routes through the signal pool.
+    signal_answer = %{
+      "id" => "i-open-group",
+      "decision" => "signal",
+      "role" => "reference",
+      "link" => "portrait",
+      "reversible" => true,
+      "due" => nil,
+      "cost" => "",
+      "message" => "Notable update in #project-alpha."
+    }
+
+    assert {:ok, {:handoff, _item, _msg}} =
+             ProactiveCheck.decide(signal_answer, matter, @now, [], member_identity: identity)
+
+    reversible_portrait = %{
+      "id" => "i-open-group",
+      "decision" => "interrupt",
+      "role" => "act",
+      "link" => "portrait",
+      "reversible" => true,
+      "due" => nil,
+      "cost" => "Needs your input",
+      "message" => "Needs your input."
+    }
+
+    # Explicit mention, plain-text name, broadcast, or channel follow-up addressing the owner clears the flag.
+    for variant <- [
+          Map.put(matter, "title", "<@UOWNER> do you need this?"),
+          Map.put(matter, "title", "Alex do you need this?"),
+          Map.put(matter, "title", "<!channel> do you need this?"),
+          Map.put(matter, "linked", [
+            %{
+              "kind" => "slack_channel_after",
+              "messages" => 1,
+              "owner_replied" => false,
+              "first" => [%{"from" => "Sam", "text" => "cc <@UOWNER>"}]
+            }
+          ]),
+          Map.put(matter, "linked", [
+            %{
+              "kind" => "slack_channel_after",
+              "messages" => 1,
+              "owner_replied" => false,
+              "first" => [%{"from" => "Sam", "text" => "Alex can you check?"}]
+            }
+          ]),
+          Map.put(matter, "linked", [
+            %{
+              "kind" => "slack_thread",
+              "replies" => 0,
+              "owner_in_thread" => false,
+              "human_participants" => []
+            }
+          ]),
+          Map.put(matter, "linked", [
+            %{
+              "kind" => "slack_thread",
+              "replies" => 2,
+              "owner_in_thread" => nil,
+              "truncated" => true,
+              "human_participants" => ["USAM"]
+            }
+          ])
+        ] do
+      assert %{"candidates" => [v_proj]} =
+               ProactiveCheck.attention_input([variant], [], [], @now, [], nil, identity)
+
+      refute Map.has_key?(v_proj, "unaddressedGroupMessage")
+
+      assert {:ok, {:handoff, _item, _msg}} =
+               ProactiveCheck.decide(reversible_portrait, variant, @now, [],
+                 member_identity: identity
+               )
+    end
+
+    # Missing member identity fails safe.
+    assert {:ok, {:handoff, _item, _msg}} =
+             ProactiveCheck.decide(reversible_portrait, matter, @now, [], member_identity: nil)
+  end
+
+  test "shared surname or prefix in another teammate's display name does not bypass addressed_to_others_only guard" do
+    lin_wei = %{
+      "name" => "Lin Wei",
+      "email" => "linwei@example.com",
+      "accounts" => [%{"toolkit" => "slack", "userId" => "U01LINWEI", "name" => "linwei"}]
+    }
+
+    matter = %{
+      "id" => "i-surname",
+      "toolkit" => "slack",
+      "app" => "slack",
+      "title" => "<@U05LINTAO> Lin Tao can you check the relay server?",
+      "excerpt" => "<@U05LINTAO> Lin Tao can you check the relay server?",
+      "relationship" => "posted_where_your_work_is",
+      "recipient" => "U01LINWEI",
+      "arrivedAt" => @now,
+      "facts" => %{
+        "channelId" => "C01OPS",
+        "channelName" => "team-ops",
+        "userNames" => %{"U01LINWEI" => "Lin Wei", "U05LINTAO" => "Lin Tao"}
+      },
+      "linked" => []
+    }
+
+    assert %{"candidates" => [projected]} =
+             ProactiveCheck.attention_input([matter], [], [], @now, [], nil, lin_wei)
+
+    assert projected["addressedToOthersOnly"] == true
+
+    # Explicitly naming Lin Wei alongside Lin Tao still clears the guard.
+    both_named =
+      matter
+      |> Map.put("title", "<@U05LINTAO> Lin Tao check ops, and Lin Wei check desktop-shell")
+      |> Map.put("excerpt", "<@U05LINTAO> Lin Tao check ops, and Lin Wei check desktop-shell")
+
+    assert %{"candidates" => [both_proj]} =
+             ProactiveCheck.attention_input([both_named], [], [], @now, [], nil, lin_wei)
+
+    refute Map.has_key?(both_proj, "addressedToOthersOnly")
+
+    # Standalone given/family token not part of Lin Tao's full name still counts.
+    standalone =
+      matter
+      |> Map.put("title", "<@U05LINTAO> check ops; Wei can you check desktop-shell?")
+      |> Map.put("excerpt", "<@U05LINTAO> check ops; Wei can you check desktop-shell?")
+
+    assert %{"candidates" => [standalone_proj]} =
+             ProactiveCheck.attention_input([standalone], [], [], @now, [], nil, lin_wei)
+
+    refute Map.has_key?(standalone_proj, "addressedToOthersOnly")
+
+    # CJK prefix collision: "陈明远" does not count as naming "陈明".
+    chen_ming = %{
+      "name" => "陈明",
+      "email" => "chenming@example.com",
+      "accounts" => [%{"toolkit" => "slack", "userId" => "U15CHENMING", "name" => "chenming"}]
+    }
+
+    cjk_matter = %{
+      "id" => "i-cjk-prefix",
+      "toolkit" => "slack",
+      "app" => "slack",
+      "title" => "<@U16CHENMY> 陈明远麻烦看下集群告警",
+      "excerpt" => "<@U16CHENMY> 陈明远麻烦看下集群告警",
+      "relationship" => "posted_where_your_work_is",
+      "recipient" => "U15CHENMING",
+      "arrivedAt" => @now,
+      "facts" => %{
+        "channelId" => "C01OPS",
+        "channelName" => "team-ops",
+        "userNames" => %{"U15CHENMING" => "陈明", "U16CHENMY" => "陈明远"}
+      },
+      "linked" => []
+    }
+
+    assert %{"candidates" => [cjk_proj]} =
+             ProactiveCheck.attention_input([cjk_matter], [], [], @now, [], nil, chen_ming)
+
+    assert cjk_proj["addressedToOthersOnly"] == true
+  end
+
+  test "started confirmed calendar events never interrupt or spend reserve, and calendar-role pool events skip redundant start-time due wakes" do
+    # Staging regression: a 16:00-16:30 CST (08:00-08:30Z) meeting screened at 16:19 CST (08:19Z).
+    now_in_progress = ~U[2026-12-01 08:19:52Z]
+    now_before_start = ~U[2026-12-01 06:34:17Z]
+
+    gcal_event = %{
+      "id" => "cal-vamo-1",
+      "toolkit" => "googlecalendar",
+      "app" => "Google Calendar",
+      "relationship" => "your_upcoming_events",
+      "title" => "VAMO 13 项反馈内部会",
+      "url" => "https://calendar.google.com/event?eid=vamo1",
+      "facts" => %{
+        "start" => %{"dateTime" => "2026-12-01T16:00:00+08:00", "timeZone" => "Asia/Shanghai"},
+        "end" => %{"dateTime" => "2026-12-01T16:30:00+08:00", "timeZone" => "Asia/Shanghai"},
+        "attendeeCount" => 3
+      }
+    }
+
+    outlook_event = %{
+      "id" => "cal-outlook-1",
+      "toolkit" => "outlook",
+      "app" => "Outlook",
+      "relationship" => "your_recent_inbox_and_upcoming_events",
+      "title" => "Customer Escalation Sync",
+      "url" => "https://outlook.office.com/calendar/e1",
+      "facts" => %{
+        "start" => %{"dateTime" => "2026-12-01T08:00:00.0000000", "timeZone" => "UTC"},
+        "end" => %{"dateTime" => "2026-12-01T08:30:00.0000000", "timeZone" => "UTC"},
+        "attendeeCount" => 2
+      }
+    }
+
+    interrupt_answer = %{
+      "id" => "cal-vamo-1",
+      "role" => "act",
+      "link" => "account",
+      "cost" => "Meeting is already halfway through.",
+      "due" => "2026-12-01T08:19:39Z",
+      "reversible" => true,
+      "decision" => "interrupt",
+      "reason" => "Meeting already started 19 minutes ago.",
+      "message" => "The VAMO meeting is already underway."
+    }
+
+    # Once start time has passed, primary screening settles as briefing (role: calendar) and reserve is denied.
+    assert {:ok, {:settle, "briefing", settled}} =
+             ProactiveCheck.decide(interrupt_answer, gcal_event, now_in_progress)
+
+    assert settled["role"] == "calendar"
+    assert settled["reason"] == "Calendar event has already started."
+
+    assert {:ok, {:settle, "briefing", outlook_settled}} =
+             ProactiveCheck.decide(
+               Map.put(interrupt_answer, "id", "cal-outlook-1"),
+               outlook_event,
+               now_in_progress
+             )
+
+    assert outlook_settled["role"] == "calendar"
+
+    started_item =
+      gcal_event
+      |> Map.put("role", "act")
+      |> Map.put("assessment", %{
+        "cost" => "Meeting underway",
+        "due" => "2026-12-01T08:19:39Z",
+        "reversible" => true
+      })
+
+    refute ProactiveCheck.reserve_eligible?(started_item, now_in_progress)
+
+    # Confirmed calendar items settled as role=calendar do not schedule redundant due_at wakes
+    # (ProactiveMeetingPrep owns the 5..35m pre-meeting window).
+    cal_assessment = %{
+      "role" => "calendar",
+      "due" => "2026-12-01T08:00:00Z",
+      "reversible" => true
+    }
+
+    assert is_nil(
+             ProactiveCheck.due_wake_for(
+               gcal_event,
+               cal_assessment,
+               DateTime.to_unix(now_before_start, :millisecond)
+             )
+           )
+
+    # Non-calendar items (e.g. a Slack/mail invitation message) still preserve due_wake.
+    slack_invite = %{
+      "id" => "s1",
+      "toolkit" => "slack",
+      "relationship" => "direct_message_to_you"
+    }
+
+    assert is_integer(
+             ProactiveCheck.due_wake_for(
+               slack_invite,
+               cal_assessment,
+               DateTime.to_unix(now_before_start, :millisecond)
+             )
+           )
   end
 
   defp candidate(toolkit, facts) do

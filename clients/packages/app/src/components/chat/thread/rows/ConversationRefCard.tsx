@@ -5,7 +5,11 @@ import {
   ListChecksIcon,
 } from "@comma/ui/components/icons";
 import { Link } from "@tanstack/react-router";
-import type { ChatConversationRef } from "@comma/core/chat";
+import {
+  resolveTaskRef,
+  type ChatConversationRef,
+  type ResolvedConversationRef,
+} from "@comma/core/chat";
 
 export function ConversationRefCard({
   conversationRef,
@@ -17,10 +21,11 @@ export function ConversationRefCard({
   conversationRef: ChatConversationRef;
   groupId: string;
   mode: "link" | "static";
-  onOpen?: ((conversationRef: ChatConversationRef) => void) | undefined;
+  onOpen?: ((conversationRef: ResolvedConversationRef) => void) | undefined;
   workspaceId: string;
 }) {
   const messagesApi = useCommaMessages();
+  const ref = resolveTaskRef(conversationRef, groupId);
   const taskLike = conversationRef.kind === "agent_task";
   const Icon = taskLike ? ListChecksIcon : FileIcon;
   const label = taskLike
@@ -49,7 +54,7 @@ export function ConversationRefCard({
           aria-label={`${label}: ${title}`}
           className="comma-chat-ref-card"
           data-testid={`chat-ref-card-${conversationRef.conversationId}`}
-          onClick={() => onOpen(conversationRef)}
+          onClick={() => onOpen({ ...conversationRef, ...ref })}
           type="button"
         >
           {content}
@@ -73,7 +78,7 @@ export function ConversationRefCard({
         aria-label={`${label}: ${title}`}
         className="comma-chat-ref-card"
         data-testid={`chat-ref-card-${conversationRef.conversationId}`}
-        onClick={() => onOpen(conversationRef)}
+        onClick={() => onOpen({ ...conversationRef, ...ref })}
         type="button"
       >
         {content}
@@ -87,8 +92,7 @@ export function ConversationRefCard({
       className="comma-chat-ref-card"
       data-testid={`chat-ref-card-${conversationRef.conversationId}`}
       params={{
-        conversationId: conversationRef.conversationId,
-        groupId,
+        ...ref,
         workspaceId,
       }}
       to="/inbox/$workspaceId/$groupId/$conversationId"

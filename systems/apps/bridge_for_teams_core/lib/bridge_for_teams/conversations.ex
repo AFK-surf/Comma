@@ -54,16 +54,25 @@ defmodule BridgeForTeams.Conversations do
       attrs
     ]
 
-    # The authenticated product requester travels outside the public Task attrs.
-    arguments =
-      if match?(%{"kind" => "runtime"}, attrs["model"]) and is_nil(attrs["runs_on"]) and
-           is_binary(opts[:actor_user_id]),
-         do: arguments ++ [%{requester_user_id: opts[:actor_user_id]}],
-         else: arguments
+    {operation, arguments} =
+      cond do
+        Keyword.has_key?(opts, :swarm_task_request_id) ->
+          {:create_swarm_request_task_conversation,
+           arguments ++
+             [%{request_id: opts[:swarm_task_request_id], bft_user_id: opts[:actor_user_id]}]}
+
+        match?(%{"kind" => "runtime"}, attrs["model"]) and is_nil(attrs["runs_on"]) and
+            is_binary(opts[:actor_user_id]) ->
+          {:create_placed_task_conversation,
+           arguments ++ [%{requester_user_id: opts[:actor_user_id]}]}
+
+        true ->
+          {:create_placed_task_conversation, arguments}
+      end
 
     result =
       with :ok <- admit_user_task(project, opts) do
-        case Client.call_optional(:create_placed_task_conversation, arguments) do
+        case Client.call_optional(operation, arguments) do
           {:error, :unsupported} -> {:error, :task_conversation_create_unavailable}
           result -> result
         end

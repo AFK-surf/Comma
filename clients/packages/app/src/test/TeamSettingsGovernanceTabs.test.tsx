@@ -1,7 +1,7 @@
 import type { TeamAdminOverview, TeamAdminValue } from "@comma/core-client";
 import { flush } from "@comma/test-utils/fake-clock";
 import { installNativeBridgeMock } from "@comma/test-utils/native-bridge";
-import { cleanup, render, screen, within } from "@comma/test-utils/render";
+import { render, screen, within } from "@comma/test-utils/render";
 import { createScriptedCore } from "@comma/test-utils/scripted-core";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -44,6 +44,7 @@ const setting = (id: string) => {
 const hasSetting = (id: string) =>
   document.querySelector(`[data-setting-id="${id}"]`) !== null;
 const sidebar = () => screen.getByRole("complementary", { name: "Settings sections" });
+const saveButton = () => screen.getByRole("button", { name: "Save" });
 
 async function openTab(
   overview: TeamAdminOverview,
@@ -106,7 +107,14 @@ describe("Settings › Team Workspace › Permissions", () => {
         name: "Only chosen models",
       })
     ).toHaveAttribute("aria-pressed", "true");
-    expect(hasSetting("team.permissions.models.save")).toBe(false);
+    // Nothing to save yet: no Save on the page.
+    expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
+    // Each allowed model is a row of its own, marked only when pay-per-use is allowed.
+    expect(
+      setting("team.permissions.models.allowed.catalog:claude-opus-5").queryByText(
+        "Pay-per-use"
+      )
+    ).toBeNull();
 
     await user.click(screen.getByRole("button", { name: "Add model" }));
     const panel = await screen.findByRole("dialog", { name: "Add model" });
@@ -119,9 +127,7 @@ describe("Settings › Team Workspace › Permissions", () => {
       setting("team.permissions.models.allowed.catalog:gpt-5.5").getByText("GPT 5.5")
     ).toBeVisible();
 
-    await user.click(
-      setting("team.permissions.models.save").getByRole("button", { name: "Save" })
-    );
+    await user.click(saveButton());
     await flush();
     expect(core.sentTo("teamAdmin.updateModels")).toEqual([
       {
@@ -141,9 +147,9 @@ describe("Settings › Team Workspace › Permissions", () => {
     expect(hasSetting("team.permissions.models.allowed.catalog:claude-opus-5")).toBe(
       false
     );
-    await user.click(
-      setting("team.permissions.models.save").getByRole("button", { name: "Save" })
-    );
+    // With every model allowed there is nothing to add.
+    expect(screen.queryByRole("button", { name: "Add model" })).toBeNull();
+    await user.click(saveButton());
     await flush();
     expect(core.sentTo("teamAdmin.updateModels")).toEqual([
       { workspace: "ws_team", allowedModels: [] },
@@ -160,18 +166,17 @@ describe("Settings › Team Workspace › Permissions", () => {
         "Claude Opus 5 is not an allowed model. Choose another default."
       )
     ).toBeVisible();
-    const save = setting("team.permissions.models.save").getByRole("button", {
-      name: "Save",
-    });
+    const save = saveButton();
     expect(save).toBeDisabled();
 
     await user.click(screen.getByRole("button", { name: "Default task model" }));
     const panel = await screen.findByRole("dialog", { name: "Default task model" });
     // Only allowed models can be a default.
     expect(within(panel).queryByRole("button", { name: "Claude Opus 5" })).toBeNull();
-    await user.click(within(panel).getByRole("button", { name: "Platform default" }));
-    await user.keyboard("{Escape}");
+    await user.click(within(panel).getByRole("button", { name: "Comma built-in" }));
     await flush();
+    // A default has no effort to choose, so the panel closes on the pick.
+    expect(screen.queryByRole("dialog", { name: "Default task model" })).toBeNull();
     expect(save).toBeEnabled();
     await user.click(save);
     await flush();
@@ -198,15 +203,15 @@ describe("Settings › Team Workspace › Permissions", () => {
         name: "All models",
       })
     );
-    await user.click(
-      setting("team.permissions.models.save").getByRole("button", { name: "Save" })
-    );
+    await user.click(saveButton());
     await flush();
     expect(
-      setting("team.permissions.models.save").getByText(
+      setting("team.permissions.models.scope").getByText(
         "Each default model must be one of the allowed models."
       )
     ).toBeVisible();
+    // The changes stay, and so does Save to try again.
+    expect(saveButton()).toBeEnabled();
     expect(
       setting("team.permissions.models.scope").getByRole("button", {
         name: "All models",
@@ -214,18 +219,49 @@ describe("Settings › Team Workspace › Permissions", () => {
     ).toHaveAttribute("aria-pressed", "true");
   });
 
+  it("shows the only owner they cannot leave, marks pay-per-use models, and says why an empty list can't be saved", async () => {
+    const { user } = await openTab(
+      teamOverview("owner", {
+        allowedModels: [catalogOption("gpt-5.5", "GPT 5.5", { allowPaid: true })],
+      }),
+      "Permissions"
+    );
+    // The only owner's own column reads what the server allows now; the note says why.
+    const leave = screen.getByRole("row", { name: /Leave the organization/ });
+    expect(
+      within(leave)
+        .getAllByRole("cell")
+        .map((cell) => cell.textContent)
+    ).toEqual(["Not allowed", "Allowed", "Allowed"]);
+    expect(
+      screen.getByText(
+        "You're the only owner. Make another member an owner before you leave."
+      )
+    ).toBeVisible();
+
+    const paid = setting("team.permissions.models.allowed.catalog:gpt-5.5+paid");
+    expect(paid.getByText("Pay-per-use")).toBeVisible();
+    await user.click(paid.getByRole("button", { name: "Actions for GPT 5.5" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Remove" }));
+    await flush();
+    expect(
+      setting("team.permissions.models.empty").getByRole("alert")
+    ).toHaveTextContent("Add at least one model, or allow all models.");
+    expect(saveButton()).toBeDisabled();
+  });
+
   it("shows a member that owners and admins set the models, with nothing to edit", async () => {
     const { subscribed } = await openTab(teamOverview("member"), "Permissions");
     expect(
       setting("team.permissions.models.hidden").getByText(
-        "Owners and admins set which models this workspace can use."
+        "Managed by owners and admins"
       )
     ).toBeVisible();
     expect(hasSetting("team.permissions.models.scope")).toBe(false);
     expect(screen.queryByRole("button", { name: "Add model" })).toBeNull();
     // A member's page reads no model catalog.
     expect(subscribed.some((topic) => topic.topic === "models")).toBe(false);
-    // The viewer's column is marked, and says what their role may do now.
+    // The viewer's column is marked; the table states each role as it is defined.
     expect(screen.getByRole("columnheader", { name: "Member (you)" })).toBeVisible();
     const row = screen.getByRole("row", { name: /Set the model policy/ });
     expect(
@@ -272,104 +308,83 @@ describe("the model policy draft", () => {
   });
 });
 
-const pool = (
-  status: "active" | "exhausted" | "not_provisioned" | "no_active_window"
-) => ({
-  status,
-  period_start: status === "not_provisioned" ? null : "2026-12-01T00:00:00Z",
-  period_end: status === "not_provisioned" ? null : "2027-01-01T00:00:00Z",
-  granted_credits: 500_000_000,
-  used_credits: status === "exhausted" ? 500_000_000 : 120_000_000,
-  remaining_credits: status === "exhausted" ? 0 : 380_000_000,
-  default_member_cap_credits: 50_000_000,
-});
-
 describe("Settings › Team Workspace › Usage", () => {
-  it("shows an owner the pool with its amounts in each of its states", async () => {
-    await openTab(teamOverview("owner"), "Usage");
-    expect(setting("team.usage.pool.used").getByText("$120 of $500")).toBeVisible();
-    expect(
-      setting("team.usage.pool.used").getByText("$380 left · 24% used")
-    ).toBeVisible();
-    expect(setting("team.usage.pool.default-cap").getByText("$50")).toBeVisible();
-    expect(setting("team.usage.me.available").getByText("$37.50")).toBeVisible();
-    expect(
-      setting("team.usage.me.cap").getByText("Organization default")
-    ).toBeVisible();
-    for (const [status, label] of [
-      ["exhausted", "Used up"],
-      ["not_provisioned", "Not set up"],
-      ["no_active_window", "No active period"],
-    ] as const) {
-      cleanup();
-      await openTab(teamOverview("owner", { usage: { pool: pool(status) } }), "Usage");
-      expect(setting("team.usage.pool.status").getByText(label)).toBeVisible();
+  it("shows the organization balance and opens the CFT billing page for an owner", async () => {
+    const open = vi.spyOn(window, "open").mockImplementation(() => null);
+    try {
+      const baseline = teamOverview("owner");
+      const { user } = await openTab(
+        {
+          ...baseline,
+          usage: {
+            ...baseline.usage,
+            pool: {
+              ...baseline.usage.pool!,
+              remaining_credits: 642_500_000,
+              expiring_credits: 142_500_000,
+              prepaid_credits: 500_000_000,
+            },
+          },
+        },
+        "Usage"
+      );
+      expect(setting("team.usage.pool.balance").getByText("$642.50")).toBeVisible();
+      expect(setting("team.usage.pool.expiring").getByText("$142.50")).toBeVisible();
+      expect(setting("team.usage.pool.prepaid").getByText("$500")).toBeVisible();
+      expect(setting("team.usage.me.used").getByText("$12.50 of $50")).toBeVisible();
+      await user.click(screen.getByRole("button", { name: "Open CFT billing" }));
+      expect(open).toHaveBeenCalledWith(
+        "https://teams.example.com/login?o=acme&return_to=%2Forgs%2Facme%2Fsettings%2Fbilling",
+        "_blank",
+        "noopener,noreferrer"
+      );
+    } finally {
+      open.mockRestore();
     }
   });
 
-  it("tells an empty company pool apart from the viewer's own limit", async () => {
+  it("shows an admin the balance when the server has no breakdown or console URL", async () => {
+    const baseline = teamOverview("admin");
     await openTab(
-      teamOverview("admin", {
-        usage: { exhaustion_state: "team_pool_exhausted", pool: pool("exhausted") },
-      }),
+      { ...baseline, general: { ...baseline.general, cft_dashboard_url: null } },
       "Usage"
     );
-    expect(
-      setting("team.usage.alert.pool").getByText("The company pool is used up")
-    ).toBeVisible();
-    expect(
-      setting("team.usage.alert.pool").getByRole("button", { name: "Add credits" })
-    ).toBeVisible();
-    expect(hasSetting("team.usage.alert.member")).toBe(false);
-
-    cleanup();
-    await openTab(
-      teamOverview("member", {
-        usage: {
-          exhaustion_state: "member_cap_exhausted",
-          me: {
-            status: "active",
-            cap_credits: 50_000_000,
-            cap_is_custom: true,
-            monthly_used_credits: 50_000_000,
-            remaining_credits: 0,
-            effective_remaining_credits: 0,
-          },
-        },
-      }),
-      "Usage"
-    );
-    expect(
-      setting("team.usage.alert.member").getByText("You reached your monthly limit")
-    ).toBeVisible();
-    expect(hasSetting("team.usage.alert.pool")).toBe(false);
-    expect(
-      setting("team.usage.me.cap").getByText("Set for you by an admin")
-    ).toBeVisible();
-    // A member sees the pool's state, not its amounts.
-    expect(hasSetting("team.usage.pool.used")).toBe(false);
-    expect(screen.getByText("Owners and admins see the amounts.")).toBeVisible();
+    expect(setting("team.usage.pool.balance").getByText("$380")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Open CFT billing" })).toBeNull();
+    expect(hasSetting("team.usage.pool.expiring")).toBe(false);
   });
 
-  it("offers a small team's owner the managed plan", async () => {
+  it("tells the member their agents are paused when the organization pool is empty", async () => {
+    const baseline = teamOverview("member");
     await openTab(
-      teamOverview("owner", {
-        usage: {
-          billing_tier: "self_serve",
-          upgrade_placeholder: true,
-          pool: { status: "not_provisioned", period_start: null, period_end: null },
-        },
-      }),
+      {
+        ...baseline,
+        usage: { ...baseline.usage, exhaustion_state: "team_pool_exhausted" },
+      },
       "Usage"
     );
-    expect(setting("team.usage.plan.tier").getByText("Small team")).toBeVisible();
     expect(
-      setting("team.usage.plan.tier").getByText(
-        "Starts at $0 and your team sets it up itself."
+      screen.getByText(
+        "Agents in this workspace are paused until an admin adds credits or the period resets. Ask an owner or admin."
       )
     ).toBeVisible();
-    expect(
-      setting("team.usage.plan.upgrade").getByRole("button", { name: "Upgrade" })
-    ).toBeVisible();
+    expect(setting("team.usage.me.used").getByText("$12.50 of $50")).toBeVisible();
+    expect(screen.queryByRole("heading", { name: "Company pool" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Open CFT billing" })).toBeNull();
+  });
+
+  it("shows a member only their own monthly limit and used amount", async () => {
+    const baseline = teamOverview("member");
+    await openTab(
+      {
+        ...baseline,
+        // Role gating applies even if a cached payload contains the admin projection.
+        usage: { ...baseline.usage, pool: teamOverview("owner").usage.pool },
+      },
+      "Usage"
+    );
+    expect(setting("team.usage.me.used").getByText("$12.50 of $50")).toBeVisible();
+    expect(screen.queryByRole("heading", { name: "Company pool" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Open CFT billing" })).toBeNull();
   });
 });

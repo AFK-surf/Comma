@@ -67,6 +67,38 @@ defmodule SalixAgent.LoopsTest do
     end
   end
 
+  defmodule FlakyStore do
+    @moduledoc "Delegates to SalixStore.Loops after failing the first N calls with :unavailable."
+    alias SalixStore.Loops, as: Real
+
+    def configure(fail_count) do
+      ref = :atomics.new(2, signed: true)
+      :atomics.put(ref, 1, fail_count)
+      :atomics.put(ref, 2, 0)
+      SystemsRuntime.PersistentTerm.put({__MODULE__, :state}, ref)
+      ref
+    end
+
+    def attempts(ref), do: :atomics.get(ref, 2)
+
+    def get(loop_id), do: maybe_fail(fn -> Real.get(loop_id) end)
+    def update(loop_id, fun), do: maybe_fail(fn -> Real.update(loop_id, fun) end)
+
+    def settle_event(loop_id, incarnation, event_id, now),
+      do: maybe_fail(fn -> Real.settle_event(loop_id, incarnation, event_id, now) end)
+
+    defp maybe_fail(fun) do
+      ref = SystemsRuntime.PersistentTerm.get({__MODULE__, :state})
+      :atomics.add(ref, 2, 1)
+
+      if :atomics.sub_get(ref, 1, 1) >= 0 do
+        {:error, :unavailable}
+      else
+        fun.()
+      end
+    end
+  end
+
   defmodule DeliveryProbe do
     @moduledoc """
     The product delivery seam in place of a Session: the dedup key picks the
@@ -889,6 +921,39 @@ defmodule SalixAgent.LoopsTest do
     assert {:error, :not_active} = Loops.admit_notification(id, 1)
   end
 
+  test "a loop that exhausts every notification window for an hour is paused", %{
+    ctx: ctx,
+    sha: sha
+  } do
+    id = create!(ctx, sha)["loop_id"]
+    {:ok, _} = Loops.begin_incarnation(id, "node@a", "s1")
+    limit = Loops.notify_window_limit()
+    windows = div(:timer.hours(1), Loops.notify_window_ms())
+
+    for _ <- 1..limit, do: assert(:ok = Loops.admit_notification(id, 1))
+    assert {:error, :rate_limited} = Loops.admit_notification(id, 1)
+
+    # Each window opens with a full budget again, but the limiting began an
+    # hour ago and never stopped: a window that ran out carries it over.
+    for window <- 1..windows do
+      {:ok, _} =
+        Store.update(id, fn r ->
+          {:ok,
+           Map.merge(r, %{
+             "notify_window_start_ms" => r["notify_window_start_ms"] - Loops.notify_window_ms(),
+             "notify_limited_since_ms" => r["notify_limited_since_ms"] - Loops.notify_window_ms()
+           })}
+        end)
+
+      for _ <- 1..limit, do: assert(:ok = Loops.admit_notification(id, 1))
+
+      expected = if window == windows, do: :budget_paused, else: :rate_limited
+      assert {:error, ^expected} = Loops.admit_notification(id, 1)
+    end
+
+    assert {:ok, %{"status" => "paused", "paused_by" => "budget"}} = Store.get(id)
+  end
+
   test "exit pauses the loop once per incarnation", %{ctx: ctx, sha: sha} do
     loop = create!(ctx, sha)
     id = loop["loop_id"]
@@ -898,6 +963,8 @@ defmodule SalixAgent.LoopsTest do
     assert {:ok, %{"status" => "paused", "paused_by" => "exited", "exit_code" => 7}} =
              Store.get(id)
 
+    # Stop any Server started by the exit lifecycle notice so adopt/1 does not race resume/2.
+    SalixAgent.TestSupport.stop_all_agents()
     assert {:ok, %{"status" => "active", "incarnation" => 2}} = Loops.resume(ctx.agent_id, id)
     # A late exit notice from the retired incarnation changes nothing.
     assert :ok = Loops.record_exit(id, 1, 9)
@@ -1163,6 +1230,484 @@ defmodule SalixAgent.LoopsTest do
                "topic" => "t",
                "payload" => %{"blob" => String.duplicate("a", 16_384)}
              })
+  end
+
+  defmodule ReadSeam do
+    @moduledoc """
+    The IM provider seam with the production Feishu, Lark and internal
+    manuals. Its agent-aware manual keeps the reads a Worker holds, less the
+    operations a test withholds (a revoked role, scope or plugin). Each call
+    is reported to the test and answered with the reply the test set.
+    """
+    @behaviour SalixAgent.Tools.ImRouter
+
+    @connects [
+      %{"connect_id" => "internal", "provider" => "internal"},
+      %{"connect_id" => "fs1", "provider" => "feishu"},
+      %{"connect_id" => "lk1", "provider" => "lark"}
+    ]
+
+    @impl true
+    def list_connects(_agent_id), do: {:ok, @connects}
+
+    @impl true
+    def list_connects(_agent_id, _context), do: {:ok, @connects}
+
+    @impl true
+    def provider_manual(provider), do: SalixIM.Provider.Manuals.manual(provider)
+
+    @impl true
+    def builtin_provider_manual(provider), do: SalixIM.Provider.Manuals.manual(provider)
+
+    @impl true
+    def provider_manual(provider, _agent_id, _context) do
+      withheld = SystemsRuntime.PersistentTerm.get({__MODULE__, :withheld}, [])
+
+      with {:ok, manual} <- provider_manual(provider) do
+        {:ok,
+         Map.update!(manual, "apis", fn apis ->
+           Enum.filter(apis, &(&1["safety"] == "read" and &1["name"] not in withheld))
+         end)}
+      end
+    end
+
+    @impl true
+    def call_api(agent_id, provider, api, args) do
+      SystemsRuntime.Proc.send(
+        SystemsRuntime.PersistentTerm.get({__MODULE__, :test}),
+        {:provider_call, agent_id, provider, api, args}
+      )
+
+      # The operation is revoked while its request is out.
+      if SystemsRuntime.PersistentTerm.get({__MODULE__, :revoke_in_flight}, false),
+        do: SystemsRuntime.PersistentTerm.put({__MODULE__, :withheld}, [api])
+
+      {:ok, SystemsRuntime.PersistentTerm.get({__MODULE__, :reply})}
+    end
+  end
+
+  describe "provider message reads" do
+    setup do
+      previous = SystemsRuntime.get_env(:salix_agent, :im_provider_mod)
+      SystemsRuntime.put_env(:salix_agent, :im_provider_mod, ReadSeam)
+      SystemsRuntime.PersistentTerm.put({ReadSeam, :test}, SystemsRuntime.Proc.self())
+
+      SystemsRuntime.PersistentTerm.put({ReadSeam, :reply}, %{
+        "messages" => [],
+        "has_more" => false
+      })
+
+      on_exit(fn ->
+        restore(:salix_agent, :im_provider_mod, previous)
+
+        Enum.each(
+          [:test, :reply, :withheld, :revoke_in_flight],
+          &SystemsRuntime.PersistentTerm.erase({ReadSeam, &1})
+        )
+      end)
+    end
+
+    test "a Loop calls the Feishu and Lark message reads marked loop_read, and no other provider operation",
+         %{ctx: ctx, sha: sha} do
+      names = Capabilities.allowed_names()
+
+      for provider <- ~w(feishu lark),
+          api <- ~w(get_thread_replies get_chat_history get_message search_messages),
+          do: assert("im_api.#{provider}.#{api}" in names)
+
+      # A file download stages bytes in the workspace, a document or sheet
+      # read is no message read, and a send writes: none of them is marked.
+      for name <-
+            ~w(im_api.lark.fetch_message_resource im_api.feishu.fetch_message_resource im_api.feishu.fetch_doc im_api.lark.get_sheet_range im_api.lark.list_chat_files im_api.feishu.send_message im_api.lark.send_message),
+          do: refute(name in names, "#{name} must not be callable")
+
+      ref = create!(ctx, sha) |> loop_ref()
+
+      assert {:error, "capability not available to loops: im_api.lark.fetch_message_resource"} =
+               Capabilities.call(ref, "im_api.lark.fetch_message_resource", %{
+                 "connect_id" => "lk1",
+                 "resource_ref" => "lr1.x"
+               })
+
+      refute_received {:provider_call, _, _, _, _}
+
+      for {provider, connect} <- [{"lark", "lk1"}, {"feishu", "fs1"}] do
+        assert {:ok, %{"tool" => tool, "error" => false, "content" => content}} =
+                 Capabilities.call(ref, "im_api.#{provider}.get_thread_replies", %{
+                   "connect_id" => connect,
+                   "thread_id" => "omt_1",
+                   "compact" => true
+                 })
+
+        assert tool == "im_api.#{provider}.get_thread_replies"
+        assert Jason.decode!(content) == %{"messages" => [], "has_more" => false}
+        api = "#{provider}.get_thread_replies"
+
+        assert_received {:provider_call, agent_id, ^provider, ^api, args}
+        assert agent_id == ctx.agent_id
+        assert args["connect_id"] == connect
+        assert args["params"] == %{"thread_id" => "omt_1", "compact" => true}
+        # The read acts for the person who created the Loop, so an `account`
+        # it names must be theirs.
+        assert args["tool_context"]["trusted_origin"] ==
+                 SalixAgent.Principal.loop_origin(ref.loop_id, ref.creator)
+      end
+    end
+
+    test "a read the Agent's manual no longer lists is refused before it reaches the provider",
+         %{ctx: ctx, sha: sha} do
+      ref = create!(ctx, sha) |> loop_ref()
+      args = %{"connect_id" => "lk1", "message_id" => "om_1"}
+      assert {:ok, _} = Capabilities.call(ref, "im_api.lark.get_message", args)
+      assert_received {:provider_call, _, "lark", "lark.get_message", _}
+
+      SystemsRuntime.PersistentTerm.put({ReadSeam, :withheld}, ["lark.get_message"])
+
+      assert {:error, "tool not available to this loop: im_api.lark.get_message"} =
+               Capabilities.call(ref, "im_api.lark.get_message", args)
+
+      refute_received {:provider_call, _, _, _, _}
+    end
+
+    test "a read revoked while its request is out returns nothing to the guest",
+         %{ctx: ctx, sha: sha} do
+      ref = create!(ctx, sha) |> loop_ref()
+      SystemsRuntime.PersistentTerm.put({ReadSeam, :reply}, %{"message" => %{"text" => "secret"}})
+      SystemsRuntime.PersistentTerm.put({ReadSeam, :revoke_in_flight}, true)
+
+      assert {:error, "tool not available to this loop: im_api.feishu.get_message"} =
+               Capabilities.call(ref, "im_api.feishu.get_message", %{
+                 "connect_id" => "fs1",
+                 "message_id" => "om_1"
+               })
+
+      assert_received {:provider_call, _, "feishu", "feishu.get_message", _}
+    end
+
+    test "a reply over 16 KiB once encoded keeps a valid prefix and says it was truncated",
+         %{ctx: ctx, sha: sha} do
+      ref = create!(ctx, sha) |> loop_ref()
+      args = %{"connect_id" => "fs1", "chat_id" => "oc_1"}
+
+      # Quotes, backslashes and CJK grow when the content is encoded again
+      # in the reply: 11 KB of provider JSON passes 16 KiB as a reply.
+      text = String.duplicate(~s(说"了\\), 1_200)
+      big = %{"messages" => [%{"message_id" => "om_1", "text" => text}], "has_more" => false}
+      raw = Jason.encode!(big)
+      assert byte_size(raw) < 16 * 1024
+      assert byte_size(Jason.encode!(%{"content" => raw})) > 16 * 1024
+      SystemsRuntime.PersistentTerm.put({ReadSeam, :reply}, big)
+
+      assert {:ok, payload} = Capabilities.call(ref, "im_api.feishu.get_chat_history", args)
+      assert byte_size(Jason.encode!(payload)) <= 16 * 1024
+      assert %{"truncated" => true, "error" => false, "content" => kept} = payload
+      assert String.valid?(kept) and String.starts_with?(raw, kept)
+      assert byte_size(Jason.encode!(payload)) > 15 * 1024
+
+      # A reply that fits is passed on as it was.
+      SystemsRuntime.PersistentTerm.put({ReadSeam, :reply}, %{"messages" => []})
+
+      assert {:ok, small} = Capabilities.call(ref, "im_api.feishu.get_chat_history", args)
+
+      assert small == %{
+               "tool" => "im_api.feishu.get_chat_history",
+               "error" => false,
+               "content" => ~s({"messages":[]})
+             }
+    end
+
+    test "a Loop that keeps reading past its budget is limited, then paused, and its guest released",
+         %{ctx: ctx, sha: sha} do
+      loop = create!(ctx, sha)
+      id = loop["loop_id"]
+      {:ok, _} = Loops.begin_incarnation(id, "node@a", "s1")
+      ref = loop_ref(loop)
+      limit = Loops.im_read_window_limit()
+      window = Loops.im_read_window_ms()
+
+      for _ <- 1..limit, do: assert(:ok = Loops.admit_im_read(id, 1))
+
+      args = %{"connect_id" => "lk1", "message_id" => "om_1"}
+      assert {:error, "rate_limited"} = Capabilities.call(ref, "im_api.lark.get_message", args)
+      refute_received {:provider_call, _, _, _, _}
+
+      # Further refusals in the window write nothing.
+      {:ok, limited} = Store.get(id)
+      assert {:error, :rate_limited} = Loops.admit_im_read(id, 1)
+      assert {:ok, ^limited} = Store.get(id)
+      assert {:error, :stale_incarnation} = Loops.admit_im_read(id, 2)
+
+      # A program that polls without pause exhausts each window as it opens.
+      # Limiting that lasts across windows for an hour pauses the Loop.
+      for _ <- 1..3 do
+        age!(id, window)
+        for _ <- 1..limit, do: assert(:ok = Loops.admit_im_read(id, 1))
+        assert {:error, :rate_limited} = Loops.admit_im_read(id, 1)
+      end
+
+      age!(id, window)
+      for _ <- 1..limit, do: assert(:ok = Loops.admit_im_read(id, 1))
+      assert {:error, :budget_paused} = Loops.admit_im_read(id, 1)
+      assert {:ok, %{"status" => "paused", "paused_by" => "budget"}} = Store.get(id)
+      assert {:error, :not_active} = Loops.admit_im_read(id, 1)
+    end
+
+    test "a Loop that stays under its budget in a window is never paused", %{ctx: ctx, sha: sha} do
+      loop = create!(ctx, sha)
+      id = loop["loop_id"]
+      {:ok, _} = Loops.begin_incarnation(id, "node@a", "s1")
+      limit = Loops.im_read_window_limit()
+
+      for _ <- 1..limit, do: assert(:ok = Loops.admit_im_read(id, 1))
+      assert {:error, :rate_limited} = Loops.admit_im_read(id, 1)
+
+      # The next windows end with room to spare: limiting stopped there, so
+      # running out again more than an hour later only limits the Loop.
+      for _ <- 1..5 do
+        age!(id, Loops.im_read_window_ms())
+        for _ <- 1..div(limit, 2), do: assert(:ok = Loops.admit_im_read(id, 1))
+      end
+
+      for _ <- 1..(limit - div(limit, 2)), do: assert(:ok = Loops.admit_im_read(id, 1))
+      assert {:error, :rate_limited} = Loops.admit_im_read(id, 1)
+      assert {:ok, %{"status" => "active"}} = Store.get(id)
+    end
+  end
+
+  describe "a budget window" do
+    setup %{ctx: ctx, sha: sha} do
+      id = create!(ctx, sha)["loop_id"]
+      {:ok, _} = Loops.begin_incarnation(id, "node@a", "s1")
+      %{id: id}
+    end
+
+    test "a read burst after a quiet window does not continue an old limit", %{id: id} do
+      limit = Loops.im_read_window_limit()
+      for _ <- 1..limit, do: assert(:ok = Loops.admit_im_read(id, 1))
+      assert {:error, :rate_limited} = Loops.admit_im_read(id, 1)
+
+      # A day without a read, then another burst past the limit.
+      age!(id, :timer.hours(24))
+      for _ <- 1..limit, do: assert(:ok = Loops.admit_im_read(id, 1))
+      assert {:error, :rate_limited} = Loops.admit_im_read(id, 1)
+
+      # One whole window without a read ends the limiting too.
+      age!(id, 2 * Loops.im_read_window_ms())
+      for _ <- 1..limit, do: assert(:ok = Loops.admit_im_read(id, 1))
+      assert {:error, :rate_limited} = Loops.admit_im_read(id, 1)
+      assert {:ok, %{"status" => "active"}} = Store.get(id)
+    end
+
+    test "a notification burst after a quiet day does not continue an old limit", %{id: id} do
+      limit = Loops.notify_window_limit()
+      for _ <- 1..limit, do: assert(:ok = Loops.admit_notification(id, 1))
+      assert {:error, :rate_limited} = Loops.admit_notification(id, 1)
+
+      {:ok, _} =
+        Store.update(id, fn r ->
+          day = :timer.hours(24)
+
+          {:ok,
+           Map.merge(r, %{
+             "notify_window_start_ms" => r["notify_window_start_ms"] - day,
+             "notify_limited_since_ms" => r["notify_limited_since_ms"] - day
+           })}
+        end)
+
+      for _ <- 1..limit, do: assert(:ok = Loops.admit_notification(id, 1))
+      assert {:error, :rate_limited} = Loops.admit_notification(id, 1)
+      assert {:ok, %{"status" => "active"}} = Store.get(id)
+    end
+
+    test "a Loop paused for its read budget reads again once resumed", %{ctx: ctx, id: id} do
+      limit = Loops.im_read_window_limit()
+      for _ <- 1..limit, do: assert(:ok = Loops.admit_im_read(id, 1))
+      assert {:error, :rate_limited} = Loops.admit_im_read(id, 1)
+
+      # An hour of limiting within this window.
+      {:ok, _} =
+        Store.update(id, fn row ->
+          {:ok, update_in(row, ["ifc", "im_read", "limited_since_ms"], &(&1 - :timer.hours(1)))}
+        end)
+
+      assert {:error, :budget_paused} = Loops.admit_im_read(id, 1)
+      # Stop any Server started by the budget-pause lifecycle notice so adopt/1 does not race the resumed incarnation.
+      SalixAgent.TestSupport.stop_all_agents()
+      assert {:ok, %{"incarnation" => incarnation}} = Loops.resume(ctx.agent_id, id)
+      assert :ok = Loops.admit_im_read(id, incarnation)
+
+      assert {:ok, %{"status" => "active", "ifc" => %{"im_read" => %{"window_count" => 1}}}} =
+               Store.get(id)
+    end
+  end
+
+  test "a paused Loop's guest cannot write its checkpoint", %{ctx: ctx, sha: sha} do
+    id = create!(ctx, sha)["loop_id"]
+    {:ok, _} = Loops.begin_incarnation(id, "node@a", "s1")
+    assert :ok = Loops.put_checkpoint(id, 1, %{"cursor" => 1})
+    assert {:ok, _} = Loops.pause(ctx.agent_id, id)
+    assert {:ok, %{"incarnation" => 1}} = Store.get(id)
+
+    assert {:error, :stale_incarnation} = Loops.put_checkpoint(id, 1, %{"cursor" => 2})
+    assert {:ok, %{"cursor" => 1}} = Loops.get_checkpoint(id)
+  end
+
+  describe "transient store unavailability on Loop built-ins" do
+    setup do
+      previous = SystemsRuntime.get_env(:salix_agent, :loops_store_mod)
+
+      on_exit(fn ->
+        if is_nil(previous),
+          do: SystemsRuntime.delete_env(:salix_agent, :loops_store_mod),
+          else: SystemsRuntime.put_env(:salix_agent, :loops_store_mod, previous)
+      end)
+
+      :ok
+    end
+
+    test "next_run, checkpoint, and ack recover from transient :unavailable and bound retries", %{
+      ctx: ctx,
+      sha: sha
+    } do
+      {:ok, %{"loop_id" => id}} =
+        Loops.create(ctx, %{
+          "path" => "/loops/main.elf",
+          "name" => "daily",
+          "every_minutes" => 60
+        })
+
+      {:ok, %{"incarnation" => incarnation}} = Loops.begin_incarnation(id, "node@a", "s1")
+
+      SystemsRuntime.put_env(:salix_agent, :loops_store_mod, FlakyStore)
+
+      # next_run recovers when the store is briefly unavailable for two attempts.
+      ref = FlakyStore.configure(2)
+      assert {:ok, next_at} = Loops.next_run(id, incarnation, nil)
+      assert is_integer(next_at)
+      # 2 failed Store.get + 1 succeeded Store.get + 1 succeeded Store.update = 4 store calls.
+      assert FlakyStore.attempts(ref) == 4
+      assert {:ok, %{"next_run_at" => ^next_at}} = Store.get(id)
+
+      # put_checkpoint, get_checkpoint, and ack_event also recover from transient :unavailable.
+      ref = FlakyStore.configure(1)
+      assert :ok = Loops.put_checkpoint(id, incarnation, %{"cursor" => 9})
+      assert FlakyStore.attempts(ref) == 2
+
+      ref = FlakyStore.configure(1)
+      assert {:ok, %{"cursor" => 9}} = Loops.get_checkpoint(id)
+      assert FlakyStore.attempts(ref) == 2
+
+      ref = FlakyStore.configure(1)
+      assert :ok = Loops.ack_event(id, incarnation, "evt_1")
+      assert FlakyStore.attempts(ref) == 2
+
+      # Persistent :unavailable stops after the bounded 4 attempts (1 initial + 3 retries).
+      ref = FlakyStore.configure(10)
+      assert {:error, :unavailable} = Loops.next_run(id, incarnation, nil)
+      assert FlakyStore.attempts(ref) == 4
+
+      # Non-transient errors do not retry.
+      ref = FlakyStore.configure(0)
+      assert {:error, :stale_incarnation} = Loops.next_run(id, incarnation + 1, nil)
+      assert FlakyStore.attempts(ref) == 1
+
+      untimed_id = create!(ctx, sha)["loop_id"]
+      {:ok, %{"incarnation" => untimed_inc}} = Loops.begin_incarnation(untimed_id, "node@a", "s1")
+      ref = FlakyStore.configure(0)
+      assert {:error, :no_timed_trigger} = Loops.next_run(untimed_id, untimed_inc, nil)
+      assert FlakyStore.attempts(ref) == 1
+    end
+
+    test "Reconciler restarts a non-zero exit caused by a transient store error on a Loop built-in",
+         %{ctx: ctx, sha: sha} do
+      loop = create!(ctx, sha)
+      id = loop["loop_id"]
+      {:ok, _} = Loops.begin_incarnation(id, "node@a", "s1")
+      ref = loop_ref(loop)
+
+      transient_status = %{
+        "state" => "exited",
+        "outcome" => %{"exit_code" => -5},
+        "last_host_error" => %{
+          "capability" => "loop.next_run",
+          "message" => "next run unavailable: :unavailable"
+        }
+      }
+
+      assert :ok = Reconciler.object_terminal(ref, "obj_1", transient_status)
+
+      assert {:ok,
+              %{
+                "status" => "active",
+                "paused_by" => nil,
+                "restart_count" => 1,
+                "failure" => "exited with code -5; last failed host call loop.next_run:" <> _
+              }} = Store.get(id)
+
+      # Exhausting the restart budget still transitions to failed rather than looping forever.
+      for _ <- 1..Loops.restart_limit() do
+        assert :ok = Reconciler.object_terminal(ref, "obj_1", transient_status)
+      end
+
+      assert {:ok, %{"status" => "failed", "restart_count" => 3}} = Store.get(id)
+    end
+
+    test "Reconciler still pauses on non-transient host errors or exit code 0", %{
+      ctx: ctx,
+      sha: sha
+    } do
+      loop1 = create!(ctx, sha)
+      id1 = loop1["loop_id"]
+      {:ok, _} = Loops.begin_incarnation(id1, "node@a", "s1")
+
+      assert :ok =
+               Reconciler.object_terminal(loop_ref(loop1), "obj_1", %{
+                 "state" => "exited",
+                 "outcome" => %{"exit_code" => -5},
+                 "last_host_error" => %{
+                   "capability" => "loop.next_run",
+                   "message" => "this loop has no every_minutes or cron trigger"
+                 }
+               })
+
+      assert {:ok, %{"status" => "paused", "paused_by" => "exited", "exit_code" => -5}} =
+               Store.get(id1)
+
+      # Stop any Server started by loop1's lifecycle notice so adopt/1 does not race loop2's incarnation.
+      SalixAgent.TestSupport.stop_all_agents()
+      loop2 = create!(ctx, sha)
+      id2 = loop2["loop_id"]
+      {:ok, _} = Loops.begin_incarnation(id2, "node@a", "s1")
+
+      assert :ok =
+               Reconciler.object_terminal(loop_ref(loop2), "obj_2", %{
+                 "state" => "exited",
+                 "outcome" => %{"exit_code" => 0},
+                 "last_host_error" => %{
+                   "capability" => "loop.next_run",
+                   "message" => "next run unavailable: :unavailable"
+                 }
+               })
+
+      assert {:ok, %{"status" => "paused", "paused_by" => "exited", "exit_code" => 0}} =
+               Store.get(id2)
+    end
+  end
+
+  # Moves the Loop's read window `ms` into the past, as that much time passing.
+  defp age!(id, ms) do
+    {:ok, _} =
+      Store.update(id, fn row ->
+        window =
+          Map.new(row["ifc"]["im_read"], fn
+            {key, stamp} when is_integer(stamp) and key != "window_count" -> {key, stamp - ms}
+            other -> other
+          end)
+
+        {:ok, put_in(row, ["ifc", "im_read"], window)}
+      end)
+
+    :ok
   end
 
   defp loop_ref(loop) do

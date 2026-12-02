@@ -29,6 +29,7 @@ defmodule SalixIM.ProviderRuntime do
 
   @default_interval_ms 5_000
   @default_telegram_timeout_s 0
+  @telegram_updates ~w(message edited_message channel_post edited_channel_post callback_query my_chat_member)
   @default_receive_timeout_ms 15_000
   @default_task_timeout_ms 20_000
   @default_max_concurrency 32
@@ -227,7 +228,10 @@ defmodule SalixIM.ProviderRuntime do
     offset = num(connect["updates_offset"])
 
     params =
-      %{"timeout" => @default_telegram_timeout_s}
+      %{
+        "timeout" => @default_telegram_timeout_s,
+        "allowed_updates" => Jason.encode!(@telegram_updates)
+      }
       |> maybe_put("offset", if(offset > 0, do: offset, else: nil))
 
     case req_get("#{base}/bot#{token}/getUpdates",

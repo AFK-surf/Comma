@@ -192,7 +192,9 @@ test("Slack triage Agent picker keeps the chosen Agent in the address", async ({
   await expect(picker).toContainText(name);
 
   // The Timeline and Knowledge pages keep the same Agent.
-  await page.getByRole("link", { name: "Timeline", exact: true }).click();
+  await page
+    .getByRole("link", { name: "Slack timeline", exact: true })
+    .click();
   await expect(picker).toContainText(name);
 });
 

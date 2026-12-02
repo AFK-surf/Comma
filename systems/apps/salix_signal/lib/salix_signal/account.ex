@@ -21,7 +21,8 @@ defmodule SalixSignal.Account do
   """
 
   alias SalixSignal.{Accounts, Attachments, Profiles, Storage}
-  alias SalixSignalProto.Group.ProfileKeyCredential
+  alias SalixSignalProto.Group.{ProfileKeyCredential, State}
+  alias SalixSignalProto.ServiceId
 
   @long_text_type "text/x-signal-plain"
   @body_limit 2_048
@@ -185,6 +186,30 @@ defmodule SalixSignal.Account do
       {:ok, groups} -> groups
       {:error, _} = error -> error
     end
+  end
+
+  @doc "The durable full memberships for the requested group IDs."
+  def group_memberships(id, group_ids) do
+    with {:ok, %{aci: aci, state: :active}} <- Storage.get_account(id),
+         {:ok, own_aci} <- ServiceId.aci_from_string(aci),
+         {:ok, groups} <- Storage.groups_by_id(id, group_ids) do
+      Enum.reduce_while(groups, {:ok, []}, fn
+        {group_id, %{state: %State{} = state}}, {:ok, memberships} ->
+          if not state.terminated and {:aci, own_aci} in State.member_service_ids(state) do
+            {:cont, {:ok, [%{group_id: group_id, title: state.title} | memberships]}}
+          else
+            {:cont, {:ok, memberships}}
+          end
+
+        _group_without_state, _acc ->
+          {:halt, {:error, :group_state_unavailable}}
+      end)
+    else
+      {:ok, _account} -> {:error, :account_inactive}
+      {:error, _} = error -> error
+    end
+  rescue
+    _ in [DBConnection.ConnectionError, Postgrex.Error] -> {:error, :store_unavailable}
   end
 
   @doc "Joins a group by invite link: `{:ok, {:joined | :requested, group_id}}`."

@@ -37,6 +37,7 @@ defmodule CommaWeb.ProactiveExecution do
 
   @github_ident_re ~r/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/
   @https_url_re ~r/https:\/\/[^\s<>\]\)"'）】，。；、|]+/u
+  @trailing_url_punct ~r/[.,;:!?)\]\}'"]+$/
   @explicit_repo_re ~r/(?:^|[^\p{L}\p{N}_\/-])([a-z0-9][a-z0-9._-]{0,99})\/([a-z0-9][a-z0-9._-]{0,99})(?:$|[^\p{L}\p{N}_\/-])/u
 
   @doc """
@@ -521,7 +522,7 @@ defmodule CommaWeb.ProactiveExecution do
     @https_url_re
     |> Regex.scan(value)
     |> List.flatten()
-    |> Enum.map(&String.trim_trailing(&1, ".,;:!?)]}'\""))
+    |> Enum.map(&Regex.replace(@trailing_url_punct, &1, ""))
   end
 
   defp collect_urls(value) when is_list(value), do: Enum.flat_map(value, &collect_urls/1)
@@ -615,8 +616,8 @@ defmodule CommaWeb.ProactiveExecution do
   end
 
   defp list_stillfail_stations(group_id) do
-    case SalixEnv.StillfailDevices.first_page(group_id) do
-      {:ok, stations, _more?} when is_list(stations) -> stations
+    case SalixEnv.StillfailDevices.list(group_id) do
+      {:ok, stations} when is_list(stations) -> stations
       _ -> []
     end
   rescue

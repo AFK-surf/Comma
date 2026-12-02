@@ -13,6 +13,10 @@ defmodule SalixAgent.Loops do
     * the notification budget (`admit_notification/2`), a fixed window per
       Loop that turns a chatty Loop into `paused(budget)` instead of a
       round storm;
+    * the read budget (`admit_im_read/2`), the same kind of window over the
+      conversation and provider message reads a Loop makes, so a program
+      that polls in a tight loop pauses instead of spending its tenant's
+      provider quota;
     * the restart budget (`record_failure/3`), which reloads a faulted Loop
       from its checkpoint a bounded number of times before marking it
       `failed`;
@@ -21,7 +25,9 @@ defmodule SalixAgent.Loops do
       device connecting (`device_connected/1`).
 
   Programs come from exactly one place: spinfoam's embedded compiler
-  (`build/4`). There are no packaged templates. The compiled ELF is stored
+  (`build/4`). The source is the Agent's own or a bundled program a product
+  compiles through the same call (`CommaWeb.ProactiveWatch` builds
+  `proactive/scripts/watch.c`); nothing loads a prebuilt ELF. The compiled ELF is stored
   once, as a file in the Agent's workspace (VFS); the durable Loop row
   records only that path and the file's SHA-256, and every load reads the
   file back and verifies the hash (`artifact/1`).
@@ -76,6 +82,7 @@ defmodule SalixAgent.Loops do
   @max_checkpoint_bytes 16 * 1024
   @max_name_chars 80
   @max_elf_bytes 64 * 1024
+  @store_retry_delays_ms [100, 300, 1_000]
 
   # Notification budget: a fixed window of `@notify_window_ms` admits at most
   # `@notify_window_limit` wakes; a Loop that keeps hitting the limit for
@@ -83,6 +90,17 @@ defmodule SalixAgent.Loops do
   @notify_window_ms :timer.minutes(10)
   @notify_window_limit 6
   @notify_limited_pause_ms :timer.hours(1)
+
+  # Read budget: at most `@im_read_window_limit` conversation and provider
+  # message reads (`im_api.*`) per `@im_read_window_ms`, so one Loop makes at
+  # most 1,200 such reads an hour, and a Group's Loops at most that times
+  # their quota (`max_active_per_group/0`). That covers a sweep of a few dozen
+  # threads with paging every window. A Loop that exhausts every window for
+  # `@im_read_limited_pause_ms` is paused with reason `budget`. The window
+  # lives in the row's `ifc` map (`"im_read"`), next to the creator: no column.
+  @im_read_window_ms :timer.minutes(15)
+  @im_read_window_limit 300
+  @im_read_limited_pause_ms :timer.hours(1)
 
   # Restart budget: at most `@restart_limit` automatic reloads per
   # `@restart_window_ms` after a guest fault, then `failed`.
@@ -124,6 +142,8 @@ defmodule SalixAgent.Loops do
   def max_checkpoint_bytes, do: @max_checkpoint_bytes
   def notify_window_limit, do: @notify_window_limit
   def notify_window_ms, do: @notify_window_ms
+  def im_read_window_limit, do: @im_read_window_limit
+  def im_read_window_ms, do: @im_read_window_ms
   def restart_limit, do: @restart_limit
 
   # ---- build ----------------------------------------------------------------
@@ -636,6 +656,9 @@ defmodule SalixAgent.Loops do
   # re-checked there so a concurrent change cannot slip through. Retiring
   # the old incarnation keeps a late exit or fault notice of the previous
   # object from landing on the resumed Loop.
+  # A Loop that runs again starts with fresh notification and read windows:
+  # one paused for its budget would otherwise be paused again by its first
+  # call.
   defp activate(current, :ok, extra) do
     {:ok,
      current
@@ -644,6 +667,10 @@ defmodule SalixAgent.Loops do
        "paused_by" => nil,
        "object_id" => nil,
        "incarnation" => (current["incarnation"] || 0) + 1,
+       "notify_window_start_ms" => nil,
+       "notify_window_count" => 0,
+       "notify_limited_since_ms" => nil,
+       "ifc" => Map.delete(current["ifc"] || %{}, "im_read"),
        "updated_at" => now_ms(),
        "pending_events" =>
          Map.new(current["pending_events"] || %{}, fn {id, event} ->
@@ -811,25 +838,27 @@ defmodule SalixAgent.Loops do
   @spec next_run(String.t(), integer(), integer() | nil) ::
           {:ok, integer() | :ended} | {:error, term()}
   def next_run(loop_id, incarnation, after_ms) do
-    now = now_ms()
+    retry_store_unavailable(fn ->
+      now = now_ms()
 
-    with {:ok, record} <- Store.get(loop_id),
-         :ok <- current(record, incarnation),
-         {:ok, next} <- scheduled(record, after_ms, now) do
-      if is_integer(record["ends_at"]) and next >= record["ends_at"] do
-        with {:ok, _} <- end_loop(loop_id, "ends_at"), do: {:ok, :ended}
-      else
-        Store.update(loop_id, fn current ->
-          if current["incarnation"] == incarnation and current["status"] == "active",
-            do: {:ok, Map.merge(current, %{"next_run_at" => next, "updated_at" => now})},
-            else: {:error, :stale_incarnation}
-        end)
-        |> case do
-          {:ok, _} -> {:ok, next}
-          {:error, _} = error -> error
+      with {:ok, record} <- store().get(loop_id),
+           :ok <- current(record, incarnation),
+           {:ok, next} <- scheduled(record, after_ms, now) do
+        if is_integer(record["ends_at"]) and next >= record["ends_at"] do
+          with {:ok, _} <- end_loop(loop_id, "ends_at"), do: {:ok, :ended}
+        else
+          store().update(loop_id, fn current ->
+            if current["incarnation"] == incarnation and current["status"] == "active",
+              do: {:ok, Map.merge(current, %{"next_run_at" => next, "updated_at" => now})},
+              else: {:error, :stale_incarnation}
+          end)
+          |> case do
+            {:ok, _} -> {:ok, next}
+            {:error, _} = error -> error
+          end
         end
       end
-    end
+    end)
   end
 
   defp current(%{"incarnation" => incarnation, "status" => "active"}, incarnation), do: :ok
@@ -939,7 +968,7 @@ defmodule SalixAgent.Loops do
   def end_loop(loop_id, reason, tell_task? \\ true) when is_binary(reason) do
     now = now_ms()
 
-    Store.update(loop_id, fn
+    store().update(loop_id, fn
       %{"status" => "ended"} = current ->
         {:unchanged, current}
 
@@ -1435,26 +1464,32 @@ defmodule SalixAgent.Loops do
              :checkpoint_too_large,
              :checkpoint_not_encodable
            ) do
-      Store.update(loop_id, fn current ->
-        if current["incarnation"] == incarnation,
-          do: {:ok, Map.merge(current, %{"checkpoint" => state, "updated_at" => now_ms()})},
-          else: {:error, :stale_incarnation}
+      retry_store_unavailable(fn ->
+        store().update(loop_id, fn current ->
+          if current["incarnation"] == incarnation and current["status"] == "active",
+            do: {:ok, Map.merge(current, %{"checkpoint" => state, "updated_at" => now_ms()})},
+            else: {:error, :stale_incarnation}
+        end)
+        |> case do
+          {:ok, _} -> :ok
+          {:error, _} = error -> error
+        end
       end)
-      |> case do
-        {:ok, _} -> :ok
-        {:error, _} = error -> error
-      end
     end
   end
 
   @spec get_checkpoint(String.t()) :: {:ok, term()} | {:error, term()}
   def get_checkpoint(loop_id) do
-    with {:ok, record} <- Store.get(loop_id), do: {:ok, record["checkpoint"]}
+    retry_store_unavailable(fn ->
+      with {:ok, record} <- store().get(loop_id), do: {:ok, record["checkpoint"]}
+    end)
   end
 
   @spec ack_event(String.t(), integer(), String.t()) :: :ok | {:error, term()}
   def ack_event(loop_id, incarnation, event_id) when is_binary(event_id) and event_id != "" do
-    Store.settle_event(loop_id, incarnation, event_id, now_ms())
+    retry_store_unavailable(fn ->
+      store().settle_event(loop_id, incarnation, event_id, now_ms())
+    end)
   end
 
   def ack_event(_loop_id, _incarnation, _event_id), do: {:error, :invalid_event_id}
@@ -1468,6 +1503,66 @@ defmodule SalixAgent.Loops do
   @spec admit_notification(String.t(), integer()) ::
           :ok | {:error, :rate_limited} | {:error, :budget_paused} | {:error, term()}
   def admit_notification(loop_id, incarnation) do
+    admit_window(loop_id, incarnation, %{
+      limit: @notify_window_limit,
+      window_ms: @notify_window_ms,
+      pause_ms: @notify_limited_pause_ms,
+      get: fn row ->
+        {row["notify_window_start_ms"] || 0, row["notify_window_count"] || 0,
+         row["notify_limited_since_ms"]}
+      end,
+      put: fn row, {start, count, since}, now, admitted? ->
+        row
+        |> Map.merge(%{
+          "notify_window_start_ms" => start,
+          "notify_window_count" => count,
+          "notify_limited_since_ms" => since
+        })
+        |> then(&if(admitted?, do: Map.put(&1, "last_notified_at", now), else: &1))
+      end,
+      notice: "paused: notification budget exhausted"
+    })
+  end
+
+  @doc """
+  Admit one conversation or provider message read (`im_api.*`) of a Loop. A
+  fixed window of #{@im_read_window_limit} per #{div(@im_read_window_ms, 60_000)}
+  minutes; past it the read is rate limited, and after
+  #{div(@im_read_limited_pause_ms, 60_000)} minutes of continuous limiting the
+  Loop is paused with reason `budget` and its guest released.
+  """
+  @spec admit_im_read(String.t(), integer()) ::
+          :ok | {:error, :rate_limited} | {:error, :budget_paused} | {:error, term()}
+  def admit_im_read(loop_id, incarnation) do
+    admit_window(loop_id, incarnation, %{
+      limit: @im_read_window_limit,
+      window_ms: @im_read_window_ms,
+      pause_ms: @im_read_limited_pause_ms,
+      get: fn row ->
+        window = (row["ifc"] || %{})["im_read"] || %{}
+        {window["window_start_ms"] || 0, window["window_count"] || 0, window["limited_since_ms"]}
+      end,
+      put: fn row, {start, count, since}, _now, _admitted? ->
+        window = %{
+          "window_start_ms" => start,
+          "window_count" => count,
+          "limited_since_ms" => since
+        }
+
+        Map.put(row, "ifc", Map.put(row["ifc"] || %{}, "im_read", window))
+      end,
+      notice: "paused: read budget exhausted"
+    })
+  end
+
+  # One fixed-window budget of a Loop row, under its row lock. A window
+  # admits `limit` calls. A call past it is refused, and the first refusal
+  # marks when limiting began. That mark survives into the next window only
+  # when the window before was exhausted too: a Loop that exhausts every
+  # window is limited continuously, and after `pause_ms` of it the Loop is
+  # paused with reason `budget`, its guest released and its Session told
+  # once. A window that ends with room to spare clears the mark.
+  defp admit_window(loop_id, incarnation, budget) do
     now = now_ms()
 
     Store.update(loop_id, fn current ->
@@ -1482,50 +1577,57 @@ defmodule SalixAgent.Loops do
           {:error, :past_end}
 
         true ->
-          window_start = current["notify_window_start_ms"] || 0
-          count = current["notify_window_count"] || 0
+          {start, count, since} = budget.get.(current)
 
-          {window_start, count} =
-            if now - window_start >= @notify_window_ms, do: {now, 0}, else: {window_start, count}
+          {start, count, since} =
+            cond do
+              now - start < budget.window_ms -> {start, count, since}
+              # The window that just ended ran out: the limiting goes on.
+              count >= budget.limit and now - start < 2 * budget.window_ms -> {now, 0, since}
+              # It had room, or a whole window passed without a call.
+              true -> {now, 0, nil}
+            end
 
-          if count < @notify_window_limit do
-            {:ok,
-             Map.merge(current, %{
-               "notify_window_start_ms" => window_start,
-               "notify_window_count" => count + 1,
-               "notify_limited_since_ms" => nil,
-               "last_notified_at" => now,
-               "updated_at" => now
-             })}
-          else
-            since = current["notify_limited_since_ms"] || now
+          cond do
+            count < budget.limit ->
+              row = budget.put.(current, {start, count + 1, since}, now, true)
+              {:ok, Map.merge(row, %{"updated_at" => now, "admission" => :admitted})}
 
-            if now - since >= @notify_limited_pause_ms do
+            now - (since || now) >= budget.pause_ms ->
+              row = budget.put.(current, {start, count, since}, now, false)
+
               {:ok,
-               Map.merge(current, %{
+               Map.merge(row, %{
                  "status" => "paused",
                  "paused_by" => "budget",
-                 "notify_limited_since_ms" => since,
-                 "updated_at" => now
+                 "updated_at" => now,
+                 "admission" => :paused
                })}
-            else
-              {:ok,
-               Map.merge(current, %{"notify_limited_since_ms" => since, "updated_at" => now})}
-            end
+
+            # A refusal while limiting already began changes nothing: a
+            # program that polls in a tight loop costs no write per call.
+            is_integer(since) ->
+              {:unchanged, Map.put(current, "admission", :rate_limited)}
+
+            true ->
+              row = budget.put.(current, {start, count, now}, now, false)
+              {:ok, Map.merge(row, %{"updated_at" => now, "admission" => :rate_limited})}
           end
       end
     end)
     |> case do
-      {:ok, %{"status" => "paused", "paused_by" => "budget"} = record} ->
-        Reconciler.release_loop(record["agent_id"], loop_id)
-        notify_lifecycle(record, "budget", "paused: notification budget exhausted")
-        {:error, :budget_paused}
+      {:ok, %{"admission" => :admitted}} ->
+        :ok
 
-      {:ok, %{"notify_limited_since_ms" => since}} when is_integer(since) ->
+      {:ok, %{"admission" => :rate_limited}} ->
         {:error, :rate_limited}
 
-      {:ok, _} ->
-        :ok
+      {:ok, %{"admission" => :paused} = record} ->
+        # The call may run inside the guest's own host call, which the
+        # release cancels: the Session is told first.
+        notify_lifecycle(record, "budget", budget.notice)
+        Reconciler.release_loop(record["agent_id"], loop_id)
+        {:error, :budget_paused}
 
       {:error, :past_end} ->
         _ = end_loop(loop_id, "ends_at")
@@ -2087,6 +2189,27 @@ defmodule SalixAgent.Loops do
   defp text(nil), do: ""
   defp text(value) when is_binary(value), do: value
   defp text(value), do: to_string(value)
+
+  defp store, do: SystemsRuntime.get_env(:salix_agent, :loops_store_mod, Store)
+
+  defp retry_store_unavailable(fun), do: retry_store_unavailable(fun, @store_retry_delays_ms)
+
+  defp retry_store_unavailable(fun, delays) do
+    case fun.() do
+      {:error, :unavailable} ->
+        case delays do
+          [delay | rest] ->
+            SystemsClock.sleep(delay)
+            retry_store_unavailable(fun, rest)
+
+          [] ->
+            {:error, :unavailable}
+        end
+
+      other ->
+        other
+    end
+  end
 
   defp now_ms, do: SystemsClock.system_time(:millisecond)
 

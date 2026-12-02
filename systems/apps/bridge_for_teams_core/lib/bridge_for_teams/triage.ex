@@ -84,9 +84,12 @@ defmodule BridgeForTeams.Triage do
   """
   require Logger
 
+  import Ecto.Query
+
   alias BridgeForTeams.Salix.{Client, ReadCache}
   alias BridgeForTeams.Schema.{Agent, Organization, Project, User}
-  alias BridgeForTeams.{Agents, Conversations, Memberships, Observability, Orgs, Projects}
+  alias BridgeForTeams.{Agents, Conversations, Memberships, Observability, Orgs, Projects, Repo}
+  alias SalixStore.AgentPGStore
 
   # Posture and ring state change only when an admin acts or a deploy lands;
   # scans move with traffic. Errors are never cached (`ReadCache` returns
@@ -147,6 +150,51 @@ defmodule BridgeForTeams.Triage do
           | {:provision, String.t()}
           | {:set_channel, String.t(), boolean()}
   @type result :: {:ok, map()} | {:error, term()}
+
+  @doc """
+  Resolves the active product `{project_id, agent_id}` for a Salix Group Triage
+  batch (`SalixIM.Ports.GroupTriageScope`). Fail-closed: returns `:none` when
+  the organization or project is inactive/archived, or when the Router agent is
+  missing or archived in Salix.
+  """
+  @spec resolve_scope(String.t(), String.t(), String.t()) ::
+          {:ok, %{project_id: String.t(), agent_id: String.t()}} | :none
+  def resolve_scope(tenant_id, group_id, router_agent_id)
+      when is_binary(tenant_id) and tenant_id != "" and is_binary(group_id) and group_id != "" and
+             is_binary(router_agent_id) and router_agent_id != "" do
+    query =
+      from(o in Organization,
+        join: p in Project,
+        on: p.org_id == o.id,
+        join: a in Agent,
+        on: a.project_id == p.id,
+        where:
+          o.salix_tenant_id == ^tenant_id and
+            o.status == "active" and
+            p.salix_group_id == ^group_id and
+            p.status == "active" and
+            is_nil(p.archived_at) and
+            a.salix_agent_id == ^router_agent_id and
+            a.role == "router",
+        select: %{project_id: p.id, agent_id: a.id},
+        limit: 1
+      )
+
+    with %{project_id: project_id, agent_id: agent_id} <- Repo.one(query),
+         {:ok, %{record: %{"tenant_id" => ^tenant_id, "group_id" => ^group_id} = record}} <-
+           AgentPGStore.read_config(router_agent_id),
+         false <- Map.has_key?(record, "archived_at") do
+      {:ok, %{project_id: project_id, agent_id: agent_id}}
+    else
+      _missing_or_inactive -> :none
+    end
+  rescue
+    _exception -> :none
+  catch
+    _kind, _reason -> :none
+  end
+
+  def resolve_scope(_tenant_id, _group_id, _router_agent_id), do: :none
 
   @doc """
   The product-owned Salix runtime namespace.
@@ -261,6 +309,36 @@ defmodule BridgeForTeams.Triage do
   defp cursor_token(_cursor), do: nil
 
   @doc """
+  Slack Triage posture for a single project in `org`, without fanning out to
+  unrelated projects.
+  """
+  @spec connect_posture_for_project(org_ref(), Project.t() | Ecto.UUID.t()) :: result()
+  def connect_posture_for_project(org, %Project{id: project_id} = project) do
+    with {:ok, %Organization{id: org_id} = org} <- fetch_org(org),
+         true <- active_project?(project, org_id) || {:error, :project_not_found},
+         {:ok, tenant_id} <- tenant_id(org) do
+      {postures, unavailable} = fan_out_postures([project], tenant_id)
+
+      {:ok,
+       %{
+         connects: Enum.sort_by(postures, &{&1.project_name, &1.connect_id}),
+         unavailable_groups: unavailable,
+         scope_complete: unavailable == [],
+         project_id: project_id
+       }}
+    end
+  end
+
+  def connect_posture_for_project(org, project_id) when is_binary(project_id) do
+    with {:ok, %Organization{} = org} <- fetch_org(org),
+         %Project{} = project <-
+           BridgeForTeams.Repo.get_by(Project, id: project_id, org_id: org.id) ||
+             {:error, :project_not_found} do
+      connect_posture_for_project(org, project)
+    end
+  end
+
+  @doc """
   Per-connect Slack Triage posture for every project in the org.
 
   Fans out over the org's groups. A group whose read fails contributes no
@@ -335,6 +413,74 @@ defmodule BridgeForTeams.Triage do
 
   def list_slack_channels(_org, _connect_ref, _cursor),
     do: {:error, :connect_not_found}
+
+  @doc """
+  Provisioned router agents for a single project in `org`, without reading
+  unrelated projects' rosters.
+  """
+  @spec router_agents_for_project(org_ref(), Project.t()) :: {:ok, [map()]} | {:error, term()}
+  def router_agents_for_project(org, %Project{} = project) do
+    with {:ok, %Organization{id: org_id}} <- fetch_org(org),
+         true <- project.org_id == org_id || {:error, :project_not_found} do
+      agents =
+        if active_project?(project, org_id),
+          do: project_router_agents(project),
+          else: []
+
+      {:ok, Enum.sort_by(agents, &{&1.project_name, &1.agent_name || "", &1.agent_id})}
+    end
+  end
+
+  @doc """
+  Fetches one active provisioned router agent in `org` (optionally scoped to
+  `project`) without fanning out across the organization's project rosters.
+  Enforces the exact same non-archived project and active router lifecycle
+  bounds as `router_agents/1`.
+  """
+  @spec fetch_router_agent(org_ref(), String.t(), Project.t() | nil) ::
+          {:ok, map()} | {:error, term()}
+  def fetch_router_agent(org, agent_ref, project \\ nil)
+
+  def fetch_router_agent(org, agent_ref, %Project{} = project) when is_binary(agent_ref) do
+    with {:ok, %Organization{id: org_id}} <- fetch_org(org),
+         true <- active_project?(project, org_id) || {:error, :not_found},
+         {:ok, %Agent{} = agent} <- Agents.get_project_agent(project.id, agent_ref),
+         true <- active_router_agent?(agent) || {:error, :not_found} do
+      {:ok, router_agent_row(agent, project)}
+    end
+  end
+
+  def fetch_router_agent(org, agent_ref, nil) when is_binary(agent_ref) do
+    with {:ok, %Organization{id: org_id}} <- fetch_org(org),
+         {:ok, %Agent{} = agent} <- Agents.get_agent(agent_ref),
+         %Project{} = project <-
+           BridgeForTeams.Repo.get_by(Project, id: agent.project_id, org_id: org_id) ||
+             {:error, :not_found},
+         true <- active_project?(project, org_id) || {:error, :not_found},
+         true <- active_router_agent?(agent) || {:error, :not_found} do
+      {:ok, router_agent_row(agent, project)}
+    end
+  end
+
+  def fetch_router_agent(_org, _agent_ref, _project), do: {:error, :not_found}
+
+  defp active_project?(
+         %Project{org_id: proj_org_id, archived_at: nil, salix_group_id: group_id},
+         org_id
+       ),
+       do: proj_org_id == org_id and present?(group_id)
+
+  defp active_project?(_project, _org_id), do: false
+
+  defp active_router_agent?(%Agent{
+         role: "router",
+         salix_agent_id: salix_id,
+         provisioning: nil,
+         salix: %{} = salix
+       }),
+       do: present?(salix_id) and is_nil(salix["archived_at"])
+
+  defp active_router_agent?(_agent), do: false
 
   @doc """
   The org's group router agents — the Workbench Agent picker.

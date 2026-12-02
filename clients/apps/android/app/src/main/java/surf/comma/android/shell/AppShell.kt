@@ -72,6 +72,7 @@ class AppShell(
             openRouter = { openRouter() },
             attachToRouter = { name, bytes -> routerRepository.attach(name, bytes) != null },
         ))
+    private val inboxTab = InboxTab(settings, inbox, store)
     private val people = surf.comma.android.people.PeopleTab(settings, store)
     private val apps = surf.comma.android.miniapps.MiniAppsTab(activity, store)
     private val drive = surf.comma.android.settings.MenuTab(settings) { surf.comma.android.settings.desktop.DrivePage(it, tabRoot = true) }
@@ -122,8 +123,15 @@ class AppShell(
     init {
         setBackgroundColor(android.graphics.Color.BLACK)
         pages.addView(home, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
-        pages.addView(inbox, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        pages.addView(inboxTab.host, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         pages.addView(people.host, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        inbox.onOpenRequest = { model, request, incoming ->
+            inboxTab.open(surf.comma.android.settings.desktop.RequestDetailPage(inboxTab, model, request, incoming))
+        }
+        inbox.onOpenPerson = { personId ->
+            showTab(AppTab.PEOPLE)
+            people.openPerson(personId)
+        }
         pages.addView(apps.host, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         pages.addView(drive.host, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         pages.addView(plugins.host, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
@@ -157,7 +165,7 @@ class AppShell(
         }
         router.onOpenSidebar = { closeRouter() }
         // As on iOS, a Task's card in the router chat opens the Task in the dock, over the chat.
-        router.onOpenTaskCard = { id, _ -> store.openTask(id) }
+        router.onOpenTaskCard = { id, summary -> store.openTask(id, summary?.groupId ?: router.referencedTaskGroup(id)) }
         router.onOpenBrowser = ::openRouterBrowser
         // While the chat is out of its circle or on its way, its shape stands in for the circle.
         routerLayer.onShown = { shown ->
@@ -211,8 +219,9 @@ class AppShell(
         activity.lifecycleScope.launch {
             activity.repeatOnLifecycle(Lifecycle.State.STARTED) {
                 launch {
-                    combine(store.tasks.state, store.inboxMarks) { state, marks -> InboxProjection.hasUnread(state.snapshot.tasks, marks) }
-                        .collect(tabBar::setInboxUnread)
+                    combine(store.tasks.state, store.inboxMarks, inbox.hasWaiting) { state, marks, waiting ->
+                        waiting || InboxProjection.hasUnread(state.snapshot.tasks, marks)
+                    }.collect(tabBar::setInboxUnread)
                 }
                 launch {
                     SettingsGraph.account(activity).state.collect { state ->
@@ -300,7 +309,7 @@ class AppShell(
         if (next == tab) {
             when (next) {
                 AppTab.HOME -> home.reselected()
-                AppTab.INBOX -> inbox.reselected()
+                AppTab.INBOX -> inboxTab.reselected()
                 AppTab.PEOPLE -> people.reselected()
                 AppTab.APPS -> apps.reselected()
                 AppTab.DRIVE -> drive.reselected()
@@ -316,7 +325,9 @@ class AppShell(
         tab = next
         tabBar.select(next)
         home.isVisible = next == AppTab.HOME
-        inbox.isVisible = next == AppTab.INBOX
+        inboxTab.host.isVisible = next == AppTab.INBOX
+        inboxTab.active = next == AppTab.INBOX
+        if (next == AppTab.INBOX) inbox.refreshPeople()
         people.host.isVisible = next == AppTab.PEOPLE
         people.active = next == AppTab.PEOPLE
         apps.host.isVisible = next == AppTab.APPS
@@ -356,6 +367,7 @@ class AppShell(
         val reserve = barBottom + barThickness
         home.setInsets(safeTop, reserve)
         inbox.setInsets(safeTop, reserve)
+        inboxTab.bottomReserve = reserve + activity.dp(8) - safeBottom
         settings.bottomReserve = reserve + activity.dp(8) - safeBottom
         people.bottomReserve = reserve + activity.dp(8) - safeBottom
         apps.bottomReserve = reserve + activity.dp(8) - safeBottom
@@ -618,21 +630,21 @@ class AppShell(
         taskLinkJob?.cancel()
         taskLinkJob = activity.lifecycleScope.launch {
             val initialScope = store.auth.conversationScope.filterNotNull().first()
-            val targetScope = if (initialScope.workspaceId == link.workspaceId && initialScope.groupId == link.groupId) {
+            val targetScope = if (initialScope.workspaceId == link.workspaceId) {
                 initialScope
             } else {
                 val state = store.tasks.state.first {
-                    it.workspaces.any { ws -> ws.id == link.workspaceId && ws.groupId == link.groupId } || it.listLoaded
+                    it.workspaces.any { ws -> ws.id == link.workspaceId } || it.listLoaded
                 }
                 if (!store.isCurrent(initialScope)) return@launch
                 val workspace = state.workspaces.firstOrNull {
-                    it.id == link.workspaceId && it.groupId == link.groupId
+                    it.id == link.workspaceId
                 } ?: return@launch
                 if (!store.auth.switchWorkspace(workspace.id)) return@launch
                 val switched = store.auth.conversationScope.first { scope ->
                     scope == null ||
                         scope.accountId != initialScope.accountId ||
-                        (scope.workspaceId == link.workspaceId && scope.groupId == link.groupId)
+                        scope.workspaceId == link.workspaceId
                 } ?: return@launch
                 if (switched.accountId != initialScope.accountId) return@launch
                 switched
@@ -641,7 +653,8 @@ class AppShell(
             launchRouter = false
             closeRouter()
             search?.dismiss()
-            store.openTask(link.taskId)
+            val targetGroup = link.groupId.takeIf { it.isNotEmpty() && it != targetScope.groupId }
+            store.openTask(link.taskId, targetGroup)
         }
     }
 
@@ -670,5 +683,70 @@ class AppShell(
         /** The share of a Task bar's room still on screen below which the app's foot starts to follow it down. */
         private const val FOOT_SETTLED = 0.95f
         private const val ROUTER_FALLBACK_RADIUS_DP = 32
+    }
+}
+
+/**
+ * The Inbox tab's navigation host: keeps [InboxPage] as its root and lets incoming/sent Task Request rows push
+ * [surf.comma.android.settings.desktop.RequestDetailPage] with native back navigation.
+ */
+private class InboxTab(
+    private val settings: SettingsHost,
+    private val page: InboxPage,
+    private val store: WorkspaceStore,
+) : surf.comma.android.settings.SettingsContext by settings {
+    val host = surf.comma.android.settings.PageHost(activity) {}.apply {
+        keepsRoot = true
+        splits = false
+    }
+    private var insetTop = 0
+    private var insetBottom = 0
+
+    var bottomReserve = 0
+        set(value) {
+            field = value
+            host.pages().forEach(::inset)
+        }
+
+    var active: Boolean
+        get() = host.active
+        set(value) {
+            host.active = value
+        }
+
+    init {
+        ViewCompat.setOnApplyWindowInsetsListener(host) { _, insets ->
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
+            insetTop = bars.top
+            insetBottom = bars.bottom
+            host.pages().forEach(::inset)
+            insets
+        }
+        activity.onBackPressedDispatcher.addCallback(activity, host.backCallback)
+        host.push(object : surf.comma.android.settings.SettingsPage {
+            override val key = "inbox"
+            override val view = page
+        }, animate = false)
+    }
+
+    fun reselected() {
+        if (host.pages().size > 1) host.popToRoot() else page.reselected()
+    }
+
+    override fun open(page: surf.comma.android.settings.SettingsPage) {
+        inset(page)
+        host.push(page)
+    }
+
+    override fun openFromList(page: surf.comma.android.settings.SettingsPage) = open(page)
+
+    override fun back() = host.pop()
+
+    override fun onRender(page: surf.comma.android.settings.SettingsPage, render: () -> Unit) = host.onRender(page, render)
+
+    override fun openTask(id: String) = store.openTask(id)
+
+    private fun inset(page: surf.comma.android.settings.SettingsPage) {
+        (page.view as? surf.comma.android.settings.SettingsPageLayout)?.applyInsets(insetTop, insetBottom + bottomReserve)
     }
 }

@@ -172,9 +172,11 @@ struct CollaborateSheet: View {
         Task {
             do {
                 let answer = try await model.scope.call("collaborations.start", params, workspaceParameter: false)
-                guard let task = answer.object?.object("task")?.string("id") else { throw CoreError(code: "bad_response", message: "") }
+                guard let taskObject = answer.object?.object("task"),
+                      let task = taskObject.string("id") else { throw CoreError(code: "bad_response", message: "") }
+                let group = taskObject.string("group_id")
                 dismiss()
-                await store.openTask(id: task)
+                await store.openTask(id: task, group: group)
             } catch is CancellationError {
                 pending = false
             } catch {

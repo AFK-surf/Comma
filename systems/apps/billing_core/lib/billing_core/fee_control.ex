@@ -7,7 +7,7 @@ defmodule BillingCore.FeeControl do
   billing platform, delete when Comma/BFT/Salix have all moved to typed requests.
   """
 
-  alias BillingCore.{Credits, State}
+  alias BillingCore.{Credits, State, TeamWorkspacePools}
   alias BillingCore.Entitlements.Policy
   alias BillingCore.FeeControl.{Decision, Request}
 
@@ -66,7 +66,7 @@ defmodule BillingCore.FeeControl do
     account_id = attrs[:billing_account_id] || attrs["billing_account_id"]
 
     attrs =
-      if BillingCore.TeamWorkspacePools.team_workspace_account?(account_id) do
+      if TeamWorkspacePools.team_workspace_account?(account_id) do
         Map.put(attrs, :mode, :enforce)
       else
         attrs
@@ -164,7 +164,7 @@ defmodule BillingCore.FeeControl do
     sql = attrs[:sql_runner] || Ecto.Adapters.SQL
     account_id = Map.fetch!(attrs, :billing_account_id)
 
-    if BillingCore.TeamWorkspacePools.team_workspace_account?(account_id) do
+    if TeamWorkspacePools.team_workspace_account?(account_id) do
       explicit_checked_at = attrs[:checked_at] || attrs[:metered_at]
 
       team_workspace_availability(
@@ -283,7 +283,7 @@ defmodule BillingCore.FeeControl do
                 checked_at: effective_checked_at
               }
             else
-              [[window_id, used_credits, pool_balance]] =
+              [[used_credits, pool_balance]] =
                 sql.query!(
                   repo,
                   """
@@ -297,14 +297,16 @@ defmodule BillingCore.FeeControl do
                     LIMIT 1
                   )
                   SELECT
-                    (SELECT id FROM active_window),
-                    COALESCE(
+                    CASE WHEN EXISTS (SELECT 1 FROM active_window) THEN COALESCE(
                       (SELECT u.used_credits
                        FROM team_workspace_member_usage_windows u
                        JOIN active_window w ON w.id = u.window_id
                        WHERE u.org_id = $1 AND u.bft_user_id = $3),
                       0
-                    ),
+                    ) ELSE (
+                      SELECT used_credits
+                      FROM (#{TeamWorkspacePools.calendar_month_usage_sql("$1", "$2", "caps.bft_user_id = $3")}) usage
+                    ) END,
                     COALESCE(
                       (SELECT SUM(GREATEST(g.remaining_credits, 0))
                        FROM credit_grants g
@@ -321,7 +323,7 @@ defmodule BillingCore.FeeControl do
 
               cap_i = to_int(cap_credits)
               used_i = to_int(used_credits)
-              pool_rem = if is_nil(window_id), do: 0, else: to_int(pool_balance)
+              pool_rem = to_int(pool_balance)
               member_rem = max(cap_i - used_i, 0)
               effective_rem = min(pool_rem, member_rem)
 
@@ -331,6 +333,8 @@ defmodule BillingCore.FeeControl do
                 entitlement_mode: :metered,
                 entitlement_policy: Policy.default(),
                 team_workspace: true,
+                org_spend_caps:
+                  TeamWorkspacePools.org_spend_caps(repo, sql, org_id, effective_checked_at),
                 pool_remaining: pool_rem,
                 member_remaining: member_rem,
                 binding_version: to_int(binding_version),
@@ -399,13 +403,83 @@ defmodule BillingCore.FeeControl do
       end
 
     entitlement_policy = Policy.merge_active(policies)
+    entitlement_mode = Policy.usage_mode(entitlement_policy)
 
-    %{
-      balance_snapshot: balance,
-      account_status: account_status,
-      entitlement_mode: Policy.usage_mode(entitlement_policy),
-      entitlement_policy: entitlement_policy
-    }
+    if account_status == "active" and entitlement_mode != :unlimited_metered and
+         TeamWorkspacePools.org_account?(account_id) do
+      case TeamWorkspacePools.find_shared_org_pool(repo, sql, account_id) do
+        {:ok, %{org_id: org_id, pool_billing_account_id: pool_id}} ->
+          shared_org_pool_availability(repo, sql, org_id, pool_id, checked_at, resource_kind)
+
+        :not_shared ->
+          %{
+            balance_snapshot: balance,
+            account_status: account_status,
+            entitlement_mode: entitlement_mode,
+            entitlement_policy: entitlement_policy
+          }
+      end
+    else
+      %{
+        balance_snapshot: balance,
+        account_status: account_status,
+        entitlement_mode: entitlement_mode,
+        entitlement_policy: entitlement_policy
+      }
+    end
+  end
+
+  defp shared_org_pool_availability(repo, sql, org_id, pool_id, checked_at, resource_kind) do
+    pool_status =
+      sql.query!(
+        repo,
+        "SELECT status FROM billing_accounts WHERE id = $1 LIMIT 1",
+        [pool_id]
+      )
+      |> case do
+        %{rows: [[status] | _]} -> status
+        _ -> "missing"
+      end
+
+    if pool_status != "active" do
+      %{
+        balance_snapshot: 0,
+        account_status: "inactive",
+        entitlement_mode: :metered,
+        entitlement_policy: Policy.default(),
+        shared_team_pool: true,
+        pool_remaining: 0,
+        checked_at: checked_at
+      }
+    else
+      [[pool_balance]] =
+        sql.query!(
+          repo,
+          """
+          SELECT COALESCE(SUM(GREATEST(g.remaining_credits, 0)), 0)
+          FROM credit_grants g
+          WHERE g.billing_account_id = $1
+            AND g.status = 'active'
+            AND g.valid_from <= $2
+            AND (g.expires_at IS NULL OR g.expires_at > $2)
+            AND #{Credits.pays_for_sql("$3")}
+          """,
+          [pool_id, checked_at, to_string(resource_kind)]
+        ).rows
+
+      pool_rem = to_int(pool_balance)
+
+      %{
+        balance_snapshot: pool_rem,
+        account_status: "active",
+        entitlement_mode: :metered,
+        entitlement_policy: Policy.default(),
+        shared_team_pool: true,
+        org_spend_caps: TeamWorkspacePools.org_spend_caps(repo, sql, org_id, checked_at),
+        pool_remaining: pool_rem,
+        checked_at: checked_at
+      }
+    end
   end
 
   defp result(attrs, snapshot, cache_hit, query_performed, duration, age_ms, ttl_ms) do
@@ -434,24 +508,44 @@ defmodule BillingCore.FeeControl do
       |> normalize_entitlement_mode()
       |> settle(settlement(attrs))
 
-    reason = reason(account_status, entitlement_mode, balance_snapshot, estimated_credits)
+    cap_exceeded =
+      if account_status == "active" and entitlement_mode != :unlimited_metered do
+        Enum.find(Map.get(snapshot, :org_spend_caps, []), fn {_period, remaining} ->
+          remaining == 0 or estimated_credits > remaining
+        end)
+      end
+
+    reason =
+      if cap_exceeded,
+        do: "insufficient_credits",
+        else: reason(account_status, entitlement_mode, balance_snapshot, estimated_credits)
+
     would_block = reason in ["missing_account", "account_inactive", "insufficient_credits"]
     allowed? = mode == :shadow or not would_block
     checked_at_val = Map.get(snapshot, :checked_at) || checked_at(attrs)
 
     team_workspace? = Map.get(snapshot, :team_workspace) == true
+    shared_team_pool? = Map.get(snapshot, :shared_team_pool) == true
 
     exhaustion_scope =
-      if reason == "insufficient_credits" and team_workspace? do
-        pool_remaining = Map.get(snapshot, :pool_remaining, 0)
+      cond do
+        cap_exceeded ->
+          :org_spend_cap_exceeded
 
-        if estimated_credits > pool_remaining do
+        reason == "insufficient_credits" and team_workspace? ->
+          pool_remaining = Map.get(snapshot, :pool_remaining, 0)
+
+          if estimated_credits > pool_remaining do
+            :team_pool_exhausted
+          else
+            :team_member_cap
+          end
+
+        reason == "insufficient_credits" and shared_team_pool? ->
           :team_pool_exhausted
-        else
-          :team_member_cap
-        end
-      else
-        nil
+
+        true ->
+          nil
       end
 
     %Decision{
@@ -475,8 +569,11 @@ defmodule BillingCore.FeeControl do
       sku: Map.get(attrs, :sku),
       checked_at: checked_at_val,
       exhaustion_scope: exhaustion_scope,
+      cap_period: cap_exceeded && elem(cap_exceeded, 0),
+      cap_remaining_credits: cap_exceeded && elem(cap_exceeded, 1),
       authorized_at: if(allowed? and team_workspace?, do: checked_at_val, else: nil),
-      binding_version: if(team_workspace?, do: Map.get(snapshot, :binding_version), else: nil)
+      binding_version: if(team_workspace?, do: Map.get(snapshot, :binding_version), else: nil),
+      settlement: settlement(attrs)
     }
   end
 

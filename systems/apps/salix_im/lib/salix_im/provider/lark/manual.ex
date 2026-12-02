@@ -11,6 +11,7 @@ defmodule SalixIM.Provider.Lark.Manual do
 
   alias SalixIM.LarkCalendarContract
 
+  @compact_param SalixIM.Provider.LarkSuite.Message.compact_parameter()
   @page "Optional page_token of the page before. An empty next_page_token means the last page."
   @doc_param "Lark document URL (/docx/ or /wiki/) or token. A bare wiki token needs doc_type=wiki."
   @doc_type_param "Optional. docx (default) or wiki; only needed when doc is a bare wiki node token."
@@ -233,10 +234,12 @@ defmodule SalixIM.Provider.Lark.Manual do
         %{
           "name" => "lark.get_chat_history",
           "safety" => "read",
+          "loop_read" => true,
           "description" =>
             "Read one page of a chat's top-level messages from Lark, newest first: text, sender, time, thread_id and attachments. Each attachment has the resource_ref that lark.fetch_message_resource takes.",
           "required_params" => ["chat_id"],
           "parameters" => %{
+            "compact" => @compact_param,
             "chat_id" => "The Lark chat ID.",
             "start_time" => "Optional lower bound, Unix seconds.",
             "end_time" => "Optional upper bound, Unix seconds.",
@@ -248,10 +251,12 @@ defmodule SalixIM.Provider.Lark.Manual do
         %{
           "name" => "lark.get_thread_replies",
           "safety" => "read",
+          "loop_read" => true,
           "description" =>
             "Read one page of the messages of a thread. Each attachment has the resource_ref that lark.fetch_message_resource takes.",
           "required_params" => ["thread_id"],
           "parameters" => %{
+            "compact" => @compact_param,
             "thread_id" => "The thread_id of a message.",
             "sort_type" => "Optional. ByCreateTimeDesc (default) or ByCreateTimeAsc.",
             "page_size" => "Optional, at most 50.",
@@ -261,14 +266,19 @@ defmodule SalixIM.Provider.Lark.Manual do
         %{
           "name" => "lark.get_message",
           "safety" => "read",
+          "loop_read" => true,
           "description" =>
             "Read one message by its message_id. Each attachment has the resource_ref that lark.fetch_message_resource takes. A merged forward (message_type merge_forward) comes with the messages it carries in forwarded_messages, each naming the forward that holds it in upper_message_id.",
           "required_params" => ["message_id"],
-          "parameters" => %{"message_id" => "The Lark message ID (om_...)."}
+          "parameters" => %{
+            "message_id" => "The Lark message ID (om_...).",
+            "compact" => @compact_param
+          }
         },
         %{
           "name" => "lark.search_messages",
           "safety" => "read",
+          "loop_read" => true,
           "description" =>
             "Search by keyword the messages of the chats this bot is in, thread replies too: what Lark delivered to the bot, what the bot sent, and the earlier history, which is read in from Lark over time. It reads a local record, not Lark. A hit has the shape of a message of lark.get_chat_history. stale=true on a hit means a newer state of the message is on its way. incomplete.reason=not_synced means a part of the history is not read in yet, not that nothing matches; incomplete.older_than is the time (Unix milliseconds) before which messages can be missing. Read that part with lark.get_chat_history.",
           "required_params" => ["query"],

@@ -157,6 +157,19 @@ const setting = (id: string) =>
 const dropdownOptions = () =>
   within(document.querySelector<HTMLElement>('[data-slot="dropdown-popover"]')!);
 
+// The category the Settings modal was raised on (`openSettings(category)`), where a test sets one.
+const raisedOn = vi.hoisted(() => ({ category: undefined as string | undefined }));
+vi.mock("../components/settingsOverlay", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../components/settingsOverlay")>();
+  return {
+    ...actual,
+    useCommaSettingsOverlay: () => ({
+      ...actual.useCommaSettingsOverlay(),
+      ...(raisedOn.category ? { category: raisedOn.category } : {}),
+    }),
+  };
+});
+
 describe("AppSettingsRoute", () => {
   // Every test runs on the fake clock: a step that waits on time (a recorded key
   // sequence, the Notch width) moves it with `advance`.
@@ -400,6 +413,20 @@ describe("AppSettingsRoute", () => {
       ).toBeInTheDocument();
     } finally {
       window.location.hash = previousHash;
+    }
+  });
+
+  it("opens the category the modal was raised on", async () => {
+    raisedOn.category = "recommendations";
+    try {
+      renderSettings();
+      await flush();
+      // The account menu raises Settings on a team's Members without leaving the page.
+      expect(
+        screen.getByRole("heading", { level: 2, name: "Daily briefing" })
+      ).toBeInTheDocument();
+    } finally {
+      raisedOn.category = undefined;
     }
   });
 

@@ -76,6 +76,9 @@ defmodule SalixIM.ConversationAudienceTest do
         else: %{"ok" => true, "user" => %{"id" => "UFLAKY", "team_id" => "T1"}}
     end
 
+    defp answer("POST", "/api/users.info", %{"user" => "UNOSCOPE"}),
+      do: %{"ok" => false, "error" => "missing_scope"}
+
     defp answer("POST", "/api/users.info", %{"user" => id}) do
       case slack_user(id) do
         nil -> %{"ok" => false, "error" => "user_not_found"}
@@ -144,7 +147,10 @@ defmodule SalixIM.ConversationAudienceTest do
     defp slack_user("USTRANGER"),
       do: %{"id" => "USTRANGER", "team_id" => "T9", "is_stranger" => true}
 
-    defp slack_user("UOTHER"), do: %{"id" => "UOTHER", "team_id" => "T9"}
+    defp slack_user("UOTHER"),
+      do: %{"id" => "UOTHER", "team_id" => "T9", "enterprise_user" => %{"enterprise_id" => "E9"}}
+
+    defp slack_user("UNOGRID"), do: %{"id" => "UNOGRID", "team_id" => "T9"}
     defp slack_user("UGONE"), do: nil
     defp slack_user("UDELETED"), do: %{"id" => "UDELETED", "team_id" => "T1", "deleted" => true}
 
@@ -316,6 +322,8 @@ defmodule SalixIM.ConversationAudienceTest do
       end
 
       assert {:ok, :unknown} = verify(ctx, "slack", "@UGONE")
+      assert {:ok, :unknown} = verify(ctx, "slack", "@UNOSCOPE")
+      assert {:ok, :unknown} = verify(ctx, "slack-grid", "@UNOGRID")
       assert {:ok, :unknown} = verify(ctx, "slack", "C_DM_NOBODY")
       assert {:ok, :unknown} = verify(ctx, "slack", "@")
       assert {:ok, :unknown} = verify(ctx, "slack", " ")

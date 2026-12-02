@@ -942,6 +942,19 @@ defmodule SalixStore.Keys do
   def ctl_group_device(tenant_id, group_id, device_id),
     do: ctl_group_devices_prefix(tenant_id, group_id) <> "#{device_id}.json"
 
+  # Root of the live coding-sandbox index, for recovery reconciliation: one
+  # keys-only LIST yields every {tenant_id, group_id, device_id, connector_run_id}
+  # marker without scanning ctl/tenants/.
+  def ctl_live_sandboxes_all_prefix, do: "ctl/live_sandboxes/"
+
+  def ctl_group_live_sandboxes_prefix(tenant_id, group_id),
+    do: ctl_live_sandboxes_all_prefix() <> "#{tenant_id}/#{group_id}/"
+
+  def ctl_group_live_sandbox_run(tenant_id, group_id, device_id, connector_run_id),
+    do:
+      ctl_group_live_sandboxes_prefix(tenant_id, group_id) <>
+        "#{device_id}/#{connector_run_id}.json"
+
   def connector_run(connector_run_id), do: "ctl/connector_runs/#{connector_run_id}.json"
   def connector_runs_prefix, do: "ctl/connector_runs/"
 

@@ -23,14 +23,7 @@
     max(var(--spacing-xl), env(safe-area-inset-right))
     max(var(--spacing-xl), env(safe-area-inset-bottom))
     max(var(--spacing-xl), env(safe-area-inset-left));
-  background-color: color-mix(in srgb, var(--color-bg-overlay) 44%, transparent);
   outline: none;
-}
-
-/* The dark overlay token is a lifted grey; the scrim has to darken instead. */
-.dark .comma-text-share-overlay,
-[data-theme="Dark mode"] .comma-text-share-overlay {
-  background-color: var(--color-alpha-black-60);
 }
 
 .comma-text-share-overlay[data-entering] {

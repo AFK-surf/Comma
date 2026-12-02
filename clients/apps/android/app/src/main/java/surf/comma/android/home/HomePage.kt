@@ -307,7 +307,7 @@ class HomePage(private val shell: Shell) : FrameLayout(shell.activity) {
     private fun bindTask(swipe: SwipeRow, task: TaskSummary, pinned: Boolean) {
         val row = swipe.row as TaskRowView
         row.bind(task, pinned)
-        row.setOnClickListener { store.openTask(task.id) }
+        row.setOnClickListener { store.openTask(task.id, task.groupId) }
         row.setOnLongClickListener { shell.actions.menu(task).show(it, haptic = true); true }
         swipe.setActions(emptyList(), listOfNotNull(shell.actions.archiveSwipe(task), shell.actions.doneSwipe(task)))
     }

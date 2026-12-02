@@ -358,9 +358,16 @@ The `headers` event records `response_content_type` from a fixed allowlist, neve
 The body observer counts SSE events only when the content type starts with `text/event-stream`.
 
 `subscription_sdk_failure` records the normalized `failure_class` and SDK HTTP status before host output starts.
-Unknown errors use `unclassified`. Logs exclude the SDK error message and response body.
-This event does not change account selection, retries, or the public error code.
+The class comes only from the error's structured `error.code` or `error.type` fields. Unknown errors use `unclassified`.
+The worker also sends the class in the host error event. Salix adds it to `subscription_worker_call_finish`
+and to the stored failure body as `error.failure_class`, next to the unchanged `error.code`.
+Logs, events, and stored failures exclude the SDK error message and response body.
+The class does not change account selection, retries, cooldown, or the public error code.
 A provider HTTP 200 followed by an SDK 502 does not prove an upstream HTTP 502.
+
+Go logs record the request's stream flag as `app_stream`.
+The GKE log agent keeps the container stream in a top-level `stream` field.
+A record with its own `stream` field makes the agent drop its whole flush, including Salix lines from the same seconds.
 
 The Go start event also records the requested model, reasoning effort, output limit, and request body size.
 These fields describe the request before SDK conversion. An unspecified effort does not show the provider default.

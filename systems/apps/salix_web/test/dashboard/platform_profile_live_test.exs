@@ -374,8 +374,8 @@ defmodule SalixWeb.Dashboard.PlatformProfileLiveTest do
     assert render(view) =~ "Model serving order"
     {:ok, %{"accounts" => by_id}} = AccountPool.list(AccountPool.platform_tenant())
     [first, second] = for p <- by_id, p["id"] in [router["id"], edge["id"]], do: p["name"]
-    assert cell(view, "gemini-2.5-flash", 2) =~ first
-    assert cell(view, "gemini-2.5-flash", 3) =~ second
+    assert cell(view, "gemini-3.5-flash", 2) =~ first
+    assert cell(view, "gemini-3.5-flash", 3) =~ second
 
     # A search before any filter looks at every model, also one only
     # OpenRouter serves; under another filter, the empty state offers them.
@@ -394,20 +394,20 @@ defmodule SalixWeb.Dashboard.PlatformProfileLiveTest do
       })
 
     {:ok, view, _html} = live(conn(tenant), "/dash/platform-profiles")
-    assert cell(view, "gemini-2.5-flash", 2) =~ "Edge Gateway"
-    assert cell(view, "gemini-2.5-flash", 3) =~ "Router Pool"
+    assert cell(view, "gemini-3.5-flash", 2) =~ "Edge Gateway"
+    assert cell(view, "gemini-3.5-flash", 3) =~ "Router Pool"
 
     # Turning the model off at the Gateway hands it to OpenRouter.
     view
-    |> element("[id='order-#{edge["id"]}-gemini-2.5-flash']")
+    |> element("[id='order-#{edge["id"]}-gemini-3.5-flash']")
     |> render_click()
 
-    assert stored(edge["id"])["disabled_models"] == ["gemini-2.5-flash"]
-    assert cell(view, "gemini-2.5-flash", 2) =~ "Router Pool"
-    assert cell(view, "gemini-2.5-flash", 4) =~ "model off"
+    assert stored(edge["id"])["disabled_models"] == ["gemini-3.5-flash"]
+    assert cell(view, "gemini-3.5-flash", 2) =~ "Router Pool"
+    assert cell(view, "gemini-3.5-flash", 4) =~ "model off"
 
     # And back on from the Off column.
-    view |> element("[id='order-#{edge["id"]}-gemini-2.5-flash']") |> render_click()
+    view |> element("[id='order-#{edge["id"]}-gemini-3.5-flash']") |> render_click()
     assert stored(edge["id"])["disabled_models"] == []
 
     # A route table model no Profile serves is a warning and a red row.
@@ -437,7 +437,7 @@ defmodule SalixWeb.Dashboard.PlatformProfileLiveTest do
     |> element("button[phx-click='open-models'][phx-value-id='#{edge["id"]}']")
     |> render_click()
 
-    assert view |> element("[id='profile-model-gemini-2.5-flash']") |> render() =~
+    assert view |> element("[id='profile-model-gemini-3.5-flash']") |> render() =~
              "Profile disabled · served by Router Pool"
 
     # With the route table off, its unserved models are a note, not an alarm.

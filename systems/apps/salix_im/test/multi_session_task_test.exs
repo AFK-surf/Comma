@@ -1851,7 +1851,7 @@ defmodule SalixIM.MultiSessionTaskTest do
       # Now test transient read error recovery on a fresh primary stop:
       # First read returns {:error, :timeout}, next read returns stopped -> review is NOT lost!
       {:ok, counter} = Agent.start_link(fn -> 0 end)
-      on_exit(fn -> if Process.alive?(counter), do: Agent.stop(counter) end)
+      on_exit(fn -> stop_if_alive(counter) end)
 
       now3 = SystemsClock.system_time(:millisecond)
 
@@ -2738,8 +2738,8 @@ defmodule SalixIM.MultiSessionTaskTest do
          f do
       {:ok, joined_log} = Agent.start_link(fn -> [] end)
       {:ok, disconnect_sec} = Agent.start_link(fn -> false end)
-      on_exit(fn -> if Process.alive?(joined_log), do: Agent.stop(joined_log) end)
-      on_exit(fn -> if Process.alive?(disconnect_sec), do: Agent.stop(disconnect_sec) end)
+      on_exit(fn -> stop_if_alive(joined_log) end)
+      on_exit(fn -> stop_if_alive(disconnect_sec) end)
 
       defmodule R29OnlineCreateStations do
         @behaviour SalixIM.Ports.TaskStations
@@ -3260,5 +3260,11 @@ defmodule SalixIM.MultiSessionTaskTest do
     after
       0 -> :ok
     end
+  end
+
+  defp stop_if_alive(pid) when is_pid(pid) do
+    GenServer.stop(pid)
+  catch
+    :exit, _ -> :ok
   end
 end

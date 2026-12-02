@@ -67,7 +67,12 @@ struct PhoneUsageView: View {
                             .accessibilityLabel("Cycle usage").accessibilityValue(Text("\(percent)% used"))
                     }.surfaceRowFrame(vertical: GroupedSurface.inset)
                     if let date = model.resetsAt {
-                        SettingsRow(Text(usage.bool("ends") ? "Credits expire" : "Credits reset"), value: Text(date, style: .date))
+                        let label: LocalizedStringKey = switch (usage["ends"] as? NSNumber)?.boolValue {
+                        case false: "Credits reset"
+                        case true: "Credits end"
+                        case nil: "Credits expire"
+                        }
+                        SettingsRow(Text(label), value: Text(date, style: .date))
                     }
                     if let other = usage.int("otherCredits"), other > 0 {
                         SettingsRow(Text("Other credits"), value: Text(other, format: .number))

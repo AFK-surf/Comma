@@ -18,6 +18,8 @@ defmodule CommaWeb.RecommendationLarkMemberSource do
   }
 
   @days 7
+  @own_days 30
+  @own_limit 40
   @event_days 3
   @search_page 40
   @chats 20
@@ -125,6 +127,77 @@ defmodule CommaWeb.RecommendationLarkMemberSource do
   end
 
   def read(_provider, _request, _now, _identity), do: {:error, :member_identity_unavailable}
+
+  @doc """
+  Bounded read of the member's own sent Feishu/Lark messages of the last
+  #{@own_days} days (`from_ids: [me]`), formatted like Slack `ownMessages` for
+  portrait enrichment.
+  """
+  def own_messages(provider, request, now, %{"provider_user_id" => me} = _identity)
+      when is_map_key(@applink, provider) and is_binary(me) do
+    with {:ok, %{"open_id" => ^me} = user} <- request.(:get, "/authen/v1/user_info", []),
+         since = DateTime.add(now, -@own_days * 86_400, :second),
+         {:ok, message_ids} <- search(request, %{"from_ids" => [me]}, since, now) do
+      handle =
+        Enum.find(
+          [user["name"], user["en_name"]],
+          &(is_binary(&1) and String.trim(&1) != "")
+        )
+
+      subject =
+        %{"provider_user_id" => me, "handle" => handle}
+        |> Map.reject(fn {_k, v} -> is_nil(v) end)
+
+      case Enum.take(message_ids, @own_limit) do
+        [] ->
+          {:ok, [], subject}
+
+        ids ->
+          {raw_messages, failure} = messages(request, ids)
+
+          if raw_messages == [] and not is_nil(failure) do
+            {:error, failure}
+          else
+            own =
+              raw_messages
+              |> Enum.filter(fn msg ->
+                is_map(msg) and get_in(msg, ["sender", "id"]) == me and msg["deleted"] != true and
+                  is_binary(msg["chat_id"]) and msg["chat_id"] != "" and text(msg) != ""
+              end)
+              |> Enum.sort_by(&timestamp(&1["create_time"]), :desc)
+
+            names =
+              case chat_names(provider, me, request, Enum.map(own, & &1["chat_id"])) do
+                {:ok, map} -> map
+                {:error, _} -> %{}
+              end
+
+            formatted =
+              Enum.map(own, fn msg ->
+                chat = msg["chat_id"]
+
+                %{
+                  "source" => provider,
+                  "text" => text(msg),
+                  "ts" => iso(msg["create_time"]),
+                  "permalink" =>
+                    "#{@applink[provider]}/client/chat/open?openChatId=#{URI.encode_www_form(chat)}",
+                  "channel" => names[chat]
+                }
+                |> Map.reject(fn {_k, v} -> v in [nil, ""] end)
+              end)
+
+            {:ok, formatted, subject}
+          end
+      end
+    else
+      {:ok, _other_user} -> {:error, :member_source_identity_mismatch}
+      {:error, _} = error -> error
+    end
+  end
+
+  def own_messages(_provider, _request, _now, _identity),
+    do: {:error, :member_identity_unavailable}
 
   defp search(request, filter, since, now) do
     body = %{

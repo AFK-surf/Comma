@@ -235,9 +235,16 @@ defmodule SalixCluster.Recovery do
   defp sweep_envs_deep(markers, live, opts) do
     now = opts[:now] || SystemsClock.system_time(:millisecond)
 
+    # Snapshot live-sandbox markers BEFORE listing authoritative connector
+    # runs: connect writes the run record first and the live-sandbox marker
+    # second, so marker-without-record can only be deletion residue, never a
+    # mid-connect window.
+    live_sandbox_markers = list_live_sandbox_markers()
+
     case SalixStore.S3.list_all(SalixStore.Keys.connector_runs_prefix()) do
       {:ok, objects} ->
         reconcile_node_markers(markers, objects)
+        reconcile_live_sandbox_markers(live_sandbox_markers, objects)
 
         objects
         |> Enum.flat_map(&connector_run_summary/1)
@@ -303,6 +310,51 @@ defmodule SalixCluster.Recovery do
     if orphans != [] do
       Logger.info("recovery: pruning #{length(orphans)} orphaned by-node connector markers")
       Enum.each(orphans, fn {node, id} -> SalixEnv.Registry.prune_node_marker(node, id) end)
+    end
+
+    :ok
+  end
+
+  defp list_live_sandbox_markers do
+    case SalixStore.S3.list_all(SalixStore.Keys.ctl_live_sandboxes_all_prefix()) do
+      {:ok, objects} -> Enum.flat_map(objects, &parse_live_sandbox_marker_key/1)
+      _ -> []
+    end
+  end
+
+  defp parse_live_sandbox_marker_key(%{key: key}) do
+    rest =
+      String.replace_prefix(key, SalixStore.Keys.ctl_live_sandboxes_all_prefix(), "")
+
+    case String.split(rest, "/") do
+      [tenant_id, group_id, device_id, file]
+      when tenant_id != "" and group_id != "" and device_id != "" and file != "" ->
+        [{tenant_id, group_id, device_id, String.trim_trailing(file, ".json")}]
+
+      _ ->
+        []
+    end
+  end
+
+  defp reconcile_live_sandbox_markers(markers, record_objects) do
+    live_ids =
+      MapSet.new(record_objects, fn %{key: key} ->
+        key
+        |> String.replace_prefix(SalixStore.Keys.connector_runs_prefix(), "")
+        |> String.trim_trailing(".json")
+      end)
+
+    orphans =
+      Enum.reject(markers, fn {_tenant_id, _group_id, _device_id, id} ->
+        MapSet.member?(live_ids, id)
+      end)
+
+    if orphans != [] do
+      Logger.info("recovery: pruning #{length(orphans)} orphaned live-sandbox markers")
+
+      Enum.each(orphans, fn {tenant_id, group_id, device_id, id} ->
+        SalixEnv.Registry.prune_live_sandbox_marker(tenant_id, group_id, device_id, id)
+      end)
     end
 
     :ok

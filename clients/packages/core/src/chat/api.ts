@@ -5,6 +5,7 @@ import type {
   ChatTaskRunChoice,
   ManualTaskStatus,
 } from "@comma/chat-contract";
+import type { TaskRef } from "../task-ref.ts";
 import { Data, type Effect } from "effect";
 import type {
   CommaConversation,
@@ -90,25 +91,21 @@ export interface ChatApi {
   readonly listWorkspaces: Effect.Effect<CommaWorkspace[], Error>;
   ensureGroupChat(groupId: string): Effect.Effect<CommaConversation, Error>;
   acceptTaskReview(
-    groupId: string,
-    conversationId: string,
+    task: TaskRef,
     reviewVersion: number
   ): Effect.Effect<CommaConversation, Error>;
   setTaskStatus(
-    groupId: string,
-    conversationId: string,
+    task: TaskRef,
     status: ManualTaskStatus,
     expectedUpdatedAt: number
   ): Effect.Effect<CommaConversation, Error>;
   /** Runs a Task on another model, perhaps in another place; refused (422 `task_run_refused`) with why. */
   setTaskRun(
-    groupId: string,
-    conversationId: string,
+    task: TaskRef,
     run: ChatTaskRunChoice
   ): Effect.Effect<CommaConversation, Error>;
   pollConversation(
-    groupId: string,
-    conversationId: string,
+    task: TaskRef,
     /** `afterSeq`: the newest message seq held; the answer then carries only the messages after it. */
     opts?: { etag?: string; afterSeq?: number }
   ): Effect.Effect<
@@ -121,16 +118,14 @@ export interface ChatApi {
    * conversation's first and last seq.
    */
   listMessages(
-    groupId: string,
-    conversationId: string,
+    task: TaskRef,
     /** `view: "activity"` cuts each message to what a Task's Activity reads. */
     query: { limit: number; before?: number; after?: number; view?: "activity" }
   ): Effect.Effect<CommaMessagePage, Error>;
   listWorkspaceSkills(workspaceId: string): Effect.Effect<CommaSkill[], Error>;
   uploadGroupFile(
-    groupId: string,
-    /** `conversation`: the Task it is attached in; a Task together keeps it in its own folder. */
-    attrs: { data: Blob; name: string; conversation?: string | undefined }
+    target: string | TaskRef,
+    attrs: { data: Blob; name: string }
   ): Effect.Effect<CommaGroupFile, Error>;
   /**
    * Uploads a file a pick left with the host (`localFileRef`) in parts, one request each, every part read from there as
@@ -138,33 +133,25 @@ export interface ChatApi {
    * upload its picks (`Host.uploadsLocalFiles`, `Host.readLocalFile`).
    */
   uploadLocalFile?(
-    groupId: string,
+    target: string | TaskRef,
     attrs: {
       localFileRef: string;
       name: string;
       size: number;
-      /** The Task it is attached in; a Task together keeps it in its own folder. */
-      conversation?: string | undefined;
     }
   ): Effect.Effect<CommaGroupFile, Error>;
   /** Stores attachment `index` of a message in the Group as a composer file, by reference to its blob. */
   storeConversationFile(
-    groupId: string,
-    file: { conversationId: string; messageId: string; index: number }
+    source: TaskRef & { messageId: string; index: number }
   ): Effect.Effect<CommaGroupFile, Error>;
-  fetchGroupFile(
-    groupId: string,
-    path: string,
-    options?: { taskId?: string }
-  ): Effect.Effect<Blob, Error>;
+  fetchGroupFile(target: string | TaskRef, path: string): Effect.Effect<Blob, Error>;
   fetchAgentBlob(
     groupId: string,
     agentId: string,
     ref: SalixBlobRef
   ): Effect.Effect<Blob, Error>;
   sendMessage(
-    groupId: string,
-    conversationId: string,
+    task: TaskRef,
     attrs: {
       text: string;
       clientRequestId?: string;
@@ -186,8 +173,7 @@ export interface ChatApi {
     }
   ): Effect.Effect<CommaConversation, Error>;
   streamConversationEvents(
-    groupId: string,
-    conversationId: string,
+    task: TaskRef,
     opts: {
       waitMs?: number;
       /** The newest message seq held: the snapshot then carries only those after it. */
@@ -196,9 +182,8 @@ export interface ChatApi {
     }
   ): Effect.Effect<void, Error>;
   streamConversationListEvents(
-    groupId: string,
+    task: TaskRef,
     opts: {
-      conversationId?: string;
       onParticipantStatuses?: (event: CommaTaskParticipantStatuses) => void;
       waitMs?: number;
       onEvent: (event: CommaConversationListEvent) => void;

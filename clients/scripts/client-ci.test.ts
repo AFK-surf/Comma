@@ -28,6 +28,12 @@ describe("client CI CLI", () => {
     expect(
       clientCiChanged(["systems/apps/salix_agent/priv/dynamic_ui/card-contract.json"])
     ).toBe(true);
+    expect(clientCiChanged(["systems/apps/salix_agent/priv/model_catalog.json"])).toBe(
+      true
+    );
+    expect(
+      clientBuildChanged(["systems/apps/salix_agent/priv/model_catalog.json"])
+    ).toBe(false);
     expect(clientCiChanged(["docs/testing.md", "systems/README.md"])).toBe(false);
   });
 
@@ -360,6 +366,9 @@ describe("client CI CLI", () => {
     expect(websiteChanged(["clients/packages/i18n/src/index.ts"])).toBe(false);
     expect(websiteChanged(["clients/tsconfig.base.json"])).toBe(true);
     expect(websiteChanged(["pnpm-lock.yaml"])).toBe(true);
+    expect(websiteChanged(["systems/apps/salix_agent/priv/model_catalog.json"])).toBe(
+      true
+    );
   });
 
   it("runs the Storybook jobs for the packages their stories read, not for an app", () => {

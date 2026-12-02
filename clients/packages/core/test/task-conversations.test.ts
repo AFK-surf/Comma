@@ -1,6 +1,6 @@
 import { CoreClient, topicKey, type Topic } from "@comma/core-kernel/client";
 import { describe, expect, it } from "vitest";
-import type { TaskConversationValue } from "../src/contract.ts";
+import type { DynamicUiValue, TaskConversationValue } from "../src/contract.ts";
 import {
   FakeHost,
   inProcessOpener,
@@ -59,13 +59,24 @@ function setup(host = new FakeHost()) {
     );
     return () => values.get(k) as TaskConversationValue | undefined;
   };
+  const watchAny = <T>(topic: Topic) => {
+    const k = topicKey(topic);
+    stops.push(
+      client.subscribe(
+        topic,
+        (v) => values.set(k, v),
+        () => undefined
+      )
+    );
+    return () => values.get(k) as T | undefined;
+  };
   // Every preview closes, and the core lets the topics go (after its grace).
   const closeAll = async () => {
     for (const stop of stops.splice(0)) stop();
     await host.time!.pass(61_000, 1_000);
   };
   core.observeSession(signedIn());
-  return { time: host.time!, api: host.api, watch, closeAll };
+  return { time: host.time!, api: host.api, watch, watchAny, closeAll };
 }
 
 describe("a task's conversation preview", () => {
@@ -166,5 +177,85 @@ describe("a task's conversation preview", () => {
     t.watch(show("cnv_0"));
     await t.time.pass(10);
     expect(t.api.requests.filter((r) => r.path.endsWith("/cnv_0"))).toHaveLength(2);
+  });
+
+  it("preserves conversationId on dynamic-ui and mini-app parts so preview widgets load", async () => {
+    const t = setup();
+    const ui = { version: 1, html: "<p>Traffic report</p>", script: "", data: {} };
+    t.api.on(
+      "GET",
+      path,
+      json(200, {
+        group_id: "grp_1",
+        id: "cnv_1",
+        kind: "agent_task",
+        title: "Daily report",
+        status: "running",
+        messages: [
+          {
+            message_id: "msg_1",
+            kind: "message",
+            actor_type: "agent",
+            agent_id: "agt_1",
+            content: [
+              {
+                type: "dynamic_ui",
+                ui_ref: "report_card",
+                title: "Traffic",
+                summary: "Daily summary",
+                version: 1,
+                blob_ref: {
+                  kind: "blob",
+                  uuid: "0123456789abcdef0123456789abcdef",
+                  hash: "0".repeat(64),
+                  size: 128,
+                },
+              },
+              {
+                type: "mini_app",
+                version: 1,
+                app_id: "app_1",
+                app_version: 2,
+                name: "Dashboard",
+                summary: "Open dashboard",
+              },
+            ],
+            created_at: 1,
+          },
+        ],
+      })
+    );
+    const attachmentPath = `${path}/messages/msg_1/attachments/0`;
+    t.api.on("GET", attachmentPath, ui);
+
+    const shown = t.watch(preview());
+    await t.time.pass(10);
+    expect(shown()?.status).toBe("ready");
+    const parts = shown()?.messages?.[0]?.parts ?? [];
+    const widget = parts.find((p) => p.kind === "dynamic-ui");
+    const miniApp = parts.find((p) => p.kind === "mini-app");
+    expect(widget).toMatchObject({
+      kind: "dynamic-ui",
+      conversationId: "cnv_1",
+      messageId: "msg_1",
+      attachmentIndex: 0,
+    });
+    expect(miniApp).toMatchObject({
+      kind: "mini-app",
+      conversationId: "cnv_1",
+      messageId: "msg_1",
+    });
+
+    const loaded = t.watchAny<DynamicUiValue>({
+      topic: "dynamicUi",
+      group: "grp_1",
+      conversation: widget!.conversationId,
+      message: widget!.messageId,
+      index: String(widget!.attachmentIndex),
+      read: "0",
+    });
+    await t.time.pass(100);
+    expect(loaded()).toEqual({ status: "ready", ui });
+    expect(t.api.seen("GET", attachmentPath)).toHaveLength(1);
   });
 });

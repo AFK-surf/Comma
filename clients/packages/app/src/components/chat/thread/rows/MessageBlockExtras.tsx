@@ -1,5 +1,5 @@
 import type {
-  ChatConversationRef,
+  ResolvedConversationRef,
   ChatImagePreviewRef,
   ChatMessage,
   LocalFilePreview,
@@ -19,7 +19,9 @@ export function MessageBlockExtras({
 }: {
   groupId: string;
   message: ChatMessage;
-  onOpenConversationRef?: ((conversationRef: ChatConversationRef) => void) | undefined;
+  onOpenConversationRef?:
+    | ((conversationRef: ResolvedConversationRef) => void)
+    | undefined;
   onPreviewLocalFile?:
     | ((previewRef: ChatImagePreviewRef) => Promise<LocalFilePreview | undefined>)
     | undefined;

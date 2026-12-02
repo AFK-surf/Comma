@@ -47,7 +47,7 @@ defmodule BridgeForTeamsWeb.DashboardMembers do
         "member_count" => member_count,
         "bound_member_count" => bound_member_count,
         "over_purchased_seats" => purchased_seats > 0 and member_count > purchased_seats,
-        "cft_billed_separately" => true,
+        "cft_billed_separately" => not Map.get(pool, :cft_shares_pool, false),
         "default_member_cap_credits" => pool.default_member_cap_credits,
         "credits_per_seat" => pool.credits_per_seat,
         "window_id" => pool.window_id,
@@ -437,6 +437,7 @@ defmodule BridgeForTeamsWeb.DashboardMembers do
     Map.merge(map, %{
       "granted_credits" => pool.granted_credits,
       "used_credits" => pool.used_credits,
+      "cft_used_credits" => Map.get(pool, :cft_used_credits, 0),
       "remaining_credits" => pool.remaining_credits
     })
   end
@@ -466,7 +467,9 @@ defmodule BridgeForTeamsWeb.DashboardMembers do
         period_end: nil,
         granted_credits: 0,
         remaining_credits: 0,
-        used_credits: 0
+        used_credits: 0,
+        cft_used_credits: 0,
+        cft_shares_pool: false
       },
       members_by_bft_user_id: %{}
     }

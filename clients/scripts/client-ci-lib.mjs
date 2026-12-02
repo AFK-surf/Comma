@@ -10,6 +10,8 @@ const exactClientFiles = new Set([
   ".github/workflows/client-checks.yml",
   // Generated from the card templates; a client test checks that it is current.
   "systems/apps/salix_agent/priv/dynamic_ui/card-contract.json",
+  // Read by ModelSettings.test.tsx and website/models-catalog.ts.
+  "systems/apps/salix_agent/priv/model_catalog.json",
 ]);
 
 // A standalone Gradle project: no JS package, Electron build or other client uses it.
@@ -181,6 +183,7 @@ export function clientBuildChanged(paths) {
     if (path.startsWith(".github/actions/r2-artifact/")) return true;
     // How the Electron build gets the station's native parts.
     if (path.startsWith(".github/actions/station-native/")) return true;
+    if (path === "systems/apps/salix_agent/priv/model_catalog.json") return false;
     if (!isClientCiPath(path)) return false;
     if (!path.startsWith("clients/")) return true;
     return !(
@@ -191,16 +194,18 @@ export function clientBuildChanged(paths) {
   });
 }
 
-// The marketing site reads only these of the clients: the analytics package,
+// The marketing site reads only these outside website/: the analytics package,
 // the app's messages (the documentation's pictures of the app, in
 // website/docs-pages.ts), the design tokens (website/css-variables.ts and its
-// stylesheets) and the TypeScript settings its own tsconfigs extend.
+// stylesheets), the TypeScript settings its own tsconfigs extend, and the
+// released model catalog (website/models-catalog.ts).
 const websiteClientInputs = [
   "clients/packages/analytics/",
   "clients/packages/i18n/messages/",
   "clients/packages/ui/src/styles/theme.css",
   "clients/tsconfig.base.json",
   "clients/tsconfig.node.json",
+  "systems/apps/salix_agent/priv/model_catalog.json",
 ];
 
 export function websiteChanged(paths) {

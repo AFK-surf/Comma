@@ -675,7 +675,7 @@ defmodule SalixEnv.ConnectorTokens do
   @spec remove_superseded_devices(String.t(), String.t()) ::
           {:ok, %{removed: [String.t()], failed: [{String.t(), term()}]}} | {:error, term()}
   def remove_superseded_devices(tenant_id, group_id) do
-    with {:ok, records} <- Registry.list_by_group(group_id) do
+    with {:ok, records} <- Registry.list_by_group(group_id, coding_sandboxes: :exclude) do
       records = Enum.filter(records, &(&1["tenant_id"] == tenant_id))
       selected = records |> Registry.superseded_devices() |> MapSet.new(& &1["device_id"])
 

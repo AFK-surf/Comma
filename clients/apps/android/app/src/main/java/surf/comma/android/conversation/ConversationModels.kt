@@ -166,6 +166,7 @@ sealed interface MessagePart {
         val status: String?,
         val activityStatus: String?,
         val unavailable: Boolean,
+        val groupId: String? = null,
     ) : MessagePart
     /** Interactive content is shown as its summary only; null means show an "unavailable" label. */
     data class InteractiveSummary(
@@ -210,6 +211,7 @@ data class ConversationRef(
     val title: String?,
     val status: String?,
     val activityStatus: String?,
+    val groupId: String? = null,
 )
 
 data class WorkspaceFile(

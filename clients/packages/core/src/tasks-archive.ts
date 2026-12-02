@@ -24,6 +24,8 @@ import {
 import { Effect, Option, Result } from "effect";
 import { z } from "zod";
 import type { Account } from "./account.ts";
+import { groupConversationPath } from "./collaborations.ts";
+import type { TaskRef } from "./task-ref.ts";
 import { route } from "./api.ts";
 import { taskPageSchema, taskSummarySchema } from "./comma/schemas.ts";
 import type {
@@ -205,7 +207,11 @@ export class TasksArchive {
             return this.hosted
               .archive(group, conversation, raw.action === "archive")
               .pipe(Effect.as(true));
-          return this.#change(group, conversation, raw.action, raw.version);
+          return this.#change(
+            { groupId: group, conversationId: conversation },
+            raw.action,
+            raw.version
+          );
         },
       },
       "tasks.rename": {
@@ -219,7 +225,12 @@ export class TasksArchive {
             return this.hosted
               .rename(string(p, "group"), conversation, title)
               .pipe(Effect.as(null));
-          return this.#task(p, "PATCH", "", { title });
+          return this.#task(
+            { groupId: string(p, "group"), conversationId: conversation },
+            "PATCH",
+            "",
+            { title }
+          );
         },
       },
       "tasks.accept": {
@@ -234,7 +245,12 @@ export class TasksArchive {
             return this.hosted
               .accept(string(p, "group"), conversation)
               .pipe(Effect.as(null));
-          return this.#task(p, "POST", "/accept", { review_version: version });
+          return this.#task(
+            { groupId: string(p, "group"), conversationId: conversation },
+            "POST",
+            "/accept",
+            { review_version: version }
+          );
         },
       },
       "tasks.cancel": {
@@ -245,7 +261,12 @@ export class TasksArchive {
             return this.hosted
               .cancel(string(p, "group"), conversation)
               .pipe(Effect.as(null));
-          return this.#task(p, "POST", "/cancel", {});
+          return this.#task(
+            { groupId: string(p, "group"), conversationId: conversation },
+            "POST",
+            "/cancel",
+            {}
+          );
         },
       },
       "tasks.pin": {
@@ -326,12 +347,12 @@ export class TasksArchive {
   }
 
   #change(
-    group: string,
-    conversation: string,
+    task: TaskRef,
     action: "archive" | "unarchive",
     version: number
   ): Effect.Effect<boolean, CoreError> {
     const ctx = this.#ctx;
+    const { groupId: group, conversationId: conversation } = task;
     const key = `${group}\u0000${conversation}`;
     return Effect.suspend(() => {
       if (this.#changing.has(key)) return Effect.succeed(false);
@@ -340,8 +361,7 @@ export class TasksArchive {
       const stage =
         action === "archive"
           ? this.#tasks.stage({
-              groupId: group,
-              conversationId: conversation,
+              ...task,
               status: "archived",
               version,
             })
@@ -353,7 +373,7 @@ export class TasksArchive {
           ctx.api.request(
             account,
             "POST",
-            `${route`/v1/comma/groups/${group}/conversations/${conversation}`}/${action}`,
+            `${groupConversationPath(task)}/${action}`,
             taskSummarySchema,
             { expected_updated_at: version }
           )
@@ -401,20 +421,18 @@ export class TasksArchive {
 
   /** A change of one Task (`method` at its path and `tail`): its answer is the Task's fact, which the list reads again. */
   #task(
-    p: unknown,
+    task: TaskRef,
     method: "PATCH" | "POST",
     tail: string,
     body: unknown
   ): Effect.Effect<null, CoreError> {
-    const group = string(p, "group");
-    const conversation = string(p, "conversation");
     const ctx = this.#ctx;
     return ctx.session.account().pipe(
       Effect.flatMap((account) =>
         ctx.api.request(
           account,
           method,
-          `${route`/v1/comma/groups/${group}/conversations/${conversation}`}${tail}`,
+          `${groupConversationPath(task)}${tail}`,
           taskSummarySchema,
           body
         )
@@ -423,7 +441,7 @@ export class TasksArchive {
         Effect.sync(() => {
           this.#summaries.invalidate();
           this.#summaries.record(committed);
-          this.#reconcile(conversation);
+          this.#reconcile(task.conversationId);
         })
       ),
       Effect.as(null)

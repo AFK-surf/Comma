@@ -57,6 +57,10 @@ defmodule SalixWeb.ConnectorSocket do
   @tool_call_timeout_ms 25_000
   # How often a device's station is told again what it may admit: one read a minute a run that asked.
   @mesh_check_ms 60_000
+  # A coding sandbox's profiles are sent this many times at most, the next after
+  # this times the attempts so far (`push_sandbox_profiles/2`).
+  @sandbox_profile_attempts 3
+  @sandbox_profile_retry_ms 1_000
   # For a read and its push together: the push alone is given 20 seconds (StationPlace), a read nothing.
   @mesh_read_deadline_ms 30_000
 
@@ -228,18 +232,34 @@ defmodule SalixWeb.ConnectorSocket do
     connection = station_connection(state)
 
     SystemsRuntime.TaskSupervisor.start_child(SalixWeb.StationTasks.Supervisor, fn ->
-      case SalixWeb.StationProfiles.push(connection) do
-        :ok ->
-          :ok
-
-        error ->
-          Logger.warning(
-            "station profiles not sent: run=#{connection.connector_run_id} #{inspect(error)}"
-          )
-      end
-
+      _ = push_sandbox_profiles(connection, 1)
       SalixWeb.CodingSandboxes.connected(connection)
     end)
+  end
+
+  # A woken sandbox's disk holds the platform model key of the generation
+  # before until its station takes these profiles, and its Task waits for them
+  # (`SalixWeb.CodingSandboxes.connected/1`): ones not taken (no answer, an
+  # error) are sent again, a few times. Its Workload is marked ready even when
+  # they never are, not left starting: its first turn may then fail on the old
+  # key, and Codex reopens it once on the profile as it then is.
+  defp push_sandbox_profiles(connection, attempt) do
+    case SalixWeb.StationProfiles.push(connection) do
+      :ok ->
+        :ok
+
+      error ->
+        Logger.warning(
+          "station profiles not sent: run=#{connection.connector_run_id} attempt=#{attempt} #{inspect(error)}"
+        )
+
+        if attempt < @sandbox_profile_attempts do
+          SystemsClock.sleep(@sandbox_profile_retry_ms * attempt)
+          push_sandbox_profiles(connection, attempt + 1)
+        else
+          error
+        end
+    end
   end
 
   defp finish_admitted_init(env_id, opts, state) do
@@ -312,6 +332,28 @@ defmodule SalixWeb.ConnectorSocket do
   end
 
   # The station of this run, as SalixWeb.StationProfiles lends to it: a Workload's, or its owner's device station.
+  defp cmft_source(state),
+    do:
+      {:workspace,
+       %{tenant_id: state.tenant_id, group_id: state.group_id, device_id: state.device_id}}
+
+  defp cmft_runtime_event(method, source, params) when is_map(params) do
+    case SystemsRuntime.get_env(:salix_web, :cmft_runtime_events) do
+      nil ->
+        {:error, :cmft_unavailable}
+
+      mod ->
+        case method do
+          "cmft.usage" -> mod.usage(source, params)
+          "cmft.draft" -> mod.draft(source, params)
+        end
+    end
+  rescue
+    _ -> {:error, :cmft_unavailable}
+  end
+
+  defp cmft_runtime_event(_method, _source, _params), do: {:error, :invalid_params}
+
   defp station_connection(%State{managed_compute: true} = state),
     do:
       Map.take(state, [
@@ -513,7 +555,7 @@ defmodule SalixWeb.ConnectorSocket do
          %State{scope: "local_file_read"} = state
        )
        when is_binary(id) and
-              method in ~w(runtime_subscription_access runtime_proxy agent_runtime_catchup meeting_runtime_event meeting_runtime_capabilities task.post task.hello task.file task.index task.app_deploy task.app_logs task.tools task.tool_call relay_register) do
+              method in ~w(runtime_subscription_access runtime_proxy agent_runtime_catchup meeting_runtime_event meeting_runtime_capabilities task.post task.hello task.file task.index task.app_deploy task.app_logs task.tools task.tool_call relay_register cmft.usage cmft.draft) do
     reply = %{
       "id" => id,
       "type" => "error",
@@ -795,6 +837,35 @@ defmodule SalixWeb.ConnectorSocket do
        )
        when is_binary(id) do
     enqueue_meeting_event(id, m["params"] || %{}, state)
+  end
+
+  # A bound CFT Swarm workspace's CMFT turn usage and draft state
+  # (`:salix_web, :cmft_runtime_events`, set by Comma). As a request it is
+  # answered; as a notification (no id) it is applied without an answer.
+  defp handle_message(%{"type" => "request", "method" => method, "id" => id} = m, state)
+       when is_binary(id) and method in ["cmft.usage", "cmft.draft"] do
+    source = cmft_source(state)
+    params = m["params"] || %{}
+
+    start_request_reply(id, state, fn ->
+      case cmft_runtime_event(method, source, params) do
+        :ok -> %{"id" => id, "type" => "response", "result" => %{"ok" => true}}
+        {:error, reason} -> %{"id" => id, "type" => "error", "error" => inspect(reason)}
+      end
+    end)
+  end
+
+  defp handle_message(%{"method" => method} = m, %State{scope: scope} = state)
+       when method in ["cmft.usage", "cmft.draft"] and scope != "local_file_read" do
+    source = cmft_source(state)
+    params = m["params"] || %{}
+
+    _ =
+      SystemsRuntime.TaskSupervisor.start_child(SalixWeb.ConnectorRequestTaskSupervisor, fn ->
+        cmft_runtime_event(method, source, params)
+      end)
+
+    {:ok, state}
   end
 
   defp handle_message(

@@ -49,6 +49,9 @@ import type {
 } from "@comma/session-contract";
 import type { ConversationChannelState } from "./chat/model/conversationChannel.ts";
 
+import type { TaskRef } from "./task-ref.ts";
+export type { TaskRef } from "./task-ref.ts";
+
 /** How a topic's params are kept (the kernel's ParamSpec): `req` must be given; `def` is "" when absent. */
 type Param = readonly ["string", "req" | "def"];
 
@@ -959,7 +962,7 @@ export interface TaskLoop {
 }
 
 /** A task or chat in a workspace's list. */
-export interface ProductInboxItem {
+export interface ProductInboxItem extends TaskRef {
   meetingPhase?: MeetingPhase | undefined;
   archiveAvailability?: { allowed: boolean; reason: string | null } | undefined;
   archiveVersion?: number | undefined;
@@ -970,10 +973,8 @@ export interface ProductInboxItem {
   host?: ProductInboxHost | undefined;
   /** What this Task cannot take from here (a station-hosted one: archiving, pinning, a share link); none when absent. */
   unsupported?: TaskAction[] | undefined;
-  groupId: string;
   workspaceId: string;
   workspaceName: string;
-  conversationId: string;
   kind: "user_chat" | "agent_task";
   /** Requesting platform from the canonical summary; absent when not recorded. */
   origin?: string | undefined;
@@ -1166,6 +1167,8 @@ export interface BillingGrant {
   expires_at?: string | null | undefined;
   source_type: string;
   source_id: string | null;
+  /** Whether a redeemed subscription cycle has another scheduled cycle after it. Absent when unknown or not applicable. */
+  has_next_cycle?: boolean | null | undefined;
 }
 
 export interface BillingSubscription {
@@ -1198,6 +1201,7 @@ export interface BillingTeamPool {
   pool_total_credits?: number | null | undefined;
   pool_used_credits?: number | null | undefined;
   pool_remaining_credits?: number | null | undefined;
+  cft_billed_separately?: boolean | undefined;
   member_cap_credits?: number | null | undefined;
   member_used_credits?: number | null | undefined;
   member_remaining_credits?: number | null | undefined;
@@ -1240,8 +1244,11 @@ export interface PlanUsage {
   usedPercent: number;
   /** The earliest expiry of the cycle's grants: an annual plan's monthly grant expires before it renews. */
   resetsAt: string | null;
-  /** The subscription ends when these credits expire, instead of renewing. */
-  ends: boolean;
+  /**
+   * Whether the subscription ends when these credits expire (`true`) instead of resetting (`false`),
+   * or `null` when whether another cycle follows cannot be determined (show only this batch's expiry date).
+   */
+  ends: boolean | null;
   otherCredits: number;
 }
 
@@ -2780,7 +2787,9 @@ export type FileSource =
   /** The avatar of a person on a link preview, by the reference the preview carries (`avatarRef`). */
   | { source: "link-preview-avatar"; ref: string }
   /** A Team Workspace's org icon, at the `icon_hash` its overview names (`revision`). */
-  | { source: "team-icon"; workspace: string; revision: string };
+  | { source: "team-icon"; workspace: string; revision: string }
+  /** A Team Workspace's org icon as any of its members reads it (`orgIconUrl`), at its `orgIconHash` (`revision`). */
+  | { source: "org-icon"; workspace: string; revision: string };
 
 /** A chat file's bytes, and the type the server gave them ("" when none). */
 export interface FileBytes {
@@ -3305,6 +3314,8 @@ export interface TeamAdminPool {
   granted_credits?: number | undefined;
   used_credits?: number | undefined;
   remaining_credits?: number | undefined;
+  expiring_credits?: number | undefined;
+  prepaid_credits?: number | undefined;
   default_member_cap_credits?: number | undefined;
 }
 

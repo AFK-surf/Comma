@@ -108,6 +108,8 @@ func Run(args []string, stdout, stderr io.Writer, env envFunc) int {
 		return rt.wecom(args[1:])
 	case "slack":
 		return rt.slack(args[1:])
+	case "triage":
+		return rt.triage(args[1:])
 	case "meetings":
 		return rt.meetings(args[1:])
 	case "runners":

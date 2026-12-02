@@ -88,6 +88,8 @@ defmodule BridgeForTeamsWeb.RouterTaskPlaceModelTest do
        %{org: org, project: project, router: router} do
     task_agent = SalixAgent.TaskAgent.id(project.salix_group_id)
     sol = %{"kind" => "catalog", "model" => "gpt-6.1-sol", "reasoning_effort" => "high"}
+    # The org's own Profiles run a Task Session's catalog choice.
+    SalixAgent.TestSupport.subscription!(org.salix_tenant_id, "codex")
 
     # Inside Salix: the Task agent's Session for this Task runs the chosen model.
     assert {:ok, %{"created" => true, "conversation_id" => inside}} =
@@ -106,7 +108,7 @@ defmodule BridgeForTeamsWeb.RouterTaskPlaceModelTest do
 
     connect_station(org, project, device_id, %{
       "tasks" => 2,
-      "task_models" => %{"codex" => ["gpt-5.5"]}
+      "task_models" => %{"codex" => ["gpt-5.6-sol"]}
     })
 
     runs_on = %{"kind" => "station", "device_id" => device_id}
@@ -114,7 +116,7 @@ defmodule BridgeForTeamsWeb.RouterTaskPlaceModelTest do
     assert {:ok, %{"created" => true, "conversation_id" => on_station}} =
              create_task(router, %{
                "content" => "Run the benchmark.",
-               "model" => %{"kind" => "runtime", "provider" => "codex", "model" => "gpt-5.5"},
+               "model" => %{"kind" => "runtime", "provider" => "codex", "model" => "gpt-5.6-sol"},
                "runs_on" => runs_on
              })
 
@@ -122,7 +124,7 @@ defmodule BridgeForTeamsWeb.RouterTaskPlaceModelTest do
                      %{device_id: ^device_id, conversation_id: ^on_station, start: start}}
 
     assert start["runtime"] == "codex"
-    assert start["model"] == "gpt-5.5"
+    assert start["model"] == "gpt-5.6-sol"
 
     assert SalixIM.TaskConversationInput.station_worker?(
              task_worker(project, on_station, task_agent)
@@ -131,7 +133,8 @@ defmodule BridgeForTeamsWeb.RouterTaskPlaceModelTest do
 
   test "a catalog model the Organization does not allow is refused and makes no Task",
        %{org: org, project: project, router: router} do
-    allowed = %{"kind" => "catalog", "model" => "gpt-5.5"}
+    allowed = %{"kind" => "catalog", "model" => "gpt-5.6-sol"}
+    SalixAgent.TestSupport.subscription!(org.salix_tenant_id, "codex")
 
     Organization
     |> Repo.get!(org.id)
@@ -151,7 +154,7 @@ defmodule BridgeForTeamsWeb.RouterTaskPlaceModelTest do
              create_task(router, %{"content" => "Draft the plan.", "model" => allowed})
 
     worker = task_worker(project, created, SalixAgent.TaskAgent.id(project.salix_group_id))
-    assert worker["payload"]["session_model"]["model"] == "gpt-5.5"
+    assert worker["payload"]["session_model"]["model"] == "gpt-5.6-sol"
   end
 
   defp create_task(router, params) do

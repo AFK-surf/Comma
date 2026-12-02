@@ -20,6 +20,17 @@ Each invited person must be in the app's availability range.
 After creation, check `lark.list_chat_members` before reporting that everyone joined.
 An unknown result does not prove that creation failed. Do not create a duplicate group.
 
+## Scheduled message watches
+
+Use `compact: true` with `im_api.lark.get_thread_replies`,
+`im_api.lark.get_chat_history`, or `im_api.lark.get_message`.
+Compare `(message_id, update_time, deleted)`. Read list pages newest first.
+If the latest page has no saved anchor, read older pages until you find it.
+A missing anchor or an incomplete response leaves the previous watermark intact.
+Edit detection covers only the latest page of at most 30 messages.
+`source: "local_index"` does not prove edits or deletions.
+Use the [Loop Tasks skill](/.runtime/skills/loop-tasks/SKILL.md) to configure the watch.
+
 ## Message formatting
 
 Pass ordinary Markdown in `lark.send_message.text`. Omit `format`, or use

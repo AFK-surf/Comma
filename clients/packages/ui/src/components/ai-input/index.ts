@@ -17,9 +17,12 @@ export {
 export type {
   AiInputAttachment,
   AiInputAttachmentType,
+  AiInputCaretHandle,
+  AiInputCaretRange,
   AiInputClipboard,
   AiInputProps,
   AiInputSize,
+  AiInputVoicePhase,
 } from "./types";
 export {
   aiInputMenuBrowseItemId,

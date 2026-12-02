@@ -80,8 +80,11 @@ defmodule SalixIM.Provider.OperationRegistry do
     "safety",
     "input_schema",
     "connect_required",
-    "task_payload_params"
+    "task_payload_params",
+    "loop_read"
   ]
+
+  @compact_param SalixIM.Provider.LarkSuite.Message.compact_parameter()
 
   @message_search_schema %{
     "type" => "object",
@@ -996,10 +999,12 @@ defmodule SalixIM.Provider.OperationRegistry do
       "name" => "feishu.get_chat_history",
       "method" => "GET /im/v1/messages?container_id_type=chat",
       "safety" => "read",
+      "loop_read" => true,
       "description" =>
         "Read one bounded page of bot-visible top-level Feishu chat history. This mirrors Slack channel history: it does not automatically expand threads. Use feishu.get_thread_replies for an explicit thread_id. Attachments are metadata only; fetch needed bytes with feishu.fetch_message_resource.",
       "required_params" => ["chat_id"],
       "parameters" => %{
+        "compact" => @compact_param,
         "chat_id" => "Required source chat ID.",
         "start_time" => "Optional inclusive Unix timestamp in seconds.",
         "end_time" => "Optional inclusive Unix timestamp in seconds.",
@@ -1012,6 +1017,7 @@ defmodule SalixIM.Provider.OperationRegistry do
       "name" => "feishu.search_messages",
       "method" => "local Feishu message index",
       "safety" => "read",
+      "loop_read" => true,
       "description" =>
         "One page of indexed Feishu messages from chats this app can read, matching query, newest first, including thread replies. Required query. count default 30, max 200. Continue by passing response_metadata.next_cursor back as cursor. sort is timestamp only (default desc). Matching is case-insensitive substring on message text and content. Juxtaposed terms AND; OR combines AND-groups; -term and -\"phrase\" exclude. Modifiers: from:ou_… (sender open_id) or from:cli_… (app), in:oc_… (chat id), after:YYYY-MM-DD, before:YYYY-MM-DD, has:file, quoted phrases. in: must be a chat id; resolve names with feishu.list_chats. Unsupported syntax errors rather than being ignored. Messages have the same shape as feishu.get_chat_history; attachments are metadata only, fetch bytes with feishu.fetch_message_resource. Sender ids are opaque; resolve with feishu.get_user before naming a person. stale=true means this copy may lag a later change. incomplete.reason=not_synced means older history is not indexed yet, not that there were no matches.",
       "required_params" => ["query"],
@@ -1034,10 +1040,12 @@ defmodule SalixIM.Provider.OperationRegistry do
       "name" => "feishu.get_thread_replies",
       "method" => "GET /im/v1/messages?container_id_type=thread",
       "safety" => "read",
+      "loop_read" => true,
       "description" =>
         "Read one bounded page of a Feishu thread. Attachments are listed as metadata; fetch one with feishu.fetch_message_resource before claiming its content cannot be read.",
       "required_params" => ["thread_id"],
       "parameters" => %{
+        "compact" => @compact_param,
         "thread_id" => "Required source thread ID.",
         "sort_type" => "Optional ByCreateTimeAsc or ByCreateTimeDesc.",
         "page_size" => "Optional page size, default and max 50.",
@@ -1048,10 +1056,14 @@ defmodule SalixIM.Provider.OperationRegistry do
       "name" => "feishu.get_message",
       "method" => "GET /im/v1/messages/:message_id",
       "safety" => "read",
+      "loop_read" => true,
       "description" =>
         "Get and normalize one Feishu message, including attachment metadata. A merged forward (message_type merge_forward) comes with the messages it carries in forwarded_messages, each naming the forward that holds it in upper_message_id.",
       "required_params" => ["message_id"],
-      "parameters" => %{"message_id" => "Required Feishu message ID."}
+      "parameters" => %{
+        "message_id" => "Required Feishu message ID.",
+        "compact" => @compact_param
+      }
     },
     %{
       "name" => "feishu.list_chat_files",

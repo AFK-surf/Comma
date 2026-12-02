@@ -1,3 +1,4 @@
+import { resolveTaskRef } from "@comma/core/chat";
 import type { ChatInlineTask } from "@comma/chat-contract";
 import type { ChatMessage } from "@comma/core/chat";
 import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
@@ -97,8 +98,10 @@ function MessageTaskCard({
   const messages = useCommaMessages();
   const locale = useCommaLocale();
   const adapter = useInlineTaskLinkAdapter();
-  const conversationId = task.conversationId!;
-  const taskGroupId = task.groupId ?? groupId;
+  const { conversationId, groupId: taskGroupId } = resolveTaskRef(
+    { ...task, conversationId: task.conversationId! },
+    groupId
+  );
   const canonical = useTaskSummary(taskGroupId, conversationId);
   const projected = useProductInboxItem(taskGroupId, conversationId);
   const archiveAction = useArchiveAction(taskGroupId, conversationId);

@@ -223,4 +223,50 @@ defmodule BillingCore.FeeControlTest do
 
     assert second.cache_hit == true
   end
+
+  test "decision carries explicit settlement mode when provided" do
+    state = State.new()
+
+    {:ok, default_decision, state} =
+      FeeControl.check(state, %{
+        billing_account_id: "acct_settle",
+        resource_kind: :llm,
+        action: :start,
+        mode: :enforce,
+        estimated_credits: 1,
+        now: 1_000,
+        query_fun: fn ->
+          %{
+            balance_snapshot: 0,
+            account_status: "active",
+            entitlement_mode: :unlimited_metered
+          }
+        end
+      })
+
+    assert default_decision.allowed?
+    assert default_decision.settlement == nil
+
+    {:ok, deduct_decision, _state} =
+      FeeControl.check(state, %{
+        billing_account_id: "acct_settle",
+        resource_kind: :llm,
+        action: :start,
+        mode: :enforce,
+        estimated_credits: 1,
+        settlement: "deduct",
+        now: 1_005,
+        query_fun: fn ->
+          %{
+            balance_snapshot: 0,
+            account_status: "active",
+            entitlement_mode: :unlimited_metered
+          }
+        end
+      })
+
+    refute deduct_decision.allowed?
+    assert deduct_decision.reason == "insufficient_credits"
+    assert deduct_decision.settlement == "deduct"
+  end
 end

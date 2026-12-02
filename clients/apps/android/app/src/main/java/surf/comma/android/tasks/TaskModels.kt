@@ -87,6 +87,8 @@ data class TaskSummary(
     val unsupported: Set<String> = emptySet(),
     /** A Collaborative Task the member hosts: the User ids of the people it was started with; empty for any other. */
     val together: List<String> = emptyList(),
+    /** The Group this Task lives in (may differ from the workspace home Group for an isolated Collaborative Task). */
+    val groupId: String? = null,
 ) {
     val isArchived: Boolean get() = bucket == TaskStatusBucket.ARCHIVED || archivedAt > 0
 

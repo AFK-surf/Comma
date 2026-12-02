@@ -11,6 +11,7 @@ import {
 import { useCommaMessages } from "@comma/i18n/react";
 import { uiClock } from "@comma/ui/clock";
 import { Dialog } from "@comma/ui/components/dialog";
+import { LoadingIndicator } from "@comma/ui/components/LoadingIndicator";
 import { CheckIcon } from "@comma/ui/components/icons";
 import { InputField } from "@comma/ui/components/input";
 import { useEffect, useState } from "react";
@@ -96,17 +97,22 @@ export function CreateTeamWorkspaceDialog({
     };
   }, [call, slug]);
 
-  const slugMessage = {
-    empty: m.workspace_create_slug_auto(),
-    checking: m.workspace_create_slug_checking(),
-    available: m.workspace_create_slug_available(),
-    taken: m.workspace_create_slug_taken(),
-    reserved: m.workspace_create_slug_reserved(),
-    invalid: m.workspace_create_slug_invalid(),
-    unknown: undefined,
-  }[slugStatus];
-  const slugRefused =
-    slugStatus === "taken" || slugStatus === "reserved" || slugStatus === "invalid";
+  // The field says only why a URL is refused; otherwise it keeps one helper line, so it never shifts while typing.
+  const slugError =
+    slugStatus === "taken"
+      ? m.workspace_create_slug_taken()
+      : slugStatus === "reserved"
+        ? m.workspace_create_slug_reserved()
+        : slugStatus === "invalid"
+          ? m.workspace_create_slug_invalid()
+          : undefined;
+  const slugRefused = slugError !== undefined;
+  const slugState =
+    slugStatus === "checking" ? (
+      <LoadingIndicator label={m.workspace_create_slug_checking()} />
+    ) : slugStatus === "available" ? (
+      <CheckIcon aria-hidden="true" className="size-4 text-fg-success-primary" />
+    ) : undefined;
   const trimmedName = name.trim();
   const canSubmit = !pending && trimmedName.length >= TEAM_NAME_MIN && !slugRefused;
 
@@ -160,6 +166,7 @@ export function CreateTeamWorkspaceDialog({
         if (!open) onClose();
       }}
       title={m.workspace_create_title()}
+      description={m.workspace_create_description()}
       actions={[
         {
           label: m.settings_profile_cancel(),
@@ -212,30 +219,17 @@ export function CreateTeamWorkspaceDialog({
             setSlugEdited(next !== "");
             setFormError(undefined);
           }}
-          {...(slugStatus === "available"
-            ? {
-                trailingIcon: (
-                  <CheckIcon
-                    aria-hidden="true"
-                    className="size-4 text-fg-success-primary"
-                  />
-                ),
-              }
-            : {})}
-          {...(slugMessage === undefined
-            ? {}
-            : slugRefused
-              ? { errorMessage: slugMessage }
-              : { hint: slugMessage })}
+          {...(slugState ? { trailingIcon: slugState } : {})}
+          {...(slugError
+            ? { errorMessage: slugError }
+            : { hint: m.workspace_create_slug_hint() })}
         />
+        {formError ? (
+          <p className="text-sm text-error-primary" role="alert">
+            {formError}
+          </p>
+        ) : null}
       </div>
-      {formError ? (
-        <p className="text-xs text-error-primary" role="alert">
-          {formError}
-        </p>
-      ) : (
-        <p className="text-xs text-quaternary">{m.workspace_create_footnote()}</p>
-      )}
     </Dialog>
   );
 }

@@ -33,6 +33,30 @@ defmodule SalixAgent.ExplicitTurnOutcomeTest do
     end
   end
 
+  defmodule QuietOwner do
+    @moduledoc false
+    @behaviour SalixAgent.Loops.TaskOwner
+
+    @impl true
+    def loop_wake(_loop, _payload, _source_id), do: {:error, :task_owner_unavailable}
+
+    @impl true
+    def loop_ended(_loop, _fact), do: :ok
+
+    @impl true
+    def loop_worker(_loop), do: {:error, :task_owner_unavailable}
+
+    @impl true
+    def loop_quiet(loop, agent_id, session_id, source_ids) do
+      SystemsRuntime.Proc.send(
+        SystemsRuntime.PersistentTerm.get({__MODULE__, :owner}),
+        {:task_loop_quiet, loop, agent_id, session_id, source_ids}
+      )
+
+      {:ok, 1}
+    end
+  end
+
   setup do
     SalixAgent.TestSupport.stop_all_agents()
     SalixAgent.TestSupport.reset_session_work!()
@@ -181,6 +205,64 @@ defmodule SalixAgent.ExplicitTurnOutcomeTest do
     deliver!(agent_id, "turn-outcome:after-silence", "next")
     {llm_pid, _messages, _tools} = await_request!()
     assert_received {:no_reply, ["turn-outcome:silence"]}
+    SystemsRuntime.Proc.send(llm_pid, {:explicit_turn_llm_response, end_turn("finish-after")})
+    await_settled!(agent_id)
+  end
+
+  # A Worker that checked a Loop run and had nothing to report settles the
+  # wake silently, and the Task's owner records it through the Loop's port
+  # (`SalixAgent.Loops.TaskOwner.quiet/4`), not through telemetry. Only an
+  # activation that held nothing but wakes of that Task's Loop reaches it.
+  test "a silent end_turn reports a quiet run only for an activation of its Loop wakes", %{
+    agent_id: agent_id
+  } do
+    previous_owner = SystemsRuntime.get_env(:salix_agent, :loop_task_owner_mod)
+    SystemsRuntime.put_env(:salix_agent, :loop_task_owner_mod, QuietOwner)
+    SystemsRuntime.PersistentTerm.put({QuietOwner, :owner}, SystemsRuntime.Proc.self())
+
+    on_exit(fn ->
+      SystemsRuntime.PersistentTerm.erase({QuietOwner, :owner})
+      put_or_delete_env(:salix_agent, :loop_task_owner_mod, previous_owner)
+    end)
+
+    origin = %{
+      "provider" => "loop",
+      "loop_id" => "lop1_quiet",
+      "conversation_kind" => "agent_task",
+      "conversation_id" => "cnv1_quiet_task",
+      "agent_group_id" => "grp1_quiet_task"
+    }
+
+    assert {:ok, :created} =
+             SalixAgent.deliver(
+               agent_id,
+               %{
+                 content: "Background loop run",
+                 session_id: @session_id,
+                 role: "user",
+                 trusted_origin: origin,
+                 created_at: SystemsClock.system_time(:second)
+               },
+               source_message_id: "loop:lop1_quiet:run-1"
+             )
+
+    respond!(silent_end_turn("finish-quiet-run"))
+    await_settled!(agent_id)
+
+    deliver!(agent_id, "turn-outcome:quiet-person", "nothing to add")
+    respond!(silent_end_turn("finish-quiet-person"))
+    await_settled!(agent_id)
+
+    # The Round reports before it ends, so the next activation's request follows it.
+    deliver!(agent_id, "turn-outcome:after-quiet", "next")
+    {llm_pid, _messages, _tools} = await_request!()
+
+    assert_received {:task_loop_quiet,
+                     %{"group_id" => "grp1_quiet_task", "conversation_id" => "cnv1_quiet_task"},
+                     ^agent_id, @session_id, ["loop:lop1_quiet:run-1"]}
+
+    refute_received {:task_loop_quiet, _loop, _agent_id, _session_id, _source_ids}
+
     SystemsRuntime.Proc.send(llm_pid, {:explicit_turn_llm_response, end_turn("finish-after")})
     await_settled!(agent_id)
   end
@@ -632,6 +714,11 @@ defmodule SalixAgent.ExplicitTurnOutcomeTest do
 
   defp end_turn(id),
     do: {:assistant, "", [%{id: id, name: "end_turn", args: %{"outcome" => "done"}}]}
+
+  defp silent_end_turn(id),
+    do:
+      {:assistant, "",
+       [%{id: id, name: "end_turn", args: %{"outcome" => "done", "no_reply" => true}}]}
 
   defp responses_end_turn(id) do
     end_turn(id)

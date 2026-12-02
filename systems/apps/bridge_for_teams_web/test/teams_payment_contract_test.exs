@@ -198,6 +198,43 @@ defmodule BridgeForTeamsWeb.TeamsPaymentContractTest do
     assert {:ok, 100} = TeamsAccess.check(org.billing_account_id)
     assert {:ok, %{pool: pool}} = BillingCore.TeamWorkspacePools.get_org_usage_snapshot(org.id)
     assert pool.granted_credits == 100 * 80_000_000
+    assert pool.cft_shares_pool == true
+
+    # New paid CFT signup does not issue bridge_platform_unlimited; CFT shares ba_team_pool_<org>.
+    %{rows: [[unlimited_count]]} =
+      Ecto.Adapters.SQL.query!(
+        BillingCore.Repo,
+        """
+        SELECT count(*)
+        FROM credit_grants
+        WHERE billing_account_id = $1
+          AND package_code = 'bridge_platform_unlimited'
+        """,
+        [org.billing_account_id]
+      )
+
+    assert unlimited_count == 0
+
+    assert {:ok, decision} =
+             BillingCore.FeeControl.authorize(%BillingCore.FeeControl.Request{
+               billing_account_id: org.billing_account_id,
+               provider: "runtime",
+               sku: "llm",
+               resource_kind: :llm,
+               action: :start,
+               mode: :enforce,
+               estimated_credits: 1_000,
+               balance_snapshot: 0
+             })
+
+    assert decision.allowed? == true
+    assert decision.entitlement_mode == :metered
+    assert decision.balance_snapshot == 100 * 80_000_000
+
+    assert {:ok, summary} = BridgeForTeams.Billing.org_billing_summary(org.id)
+    assert summary.cft_shares_pool == true
+    assert summary.entitlement_mode == "metered"
+    assert summary.current_credits == 100 * 80_000_000
   end
 
   test "paid term survives cancellation, expires, and a confirmed renewal restores access", %{

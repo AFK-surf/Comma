@@ -13,8 +13,108 @@ defmodule CommaWeb.RecommendationGoogleMemberSource do
   @promotions "in:inbox category:promotions newer_than:7d"
   @spam "in:spam newer_than:7d"
   @window 15
+  @sent_window 25
+  @sent_query "in:sent newer_than:30d"
   @promo_window 5
   @junk 10
+
+  @doc """
+  Bounded metadata read of the member's own sent Gmail messages of the last 30
+  days (`in:sent newer_than:30d`), newest per thread first, for portrait
+  enrichment. Uses `format=metadata` (Subject/To headers + snippet) to stay
+  lightweight and read-only.
+  """
+  def own_sent_messages(request, _now) do
+    list_url =
+      @gmail <>
+        "/messages?" <> URI.encode_query(%{"q" => @sent_query, "maxResults" => @sent_window})
+
+    [profile, listed] =
+      RecommendationMemberRead.map([@gmail <> "/profile", list_url], &request.("GET", &1, []), 2)
+
+    with {:ok, %{"emailAddress" => email}} when is_binary(email) and email != "" <- profile,
+         {:ok, listed} when is_map(listed) <- listed do
+      items =
+        listed
+        |> Map.get("messages", [])
+        |> List.wrap()
+        |> Enum.filter(&(is_map(&1) and valid_id?(&1["id"])))
+        |> Enum.uniq_by(& &1["id"])
+        |> Enum.take(@sent_window)
+        |> RecommendationMemberRead.map(
+          &request.(
+            "GET",
+            @gmail <>
+              "/messages/" <>
+              &1["id"] <>
+              "?format=metadata&metadataHeaders=Subject&metadataHeaders=To&metadataHeaders=Date",
+            []
+          ),
+          8
+        )
+        |> Enum.flat_map(fn
+          {:ok, message} when is_map(message) -> sent_mail_item(message, email)
+          _ -> []
+        end)
+        |> Enum.sort_by(&elem(&1, 0), :desc)
+        |> Enum.uniq_by(&elem(&1, 1))
+        |> Enum.map(&elem(&1, 2))
+
+      {:ok, items, %{"provider_mailbox" => email}}
+    else
+      {:error, _} = error -> error
+      _ -> {:error, :invalid_provider_response}
+    end
+  end
+
+  defp sent_mail_item(message, email) do
+    labels = if is_list(message["labelIds"]), do: message["labelIds"], else: []
+
+    if valid_id?(message["id"]) and "SENT" in labels and
+         Enum.all?(~w(SPAM TRASH DRAFT), &(&1 not in labels)) do
+      headers =
+        Map.new(
+          List.wrap(get_in(message, ["payload", "headers"])),
+          &{String.downcase(&1["name"] || ""), &1["value"]}
+        )
+
+      subject = clean_sent_text(headers["subject"], 160)
+      to = clean_sent_text(headers["to"], 160)
+      snippet = clean_sent_text(message["snippet"], 200)
+
+      if subject == "" and snippet == "" do
+        []
+      else
+        thread_key =
+          if is_binary(message["threadId"]) and message["threadId"] != "",
+            do: message["threadId"],
+            else: message["id"]
+
+        item =
+          %{
+            "app" => "Gmail",
+            "subject" => subject,
+            "to" => to,
+            "snippet" => snippet,
+            "sentAt" => timestamp(message["internalDate"]),
+            "url" =>
+              "https://mail.google.com/mail/?authuser=" <>
+                URI.encode_www_form(email) <> "#sent/" <> message["id"]
+          }
+          |> Map.reject(fn {_k, v} -> v in [nil, ""] end)
+
+        [{internal_ms(message), thread_key, item}]
+      end
+    else
+      []
+    end
+  end
+
+  defp clean_sent_text(value, max_chars) when is_binary(value) do
+    value |> String.replace(~r/\s+/u, " ") |> String.trim() |> String.slice(0, max_chars)
+  end
+
+  defp clean_sent_text(_value, _max_chars), do: ""
 
   # Recent inbox mail delivered to the member's mailbox (including shared
   # aliases and groups), read or not. Provider importance and social

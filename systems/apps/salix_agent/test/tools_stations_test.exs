@@ -24,12 +24,21 @@ defmodule SalixAgent.ToolsStationsTest do
     @impl true
     def list(ctx) do
       SystemsRuntime.Proc.send(SystemsRuntime.Proc.self(), {:station_list, ctx})
-      {:ok, [%{"id" => String.duplicate("ab", 32), "name" => "Studio Mac", "online" => true}]}
+
+      SystemsRuntime.get_env(
+        :salix_agent,
+        :fake_stations_list,
+        {:ok, [%{"id" => String.duplicate("ab", 32), "name" => "Studio Mac", "online" => true}]}
+      )
     end
 
     @impl true
-    def stillfail_stations(_ctx),
-      do: {:ok, SystemsRuntime.get_env(:salix_agent, :fake_stillfail_stations, [])}
+    def stillfail_stations(_ctx) do
+      case SystemsRuntime.get_env(:salix_agent, :fake_stillfail_stations, []) do
+        {:error, _} = error -> error
+        list -> {:ok, list}
+      end
+    end
 
     @impl true
     def call(ctx, station_id, op, args) do
@@ -107,6 +116,38 @@ defmodule SalixAgent.ToolsStationsTest do
     for tool <-
           ~w(im_api.internal.station_task.list im_api.internal.usage.query im_api.internal.task.create),
         do: assert(note =~ tool)
+
+    # A directory failure surfaces stillfail_stations_unavailable alongside the roster
+    # rather than silently pretending none are connected.
+    SystemsRuntime.put_env(
+      :salix_agent,
+      :fake_stillfail_stations,
+      {:error, {:stillfail_directory_unavailable, :db_down}}
+    )
+
+    assert %{
+             "stations" => [^station],
+             "stillfail_stations_unavailable" => unavailable
+           } = Jason.decode!(Stations.list(%{}, @ctx))
+
+    assert unavailable =~ "could not be checked"
+    refute unavailable =~ "db_down"
+
+    # Non-member / roster-unavailable branch also surfaces stillfail_stations_unavailable.
+    SystemsRuntime.put_env(:salix_agent, :fake_stations_list, {:error, :not_member})
+
+    try do
+      assert %{
+               "stations" => [],
+               "stations_unavailable" => _,
+               "stillfail_stations_unavailable" => non_member_unavailable
+             } = Jason.decode!(Stations.list(%{}, @ctx))
+
+      assert non_member_unavailable =~ "could not be checked"
+      refute non_member_unavailable =~ "db_down"
+    after
+      SystemsRuntime.delete_env(:salix_agent, :fake_stations_list)
+    end
   end
 
   test "a station tool pointed at a still.fail station says how to reach it instead" do

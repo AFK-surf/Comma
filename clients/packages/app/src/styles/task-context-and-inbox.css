@@ -1,0 +1,388 @@
+/* The source context card: the task the row starts, then the quoted source
+   words as its evidence under a quote rule, then the source they come from. */
+.comma-hover-card.comma-recommendation-source-detail-card {
+  width: 400px;
+  max-width: calc(100vw - var(--spacing-xl) * 2);
+  padding: var(--spacing-md);
+}
+.comma-recommendation-source-scroll {
+  max-height: min(480px, 60vh);
+}
+.comma-recommendation-source-card {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: var(--spacing-md);
+  font-size: var(--text-sm);
+  line-height: var(--text-sm--line-height);
+}
+.comma-recommendation-task-objective {
+  margin: 0;
+  color: var(--color-text-primary);
+  font-weight: var(--font-weight-medium);
+}
+/* The quoted context previews at most four lines, wrapped lines included. */
+.comma-recommendation-source-detail {
+  display: -webkit-box;
+  overflow: hidden;
+  margin: 0;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 4;
+  line-clamp: 4;
+  border-inline-start: var(--spacing-xxs) solid var(--color-border-primary);
+  padding-inline-start: var(--spacing-md);
+  color: var(--color-text-tertiary);
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+/* Each source line is its own block; a wrapped list item hangs off its bullet. */
+.comma-recommendation-source-line {
+  display: block;
+}
+.comma-recommendation-source-line[data-list-item="true"] {
+  position: relative;
+  padding-inline-start: var(--spacing-lg);
+}
+.comma-recommendation-source-line[data-list-item="true"]::before {
+  position: absolute;
+  inset-inline-start: var(--spacing-xxs);
+  content: "•";
+}
+/* A link or mention in the quote is set in the words' own colour, not as a
+   chip. A link is underlined, as in message Markdown, and is an anchor, so a
+   long one wraps with its line. */
+.comma-recommendation-source-detail .comma-recommendation-context-link {
+  display: inline;
+  border-radius: 0;
+  background: none;
+  color: inherit;
+  padding: 0;
+  font: inherit;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.comma-recommendation-source-detail a.comma-recommendation-context-link {
+  text-decoration-line: underline;
+  text-decoration-color: color-mix(in srgb, currentColor 45%, transparent);
+  text-decoration-thickness: var(--border-width-default);
+  text-underline-offset: var(--spacing-xxs);
+}
+.comma-recommendation-source-detail a.comma-recommendation-context-link:hover {
+  background: none;
+  text-decoration-color: currentColor;
+}
+/* A mentioned person stands out from the quoted words, as Slack sets them. */
+.comma-recommendation-source-detail .comma-recommendation-context-link[data-mention] {
+  color: var(--color-text-primary);
+  font-weight: var(--font-weight-medium);
+}
+.comma-recommendation-source-origin {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: var(--spacing-xs);
+  color: var(--color-text-quaternary);
+  font-size: var(--text-xs);
+  line-height: var(--text-xs--line-height);
+}
+.comma-recommendation-source-origin-mark {
+  display: inline-grid;
+  width: var(--spacing-xl);
+  height: var(--spacing-xl);
+  flex: 0 0 auto;
+  place-items: center;
+}
+.comma-recommendation-source-origin-mark svg,
+.comma-recommendation-source-origin-mark img {
+  width: 100%;
+  height: 100%;
+}
+.comma-recommendation-source-origin-name {
+  overflow: hidden;
+  min-width: 0;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Widgets use the full conversation width and have their own visual shell. */
+.comma-chat-message-assistant[data-widget],
+.comma-chat-assistant-response-body[data-widget] {
+  width: 100%;
+  max-width: 100%;
+}
+.comma-chat-widget {
+  width: 100%;
+  min-width: 0;
+  margin-block: var(--spacing-md);
+}
+.comma-chat-assistant-response-body[data-widget] .markdown-stream-bubble {
+  max-width: min(var(--comma-chat-agent-bubble-max-width), 100%);
+}
+
+/* The fix for a funding stop, under the status line that names it. */
+/* A Task's model that cannot start, as one card in its chat
+   (TaskRunBlockedCard): why, then the model to switch to and the switch on
+   one line, the picker taking what the button leaves. */
+.comma-task-run-blocked-row {
+  margin: var(--spacing-md) 0;
+}
+
+/* Copy over controls: the icon stays with the title line, not the middle. */
+.comma-task-run-blocked {
+  align-items: flex-start;
+}
+
+.comma-task-run-blocked-choice {
+  display: flex;
+  width: 100%;
+  flex-direction: column;
+  gap: var(--spacing-sm);
+  margin-top: var(--spacing-sm);
+}
+
+.comma-task-run-blocked-controls {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: var(--spacing-md);
+}
+
+.comma-chat-funding-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--spacing-md);
+  margin-top: var(--spacing-sm);
+}
+
+.comma-chat-suggestions {
+  min-width: 0;
+}
+
+.comma-chat-suggestion {
+  flex: none;
+  max-width: 450px;
+  border: 0;
+  border-radius: var(--radius-full);
+  background: var(--color-markdown-bg-message);
+  padding: var(--spacing-xs) var(--spacing-lg);
+  color: var(--color-markdown-text-primary);
+  font-size: var(--text-sm);
+  line-height: var(--text-sm--line-height);
+  text-align: start;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow: hidden;
+  cursor: pointer;
+  /* Each capsule reveals just after the one before it, so the row reads left
+     to right instead of appearing as one block. */
+  animation: comma-chat-suggestion-reveal var(--motion-duration-reveal-item)
+    var(--motion-easing-smooth-out) backwards;
+  animation-delay: calc(
+    var(--comma-chat-suggestion-index, 0) * var(--motion-duration-reveal-stagger)
+  );
+  transition:
+    background-color var(--motion-duration-feedback-out) var(--motion-easing-smooth-out),
+    color var(--motion-duration-feedback-out) var(--motion-easing-smooth-out),
+    scale var(--motion-duration-feedback-out) var(--motion-easing-smooth-out);
+}
+
+/* The token set has no hover step for markdown/bg-message, and borrowing one
+   from another background family inverts between light and dark. Layer the
+   markdown surface's own hover veil over the capsule fill instead — it is
+   already defined as a darkening in light mode and a lightening in dark. */
+.comma-chat-suggestion:hover {
+  background-image: linear-gradient(
+    var(--color-markdown-image-hover),
+    var(--color-markdown-image-hover)
+  );
+}
+
+.comma-chat-suggestion[data-pressed] {
+  scale: var(--motion-scale-tactile-pressed);
+  transition-duration: var(--motion-duration-feedback-in);
+}
+
+.comma-chat-suggestion[data-focus-visible] {
+  outline: none;
+  box-shadow: var(--shadow-focus-gray);
+}
+
+@keyframes comma-chat-suggestion-reveal {
+  from {
+    opacity: 0;
+    scale: var(--motion-scale-reveal-item);
+    translate: var(--spacing-md) 0;
+  }
+}
+
+/* A suggestion never makes the empty compact editor wrap. Drafts still wrap. */
+.comma-chat-composer .ai-input-rich-editor:empty::before {
+  display: block;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+/* A request opened in the Inbox's detail pane: the Task it would become,
+   behind a blur until the owner makes it one. The blur thickens towards the
+   card so the card sits on a quiet ground where the message box would be. */
+.comma-inbox-request-preview {
+  position: relative;
+  display: flex;
+  min-height: 0;
+  flex: 1;
+  flex-direction: column;
+  overflow: hidden;
+  pointer-events: none;
+  user-select: none;
+}
+
+.comma-inbox-request-preview::after {
+  position: absolute;
+  inset: 0;
+  content: "";
+  background: linear-gradient(
+    to bottom,
+    color-mix(in oklch, var(--color-main-panel-bg) 15%, transparent),
+    color-mix(in oklch, var(--color-main-panel-bg) 65%, transparent)
+  );
+  -webkit-backdrop-filter: blur(var(--blur-md));
+  backdrop-filter: blur(var(--blur-md));
+}
+
+/* An invitation's Task (`Invitations.tsx`) behind a thicker blur than a request's: its words over it are read. */
+.comma-invitation-preview::after {
+  -webkit-backdrop-filter: blur(var(--blur-lg));
+  backdrop-filter: blur(var(--blur-lg));
+}
+
+.comma-inbox-request-reply {
+  position: relative;
+  display: flex;
+  max-width: 500px;
+  flex-direction: column;
+  gap: var(--spacing-md);
+  border-radius: 20px;
+  background: var(--color-markdown-bg-message);
+  padding: 10px 13px;
+  color: var(--color-text-primary);
+  font-size: var(--text-sm);
+  line-height: var(--text-sm--line-height);
+}
+
+.comma-inbox-request-reply p {
+  margin: 0;
+}
+
+.comma-inbox-request-reply-avatar {
+  position: absolute;
+  top: 0;
+  left: calc(-1 * var(--comma-chat-avatar-gutter));
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  background: var(--color-bg-quaternary);
+}
+
+/* The Task made from a request comes into focus where its blurred preview
+   was: the swap of the two conversations happens under the blur, which then
+   lifts. Its header, the same title before and after, stays still. Once, on
+   the Task's arrival. */
+.comma-inbox-detail-pane[data-launch="true"]
+  .comma-chat-route
+  > :not(.comma-chat-header) {
+  animation: comma-inbox-task-launch 320ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+:root[data-comma-reduced-motion="true"]
+  .comma-inbox-detail-pane[data-launch="true"]
+  .comma-chat-route
+  > :not(.comma-chat-header) {
+  animation-name: comma-inbox-task-fade;
+  animation-duration: 200ms;
+}
+
+@keyframes comma-inbox-task-launch {
+  from {
+    opacity: 0.6;
+    filter: blur(var(--blur-md));
+  }
+}
+
+@keyframes comma-inbox-task-fade {
+  from {
+    opacity: 0;
+  }
+}
+
+/* A face of an AvatarStack (`AvatarStack.tsx`) growing in or shrinking away. Its slot's width and overlap follow
+   the same --face-presence as its scale, so the faces beside it slide to make room instead of jumping. It keeps the
+   whole scale range, and its opacity follows its scale: 0 at half its size or less, 1 at full size. A transition, so
+   a face put back while it shrinks grows back from where it is. */
+@property --face-presence {
+  syntax: "<number>";
+  inherits: true;
+  initial-value: 1;
+}
+
+.comma-face-presence {
+  --face-presence: 1;
+  display: flex;
+  flex: none;
+  justify-content: center;
+  width: calc(var(--face-size) * var(--face-presence));
+  margin-inline-start: calc(var(--face-overlap) * var(--face-presence));
+  /* A plain ease-out: a steeper one passes half size, where the face is gone, within a frame or two. */
+  transition: --face-presence var(--motion-duration-spatial-move)
+    var(--motion-easing-calm-out);
+}
+
+.comma-face-presence > * {
+  flex: none;
+  transform: scale(var(--face-presence));
+  opacity: clamp(0, calc((var(--face-presence) - 0.5) * 2), 1);
+}
+
+.comma-face-presence[data-phase="entering"] {
+  @starting-style {
+    --face-presence: 0;
+  }
+}
+
+.comma-face-presence[data-phase="leaving"] {
+  --face-presence: 0;
+  pointer-events: none;
+  /* It shrinks in view for the first half of its time, then makes room: eased in and out, so the first half shows. */
+  transition-timing-function: var(--motion-easing-calm-in-out);
+}
+
+/* A Task's member list shows a row's actions (⋯) on the row under the pointer, or holding focus or its open menu,
+   so a list of people reads as people. Hidden, they take no room: they sit over the row's end, so every row's word
+   (Host, Pending) lines up at the same edge. Where nothing hovers (touch), they always
+   show, in the row. */
+@media (hover: hover) {
+  .comma-member-row {
+    position: relative;
+  }
+
+  .comma-member-row-actions {
+    position: absolute;
+    inset-inline-end: 0;
+  }
+
+  /* Shown, the actions take the word's place rather than covering half of it. */
+  .comma-member-row:is(:hover, :focus-within, :has([aria-expanded="true"])):has(
+      .comma-member-row-actions
+    )
+    .comma-member-row-word {
+    visibility: hidden;
+  }
+
+  .comma-member-row:not(:hover, :focus-within, :has([aria-expanded="true"]))
+    .comma-member-row-actions {
+    opacity: 0;
+    pointer-events: none;
+  }
+}

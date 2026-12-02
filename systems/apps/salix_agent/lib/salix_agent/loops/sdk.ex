@@ -6,15 +6,27 @@ defmodule SalixAgent.Loops.Sdk do
   constraints, the handle model and the host capability contract
   (docs/salix/tasks-background-execution.md, "Background loops").
 
-  This is an interface contract, not a template: it ships no runnable
-  program beyond the ten-line shape every Loop has anyway. The header is
-  the binary's own, so the guide can never drift from what `loop.build`
-  compiles.
+  The guide describes the timed reference in the built-in loop-tasks skill
+  and includes a buildable event Loop example. The header comes
+  from the same binary that runs `loop.build`.
   """
 
   alias SalixAgent.Loops.Host
 
   @header_key {__MODULE__, :header}
+
+  @example ~S"""
+  #include "spinfoam.h"
+  SF_MAIN sf_i64 main(void) {
+    for (;;) {
+      sf_handle event = sf_event_next(60000);
+      if (event == SF_TIMEOUT) continue;
+      if (event < 0) return event == SF_CLOSED ? 0 : event;
+      /* Process the event, then acknowledge its event_id with loop.ack. */
+      sf_drop(event);
+    }
+  }
+  """
 
   @guide """
   # Writing a background Loop
@@ -26,20 +38,11 @@ defmodule SalixAgent.Loops.Sdk do
   paused, or is deleted; it survives node moves and restarts by reloading
   from its last checkpoint.
 
-  ## Shape
-
-      #include "spinfoam.h"
-      SF_MAIN sf_i64 main(void) {
-        for (;;) {
-          /* wait */ sf_sleep_ms(60000);            /* or sf_event_next(timeout) */
-          /* check */ ...                           /* read config, call a read tool */
-          /* wake  */ sf_host_call("agent.notify", args, 10000);
-        }
-      }
+  ## Entry point
 
   * The entry point is `SF_MAIN sf_i64 main(void)`. Returning stops the
-    Loop: it becomes `paused(exited)` with the return value as exit code
-    and the Session is told once. A long-running watch never returns.
+    Loop. It becomes `paused(exited)` with the return value as exit code.
+    The Session receives one exit notice.
   * A fault (bad handle, out-of-bounds access, trap) reloads the Loop from
     its checkpoint at most three times an hour, then it is `failed`.
 
@@ -100,8 +103,10 @@ defmodule SalixAgent.Loops.Sdk do
   * `sf_config()` returns the object given to `loop.create` plus
     `loop_id`, `incarnation` and `state`: the last `loop.state.put` value,
     or null on the first load. Read what you need, then `sf_drop` it.
-  * Checkpoint deliberately: put only what a fresh incarnation needs to
-    continue (a cursor, a last-seen value, a counter). At most 16 KiB.
+  * Keep the source watermarks and one pending wake in the checkpoint
+    (at most 16 KiB). Keep any consecutive failure count with its source
+    watermark. The host owns `next_run_at`. Keep the current due time in
+    guest memory.
 
   ## Host capabilities
 
@@ -122,12 +127,12 @@ defmodule SalixAgent.Loops.Sdk do
   | any external environment tool (`env.exec`, `env.copy`, `env.process_list/tail/write`, `env.computer_use`, `env.android`, `device.list`, `device.get`) | that tool's arguments | the same envelope; `content` is the tool's JSON text (for `env.exec`: `exit_code`, `stdout`, `stderr`) |
   | any SSH tool (`ssh.*`) | that tool's arguments from `help ssh` | the same envelope. Parse `content` as JSON for the SSH result. |
   | `decide` | `{"state", "questions"}` as in `help decide` | the tool envelope; parse `content` as JSON and check `error` before reading `answers` |
-  | `web.http_request` | `{"url", "method", "headers", "query", "body", "credential_env", "timeout_ms"}` as in the tool schema | the same envelope; `content` is the JSON text `{"status", "ok", "headers", "body" or "body_text", "truncated", "duration_ms"}` |
+  | `web.http_request` | `{"url", "method", "headers", "query", "body", "credential_env", "timeout_ms", "max_response_bytes"}` as in the tool schema | the same envelope; `content` is the JSON text `{"status", "ok", "headers", "body" or "body_text", "truncated", "duration_ms"}` |
 
   * `agent.notify` wakes this Session with a message that starts with the
     Loop's name. A wake is deduplicated by `dedup_key`: use one stable key
-    per condition (`"cpu-high"`), a fresh key per distinct occurrence
-    (`"build-<id>"`); a call without `dedup_key` returns `SF_HOST_ERROR`.
+    per distinct source occurrence (`"<source>:<window_or_seq>:<digest>"`).
+    Reuse the key when you retry that occurrence.
     Budget: 6 wakes per 10 minutes; past it the call
     returns `SF_HOST_ERROR`, and an hour of continuous limiting pauses the
     Loop with reason `budget`. Notify on state changes, never on every
@@ -222,39 +227,38 @@ defmodule SalixAgent.Loops.Sdk do
     its config so the program decides which environment it reaches. Output
     is bounded to 16 KiB per call: tail or filter in the command itself.
 
-  ## Minimal example: poll a read tool, wake once per change
+  ## Timed reference example
 
-      #include "spinfoam.h"
-      static const char QUERY[] = "{\\"path\\":\\"/status.md\\"}";
-      static const char WAKE[]  = "{\\"content\\":\\"status.md changed\\",\\"dedup_key\\":\\"status-changed\\"}";
-      SF_MAIN sf_i64 main(void) {
-        sf_i64 last = -1;
-        for (;;) {
-          sf_handle q = sf_json_parse(QUERY, sizeof(QUERY) - 1);
-          sf_handle r = sf_host_call("fs.read_file", q, 20000);
-          sf_drop(q);
-          if (r == SF_DENIED) return 2;            /* not a loop capability: stop */
-          if (r >= 0) {
-            sf_handle c = sf_json_get(r, "content");
-            sf_i64 len = sf_bytes_len(c);
-            sf_drop(c);
-            sf_drop(r);
-            if (last >= 0 && len != last) {
-              sf_handle w = sf_json_parse(WAKE, sizeof(WAKE) - 1);
-              sf_handle a = sf_host_call("agent.notify", w, 10000);
-              if (a >= 0) sf_drop(a);
-              sf_drop(w);
-            }
-            last = len;
-          }
-          sf_sleep_ms(300000);
-        }
-      }
+  Read `/.runtime/skills/loop-tasks/SKILL.md` for the config. A standard
+  poll, command, or report uses the reference without changing its C code.
 
-  Build it with `loop.build` (which writes the ELF to `/loops/main.elf` in
-  your workspace, or the `path` you give), then `loop.create` with
-  `path: "/loops/main.elf"`. The Loop records that file's hash; keep the
-  file while the Loop exists.
+  Call `loop.build(source_path: "/.runtime/skills/loop-tasks/scripts/poll.c", path: ...)`.
+  Pass the ELF path and JSON `config` to `loop.create`. For a Loop Task
+  the host already has the cadence. Keep the ELF file while the Loop exists.
+
+  On startup call `loop.next_run({})`. Advance each finished window with
+  `loop.next_run({"after_ms": due})`. Skip the checkpoint write when all
+  source watermarks and health stay the same.
+
+  Save all changes for the window in one pending wake. Use
+  `poll:<due>:<payload_fnv64>` as its deduplication key. After `queued`
+  or `duplicate`, commit the watermarks and clear the pending wake.
+  Replay a pending wake with the same key before reading more data.
+  Include the task action, target, source locator, change locator and
+  next action. A fresh Worker can act from the wake body.
+
+  Keep the old cursor on an unverified error or a truncated guest envelope.
+  A confirmed conversation range gap wakes the Worker to backfill and
+  resets the cursor to the current tail after the wake is accepted. An HTTP
+  response capped by `max_response_bytes` can still verify a complete
+  version within that prefix. After three consecutive unverified windows
+  by default, include one fault notice in the batch. Read from the old
+  cursor on recovery.
+
+  ## Event Loop skeleton
+
+  ```c
+  #{@example}```
 
   # spinfoam.h (the header loop.build compiles against)
   """
@@ -282,21 +286,9 @@ defmodule SalixAgent.Loops.Sdk do
     "## Target constraints" <> sections
   end
 
-  @doc "The guide's example program as compilable C, so tests keep it honest."
+  @doc "The guide's event Loop skeleton as compilable C."
   @spec example_program() :: String.t()
-  def example_program do
-    [_, rest] =
-      String.split(@guide, "## Minimal example: poll a read tool, wake once per change\n\n",
-        parts: 2
-      )
-
-    [code, _] = String.split(rest, "\n\nBuild it with", parts: 2)
-
-    code
-    |> String.split("\n")
-    |> Enum.map_join("\n", &String.replace_prefix(&1, "    ", ""))
-    |> Kernel.<>("\n")
-  end
+  def example_program, do: @example
 
   @doc "The exact `spinfoam.h` of the pinned binary on this node, cached."
   @spec header() :: {:ok, String.t()} | {:error, term()}

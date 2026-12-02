@@ -16,6 +16,22 @@ defmodule BridgeForTeams.AgentsTest do
     end
   end
 
+  defmodule BYOKProvider do
+    def complete(_messages, _tools, %{"base_url" => base_url}) do
+      {:final, base_url, %{"usage" => %{"prompt_tokens" => 10}}}
+    end
+  end
+
+  defmodule SyncBillingMetering do
+    alias BillingCore.LLMMetering
+
+    defdelegate before_llm_call(fact), to: LLMMetering
+
+    def after_llm_call(fact) do
+      LLMMetering.deliver(LLMMetering.usage_row(fact), Map.put(fact, :typed_sink, TypedSinkFake))
+    end
+  end
+
   setup do
     ensure_billing_repo_started()
     prev_fee_sink = SystemsRuntime.get_env(:billing_core, :fee_control_typed_sink)
@@ -363,6 +379,96 @@ defmodule BridgeForTeams.AgentsTest do
              Agents.deliver(agent, %{"content" => "subscription"},
                source_message_id: "pool-no-credits:#{agent.id}"
              )
+  end
+
+  @tag :byok
+  test "CFT Swarm dispatch uses the organization's API key and OpenRouter at zero pool balance",
+       %{org: org, project: project} do
+    alias BillingCore.TeamWorkspacePools
+    alias SalixAgent.{AccountPool, AgentModel, Control, LLM}
+
+    revoke_default_entitlement(org.billing_account_id)
+
+    assert {:ok, %{pool_billing_account_id: pool_id}} =
+             TeamWorkspacePools.ensure_pool(org.id, org.billing_account_id)
+
+    assert {:ok, %{current_credits: 0, cft_shares_pool: true}} =
+             BridgeForTeams.Billing.org_billing_summary(org.id)
+
+    previous_llm = SystemsRuntime.get_env(:salix_agent, :llm)
+    previous_metering = SystemsRuntime.get_env(:salix_agent, :llm_metering_mod)
+    SystemsRuntime.put_env(:salix_agent, :llm, BYOKProvider)
+    SystemsRuntime.put_env(:salix_agent, :llm_metering_mod, SyncBillingMetering)
+
+    on_exit(fn ->
+      restore_env(:salix_agent, :llm, previous_llm)
+      restore_env(:salix_agent, :llm_metering_mod, previous_metering)
+    end)
+
+    assert {:ok, agent} = Agents.create_agent(project.id, %{"role" => "router"})
+    drain_all()
+
+    assert {:error, {:billing_unavailable, _}} =
+             Agents.deliver(agent, %{"content" => "platform call"}, [])
+
+    billing_context = %{
+      "billing_account_id" => org.billing_account_id,
+      "surface" => "bridge",
+      "product_owner_type" => "organization",
+      "product_owner_id" => org.id
+    }
+
+    for {source, provider_key, model, endpoint} <- [
+          {"openai", "sk-proj-example-0123456789abcdef", "gpt-5.5", "https://api.openai.com/v1"},
+          {"openrouter", "sk-or-v1-example-0123456789abcdef", "gpt-5.5",
+           "https://openrouter.ai/api/v1"}
+        ] do
+      assert {:ok, profile} =
+               AccountPool.create(org.salix_tenant_id, %{
+                 "credential_kind" => "provider_api_key",
+                 "source" => source,
+                 "api_key" => provider_key
+               })
+
+      assert {:ok, agent} =
+               Agents.update_agent(agent, %{
+                 "model" => %{
+                   "kind" => "catalog",
+                   "model" => model,
+                   "profile_id" => profile["id"]
+                 }
+               })
+
+      assert {:ok, :created} =
+               Agents.deliver(agent, %{"content" => "BYOK call"},
+                 source_message_id: "org-byok:#{agent.id}:#{source}"
+               )
+
+      assert {:ok, agent_record} = Control.get(agent.salix_agent_id, org.salix_tenant_id)
+      assert {:ok, opts} = AgentModel.resolve_llm(agent_record)
+
+      assert {:final, ^endpoint, _meta} =
+               LLM.complete([], [], Map.put(opts, "billing_context", billing_context),
+                 agent_id: agent.salix_agent_id
+               )
+
+      assert_received {:bridge_typed_rows,
+                       [%{"charge_status" => "not_billable", "prompt_tokens" => 10}]}
+    end
+
+    assert %{rows: []} =
+             BillingCore.Repo.query!(
+               "SELECT id FROM credit_ledger WHERE billing_account_id = ANY($1::text[])",
+               [[org.billing_account_id, pool_id]]
+             )
+
+    assert %{rows: []} =
+             BillingCore.Repo.query!(
+               "SELECT id FROM pending_meter_charges WHERE billing_account_id = ANY($1::text[])",
+               [[org.billing_account_id, pool_id]]
+             )
+
+    assert {:ok, %{current_credits: 0}} = BridgeForTeams.Billing.org_billing_summary(org.id)
   end
 
   test "deliver allows active credits when fee-control projection sink fails", %{

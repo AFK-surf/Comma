@@ -198,10 +198,70 @@ describe("the plan's usage, as the menu-bar item shows it", () => {
     expect(planUsage(cancelled("2026-10-01T00:00:00Z"))?.ends).toBe(false);
   });
 
-  it("says a redeemed code's plan ends when its credits expire: nothing renews it", () => {
+  it("reports whether a redeemed cycle resets, ends, or is unknown from has_next_cycle", () => {
+    // Annual redeem with remaining cycles resets when the current month's grant expires.
     expect(
-      usage(grant("redeemed", 1000, 250, "redeem_subscription_cycle"))
+      usage({
+        ...grant("annual-redeem", 1000, 250, "redeem_subscription_cycle"),
+        has_next_cycle: true,
+      })
+    ).toMatchObject({ resetsAt: "2026-10-01T00:00:00Z", ends: false });
+
+    // Single-month redeem or the final month of an annual redeem ends when it expires.
+    expect(
+      usage({
+        ...grant("final-redeem", 1000, 250, "redeem_subscription_cycle"),
+        has_next_cycle: false,
+      })
     ).toMatchObject({ resetsAt: "2026-10-01T00:00:00Z", ends: true });
+
+    // Without next-cycle information, leave ends=null so clients show only this batch's expiry date.
+    expect(
+      usage(grant("unknown-redeem", 1000, 250, "redeem_subscription_cycle"))
+    ).toMatchObject({ resetsAt: "2026-10-01T00:00:00Z", ends: null });
+  });
+
+  it("prefers the expiry of cycle grants with remaining credits over an earlier exhausted cycle grant", () => {
+    const oldExhausted: BillingGrant = {
+      ...grant("old", 20_000_000, 0, "subscription_cycle"),
+      expires_at: "2026-12-15T00:00:00Z",
+    };
+    const activeAnnualRedeemed: BillingGrant = {
+      ...grant("new", 60_000_000, 59_636_846, "redeem_subscription_cycle"),
+      expires_at: "2027-01-01T00:00:00Z",
+      has_next_cycle: true,
+    };
+    const activeFinalRedeemed: BillingGrant = {
+      ...grant("new-final", 60_000_000, 59_636_846, "redeem_subscription_cycle"),
+      expires_at: "2027-01-01T00:00:00Z",
+      has_next_cycle: false,
+    };
+    expect(usage(oldExhausted, activeAnnualRedeemed)).toMatchObject({
+      resetsAt: "2027-01-01T00:00:00Z",
+      ends: false,
+    });
+    expect(
+      planUsage({
+        ...summary(59_636_846),
+        active_grants: [activeFinalRedeemed],
+        active_subscription: {
+          package_code: plan.package_code,
+          package_version: plan.package_version,
+          status: "active",
+          source_id: "sub_redeem",
+          source_metadata: {},
+        },
+      })
+    ).toMatchObject({
+      resetsAt: "2027-01-01T00:00:00Z",
+      ends: true,
+    });
+    // Still reports resetsAt when all cycle grants are exhausted.
+    expect(usage(oldExhausted)).toMatchObject({
+      usedPercent: 100,
+      resetsAt: "2026-12-15T00:00:00Z",
+      ends: false,
+    });
   });
 
   it("says a self-hosted workspace's credits have no limit", async () => {

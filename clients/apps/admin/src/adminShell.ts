@@ -24,6 +24,7 @@ import { AdminAuth } from "./auth";
 import type { SessionLease } from "./adminSession";
 import { makeAuditLogModel, type AuditLogModel } from "./AuditLogModel";
 import { makeBillingModel, type BillingModel } from "./BillingModel";
+import { makeCmftModel, type CmftModel } from "./CmftModel";
 import { makeComputeNodesModel, type ComputeNodesModel } from "./ComputeNodesModel";
 import {
   makeFreeRouterModelsModel,
@@ -38,6 +39,7 @@ import { makeUsersModel, type UsersModel } from "./UsersModel";
 export type SectionView =
   | { readonly model: AuditLogModel; readonly section: "audit" }
   | { readonly model: BillingModel; readonly section: "billing" }
+  | { readonly model: CmftModel; readonly section: "cmft" }
   | { readonly model: ComputeNodesModel; readonly section: "compute" }
   | { readonly model: FreeRouterModelsModel; readonly section: "free-models" }
   | { readonly model: GuestModeModel; readonly section: "guest" }
@@ -84,6 +86,8 @@ const makeView = (
         model,
         section,
       }));
+    case "cmft":
+      return Effect.map(makeCmftModel, (model) => ({ model, section }));
     case "compute":
       return Effect.map(makeComputeNodesModel, (model) => ({ model, section }));
     case "free-models":

@@ -436,7 +436,30 @@ struct ChatTranscriptView: View {
         Task { await pane.retry(clientRequestID) }
     }
 
-    func openTask(_ id: String) { Task { await store.openTask(id: id) } }
+    func openTask(_ id: String) {
+        let known = store.taskSummary(id: id)?.groupID
+        let referenced = referencedTaskGroup(id: id)
+        let group = (known?.isEmpty == false ? known : nil)
+            ?? (referenced?.isEmpty == false ? referenced : nil)
+            ?? (pane.isTask ? pane.workspace.groupID : nil)
+        Task { await store.openTask(id: id, group: group) }
+    }
+
+    private func referencedTaskGroup(id: String) -> String? {
+        for entry in pane.state.timeline {
+            guard case .message(_, let message) = entry else { continue }
+            for part in message.parts {
+                if case .task(let conversationID, let groupID, _, _, let unavailable) = part,
+                   !unavailable, conversationID == id, let groupID, !groupID.isEmpty {
+                    return groupID
+                }
+            }
+            if let groupID = message.refs.first(where: { $0.conversationID == id })?.groupID, !groupID.isEmpty {
+                return groupID
+            }
+        }
+        return nil
+    }
 
     /// The router counts what the member has seen of its replies; a Task's transcript reports nothing.
     private func messageVisibilityChanged(_ id: String, _ visible: Bool) {

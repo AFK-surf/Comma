@@ -92,7 +92,7 @@ private struct TaskActionSheets: ViewModifier {
                     guard let task = renaming else { return }
                     let next = title
                     renaming = nil
-                    Task { await store.renameTask(id: task.id, title: next) }
+                    Task { await store.renameTask(id: task.id, title: next, group: task.groupID) }
                 }
                 .disabled(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }

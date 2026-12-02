@@ -38,28 +38,24 @@ defmodule SalixIM.MailInteraction do
   # grant) so active agent work neither starves nor is starved by external
   # inbox mail/Slack/GitHub traffic or email OTP limits.
   @window_ms 24 * 60 * 60 * 1000
+  # Each entry specifies {persisted metadata field, minimum spacing in ms, daily cap}.
   @budgets %{
-    "sent_at" => %{spacing_ms: 0, limit: 20},
-    "reserve_sent_at" => %{spacing_ms: 0, limit: 6},
-    "code_sent_at" => %{spacing_ms: 0, limit: 6},
-    "signal_sent_at" => %{spacing_ms: 0, limit: 4},
-    "agent_sent_at" => %{spacing_ms: 0, limit: 120},
-    "agent_code_sent_at" => %{spacing_ms: 0, limit: 40},
-    "notified_at" => %{spacing_ms: 30 * 60 * 1000, limit: 10},
-    "reserve_notified_at" => %{spacing_ms: 0, limit: 4},
-    "code_notified_at" => %{spacing_ms: 0, limit: 6},
-    "signal_notified_at" => %{spacing_ms: 2 * 60 * 60 * 1000, limit: 2},
-    "agent_notified_at" => %{spacing_ms: 0, limit: 30},
-    "agent_code_notified_at" => %{spacing_ms: 0, limit: 40}
+    ordinary: %{handoff: {"sent_at", 0, 12}, notification: {"notified_at", 30 * 60 * 1000, 5}},
+    reserve: %{handoff: {"reserve_sent_at", 0, 6}, notification: {"reserve_notified_at", 0, 4}},
+    code: %{handoff: {"code_sent_at", 0, 6}, notification: {"code_notified_at", 0, 6}},
+    signal: %{
+      handoff: {"signal_sent_at", 0, 4},
+      notification: {"signal_notified_at", 2 * 60 * 60 * 1000, 2}
+    },
+    agent: %{handoff: {"agent_sent_at", 0, 120}, notification: {"agent_notified_at", 0, 30}},
+    agent_code: %{
+      handoff: {"agent_code_sent_at", 0, 40},
+      notification: {"agent_code_notified_at", 0, 40}
+    }
   }
-  @code %{"sent_at" => "code_sent_at", "notified_at" => "code_notified_at"}
-  @signal %{"sent_at" => "signal_sent_at", "notified_at" => "signal_notified_at"}
-  @agent %{"sent_at" => "agent_sent_at", "notified_at" => "agent_notified_at"}
-  @agent_code %{"sent_at" => "agent_code_sent_at", "notified_at" => "agent_code_notified_at"}
   @agent_accounts ~w(station_task task)
   @stillfail_notification_levels ~w(off action_needed issues all)
   @default_stillfail_notification_level "action_needed"
-  @reserve %{"sent_at" => "reserve_sent_at", "notified_at" => "reserve_notified_at"}
   # The action window of the reserve: a cost due from a day ago to a day
   # ahead, or three days ahead when it cannot be undone. A cost that cannot be
   # undone and names no time cannot be shown to wait.
@@ -174,24 +170,26 @@ defmodule SalixIM.MailInteraction do
   `reserve` true, a closed ordinary pool falls back to the reserve.
   """
   def automatic_budget(conversation, owner, now, reserve \\ false),
-    do: pooled(conversation, owner, "sent_at", now, reserve)
+    do:
+      pooled_budget(conversation, owner, :handoff, now, reserve)
+      |> elem(1)
 
   @doc """
   The owner's notification budget, in the shape of `automatic_budget/4`. A
   reserve-eligible matter skips the spacing and falls back to the reserve.
   """
   def notification_budget(conversation, owner, now, reserve \\ false),
-    do: pooled(conversation, owner, "notified_at", now, reserve)
+    do:
+      pooled_budget(conversation, owner, :notification, now, reserve)
+      |> elem(1)
 
   @doc """
   The code pool of `:handoff` or `:notification`, in the shape of
   `automatic_budget/4`: what a login or verification code spends instead of
   the ordinary pools and the reserve.
   """
-  def code_budget(conversation, owner, kind, now) do
-    field = @code[if(kind == :handoff, do: "sent_at", else: "notified_at")]
-    budget(conversation, owner, field, now, true)
-  end
+  def code_budget(conversation, owner, kind, now),
+    do: budget(conversation, owner, budget_for(:code, kind), now, false)
 
   @doc """
   The signal pool of `:handoff` or `:notification`, in the shape of
@@ -199,20 +197,16 @@ defmodule SalixIM.MailInteraction do
   `"signal"`, with `signal` true in the stored assessment) spends instead of
   the ordinary pools and the reserve.
   """
-  def signal_budget(conversation, owner, kind, now) do
-    field = @signal[if(kind == :handoff, do: "sent_at", else: "notified_at")]
-    budget(conversation, owner, field, now, false)
-  end
+  def signal_budget(conversation, owner, kind, now),
+    do: budget(conversation, owner, budget_for(:signal, kind), now, false)
 
   @doc """
   The agent pool of `:handoff` or `:notification`, in the shape of
   `automatic_budget/4`: what owner-initiated agent stops (`station_task` and
   `task`) spend instead of the passive inbox pools.
   """
-  def agent_budget(conversation, owner, kind, now) do
-    field = @agent[if(kind == :handoff, do: "sent_at", else: "notified_at")]
-    budget(conversation, owner, field, now, true)
-  end
+  def agent_budget(conversation, owner, kind, now),
+    do: budget(conversation, owner, budget_for(:agent, kind), now, false)
 
   @doc """
   The agent code pool of `:handoff` or `:notification`, in the shape of
@@ -220,16 +214,12 @@ defmodule SalixIM.MailInteraction do
   vault/secret approval, sign-in, device grant) spend instead of email OTP or
   passive inbox pools.
   """
-  def agent_code_budget(conversation, owner, kind, now) do
-    field = @agent_code[if(kind == :handoff, do: "sent_at", else: "notified_at")]
-    budget(conversation, owner, field, now, true)
-  end
+  def agent_code_budget(conversation, owner, kind, now),
+    do: budget(conversation, owner, budget_for(:agent_code, kind), now, false)
 
   @doc "The reserve pool alone of `:handoff` or `:notification`, for status views."
-  def reserve_budget(conversation, owner, kind, now) do
-    field = @reserve[if(kind == :handoff, do: "sent_at", else: "notified_at")]
-    budget(conversation, owner, field, now, false)
-  end
+  def reserve_budget(conversation, owner, kind, now),
+    do: budget(conversation, owner, budget_for(:reserve, kind), now, false)
 
   @doc """
   Whether an assessment makes its matter reserve-eligible at `now` (Unix
@@ -278,33 +268,40 @@ defmodule SalixIM.MailInteraction do
 
   def reserve_window_at(_assessment, _now), do: nil
 
-  defp pooled(conversation, owner, field, now, reserve) do
-    case {budget(conversation, owner, field, now, reserve), reserve} do
+  defp budget_for(pool, :handoff), do: @budgets[pool].handoff
+  defp budget_for(pool, _kind), do: @budgets[pool].notification
+
+  # A reserve-eligible matter can bypass ordinary spacing. It spends the
+  # reserve only once the ordinary pool is full.
+  defp pooled_budget(conversation, owner, kind, now, reserve) do
+    ordinary = budget_for(:ordinary, kind)
+
+    case {budget(conversation, owner, ordinary, now, reserve), reserve} do
       {{:open, _} = open, _} ->
-        open
+        {ordinary, open}
 
       {{:closed, _} = closed, false} ->
-        closed
+        {ordinary, closed}
 
       {{:closed, ordinary_at}, true} ->
-        case budget(conversation, owner, @reserve[field], now, true) do
-          {:open, _} = open -> open
-          {:closed, reserve_at} -> {:closed, min(ordinary_at, reserve_at)}
+        reserve = budget_for(:reserve, kind)
+
+        case budget(conversation, owner, reserve, now, false) do
+          {:open, _} = open -> {reserve, open}
+          {:closed, reserve_at} -> {reserve, {:closed, min(ordinary_at, reserve_at)}}
         end
     end
   end
 
-  # The pool a spend of `field` comes from: the ordinary pool while it is
-  # open, else the reserve for a reserve-eligible matter.
-  defp spend_field(conversation, owner, field, now, reserve) do
-    case budget(conversation, owner, field, now, reserve) do
-      {:open, _} -> field
-      {:closed, _} -> if(reserve, do: @reserve[field], else: field)
-    end
+  defp budget_selection(conversation, owner, kind, now, :reserve),
+    do: pooled_budget(conversation, owner, kind, now, true)
+
+  defp budget_selection(conversation, owner, kind, now, pool) do
+    selected = budget_for(pool, kind)
+    {selected, budget(conversation, owner, selected, now, false)}
   end
 
-  defp budget(conversation, owner, field, now, skip_spacing) do
-    %{spacing_ms: spacing, limit: limit} = @budgets[field]
+  defp budget(conversation, owner, {field, spacing, limit}, now, skip_spacing) do
     spacing = if skip_spacing, do: 0, else: spacing
 
     case spends(conversation, owner, field, now) do
@@ -326,13 +323,13 @@ defmodule SalixIM.MailInteraction do
     |> Enum.sort(:desc)
   end
 
-  defp record_spend(conversation, owner, field, now) do
+  defp record_spend(conversation, owner, {field, _spacing, limit}, now) do
     owners = get_in(conversation, ["metadata", "proactive"]) || %{}
 
     if map_size(owners) >= 16 and not Map.has_key?(owners, owner) do
       {:error, :mail_tracking_capacity}
     else
-      sent = Enum.take([now | spends(conversation, owner, field, now)], @budgets[field].limit)
+      sent = Enum.take([now | spends(conversation, owner, field, now)], limit)
       put_owner(conversation, owners, owner, Map.put(owners[owner] || %{}, field, sent))
     end
   end
@@ -350,44 +347,13 @@ defmodule SalixIM.MailInteraction do
 
       {:ok, next} ->
         with %{} = updated <- commit(conversation, command["key"], next, timestamp, now, opts) do
-          cond do
-            next == current ->
-              updated
-
-            automatic_present?(command) and agent_code?(command, current) ->
-              record_spend(updated, owner, @agent_code["sent_at"], now)
-
-            automatic_present?(command) and agent?(command, current) ->
-              record_spend(updated, owner, @agent["sent_at"], now)
-
-            automatic_present?(command) and code?(command) ->
-              record_spend(updated, owner, @code["sent_at"], now)
-
-            automatic_present?(command) and signal?(command) ->
-              record_spend(updated, owner, @signal["sent_at"], now)
-
-            automatic_present?(command) ->
-              field = spend_field(conversation, owner, "sent_at", now, reserve?(command, now))
-              record_spend(updated, owner, field, now)
-
-            automatic_notify?(command, current) and agent_code?(current, current) ->
-              record_spend(updated, owner, @agent_code["notified_at"], now)
-
-            automatic_notify?(command, current) and agent?(current, current) ->
-              record_spend(updated, owner, @agent["notified_at"], now)
-
-            automatic_notify?(command, current) and code?(current) ->
-              record_spend(updated, owner, @code["notified_at"], now)
-
-            automatic_notify?(command, current) and signal?(current) ->
-              record_spend(updated, owner, @signal["notified_at"], now)
-
-            automatic_notify?(command, current) ->
-              field = spend_field(conversation, owner, "notified_at", now, reserve?(current, now))
-              record_spend(updated, owner, field, now)
-
-            true ->
-              updated
+          if next == current do
+            updated
+          else
+            case automatic_charge(conversation, owner, command, current, now) do
+              {_kind, selected, _status} -> record_spend(updated, owner, selected, now)
+              nil -> updated
+            end
           end
         end
 
@@ -446,6 +412,55 @@ defmodule SalixIM.MailInteraction do
   defp automatic_notify?(command, current),
     do: command["action"] == "notify" and is_map(current) and current["automatic"] == true
 
+  defp automatic_charge(conversation, owner, command, current, now) do
+    cond do
+      automatic_present?(command) ->
+        {selected, status} =
+          budget_selection(conversation, owner, :handoff, now, budget_pool(command, current, now))
+
+        {:handoff, selected, status}
+
+      automatic_notify?(command, current) ->
+        {selected, status} =
+          budget_selection(
+            conversation,
+            owner,
+            :notification,
+            now,
+            budget_pool(current, current, now)
+          )
+
+        {:notification, selected, status}
+
+      true ->
+        nil
+    end
+  end
+
+  defp budget_pool(value, current, now) do
+    cond do
+      agent_code?(value, current) -> :agent_code
+      agent?(value, current) -> :agent
+      code?(value) -> :code
+      signal?(value) -> :signal
+      reserve?(value, now) -> :reserve
+      true -> :ordinary
+    end
+  end
+
+  defp automatic_budget_error(conversation, owner, command, current, now) do
+    case automatic_charge(conversation, owner, command, current, now) do
+      {:handoff, _selected, {:closed, _}} ->
+        {:error, :proactive_budget_exhausted}
+
+      {:notification, _selected, {:closed, _}} ->
+        {:error, :proactive_notification_budget_exhausted}
+
+      _ ->
+        nil
+    end
+  end
+
   def plan(conversation, owner, command, now, opts \\ []) do
     values = entries(conversation)
     key = command["key"]
@@ -475,55 +490,8 @@ defmodule SalixIM.MailInteraction do
       automatic_present?(command) and not enabled?(conversation, owner) ->
         {:error, :proactive_disabled}
 
-      automatic_present?(command) and agent_code?(command, current) and
-          match?({:closed, _}, agent_code_budget(conversation, owner, :handoff, now)) ->
-        {:error, :proactive_budget_exhausted}
-
-      automatic_present?(command) and agent?(command, current) and
-          match?({:closed, _}, agent_budget(conversation, owner, :handoff, now)) ->
-        {:error, :proactive_budget_exhausted}
-
-      automatic_present?(command) and code?(command) and
-          match?({:closed, _}, code_budget(conversation, owner, :handoff, now)) ->
-        {:error, :proactive_budget_exhausted}
-
-      automatic_present?(command) and signal?(command) and
-          match?({:closed, _}, signal_budget(conversation, owner, :handoff, now)) ->
-        {:error, :proactive_budget_exhausted}
-
-      automatic_present?(command) and
-        not agent_code?(command, current) and not agent?(command, current) and
-        not code?(command) and not signal?(command) and
-          match?(
-            {:closed, _},
-            automatic_budget(conversation, owner, now, reserve?(command, now))
-          ) ->
-        {:error, :proactive_budget_exhausted}
-
-      automatic_notify?(command, current) and agent_code?(current, current) and
-          match?({:closed, _}, agent_code_budget(conversation, owner, :notification, now)) ->
-        {:error, :proactive_notification_budget_exhausted}
-
-      automatic_notify?(command, current) and agent?(current, current) and
-          match?({:closed, _}, agent_budget(conversation, owner, :notification, now)) ->
-        {:error, :proactive_notification_budget_exhausted}
-
-      automatic_notify?(command, current) and code?(current) and
-          match?({:closed, _}, code_budget(conversation, owner, :notification, now)) ->
-        {:error, :proactive_notification_budget_exhausted}
-
-      automatic_notify?(command, current) and signal?(current) and
-          match?({:closed, _}, signal_budget(conversation, owner, :notification, now)) ->
-        {:error, :proactive_notification_budget_exhausted}
-
-      automatic_notify?(command, current) and
-        not agent_code?(current, current) and not agent?(current, current) and
-        not code?(current) and not signal?(current) and
-          match?(
-            {:closed, _},
-            notification_budget(conversation, owner, now, reserve?(current, now))
-          ) ->
-        {:error, :proactive_notification_budget_exhausted}
+      budget_error = automatic_budget_error(conversation, owner, command, current, now) ->
+        budget_error
 
       not is_binary(command["request_id"]) or byte_size(command["request_id"]) not in 1..128 ->
         {:error, :mail_request_id_required}
@@ -706,6 +674,14 @@ defmodule SalixIM.MailInteraction do
           "home_message_id" => if(action == "handled", do: nil, else: base["home_message_id"]),
           "pending" => %{"command" => command, "old_schedule_id" => old_schedule}
         })
+        |> maybe_put_entry_field("channel", command["channel"] || base["channel"])
+        |> maybe_put_entry_field(
+          "display_names",
+          if(action == "present" and is_map(command["display_names"]),
+            do: sanitize_display_names(command["display_names"]),
+            else: base["display_names"]
+          )
+        )
 
       {:ok, next}
     else
@@ -946,6 +922,217 @@ defmodule SalixIM.MailInteraction do
   def public(value),
     do:
       value
-      |> Map.drop(~w(pending last_command))
+      |> Map.drop(~w(pending last_command display_names))
       |> Map.put("saving", not is_nil(value["pending"]))
+
+  @slack_id_re ~r/^[CDGWU][A-Z0-9]{7,}$/
+  @slack_user_mention_re ~r/<@([UW][A-Z0-9]+)(?:\|([^>]*))?>/
+  @slack_channel_mention_re ~r/<#([CG][A-Z0-9]+)(?:\|([^>]*))?>/
+  @slack_permalink_channel_re ~r</archives/([CG][A-Z0-9]+)/p\d+>
+  @lark_permalink_chat_re ~r/[?&]openChatId=(oc_[A-Za-z0-9_-]+)/
+  @protected_segment_re ~r/(```[\s\S]*?```|`[^`\n]+`|https?:\/\/[^\s<>\]\)"'）】，。；、|]+)/u
+
+  @doc """
+  Deterministically humanizes raw Slack/Feishu platform IDs in Home agent
+  content blocks using resolved display names already persisted on the Home
+  conversation's `mail_interactions` metadata, without altering URLs or code.
+  """
+  def humanize_home_content(content, conversation)
+      when is_list(content) and is_map(conversation) do
+    names = home_display_names(conversation)
+
+    Enum.map(content, fn
+      %{"type" => "text", "text" => text} = block when is_binary(text) ->
+        Map.put(block, "text", humanize_home_text(text, names))
+
+      %{"type" => "question"} = block ->
+        block
+        |> update_binary_key("prompt", &humanize_home_text(&1, names))
+        |> update_question_choices(&humanize_home_text(&1, names))
+
+      other ->
+        other
+    end)
+  end
+
+  def humanize_home_content(content, _conversation), do: content
+
+  defp maybe_put_entry_field(map, _key, value) when value in [nil, "", %{}], do: map
+  defp maybe_put_entry_field(map, key, value), do: Map.put(map, key, value)
+
+  defp sanitize_display_names(names) when is_map(names) do
+    for group <- ~w(channels users lark_chats),
+        entries when is_map(entries) <- [names[group]],
+        cleaned =
+          entries
+          |> Enum.filter(fn {k, v} ->
+            is_binary(k) and byte_size(k) in 1..80 and is_binary(v) and
+              String.trim(v) != "" and byte_size(v) <= 120
+          end)
+          |> Enum.take(16)
+          |> Map.new(fn {k, v} -> {k, String.trim(v)} end),
+        map_size(cleaned) > 0,
+        into: %{},
+        do: {group, cleaned}
+  end
+
+  defp sanitize_display_names(_other), do: nil
+
+  defp home_display_names(conversation) do
+    Enum.reduce(entries(conversation), %{channels: %{}, users: %{}, lark_chats: %{}}, fn
+      {_key, %{} = entry}, acc ->
+        stored = if is_map(entry["display_names"]), do: entry["display_names"], else: %{}
+
+        channels =
+          acc.channels
+          |> merge_display_map(stored["channels"])
+          |> maybe_put_url_channel(entry["source_url"], entry["channel"])
+
+        users = merge_display_map(acc.users, stored["users"])
+
+        lark_chats =
+          acc.lark_chats
+          |> merge_display_map(stored["lark_chats"])
+          |> maybe_put_url_lark_chat(entry["source_url"], entry["channel"])
+
+        %{channels: channels, users: users, lark_chats: lark_chats}
+
+      _other, acc ->
+        acc
+    end)
+  end
+
+  defp merge_display_map(acc, %{} = map) do
+    Enum.reduce(map, acc, fn {id, label}, inner ->
+      if is_binary(id) and usable_display_label?(id, label),
+        do: Map.put(inner, id, String.trim(label)),
+        else: inner
+    end)
+  end
+
+  defp merge_display_map(acc, _other), do: acc
+
+  defp maybe_put_url_channel(acc, url, channel) when is_binary(url) and is_binary(channel) do
+    name = channel |> String.trim() |> String.trim_leading("#")
+
+    with [_, channel_id] <- Regex.run(@slack_permalink_channel_re, url),
+         true <- usable_display_label?(channel_id, name) do
+      Map.put_new(acc, channel_id, name)
+    else
+      _ -> acc
+    end
+  end
+
+  defp maybe_put_url_channel(acc, _url, _channel), do: acc
+
+  defp maybe_put_url_lark_chat(acc, url, channel) when is_binary(url) and is_binary(channel) do
+    name = String.trim(channel)
+
+    with [_, chat_id] <- Regex.run(@lark_permalink_chat_re, url),
+         true <- name != "" and name != chat_id do
+      Map.put_new(acc, chat_id, name)
+    else
+      _ -> acc
+    end
+  end
+
+  defp maybe_put_url_lark_chat(acc, _url, _channel), do: acc
+
+  defp humanize_home_text(text, %{channels: channels, users: users, lark_chats: lark_chats})
+       when is_binary(text) do
+    @protected_segment_re
+    |> Regex.split(text, include_captures: true)
+    |> Enum.map_join(fn segment ->
+      if protected_segment?(segment) do
+        segment
+      else
+        segment
+        |> replace_slack_markup(users, channels)
+        |> replace_known_channels(channels)
+        |> replace_known_users(users)
+        |> replace_known_lark_chats(lark_chats)
+      end
+    end)
+  end
+
+  defp protected_segment?(segment) do
+    String.starts_with?(segment, ["```", "`", "http://", "https://"])
+  end
+
+  defp replace_slack_markup(text, users, channels) do
+    text
+    |> then(fn body ->
+      Regex.replace(@slack_user_mention_re, body, fn full, user_id, label ->
+        cond do
+          usable_display_label?(user_id, label) -> "@" <> String.trim(label)
+          is_binary(users[user_id]) -> "@" <> users[user_id]
+          true -> full
+        end
+      end)
+    end)
+    |> then(fn body ->
+      Regex.replace(@slack_channel_mention_re, body, fn full, channel_id, label ->
+        cond do
+          usable_display_label?(channel_id, label) -> "#" <> String.trim(label)
+          is_binary(channels[channel_id]) -> "#" <> channels[channel_id]
+          true -> full
+        end
+      end)
+    end)
+    |> String.replace(~r/<!(here|channel|everyone)(?:\|[^>]*)?>/, "@\\1")
+    |> String.replace(~r/<!subteam\^[^|>]+\|([^>]+)>/, "\\1")
+    |> String.replace(~r/<!date\^[^|>]+\|([^>]+)>/, "\\1")
+  end
+
+  defp replace_known_channels(text, channels) do
+    Enum.reduce(channels, text, fn {channel_id, channel_name}, acc ->
+      escaped = Regex.escape(channel_id)
+      String.replace(acc, ~r/(?<![A-Za-z0-9_\/])#?#{escaped}(?![A-Za-z0-9])/, "#" <> channel_name)
+    end)
+  end
+
+  defp replace_known_users(text, users) do
+    Enum.reduce(users, text, fn {user_id, user_name}, acc ->
+      escaped = Regex.escape(user_id)
+      String.replace(acc, ~r/(?<![A-Za-z0-9_\/])@#{escaped}(?![A-Za-z0-9])/, "@" <> user_name)
+    end)
+  end
+
+  defp replace_known_lark_chats(text, lark_chats) do
+    Enum.reduce(lark_chats, text, fn {chat_id, chat_name}, acc ->
+      escaped = Regex.escape(chat_id)
+      String.replace(acc, ~r/(?<![A-Za-z0-9_\/])#?#{escaped}(?![A-Za-z0-9_-])/, chat_name)
+    end)
+  end
+
+  defp usable_display_label?(id, label) when is_binary(label) do
+    trimmed = String.trim(label)
+    trimmed != "" and trimmed != id and not Regex.match?(@slack_id_re, trimmed)
+  end
+
+  defp usable_display_label?(_id, _label), do: false
+
+  defp update_binary_key(map, key, fun) do
+    case map[key] do
+      val when is_binary(val) -> Map.put(map, key, fun.(val))
+      _ -> map
+    end
+  end
+
+  defp update_question_choices(%{"choices" => choices} = block, fun) when is_list(choices) do
+    updated =
+      Enum.map(choices, fn
+        %{} = choice ->
+          choice
+          |> update_binary_key("label", fun)
+          |> update_binary_key("description", fun)
+
+        other ->
+          other
+      end)
+
+    Map.put(block, "choices", updated)
+  end
+
+  defp update_question_choices(block, _fun), do: block
 end

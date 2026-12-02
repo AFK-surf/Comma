@@ -1,9 +1,9 @@
 import Foundation
 
 /// A character that opens a composer menu: `@` for Task mentions, `/` for skills and agent commands. The rules
-/// follow the desktop matcher (`findAiInputMenuMatch`, ui richText.ts): a trigger opens its menu at the start of
-/// the text or after whitespace, and the query runs from it to the caret without whitespace. A CJK input method
-/// may commit the fullwidth ＠ or ／ instead; they open the same menu.
+/// follow the desktop matcher (`findAiInputMenuMatch`, ui richText.ts): `/` opens at the start of the text or after
+/// whitespace, `@` also opens after CJK characters and non-email/path punctuation, and the query runs from it to the
+/// caret without whitespace. A CJK input method may commit the fullwidth ＠ or ／ instead; they open the same menu.
 public enum ComposerTrigger: String, CaseIterable, Sendable {
     case mention = "@", skill = "/"
 
@@ -13,6 +13,37 @@ public enum ComposerTrigger: String, CaseIterable, Sendable {
         case "@", "＠": self = .mention
         case "/", "／": self = .skill
         default: return nil
+        }
+    }
+
+    /// Whether `character` may stand immediately before `@` / `＠` to open or anchor a mention: whitespace, CJK
+    /// scripts that do not separate words with spaces, or punctuation outside email/path/trigger characters.
+    public static func canPrecedeMention(_ character: Character) -> Bool {
+        if character.isWhitespace { return true }
+        guard let scalar = character.unicodeScalars.first else { return false }
+        if scalar.properties.isIdeographic || isKana(scalar) { return true }
+        return isPunctuation(scalar) && !mentionDisallowedPreceding.contains(character)
+    }
+
+    private static let mentionDisallowedPreceding: Set<Character> = [
+        ".", "_", "%", "+", "-", "/", "\\", "@", "＠", "／"
+    ]
+
+    private static func isKana(_ scalar: Unicode.Scalar) -> Bool {
+        let value = scalar.value
+        return (0x3040...0x309F).contains(value)
+            || (0x30A0...0x30FF).contains(value)
+            || (0x31F0...0x31FF).contains(value)
+            || (0xFF66...0xFF9F).contains(value)
+    }
+
+    private static func isPunctuation(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.properties.generalCategory {
+        case .connectorPunctuation, .dashPunctuation, .openPunctuation, .closePunctuation,
+             .initialPunctuation, .finalPunctuation, .otherPunctuation:
+            return true
+        default:
+            return false
         }
     }
 }
@@ -99,12 +130,31 @@ extension ComposerTrigger {
     }
 
     private static func match(in text: String, caret: String.Index) -> ComposerTriggerMatch? {
-        var start = caret
-        while start > text.startIndex, !text[text.index(before: start)].isWhitespace { start = text.index(before: start) }
-        guard start < caret, let trigger = ComposerTrigger(text[start]) else { return nil }
-        let query = text[text.index(after: start)..<caret]
-        guard !query.contains(text[start]) else { return nil }
-        return ComposerTriggerMatch(trigger: trigger, range: start..<caret, query: String(query))
+        var runStart = caret
+        while runStart > text.startIndex, !text[text.index(before: runStart)].isWhitespace {
+            runStart = text.index(before: runStart)
+        }
+        guard runStart < caret else { return nil }
+        let run = text[runStart..<caret]
+        var closest: ComposerTriggerMatch?
+        for alias: Character in ["@", "＠", "/", "／"] {
+            guard let start = run.lastIndex(of: alias), let trigger = ComposerTrigger(alias) else { continue }
+            let boundaryOK: Bool
+            switch trigger {
+            case .skill:
+                boundaryOK = start == runStart
+            case .mention:
+                boundaryOK = start == text.startIndex || canPrecedeMention(text[text.index(before: start)])
+            }
+            guard boundaryOK else { continue }
+            if let existing = closest, start <= existing.range.lowerBound { continue }
+            closest = ComposerTriggerMatch(
+                trigger: trigger,
+                range: start..<caret,
+                query: String(text[text.index(after: start)..<caret])
+            )
+        }
+        return closest
     }
 
     /// `text` with `range` replaced, the caret after the replacement. The seam is counted in UTF-8 so it is a

@@ -91,26 +91,33 @@ struct CommaApp: App {
         if store.openMiniApp(url) { return }
         guard UIApplication.shared.applicationState == .active else { return }
         if await Self.handleLiveStatusDeepLink(url, store: store) { return }
+        _ = await Self.handleTaskDeepLink(url, store: store, isActive: { UIApplication.shared.applicationState == .active })
+    }
+
+    @discardableResult
+    static func handleTaskDeepLink(_ url: URL, store: CommaStore, isActive: @MainActor () -> Bool = { true }) async -> Bool {
         guard let session = store.session, ["comma", "comma-staging", "comma-ios-dev"].contains(url.scheme), url.host == "task",
               let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
-              let taskID = components.queryItems?.first(where: { $0.name == "task" })?.value,
+              let taskID = components.queryItems?.first(where: { $0.name == "task" })?.value, !taskID.isEmpty,
               let workspaceID = components.queryItems?.first(where: { $0.name == "workspace" })?.value,
-              let workspace = store.workspaces.first(where: { $0.id == workspaceID }) else { return }
+              let workspace = store.workspaces.first(where: { $0.id == workspaceID }) else { return false }
+        let groupID = components.queryItems?.first(where: { $0.name == "group" })?.value.flatMap { $0.isEmpty ? nil : $0 }
         let boundary = store.boundaryToken
         if store.workspace?.id != workspace.id { await store.chooseWorkspace(workspace) }
-        guard UIApplication.shared.applicationState == .active else { store.suspend(); return }
+        guard isActive() else { store.suspend(); return true }
         guard store.isCurrent(boundary), store.session?.id == session.id,
-              store.session?.user.id == session.user.id, store.workspace?.id == workspace.id else { return }
-        await store.openTask(id: taskID)
-        guard UIApplication.shared.applicationState == .active else { store.suspend(); return }
-        guard store.isCurrent(boundary), store.session?.id == session.id else { return }
+              store.session?.user.id == session.user.id, store.workspace?.id == workspace.id else { return true }
+        await store.openTask(id: taskID, group: groupID)
+        guard isActive() else { store.suspend(); return true }
+        guard store.isCurrent(boundary), store.session?.id == session.id else { return true }
+        return true
     }
 
     @discardableResult
     static func handleLiveStatusDeepLink(_ url: URL, store: CommaStore) async -> Bool {
         guard let link = LiveStatusDeepLink.parse(url: url),
               let session = store.session,
-              let workspace = store.workspaces.first(where: { $0.id == link.workspaceID && $0.groupID == link.groupID }) else {
+              let workspace = store.workspaces.first(where: { $0.id == link.workspaceID }) else {
             return false
         }
         let boundary = store.boundaryToken
@@ -121,19 +128,22 @@ struct CommaApp: App {
               store.session?.user.id == session.user.id, store.workspace?.id == workspace.id else {
             return true
         }
+        let targetGroup = link.groupID.isEmpty ? workspace.groupID : link.groupID
         if let conversationID = link.conversationID {
             var matchesTask = store.taskSummary(id: conversationID) != nil
             if !matchesTask {
-                matchesTask = (try? await store.isTask(conversationID, group: workspace.groupID)) == true
+                matchesTask = (try? await store.isTask(conversationID, group: targetGroup)) == true
             }
             guard store.isCurrent(boundary), store.session?.id == session.id,
                   store.workspace?.id == workspace.id else { return true }
             if matchesTask {
-                await store.openTask(id: conversationID)
+                await store.openTask(id: conversationID, group: targetGroup)
                 return true
             }
         }
-        store.revealRouter()
+        if workspace.groupID == targetGroup {
+            store.revealRouter()
+        }
         return true
     }
 }

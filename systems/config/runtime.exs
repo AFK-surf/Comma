@@ -200,6 +200,10 @@ end
 local_comma_environment? = comma_environment in ["local", "development", "dev", "test"]
 config :comma_core, selfhost: comma_environment == "selfhost", environment: comma_environment
 
+if value = System.get_env("COMMA_TO_CFT_SWARM_REQUESTS_ENABLED") do
+  config :comma_core, :comma_to_cft_swarm_requests_enabled, value in ["1", "true"]
+end
+
 # Enable staging's explicit preview-only Slack-history flow. Publication and
 # Agent grounding remain off; production and prod remain deny-by-default, and
 # test keeps its dedicated config/test.exs gates.
@@ -1033,6 +1037,17 @@ if is_binary(comma_database_url) do
     telemetry_prefix: [:comma, :repo]
 end
 
+# New Comma for Teams requests to a member's own personal Comma
+# (`Comma.CftPersonalHandoff`) stay off in prod until every Comma node runs
+# the release that keeps their replies apart from `task_reply`. Read on every
+# node, whatever its subsystems, so no node keeps a compiled default.
+config :comma_core,
+  cft_to_personal_handoff_enabled:
+    (case SalixStore.ConfigJson.boolean(salix_config, ~w(comma cft_to_personal_handoff_enabled)) do
+       nil -> config_env() != :prod
+       enabled -> enabled
+     end)
+
 # Serving Comma nodes export to the configured PostHog project automatically.
 # Release jobs do not send product observations.
 config :comma_core, :analytics,
@@ -1514,6 +1529,15 @@ if is_binary(billing_database_url) do
     repo: BillingCore.Repo,
     cycle_scheduler_enabled: config_env() != :test,
     cycle_scheduler: [interval_ms: 60_000, limit: 50]
+
+  config :bridge_for_teams_core, BridgeForTeams.OrgTopup,
+    min_cents:
+      SalixStore.ConfigJson.integer(salix_config, ~w(billing org_topup min_cents)) || 500,
+    max_cents:
+      SalixStore.ConfigJson.integer(salix_config, ~w(billing org_topup max_cents)) || 5_000_000,
+    max_config_credits:
+      SalixStore.ConfigJson.integer(salix_config, ~w(billing org_topup max_config_credits)) ||
+        50_000_000_000
 
   config :salix_agent,
     llm_metering_mod: BillingCore.LLMMetering
@@ -2070,6 +2094,14 @@ if config_env() != :test and is_binary(bridge_database_url) do
 end
 
 if :bridge_for_teams in enabled and config_env() != :test do
+  config :bridge_for_teams_core,
+    org_auto_topup_failure_hook: {BridgeForTeams.OrgBillingAlerts, :notify_auto_topup_failed}
+
+  config :billing_core,
+    org_billing_alert_callback:
+      {BridgeForTeams.OrgBillingAlertTasks, BridgeForTeams.OrgBillingAlerts,
+       :evaluate_after_charge}
+
   if is_binary(bridge_database_url) do
     config :bridge_for_teams_core, BridgeForTeams.Repo,
       url: bridge_database_url,
@@ -2184,8 +2216,23 @@ if :bridge_for_teams in enabled and config_env() != :test do
   config :bridge_for_teams_web, BridgeForTeamsWeb.DashboardEndpoint, dash_config
 
   if is_binary(dash_secret) do
-    config :bridge_for_teams_core, quote_signing_secret: dash_secret
+    config :bridge_for_teams_core,
+      quote_signing_secret: dash_secret,
+      personal_link_secret: dash_secret
   end
+
+  # Personal link writes (`BridgeForTeams.PersonalBridge`) stay off in prod
+  # until every BridgeForTeams node runs the release whose Team binding writes
+  # take the organization lock; unlinking and erasure always run.
+  config :bridge_for_teams_core,
+    personal_link_writes_enabled:
+      (case SalixStore.ConfigJson.boolean(
+              salix_config,
+              ~w(bridge_for_teams personal_link_writes_enabled)
+            ) do
+         nil -> config_env() != :prod
+         enabled -> enabled
+       end)
 
   if slug =
        SalixStore.ConfigJson.string(

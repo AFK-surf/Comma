@@ -32,6 +32,122 @@ defmodule SalixVerifiedKernel.ProviderToolHistoryTest do
     wire
   end
 
+  # The id that a scheduled Task failure call got before the runtime bounded it.
+  @long_id "scheduled-task-safe-failure:sch1_0000000000000000001:1788256680000"
+  @safe_id ~r/\A[A-Za-z0-9_-]{1,64}\z/
+
+  defp body(protocol, history) do
+    assert {:ok, {:value, body}} =
+             SalixVerifiedKernel.invoke(
+               :provider,
+               :encoded_body,
+               {protocol, %{model: "test"}, history, [], "stream"}
+             )
+
+    :json.decode(body)
+  end
+
+  test "Responses sends a stored call id over 64 characters as one bounded id" do
+    # A replaced call is stored as the record's call and as its Responses item.
+    replayed =
+      assistant(@long_id, "call", %{
+        provider_meta: %{
+          "responses_items" => [
+            %{
+              "type" => "function_call",
+              "call_id" => @long_id,
+              "name" => "call",
+              "arguments" => "{}"
+            }
+          ]
+        }
+      })
+
+    for record <- [assistant(@long_id, "call"), replayed] do
+      history = [%{role: "user", content: "run"}, record, tool(@long_id, "sent")]
+      input = body("responses", history)["input"]
+
+      assert [%{"call_id" => id}] = Enum.filter(input, &(&1["type"] == "function_call"))
+      assert [%{"call_id" => ^id}] = Enum.filter(input, &(&1["type"] == "function_call_output"))
+      assert id =~ @safe_id
+
+      # A later round keeps the earlier input, and an id within the limit stays as it is.
+      later = body("responses", history ++ [assistant("call_1", "call"), tool("call_1", "ok")])
+      assert List.starts_with?(later["input"], input)
+
+      assert Enum.map(Enum.drop(later["input"], length(input)), & &1["call_id"]) == [
+               "call_1",
+               "call_1"
+             ]
+    end
+  end
+
+  test "Chat Completions and Anthropic send the same stored id bounded" do
+    history = [
+      %{role: "user", content: "run"},
+      assistant(@long_id, "call"),
+      tool(@long_id, "sent")
+    ]
+
+    assert [%{"tool_calls" => [%{"id" => id}]}, %{"tool_call_id" => id}] =
+             Enum.filter(
+               body("chat", history)["messages"],
+               &(&1["role"] in ["assistant", "tool"])
+             )
+
+    assert id =~ @safe_id
+
+    blocks =
+      for %{"content" => content} when is_list(content) <- body("anthropic", history)["messages"],
+          block <- content,
+          do: block
+
+    assert [%{"id" => id}] = Enum.filter(blocks, &(&1["type"] == "tool_use"))
+    assert [%{"tool_use_id" => ^id}] = Enum.filter(blocks, &(&1["type"] == "tool_result"))
+    assert id =~ @safe_id
+  end
+
+  test "a long call id keeps its call extra and reasoning detail" do
+    signature = %{"google" => %{"thought_signature" => "sig"}}
+
+    record =
+      assistant(@long_id, "call", %{
+        provider_meta: %{
+          "chat_tool_call_extra" => %{@long_id => signature},
+          "chat_message_extra" => %{
+            "reasoning_details" => [%{"type" => "reasoning.encrypted", "id" => @long_id}]
+          }
+        }
+      })
+
+    history = [%{role: "user", content: "run"}, record, tool(@long_id, "sent")]
+
+    assert [%{"tool_calls" => [%{"id" => id, "extra_content" => ^signature}]} = call] =
+             Enum.filter(body("chat", history)["messages"], &(&1["role"] == "assistant"))
+
+    assert id =~ @safe_id
+    assert [%{"id" => ^id}] = call["reasoning_details"]
+  end
+
+  test "a repeated call id of 64 characters stays within 64 with its suffix" do
+    long = String.duplicate("a", 64)
+
+    wire =
+      chat([
+        %{role: "user", content: "run"},
+        assistant(long, "call"),
+        tool(long, "first"),
+        assistant(long, "call"),
+        tool(long, "second")
+      ])
+      |> assert_adjacent()
+
+    ids = for %{"role" => "assistant", "tool_calls" => [%{"id" => id}]} <- wire, do: id
+    assert [^long, other] = ids
+    assert other =~ @safe_id
+    assert outputs(wire) == ["first", "second"]
+  end
+
   test "two rounds reusing an ID retain their own tool results and signed metadata" do
     for next_name <- ["reply", "call"] do
       first_extra = %{

@@ -133,9 +133,18 @@ defmodule Salix.Bindings.DailyBriefJevRecall do
           "text" => String.slice(to_string(field(msg, :text) || ""), 0, text_limit)
         }
 
-        case field(msg, :actor_label) do
-          label when is_binary(label) and label != "" ->
-            Map.put(entry, "actor", String.slice(label, 0, 64))
+        entry =
+          case field(msg, :actor_label) do
+            label when is_binary(label) and label != "" ->
+              Map.put(entry, "actor", String.slice(label, 0, 64))
+
+            _ ->
+              entry
+          end
+
+        case field(msg, :channel_name) do
+          channel when is_binary(channel) and channel != "" ->
+            Map.put(entry, "channel", String.slice(channel, 0, 64))
 
           _ ->
             entry
@@ -150,11 +159,12 @@ defmodule Salix.Bindings.DailyBriefJevRecall do
          %{
            "type" => "choice",
            "instructions" =>
-             "Decide whether team message #{key} should be promoted into today's Daily Brief.",
+             "Decide whether team message #{key} should be promoted into members' Daily Briefs.",
            "criteria" => %{
              "promote" =>
-               "Contains a concrete decision, blocker, deliverable, release, or actionable update for team members today",
-             "drop" => "Casual chatter, social noise, or unactionable background message"
+               "Contains a broad cross-team decision, release freeze, production outage, or shared milestone that affects the wider team today",
+             "drop" =>
+               "Casual chatter, social noise, unactionable background, or a single-department/single-role internal chore (such as routine finance invoices, HR admin, or requests meant only for one specialist team)"
            }
          }}
       end)

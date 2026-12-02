@@ -1201,6 +1201,16 @@ defmodule SalixStore.ProactiveKernel do
 
   def upcoming_meetings(_events, _now_ms, _opts), do: []
 
+  @doc """
+  Parses a non-all-day calendar event's `start` bound into Unix milliseconds
+  (`{:ok, start_ms}`), returning `:all_day` or `:error` otherwise.
+  """
+  def calendar_start_ms(event) when is_map(event) do
+    parse_calendar_bound(event_field(event, "start", :start))
+  end
+
+  def calendar_start_ms(_event), do: :error
+
   defp upcoming_event_window(event, now_ms, min_lead_ms, max_lead_ms) when is_map(event) do
     status = event_field(event, "status", :status)
     cancelled? = status == "cancelled" or event_field(event, "isCancelled", :isCancelled) == true

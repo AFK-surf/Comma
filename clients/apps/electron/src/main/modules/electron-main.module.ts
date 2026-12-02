@@ -76,8 +76,10 @@ import { randomBytes } from "node:crypto";
 import { ATTACHMENT_TRANSCODED_IMAGE_EXTENSIONS } from "@comma/core/chat";
 import { MainChat } from "./chat";
 import { createCoreChatPick } from "./chat/pick";
+import type { TaskRequestsValue } from "@comma/core/contract";
 import {
   MessageNotificationsService,
+  createTaskRequestNotificationTracker,
   type MessageNotificationsPlatform,
 } from "./message-notifications";
 import type {
@@ -877,7 +879,15 @@ export async function createElectronMainContext(
         platform: deps.messageNotificationsPlatform,
         // The E2E decoration only gates response timing, so the owning service
         // is the synchronous read a notification decision needs.
-        preferences: () => appPreferencesService.state(),
+        preferences: () => {
+          const state = appPreferencesService.state();
+          return {
+            notificationSound: state.notificationSound,
+            notifyRouterMessages: state.notifyRouterMessages,
+            requestSound: state.clientSettings?.requestSound ?? true,
+            systemNotifications: state.systemNotifications,
+          };
+        },
         // A banner reply is a Main-owned command: no renderer call admits it,
         // so it takes the current-session fence itself.
         sendReply: async (target, text) => {
@@ -1260,6 +1270,21 @@ export async function createElectronMainContext(
         )
       ),
   });
+  const trackTaskRequestNotices =
+    createTaskRequestNotificationTracker(currentMainLocale);
+  const stopFollowingTaskRequests =
+    messageNotifications && coreHost
+      ? coreHost.client().subscribe(
+          { topic: "taskRequests", prefer: "" },
+          (value) => {
+            const notices = trackTaskRequestNotices(value as TaskRequestsValue | null);
+            if (notices.length > 0) {
+              void messageNotifications.showTaskRequests(notices);
+            }
+          },
+          () => undefined
+        )
+      : () => undefined;
   chat.setClientDevices(clientDevices(connectorRuntime.scopeSnapshot()));
   chat.setLocale(currentMainLocale());
   chatLocaleChanged = (locale) => chat.setLocale(locale);
@@ -1963,6 +1988,7 @@ export async function createElectronMainContext(
       statusTrayTasks?.follow(undefined);
       // The helper takes ⌘ and the microphone; it must not outlive Main.
       quickChat?.close();
+      stopFollowingTaskRequests();
       stopFollowingChat();
       coreHost?.close();
       await session.close();

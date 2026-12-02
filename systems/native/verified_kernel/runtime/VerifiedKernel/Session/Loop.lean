@@ -217,7 +217,7 @@ private def noticeText (binding : Term) : String :=
   else if billing == b "quota_exhausted" then
     "I stopped because your own subscription that serves this assistant's model has reached its usage limit. It resets on its own: send your message again after that, or choose another model in Settings > Model & API now."
   else if billing == b "model_unavailable" then
-    "I stopped because the model chosen for this assistant cannot be used right now. Choose another model in Settings > Model & API, or enable an account there that serves this one, then send your message again."
+    "I stopped because the model chosen for this assistant cannot be used right now. Choose another model in Settings > Model & API, or enable an account there that serves this one (when only an API key serves it, also turn on Allow pay-per-use), then send your message again."
   else if billing == b "account_inactive" || billing == b "missing_account" then
     "Billing is unavailable for this request. Ask your workspace administrator to check the billing account, then try again."
   else if key binding "failure_reason" == b "model" then modelSummary else failureSummary

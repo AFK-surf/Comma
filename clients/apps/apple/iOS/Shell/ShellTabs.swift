@@ -32,6 +32,7 @@ struct ShellTabs: View {
             .background(CommaTheme.bgPrimary)
             .modifier(HomeHingeObserver(folded: $folded))
         }
+        .ignoresSafeArea(.keyboard)
     }
 
     @ViewBuilder private func page(_ tab: AppTab) -> some View {

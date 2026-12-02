@@ -124,7 +124,8 @@ export const motionDuration = {
    * A state trading places with the next (a Task's Needs Review → Done): the
    * old state clears first, then the new one arrives, so the two never overlap
    * and nothing appears from nowhere. Controls that leave with the old state
-   * take the exit.
+   * take the exit. A refined Task title (`TitleSwap`) takes the same pair, its
+   * arrival held back a revealStagger so the old text is mostly gone first.
    */
   stateSwapExit: 100,
   stateSwapEnter: 150,

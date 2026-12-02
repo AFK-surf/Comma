@@ -48,7 +48,9 @@ struct ComposerMentionsTests {
         #expect(TaskMention.serialize("@Fix login2", mentions: [fix]) == "@Fix login2")
         #expect(TaskMention.serialize("@Fix login任务", mentions: [fix]) == "@Fix login任务")
         #expect(TaskMention.serialize("see @Fix login.", mentions: [fix]) == "see [Fix login](comma:task/c1).")
-        #expect(TaskMention.serialize("a@Fix login", mentions: [fix]) == "a@Fix login", "The @ must follow whitespace")
+        #expect(TaskMention.serialize("帮我看下@Fix login ", mentions: [fix]) == "帮我看下[Fix login](comma:task/c1) ")
+        #expect(TaskMention.serialize("你好，@Fix login ", mentions: [fix]) == "你好，[Fix login](comma:task/c1) ")
+        #expect(TaskMention.serialize("a@Fix login", mentions: [fix]) == "a@Fix login", "ASCII word chars still block @")
         #expect(TaskMention.serialize("x\n@Fix login", mentions: [fix]) == "x\n[Fix login](comma:task/c1)")
     }
 

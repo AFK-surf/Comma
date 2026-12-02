@@ -539,4 +539,94 @@ defmodule CommaWeb.RecommendationGoogleMemberSourceTest do
 
     assert mention["context"]["text"] =~ "can you check the rollout dates?"
   end
+
+  test "Gmail own_sent_messages reads bounded 30-day sent metadata deduplicated by thread" do
+    now = SystemsClock.utc_now()
+
+    sent_msg = fn id, thread_id, at, labels, subject, to, snippet ->
+      %{
+        "id" => id,
+        "threadId" => thread_id,
+        "internalDate" => Integer.to_string(at),
+        "labelIds" => labels,
+        "snippet" => snippet,
+        "payload" => %{
+          "headers" => [
+            %{"name" => "Subject", "value" => subject},
+            %{"name" => "To", "value" => to}
+          ]
+        }
+      }
+    end
+
+    routes = [
+      {@gmail <> "/profile", {:ok, %{"emailAddress" => "kai@example.com"}}},
+      {@gmail <> "/messages",
+       fn query ->
+         assert query["q"] == "in:sent newer_than:30d"
+         assert query["maxResults"] == "25"
+
+         {:ok,
+          %{
+            "messages" => [
+              %{"id" => "s1"},
+              %{"id" => "s2"},
+              %{"id" => "s3"},
+              %{"id" => "draft1"}
+            ]
+          }}
+       end},
+      {@gmail <> "/messages/s1",
+       fn query ->
+         assert query["format"] == "metadata"
+
+         {:ok,
+          sent_msg.(
+            "s1",
+            "t1",
+            1_000,
+            ~w(SENT),
+            "Re: App Store review for PinShot",
+            "Apple Review <review@apple.com>",
+            "Uploaded build 142 with updated entitlements."
+          )}
+       end},
+      {@gmail <> "/messages/s2",
+       {:ok,
+        sent_msg.(
+          "s2",
+          "t1",
+          2_000,
+          ~w(SENT),
+          "Re: App Store review for PinShot",
+          "Apple Review <review@apple.com>",
+          "Follow-up: confirmed signing cert."
+        )}},
+      {@gmail <> "/messages/s3",
+       {:ok,
+        sent_msg.(
+          "s3",
+          "t2",
+          1_500,
+          ~w(SENT),
+          "Enterprise MSA redlines",
+          "legal@acme.example",
+          "Attached our redlined MSA for Q4 renewal."
+        )}},
+      {@gmail <> "/messages/draft1",
+       {:ok, sent_msg.("draft1", "t3", 3_000, ~w(SENT DRAFT), "Unsent draft", "a@b.com", "wip")}}
+    ]
+
+    assert {:ok, items, %{"provider_mailbox" => "kai@example.com"}} =
+             Source.own_sent_messages(request(routes), now)
+
+    assert Enum.map(items, & &1["subject"]) == [
+             "Re: App Store review for PinShot",
+             "Enterprise MSA redlines"
+           ]
+
+    assert hd(items)["snippet"] =~ "confirmed signing cert"
+    assert hd(items)["to"] == "Apple Review <review@apple.com>"
+    assert hd(items)["url"] == "https://mail.google.com/mail/?authuser=kai%40example.com#sent/s2"
+  end
 end

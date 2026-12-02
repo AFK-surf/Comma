@@ -29,6 +29,10 @@ defmodule BillingStripe.Payments do
        %{
          payment_intent_id: id,
          amount: amount,
+         currency: value["currency"],
+         customer_id: stripe_id(value["customer"]),
+         payment_method_id: stripe_id(value["payment_method"]),
+         setup_future_usage: value["setup_future_usage"],
          paid_at: DateTime.from_unix!(timestamp),
          metadata: value["metadata"] || %{},
          refunded_amount: charge["amount_refunded"] || 0,
@@ -42,6 +46,9 @@ defmodule BillingStripe.Payments do
   end
 
   def intent(_), do: {:error, :stripe_payment_intent_missing}
+
+  defp stripe_id(%{"id" => id}), do: id
+  defp stripe_id(id), do: id
 
   defp disputes(%{"disputed" => true}, id) do
     with {:ok, page} <- api().list_disputes(%{payment_intent: id, limit: 100}, opts()) do

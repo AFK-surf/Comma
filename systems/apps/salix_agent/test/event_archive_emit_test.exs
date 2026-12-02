@@ -94,6 +94,17 @@ defmodule SalixAgent.EventArchiveEmitTest do
       assert fact.agent_id == @canonical_agent
     end
 
+    test "an external runtime's turn usage archives under its agent, Session and tenant" do
+      Emit.external_usage(@canonical_agent, "ses_cmft", %{"id" => "turn_1", "input_tokens" => 5})
+
+      assert_received {:archived, fact}
+      assert fact.boundary == :llm_response
+      assert fact.agent_id == @canonical_agent
+      assert fact.session_id == "ses_cmft"
+      assert fact.tenant_id == SalixStore.Ids.tenant_id_from_agent!(@canonical_agent)
+      assert %{"kind" => "external_usage", "usage" => %{"id" => "turn_1"}} = fact.payload
+    end
+
     test "the call site's identity is authoritative over everything else" do
       Emit.llm_request(
         :complete,

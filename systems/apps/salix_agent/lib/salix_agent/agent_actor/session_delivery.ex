@@ -23,6 +23,20 @@ defmodule SalixAgent.AgentActor.SessionDelivery do
     end
   end
 
+  # Pure session lifecycle frames never reach a CMFT station. Everything else a
+  # Router or Worker is offered (user and attachment-only messages, cron,
+  # heartbeat, proactive, meeting `session_log`, Task callbacks, system and
+  # internal notices) is offered to the CMFT inbound dispatcher, which decides by
+  # the Swarm's mode. `wait_timeout` is the cloud runtime's own `wait_for` timer:
+  # a CMFT-handled Session never armed one.
+  @cmft_control_kinds MapSet.new([
+                        "session_create",
+                        "session_update",
+                        "session_fork",
+                        "session_compact",
+                        "wait_timeout"
+                      ])
+
   @spec stage(String.t(), map(), keyword()) :: result()
   def stage(agent_id, entry, opts \\ []) do
     # Archive boundary 1, at STAGE time — so deliveries later deduped, dropped
@@ -36,8 +50,155 @@ defmodule SalixAgent.AgentActor.SessionDelivery do
     # meeting runtime events enter a session.
     SalixAgent.EventArchive.Emit.delivery(agent_id, entry)
 
-    do_stage(agent_id, entry, opts)
+    case maybe_intercept_cmft(agent_id, entry, opts) do
+      :passthrough ->
+        do_stage(agent_id, entry, opts)
+
+      {:cmft_forward, forward_fun} when is_function(forward_fun, 0) ->
+        cmft_forward(agent_id, entry, opts, forward_fun)
+
+      {:handled, result} ->
+        result
+
+      {:error, _reason} = error ->
+        error
+    end
   end
+
+  # A delivery the session would refuse or has already taken never reaches
+  # the station: an invalid Session id or a retired Session fails as it would
+  # in the cloud, and a duplicate is answered by the session's own dedupe.
+  defp cmft_forward(agent_id, entry, opts, forward_fun) do
+    case cmft_forward_admission(agent_id, entry) do
+      :forward -> do_cmft_forward(agent_id, entry, opts, forward_fun)
+      :stage -> do_stage(agent_id, entry, opts)
+      {:error, _} = error -> error
+    end
+  end
+
+  defp cmft_forward_admission(agent_id, entry) do
+    with {:ok, session_id} <- require_session_id(entry.payload),
+         {:ok, birth} <- session_birth_runtime(agent_id, session_id) do
+      case birth do
+        :retired ->
+          {:error, :session_read_only}
+
+        :internal ->
+          case cmft_input_committed?(agent_id, session_id, Map.get(entry, :source_message_id)) do
+            true -> :stage
+            false -> :forward
+          end
+
+        _new ->
+          :forward
+      end
+    end
+  end
+
+  # The Session's durable input ledger, which outlives the queue: an input
+  # the Session absorbed long ago is still a duplicate.
+  defp cmft_input_committed?(agent_id, session_id, source_id) when is_binary(source_id) do
+    match?({:ok, true}, InternalSessionStore.input_committed?(agent_id, session_id, source_id))
+  end
+
+  defp cmft_input_committed?(_agent_id, _session_id, _source_id), do: false
+
+  defp do_cmft_forward(agent_id, entry, opts, forward_fun) do
+    # Dispatch to the CMFT station BEFORE committing the session ledger /
+    # conversation frontier so station rejection or timeout retries cleanly.
+    # On ack, preserve the original user message payload (for trusted_origin,
+    # source_message_id, and trusted_attachment_refs provenance) while
+    # marking activate_on_admission: false and no_wake: true so the cloud
+    # LLM is never woken.
+    with {:ok, _ack} <- forward_fun.() do
+      cmft_entry =
+        entry
+        |> Map.put(:activate_on_admission, false)
+        |> Map.update!(:payload, fn payload ->
+          payload
+          |> Map.put(:no_wake, true)
+          |> Map.put(:cmft_handled, true)
+        end)
+
+      result = do_stage(agent_id, cmft_entry, opts)
+      if match?({:ok, :committed, _}, result), do: absorb_cmft_input(agent_id, cmft_entry)
+      result
+    end
+  end
+
+  # The external runtime's turn starts here: the input becomes transcript
+  # (the current turn's trusted origins and visible-reply scope) instead of
+  # waiting in the queue for a cloud activation that never comes, and the
+  # unacknowledged window stays bounded. Best effort: a failure leaves the
+  # input queued, and the next CMFT delivery absorbs it.
+  @cmft_turn_keep 32
+  @cmft_turn_over 64
+
+  defp absorb_cmft_input(agent_id, %{payload: payload}) do
+    with {:ok, session_id} <- require_session_id(payload),
+         {:ok, _} <- InternalSessionFleet.absorb_external_input(agent_id, session_id) do
+      InternalSessionFleet.ack_external_input(agent_id, session_id, %{
+        keep: @cmft_turn_keep,
+        over: @cmft_turn_over
+      })
+    end
+
+    :ok
+  rescue
+    _ -> :ok
+  catch
+    :exit, _ -> :ok
+  end
+
+  @doc """
+  An external runtime's turn ended (CMFT usage report): acknowledges the
+  input that arrived before the turn started, which that turn took. Input
+  that arrived while it ran stays the current turn for the next one.
+  """
+  def settle_external_turn(agent_id, session_id, started_at_ms)
+      when is_binary(agent_id) and is_binary(session_id) and is_integer(started_at_ms),
+      do:
+        InternalSessionFleet.ack_external_input(agent_id, session_id, %{before_ms: started_at_ms})
+
+  defp maybe_intercept_cmft(agent_id, entry, opts) when is_map(entry) do
+    router_context? =
+      SystemsRuntime.Proc.is_process(Keyword.get(opts, :router_owner)) or
+        Keyword.get(opts, :cmft_check, false)
+
+    payload = Map.get(entry, :payload)
+    kind = is_map(payload) && (payload[:kind] || payload["kind"])
+
+    cond do
+      not router_context? ->
+        :passthrough
+
+      Map.get(entry, :conversation_scan_only) == true ->
+        :passthrough
+
+      not is_map(payload) ->
+        :passthrough
+
+      payload[:no_wake] == true or payload["no_wake"] == true ->
+        :passthrough
+
+      payload[:cmft_handled] == true or payload["cmft_handled"] == true ->
+        :passthrough
+
+      is_binary(kind) and MapSet.member?(@cmft_control_kinds, kind) ->
+        :passthrough
+
+      true ->
+        case SystemsRuntime.get_env(:salix_agent, :cmft_inbound_dispatcher) do
+          nil ->
+            :passthrough
+
+          mod ->
+            mod.maybe_dispatch_staged_delivery(agent_id, entry, opts)
+        end
+    end
+  end
+
+  defp maybe_intercept_cmft(_agent_id, _entry, _opts), do: :passthrough
 
   defp do_stage(agent_id, %{payload: %{kind: "session_create"}} = entry, opts) do
     with {:ok, session_id} <- require_session_id(entry.payload) do

@@ -51,6 +51,28 @@ defmodule SalixAgent.ProjectKnowledgeContext do
 
   def prepare(_agent_id, _session_id, _session), do: :none
 
+  @doc """
+  The same sourced knowledge block for one explicit `question`, for a runtime
+  that does not run the internal round (a CMFT station): `{:ok, content}`
+  with the block's JSON content, or `:none`. `retrieval_key` names the input
+  (for example its source message id) so the block's id is stable on retry.
+  """
+  def retrieve_block(agent_id, session_id, question, retrieval_key)
+      when is_binary(agent_id) and is_binary(session_id) and is_binary(question) and
+             is_binary(retrieval_key) do
+    with false <- String.trim(question) == "",
+         provider when is_atom(provider) and not is_nil(provider) <- provider(),
+         {:ok, result} <- safe_retrieve(provider, agent_id, question, session_id),
+         {:ok, payload} <-
+           runtime_payload(agent_id, session_id, "cmft:" <> retrieval_key, question, result) do
+      {:ok, payload["content"]}
+    else
+      _ -> :none
+    end
+  end
+
+  def retrieve_block(_agent_id, _session_id, _question, _retrieval_key), do: :none
+
   # The session is the opaque kernel handle in the round, and a plain state map
   # wherever a caller or a test assembled one. Both read through the kernel.
   defp handle(session) when InternalSession.is_session(session), do: session

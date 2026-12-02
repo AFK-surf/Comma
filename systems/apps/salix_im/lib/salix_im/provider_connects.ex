@@ -73,6 +73,32 @@ defmodule SalixIM.ProviderConnects do
     end
   end
 
+  @doc "Returns coverage coordinates for a group's active CFT installations."
+  def list_group_coverage_installations(tenant_id, group_id) do
+    ReadScope.run(fn ->
+      with {:ok, _group} <- GroupDirectory.get_group(group_id, tenant_id),
+           {:ok, connects} <- scan_connect_records(Keys.ctl_im_connects_prefix(group_id)) do
+        Enum.reduce_while(connects, {:ok, []}, fn connect, {:ok, installations} ->
+          if connect["tenant_id"] == tenant_id and connect["group_id"] == group_id do
+            case SalixIM.ChatPresence.cft_scope(connect) do
+              {:ok, _scope} ->
+                {:cont,
+                 {:ok, [SalixIM.ChatPresence.active_installation(connect) | installations]}}
+
+              {:error, :out_of_scope} ->
+                {:cont, {:ok, installations}}
+
+              {:error, _} = error ->
+                {:halt, error}
+            end
+          else
+            {:halt, {:error, :invalid_connect_record}}
+          end
+        end)
+      end
+    end)
+  end
+
   # A WeCom connect's saved status says its credentials were accepted; whether
   # its long connection is subscribed now is a fact of the cluster's `:pg`.
   defp put_socket_online(%{"provider" => "wecom", "connect_id" => connect_id} = connect)
@@ -1649,7 +1675,7 @@ defmodule SalixIM.ProviderConnects do
         fn rec ->
           rec
           |> Map.put("app_name", nonblank(attrs["app_name"], nonblank(bot.app_name, "Comma")))
-          |> Map.put("app_id", app_id)
+          |> put_lark_suite_installation(app_id)
           |> put_own_feishu_secret(own_secret)
           |> Map.put("bot_open_id", bot.open_id)
           |> put_feishu_events(attrs)
@@ -1706,7 +1732,7 @@ defmodule SalixIM.ProviderConnects do
             fn rec ->
               rec
               |> Map.put("app_name", app_name)
-              |> Map.put("app_id", app_id)
+              |> put_lark_suite_installation(app_id)
               |> put_own_feishu_secret(own_secret)
               |> Map.put("bot_open_id", bot_open_id)
               |> put_feishu_events(Map.merge(Map.take(current, @feishu_event_fields), attrs))
@@ -2218,7 +2244,7 @@ defmodule SalixIM.ProviderConnects do
         else: ""
 
     rec
-    |> Map.put("app_id", app_id)
+    |> put_lark_suite_installation(app_id)
     |> Map.put("app_secret", trim(attrs["app_secret"]))
     |> Map.put("verification_token", trim(attrs["verification_token"]))
     |> Map.put("encrypt_key", trim(attrs["encrypt_key"]))
@@ -2232,6 +2258,19 @@ defmodule SalixIM.ProviderConnects do
     |> Map.put("last_error", "")
     |> Map.put("connected_at", now())
     |> Map.delete("missing_scopes")
+  end
+
+  # An app replacement starts a new coverage installation. Credential changes
+  # for the same app keep its membership evidence.
+  defp put_lark_suite_installation(rec, app_id) do
+    if rec["app_id"] == app_id do
+      rec
+    else
+      rec
+      |> Map.put("app_id", app_id)
+      |> Map.put("connect_generation", ULID.generate(rec["connect_generation"]))
+      |> Map.delete("tenant_key")
+    end
   end
 
   # The bot's own identity proves the credentials and gives the open_id a
@@ -2681,24 +2720,35 @@ defmodule SalixIM.ProviderConnects do
     end
   end
 
+  @doc false
+  def list_coverage_connect_page(limit, cursor, providers \\ SalixIM.ChatPresence.providers()) do
+    with {:ok, page, records} <- scan_im_connect_records(limit, cursor) do
+      {:ok, Enum.filter(records, &(&1["provider"] in providers)), page.next_cursor}
+    end
+  end
+
   defp scan_slack_connect_page(limit, cursor, candidate?) do
+    with {:ok, page, records} <- scan_im_connect_records(limit, cursor) do
+      observe_search_connects(records)
+      {:ok, Map.put(page, :candidates, Enum.filter(records, candidate?))}
+    end
+  end
+
+  defp scan_im_connect_records(limit, cursor) do
     limit = limit |> max(1) |> min(1_000)
     prefix = Keys.ctl_im_connects_all_prefix()
 
     with {:ok, start_after} <- decode_slack_bot_identity_backfill_cursor(cursor, prefix),
          {:ok, page} <- list_slack_bot_identity_backfill_page(prefix, limit, start_after),
          {:ok, records} <- hydrate_slack_bot_identity_backfill_page(page.objects, prefix) do
-      observe_search_connects(records)
-      candidates = Enum.filter(records, candidate?)
       scan_complete = not continuation?(page.next)
 
       {:ok,
        %{
-         candidates: candidates,
          scanned_count: length(records),
          next_cursor: slack_bot_identity_backfill_next_cursor(page.objects, scan_complete),
          scan_complete: scan_complete
-       }}
+       }, records}
     end
   end
 
@@ -4511,6 +4561,8 @@ defmodule SalixIM.ProviderConnects do
     rec
     |> Map.take([
       "connect_id",
+      "connect_generation",
+      "coverage_config_version",
       "tenant_id",
       "group_id",
       "provider",
@@ -4541,6 +4593,8 @@ defmodule SalixIM.ProviderConnects do
     rec
     |> Map.take([
       "connect_id",
+      "connect_generation",
+      "coverage_config_version",
       "tenant_id",
       "group_id",
       "provider",
@@ -5151,6 +5205,7 @@ defmodule SalixIM.ProviderConnects do
       update_existing(Keys.ctl_im_connect(group_id, connect_id), fn rec ->
         rec
         |> put_fields.()
+        |> fence_observed_coverage_identity(rec)
         |> Map.put("updated_at", now())
       end)
       |> public_result()
@@ -5159,6 +5214,21 @@ defmodule SalixIM.ProviderConnects do
       other -> other
     end
   end
+
+  defp fence_observed_coverage_identity(%{"provider" => provider} = next, previous)
+       when provider in ["qq", "telegram", "wecom"] do
+    identity = if provider == "telegram", do: "bot_user_id", else: "app_id"
+
+    if next[identity] == previous[identity] do
+      next
+    else
+      next
+      |> Map.put("connect_generation", ULID.generate(previous["connect_generation"]))
+      |> Map.put("coverage_identity_started_at", now())
+    end
+  end
+
+  defp fence_observed_coverage_identity(next, _previous), do: next
 
   defp get_active_or_disabled_connect(group_id, connect_id) do
     case CasRecord.get(Keys.ctl_im_connect(group_id, trim(connect_id))) do

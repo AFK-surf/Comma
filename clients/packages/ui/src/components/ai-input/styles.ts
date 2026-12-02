@@ -39,6 +39,8 @@ export const aiInputContent = "flex w-full flex-col gap-md";
 /** Composer copy sets at text-sm (13px) — an input the reader is writing in,
     not prose they are reading — on the fixed 20px line grid the height math
     below is built on, which text-sm's own line height already matches. */
+export const aiInputPromptTypography = "text-sm leading-5 tracking-[-0.14px]";
+
 export const aiInputPlaceholder =
   "min-h-5 w-full text-sm leading-5 tracking-[-0.14px] text-ai-input-panel-text-placeholder";
 
@@ -253,14 +255,17 @@ export const aiInputAttachmentClose =
   "group-focus-within/attachment:opacity-100 " +
   "focus-visible:opacity-100 focus-visible:shadow-focus-gray";
 
-/** Recording row sits beside the existing plus — do not remount that control. */
+/** Recording row replaces the toolbar controls while voice dictation is active. */
 export const aiInputVoiceRecording =
   "ai-input-voice-recording flex min-w-0 flex-1 items-center gap-[8px]";
 
 export const aiInputVoiceRecordingActions = "flex shrink-0 items-center gap-xs";
 
 export const aiInputVoiceRecordingControl =
-  "inline-flex size-[30px] shrink-0 items-center justify-center rounded-full bg-transparent text-ai-input-panel-icon-primary outline-none transition-colors hover:bg-quaternary focus-visible:shadow-focus-gray";
+  "inline-flex size-[30px] shrink-0 items-center justify-center rounded-full bg-transparent text-ai-input-panel-icon-primary outline-none transition-colors hover:bg-quaternary hover:text-primary focus-visible:shadow-focus-gray [--button-press-scale:0.94]";
+
+export const aiInputVoiceRecordingConfirm =
+  "inline-flex size-[30px] shrink-0 items-center justify-center rounded-full bg-button-primary-bg text-ai-input-panel-icon-fg outline-none transition-colors hover:bg-button-primary-bg-hover focus-visible:shadow-focus-brand-shadow-xs [--button-press-scale:0.94]";
 
 /**
  * Every staged tile — image, quote, file and snippet — stands 80px tall so a

@@ -1,12 +1,14 @@
 import { useCall, useTopic } from "@comma/core-client";
-import type {
-  CreatedTeamWorkspace,
-  TeamWorkspaceInvitation,
-  WorkspaceSummary,
+import {
+  getWorkspaceCapabilities,
+  workspaceLabel,
+  type CreatedTeamWorkspace,
+  type TeamWorkspaceInvitation,
+  type WorkspaceSummary,
 } from "@comma/core/contract";
 import { useCommaMessages } from "@comma/i18n/react";
-import { Badge } from "@comma/ui/components/Badge";
-import { Button } from "@comma/ui/components/Button";
+import { Avatar } from "@comma/ui/components/avatar";
+import { Dialog } from "@comma/ui/components/dialog";
 import { CallIcon, CheckIcon, ChevronRightSmallIcon } from "@comma/ui/components/icons";
 import {
   Menu,
@@ -18,7 +20,21 @@ import {
   menuCompactClasses,
 } from "@comma/ui/components/menu";
 import { toast } from "@comma/ui/components/toast";
-import { motionDuration } from "@comma/ui/tokens";
+import {
+  blue,
+  blueLight,
+  cyan,
+  fuchsia,
+  green,
+  indigo,
+  motionDuration,
+  orangeDark,
+  pink,
+  purple,
+  rose,
+  teal,
+  violet,
+} from "@comma/ui/tokens";
 import { Tooltip } from "@comma/ui/components/tooltip";
 import { appKeybindingKeycaps } from "@comma/ui/components/settings-shortcut";
 import { cx } from "@comma/ui/components/utils";
@@ -27,7 +43,7 @@ import {
   leftRailNavClassName,
 } from "@comma/ui/components/left-rail";
 import { useLocation, useNavigate, useRouter } from "@tanstack/react-router";
-import { Button as AriaButton } from "react-aria-components";
+import { Header, MenuSection } from "react-aria-components";
 import {
   useCallback,
   useEffect,
@@ -58,11 +74,12 @@ import {
 import { useCommaAuth } from "../auth-context";
 import { useCommaClientSettings } from "../commaClientSettings";
 import { UserAvatar } from "../UserAvatar";
-import { useProfileAvatarUrl } from "../useProfileAvatarUrl";
+import { useAvatarUrl, useProfileAvatarUrl } from "../useProfileAvatarUrl";
 import { useCommaSettingsOverlay } from "../settingsOverlay";
 import { useAppShortcutBinding } from "../shortcuts/commaAppShortcuts";
 import type { AppShortcutId } from "../shortcuts/appShortcutRegistry";
 import { useTaskReviewSeenMarks } from "../tasks/taskReviewAttention";
+import { teamCategoryIds } from "../team-settings/teamSettingsPrimitives";
 import { useCommaSidebar } from "./SidebarContext";
 import { reconcileSidebarNavOrder, type SidebarNavItemId } from "./sidebarNavOrder";
 import { useSidebarNavReorder } from "./useSidebarNavReorder";
@@ -137,11 +154,8 @@ export function SidebarChrome() {
     order,
     suspended: collapsed || isGuest,
   });
-  // Creating a Team Workspace starts from the workspace switcher, or from the account menu while there is no switcher
-  // (one workspace and no invitation). A guest has neither.
+  // Creating a Team Workspace starts from the account menu's workspace list; a guest has none.
   const [creatingTeam, setCreatingTeam] = useState(false);
-  // The switcher says whether it shows; it keeps the subscriptions it always had, in their order.
-  const [switcherShown, setSwitcherShown] = useState(false);
   // Read when it is created, so a page switch does not render the whole rail again.
   const router = useRouter();
   const openCreateTeam = useCallback(() => setCreatingTeam(true), []);
@@ -162,12 +176,6 @@ export function SidebarChrome() {
   return (
     <div className="comma-sidebar-body flex min-h-0 flex-1 flex-col items-center justify-between pt-sm">
       <div className="flex w-full flex-col items-center gap-xs">
-        {!isGuest ? (
-          <SidebarWorkspaceSwitcher
-            onCreateTeam={openCreateTeam}
-            onShownChange={setSwitcherShown}
-          />
-        ) : null}
         <nav
           aria-label={messages.nav_primary()}
           className={cx("comma-sidebar-nav", leftRailNavClassName)}
@@ -198,9 +206,7 @@ export function SidebarChrome() {
           })}
         </nav>
       </div>
-      <SidebarSettingsItem
-        {...(!isGuest && !switcherShown ? { onCreateTeam: openCreateTeam } : {})}
-      />
+      <SidebarAccountMenu {...(!isGuest ? { onCreateTeam: openCreateTeam } : {})} />
       {creatingTeam ? (
         <CreateTeamWorkspaceDialog
           onClose={() => setCreatingTeam(false)}
@@ -211,13 +217,75 @@ export function SidebarChrome() {
   );
 }
 
-function workspaceInitials(workspace: WorkspaceSummary): string {
-  const source = (workspace.orgName || workspace.name || "W").trim();
-  const parts = source.split(/\s+/).filter(Boolean);
-  if (parts.length >= 2) {
-    return `${parts[0]![0] ?? ""}${parts[1]![0] ?? ""}`.toUpperCase();
+// The colours a team workspace without an icon takes by its name, as Linear's do: saturated, under white initials.
+const workspaceTints = [
+  blue[500],
+  indigo[500],
+  violet[500],
+  purple[500],
+  fuchsia[500],
+  pink[500],
+  rose[500],
+  orangeDark[500],
+  green[600],
+  teal[600],
+  cyan[600],
+  blueLight[600],
+] as const;
+
+// A face in a menu row is 20 px, its row's icon slot sized to it, so the label sits the row's own gap away.
+const menuFaceClasses = "[&>img]:size-5 [&>span]:size-5";
+const menuFaceRowClasses = "[&_[data-slot=menu-item-icon]]:size-5";
+
+/** The same colour for the same name on every device. */
+function workspaceTint(name: string): string {
+  let hash = 0;
+  for (const char of name) hash = (Math.imul(hash, 31) + char.codePointAt(0)!) >>> 0;
+  return workspaceTints[hash % workspaceTints.length]!;
+}
+
+/**
+ * A workspace's face: the person's own avatar for their personal workspace; a team's on a rounded square, its icon
+ * where it has one (Settings › Team Workspace › General), else its initials in white on a colour taken from its name.
+ */
+function WorkspaceAvatar({
+  workspace,
+  size,
+}: {
+  workspace: WorkspaceSummary | null;
+  /** `compact`: in a menu row (20 px); `sm`: on the rail. */
+  size: "compact" | "sm";
+}) {
+  const auth = useCommaAuth();
+  const avatarUrl = useProfileAvatarUrl(auth.avatarRevision);
+  const team = workspace?.kind === "team" ? workspace : null;
+  const iconUrl = useAvatarUrl(
+    team?.orgIconHash
+      ? { source: "org-icon", workspace: team.id, revision: team.orgIconHash }
+      : undefined
+  );
+  if (workspace && workspace.kind !== "standard") {
+    const name = workspace.orgName || workspace.name;
+    return (
+      <Avatar
+        alt={name}
+        name={name}
+        shape="square"
+        size={size === "compact" ? "xs" : "sm"}
+        {...(size === "compact" ? { className: menuFaceClasses } : {})}
+        {...(iconUrl ? { src: iconUrl } : {})}
+        {...(team ? { tint: workspaceTint(name) } : {})}
+      />
+    );
   }
-  return source.slice(0, 2).toUpperCase();
+  return (
+    <UserAvatar
+      displayName={auth.userDisplayName}
+      email={auth.userEmail}
+      size={size}
+      {...(avatarUrl ? { avatarUrl } : {})}
+    />
+  );
 }
 
 function isWorkspaceDetailPath(pathname: string): boolean {
@@ -229,30 +297,48 @@ function isWorkspaceDetailPath(pathname: string): boolean {
   );
 }
 
-function SidebarWorkspaceSwitcher({
-  onCreateTeam,
-  onShownChange,
-}: {
-  onCreateTeam: () => void;
-  /** Told whether the switcher shows (more than one workspace, or an invitation). */
-  onShownChange: (shown: boolean) => void;
-}) {
+const menuSectionHeaderClassName =
+  "mx-sm truncate px-md pt-sm pb-xs text-xs font-medium text-quaternary";
+
+/**
+ * The account's item at the foot of the rail opens its one menu: Settings (a modal over the current surface, so the
+ * route the user is working on stays) and, in a team's workspace, its members; then `Switch workspace` — each
+ * workspace of this account under its email, invitations to join others, and under Account the other accounts signed
+ * in on this device, creating a workspace and adding an account; then signing out. Its face is the workspace the app
+ * works in: the person's avatar in their own, the organization's tile in a team's.
+ */
+function SidebarAccountMenu({ onCreateTeam }: { onCreateTeam?: () => void }) {
   const messages = useCommaMessages();
+  const auth = useCommaAuth();
   const call = useCall();
-  const navigate = useNavigate();
-  const location = useLocation();
+  const router = useRouter();
   const selectWorkspace = useSelectWorkspace();
-  const active = useActiveWorkspace()?.workspace ?? null;
-  const workspacesValue = useWorkspaces();
-  const invitationsValue = useTopic({ topic: "teamWorkspaceInvitations" }).value;
-  const workspaces = workspacesValue?.workspaces ?? [];
-  const invitations = invitationsValue?.invitations ?? [];
+  const { open, openSettings } = useCommaSettingsOverlay();
+  const iconRef = useRef<HTMLSpanElement>(null);
   const [menuOpen, setMenuOpen] = useState(false);
   const [busyBindingId, setBusyBindingId] = useState<string | null>(null);
-  const triggerRef = useRef<HTMLSpanElement>(null);
+  /** The invitation whose details are open, chosen from the menu. */
+  const [reviewing, setReviewing] = useState<TeamWorkspaceInvitation | null>(null);
+  const personal = messages.workspace_personal_label();
+  // A guest Session has only its Router chat: no workspace to switch to, create or be invited to.
+  const teamCapable = onCreateTeam !== undefined;
+  const active = useActiveWorkspace(teamCapable)?.workspace ?? null;
+  const workspacesValue = useWorkspaces(teamCapable);
+  const invitationsValue = useTopic(
+    teamCapable ? { topic: "teamWorkspaceInvitations" } : null
+  ).value;
+  const workspaces = teamCapable ? (workspacesValue?.workspaces ?? []) : [];
+  const invitations = teamCapable ? (invitationsValue?.invitations ?? []) : [];
+  const others = auth.otherAccounts;
+  const label = messages.nav_account_menu();
+  // Settings' own shortcut, as the person bound it: a chord reads as one run of keys, a sequence key by key.
+  const settingsBinding = useAppShortcutBinding("go-settings");
+  const settingsKeys = appKeybindingKeycaps(settingsBinding).join(
+    settingsBinding?.kind === "sequence" ? " " : ""
+  );
 
   useEffect(() => {
-    if (typeof window === "undefined") return;
+    if (!teamCapable || typeof window === "undefined") return;
     const onFocus = () => {
       void call("teamWorkspaceInvitations.refresh", { minIntervalMs: 30_000 }).catch(
         () => undefined
@@ -260,32 +346,38 @@ function SidebarWorkspaceSwitcher({
     };
     window.addEventListener("focus", onFocus);
     return () => window.removeEventListener("focus", onFocus);
-  }, [call]);
+  }, [call, teamCapable]);
 
-  const visible = workspaces.length >= 2 || invitations.length > 0;
-  useEffect(() => {
-    onShownChange(visible);
-  }, [onShownChange, visible]);
-  if (!visible) return null;
-
-  const current =
-    workspaces.find((w) => w.id === active?.id) ?? active ?? workspaces[0] ?? null;
-  const isTeam = current?.kind === "team";
-  const currentLabel = isTeam
-    ? (current?.orgName ?? current?.name ?? messages.workspace_team_badge())
-    : current?.kind === "guest"
-      ? current.name || messages.workspace_personal_label()
-      : messages.workspace_personal_label();
+  const current = teamCapable
+    ? (workspaces.find((w) => w.id === active?.id) ?? active ?? workspaces[0] ?? null)
+    : null;
+  // Inviting and managing is an owner's or an admin's; a member's Members page only lists. A server before roles sends
+  // none, and the page itself still decides what it offers.
+  const manageMembers =
+    current !== null &&
+    getWorkspaceCapabilities(current).has("orgSettings") &&
+    current.orgRole !== "member";
+  // The tooltip names the workspace the app works in once there is more than one to tell apart.
+  const tooltip =
+    current && (workspaces.length >= 2 || current.kind === "team")
+      ? messages.workspace_labeled({
+          workspace: workspaceLabel(current, personal),
+          text: label,
+        })
+      : label;
 
   const handleSelectWorkspace = (target: WorkspaceSummary) => {
     setMenuOpen(false);
     if (target.id === current?.id) return;
+    // Read when chosen, so a page switch does not render the menu again.
+    const location = router.state.location;
+    const detail = isWorkspaceDetailPath(location.pathname);
     if (
-      isWorkspaceDetailPath(location.pathname) ||
+      detail ||
       Boolean((location.search as Record<string, unknown> | undefined)?.workspace)
     ) {
-      void navigate({
-        to: isWorkspaceDetailPath(location.pathname) ? "/" : location.pathname,
+      void router.navigate({
+        to: detail ? "/" : location.pathname,
         search: {},
         replace: true,
       });
@@ -298,6 +390,7 @@ function SidebarWorkspaceSwitcher({
     decision: "accept" | "decline"
   ) => {
     setBusyBindingId(invitation.bindingId);
+    let done = false;
     try {
       if (decision === "accept") {
         const result = await call("teamWorkspaceInvitations.accept", {
@@ -308,8 +401,8 @@ function SidebarWorkspaceSwitcher({
           messages.workspace_invitation_accepted({ orgName: invitation.orgName })
         );
         if (result.workspace?.id) {
-          if (isWorkspaceDetailPath(location.pathname)) {
-            void navigate({ to: "/" });
+          if (isWorkspaceDetailPath(router.state.location.pathname)) {
+            void router.navigate({ to: "/" });
           }
           selectWorkspace(result.workspace.id);
         }
@@ -320,298 +413,267 @@ function SidebarWorkspaceSwitcher({
         });
         toast.info(messages.workspace_invitation_declined());
       }
+      done = true;
     } catch {
       toast.error(messages.workspace_invitation_failed());
     } finally {
       setBusyBindingId(null);
     }
+    // Answered, the details close; a failure keeps them open to try again.
+    if (done) setReviewing(null);
   };
 
+  const reviewingBusy = reviewing !== null && busyBindingId === reviewing.bindingId;
+  const switcher = teamCapable || others !== undefined;
+
   return (
-    <div
-      className="mb-xs flex w-full flex-col items-center px-xs"
-      data-testid="sidebar-workspace-switcher"
-    >
+    <>
       <MenuTrigger isOpen={menuOpen} onOpenChange={setMenuOpen}>
-        <SidebarItemTooltip
-          isDisabled={menuOpen}
-          label={`${messages.nav_workspace_switcher()}: ${currentLabel}`}
-          triggerRef={triggerRef}
-        >
-          <AriaButton
-            aria-label={messages.nav_workspace_switcher()}
-            className={cx(
-              "relative flex size-9 cursor-default items-center justify-center rounded-lg border text-center outline-none transition-colors",
-              isTeam
-                ? "border-brand-subtle bg-secondary text-primary"
-                : "border-secondary bg-primary text-secondary hover:bg-secondary",
-              menuOpen && "ring-1 ring-brand"
-            )}
-            data-testid="sidebar-workspace-switcher-button"
-            data-workspace-kind={isTeam ? "team" : (current?.kind ?? "standard")}
-          >
-            <span
-              className="flex items-center justify-center text-xs font-semibold leading-none tracking-tight text-primary"
-              ref={triggerRef}
-            >
-              {current ? workspaceInitials(current) : "P"}
-            </span>
-            {invitations.length > 0 ? (
-              <span
-                aria-hidden="true"
-                className="absolute -right-0.5 -top-0.5 size-2 rounded-full bg-brand-solid ring-2 ring-primary"
-              />
-            ) : null}
-          </AriaButton>
+        <SidebarItemTooltip isDisabled={menuOpen} label={tooltip} triggerRef={iconRef}>
+          <LeftRailItemControl
+            item={{
+              badge: invitations.length > 0,
+              className: cx(
+                "comma-sidebar-link",
+                (open || menuOpen) && "comma-sidebar-link-active"
+              ),
+              hideLabel: true,
+              icon: (
+                <span aria-hidden="true" className="flex">
+                  <WorkspaceAvatar size="sm" workspace={current} />
+                </span>
+              ),
+              iconRef,
+              id: "settings",
+              label,
+              selected: open || menuOpen,
+            }}
+          />
         </SidebarItemTooltip>
-        <MenuPopover offset={6} placement="right top">
-          <div className="flex min-w-64 flex-col rounded-xl border border-secondary bg-primary p-1 shadow-lg">
-            <Menu
-              aria-label={messages.nav_workspace_switcher()}
-              className={cx(
-                menuCompactClasses,
-                "w-full border-0 bg-transparent p-0 shadow-none"
-              )}
+        <MenuPopover placement="right bottom">
+          <Menu aria-label={label} className={cx(menuCompactClasses, "min-w-56")}>
+            <MenuItem
+              id="settings"
+              onAction={() => openSettings()}
+              {...(settingsKeys ? { shortcut: settingsKeys } : {})}
             >
-              {workspaces.map((ws) => {
-                const wsIsTeam = ws.kind === "team";
-                const wsLabel = wsIsTeam
-                  ? (ws.orgName ?? ws.name)
-                  : ws.kind === "guest"
-                    ? ws.name || messages.workspace_personal_label()
-                    : messages.workspace_personal_label();
-                const selected = ws.id === current?.id;
-                return (
-                  <MenuItem
-                    id={`ws-${ws.id}`}
-                    key={ws.id}
-                    onAction={() => handleSelectWorkspace(ws)}
-                    shortcut={
-                      selected ? (
-                        <CheckIcon className="size-4" />
-                      ) : wsIsTeam ? (
-                        <Badge color="gray" size="sm">
-                          {messages.workspace_team_badge()}
-                        </Badge>
-                      ) : undefined
-                    }
-                    textValue={wsLabel}
-                  >
-                    {wsLabel}
-                  </MenuItem>
-                );
-              })}
-              <MenuSeparator />
+              {messages.nav_settings()}
+            </MenuItem>
+            {manageMembers ? (
               <MenuItem
-                id="create-team-workspace"
-                onAction={() => {
-                  setMenuOpen(false);
-                  onCreateTeam();
-                }}
+                id="manage-members"
+                // The modal opens on the team's Members over the page the person is on.
+                onAction={() => openSettings(teamCategoryIds.members)}
               >
-                {messages.workspace_create_team()}
+                {messages.nav_manage_members()}
               </MenuItem>
-            </Menu>
-            {invitations.length > 0 ? (
-              <div
-                className="mt-1 border-t border-secondary px-2 py-2"
-                data-testid="sidebar-workspace-invitations"
-              >
-                <p className="mb-1.5 text-xs font-medium text-tertiary">
-                  {messages.workspace_invitation_section()}
-                </p>
-                <div className="flex flex-col gap-2">
-                  {invitations.map((inv) => {
-                    const busy = busyBindingId === inv.bindingId;
-                    return (
-                      <div
-                        className="flex flex-col gap-1.5 rounded-lg bg-secondary/50 p-2"
-                        key={`${inv.bindingId}:${inv.bindingVersion}`}
-                      >
-                        <div className="text-xs font-medium text-primary">
-                          {messages.workspace_invitation_title({
-                            orgName: inv.orgName,
-                          })}
-                        </div>
-                        <div className="text-xs text-tertiary">
-                          {messages.workspace_invitation_body({
-                            orgName: inv.orgName,
-                            email: inv.commaEmail,
-                          })}
-                        </div>
-                        {inv.invitedByName || inv.invitedByEmail ? (
-                          <div
-                            className="truncate text-xs text-tertiary"
-                            title={inv.invitedByEmail ?? undefined}
-                          >
-                            {messages.workspace_invitation_invited_by({
-                              inviter:
-                                inv.invitedByName && inv.invitedByEmail
-                                  ? `${inv.invitedByName} (${inv.invitedByEmail})`
-                                  : (inv.invitedByName ?? inv.invitedByEmail ?? ""),
-                            })}
-                          </div>
-                        ) : null}
-                        <div className="flex items-center justify-end gap-1.5 pt-0.5">
-                          <Button
-                            hierarchy="tertiary-gray"
-                            isDisabled={busy}
-                            onPress={() => void handleInvitation(inv, "decline")}
-                            size="xs"
-                          >
-                            {messages.workspace_invitation_decline()}
-                          </Button>
-                          <Button
-                            hierarchy="primary"
-                            isDisabled={busy}
-                            onPress={() => void handleInvitation(inv, "accept")}
-                            size="xs"
-                          >
-                            {messages.workspace_invitation_accept()}
-                          </Button>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
             ) : null}
-          </div>
+            <MenuSeparator />
+            {switcher ? (
+              <SubmenuTrigger delay={motionDuration.submenuOpenDelay}>
+                <MenuItem
+                  id="switch-workspace"
+                  // The rail's invitation dot, again on the row that leads to the invitations.
+                  {...(invitations.length > 0
+                    ? {
+                        note: (
+                          <span data-testid="switch-workspace-invitations">
+                            <span
+                              aria-hidden="true"
+                              className="inline-block size-[7.2px] rounded-full bg-utility-brand-400"
+                            />
+                            <span className="sr-only">
+                              {messages.workspace_invitation_section()}
+                            </span>
+                          </span>
+                        ),
+                      }
+                    : {})}
+                  shortcut={<ChevronRightSmallIcon className="size-4" />}
+                  textValue={messages.nav_workspace_switcher()}
+                >
+                  {messages.nav_workspace_switcher()}
+                </MenuItem>
+                <MenuPopover offset={0} placement="right bottom">
+                  <Menu
+                    aria-label={messages.nav_workspace_switcher()}
+                    className={cx(menuCompactClasses, "min-w-64 max-w-80")}
+                    data-testid="sidebar-workspace-switcher"
+                  >
+                    {teamCapable ? (
+                      <MenuSection aria-label={auth.userEmail}>
+                        <Header className={menuSectionHeaderClassName}>
+                          {auth.userEmail}
+                        </Header>
+                        {(workspaces.length > 0
+                          ? workspaces
+                          : current
+                            ? [current]
+                            : []
+                        ).map((ws) => {
+                          const wsLabel = workspaceLabel(ws, personal);
+                          return (
+                            <MenuItem
+                              contentClassName={menuFaceRowClasses}
+                              icon={<WorkspaceAvatar size="compact" workspace={ws} />}
+                              id={`ws-${ws.id}`}
+                              key={ws.id}
+                              onAction={() => handleSelectWorkspace(ws)}
+                              {...(ws.id === current?.id
+                                ? { shortcut: <CheckIcon className="size-4" /> }
+                                : {})}
+                              textValue={wsLabel}
+                            >
+                              {wsLabel}
+                            </MenuItem>
+                          );
+                        })}
+                      </MenuSection>
+                    ) : null}
+                    {invitations.length > 0 ? (
+                      <MenuSection aria-label={messages.workspace_invitation_section()}>
+                        <Header className={menuSectionHeaderClassName}>
+                          {messages.workspace_invitation_section()}
+                        </Header>
+                        {invitations.map((inv) => {
+                          const title = messages.workspace_invitation_title({
+                            orgName: inv.orgName,
+                          });
+                          const inviter = inv.invitedByName ?? inv.invitedByEmail;
+                          return (
+                            <MenuItem
+                              icon={
+                                <Avatar
+                                  className={menuFaceClasses}
+                                  name={inv.orgName}
+                                  shape="square"
+                                  size="xs"
+                                  tint={workspaceTint(inv.orgName)}
+                                />
+                              }
+                              contentClassName={menuFaceRowClasses}
+                              id={`invitation-${inv.bindingId}`}
+                              key={`${inv.bindingId}:${inv.bindingVersion}`}
+                              onAction={() => {
+                                setMenuOpen(false);
+                                setReviewing(inv);
+                              }}
+                              textValue={title}
+                            >
+                              <span className="flex min-w-0 flex-col">
+                                <span className="truncate">{title}</span>
+                                {inviter ? (
+                                  <span
+                                    className="truncate text-xs font-regular text-tertiary"
+                                    title={inv.invitedByEmail ?? undefined}
+                                  >
+                                    {messages.workspace_invitation_invited_by({
+                                      inviter,
+                                    })}
+                                  </span>
+                                ) : null}
+                              </span>
+                            </MenuItem>
+                          );
+                        })}
+                      </MenuSection>
+                    ) : null}
+                    <MenuSection aria-label={label}>
+                      <Header className={menuSectionHeaderClassName}>{label}</Header>
+                      {(others?.list ?? []).map((account) => (
+                        <MenuItem
+                          contentClassName={menuFaceRowClasses}
+                          icon={<UserAvatar email={account.email} size="compact" />}
+                          id={`account-${account.userId}`}
+                          key={account.userId}
+                          onAction={() =>
+                            void others
+                              ?.switchTo(account.userId)
+                              .catch(() =>
+                                toast.error(messages.settings_switch_account_failed())
+                              )
+                          }
+                          textValue={account.email}
+                        >
+                          {account.email}
+                        </MenuItem>
+                      ))}
+                      {onCreateTeam ? (
+                        <MenuItem
+                          id="create-team-workspace"
+                          onAction={() => {
+                            setMenuOpen(false);
+                            onCreateTeam();
+                          }}
+                        >
+                          {messages.workspace_create_team()}
+                        </MenuItem>
+                      ) : null}
+                      {others ? (
+                        <MenuItem
+                          id="add-account"
+                          onAction={() =>
+                            void others
+                              .add()
+                              .catch(() =>
+                                toast.error(messages.settings_add_account_failed())
+                              )
+                          }
+                        >
+                          {messages.nav_add_account()}
+                        </MenuItem>
+                      ) : null}
+                    </MenuSection>
+                  </Menu>
+                </MenuPopover>
+              </SubmenuTrigger>
+            ) : null}
+            <MenuItem id="sign-out" onAction={auth.signOut}>
+              {messages.nav_sign_out()}
+            </MenuItem>
+          </Menu>
         </MenuPopover>
       </MenuTrigger>
-    </div>
-  );
-}
-
-// The account's item at the foot of the rail opens its menu: Settings (a modal over the current surface, so the route
-// the user is working on stays), the accounts signed in on this device to switch between and adding another, and
-// signing out.
-function SidebarSettingsItem({ onCreateTeam }: { onCreateTeam?: () => void }) {
-  const messages = useCommaMessages();
-  const auth = useCommaAuth();
-  const avatarUrl = useProfileAvatarUrl(auth.avatarRevision);
-  const { open, openSettings } = useCommaSettingsOverlay();
-  const iconRef = useRef<HTMLSpanElement>(null);
-  const [menuOpen, setMenuOpen] = useState(false);
-  const others = auth.otherAccounts;
-  const label = messages.nav_account_menu();
-  // Settings' own shortcut, as the person bound it: a chord reads as one run of keys, a sequence key by key.
-  const settingsBinding = useAppShortcutBinding("go-settings");
-  const settingsKeys = appKeybindingKeycaps(settingsBinding).join(
-    settingsBinding?.kind === "sequence" ? " " : ""
-  );
-
-  return (
-    <MenuTrigger isOpen={menuOpen} onOpenChange={setMenuOpen}>
-      <SidebarItemTooltip isDisabled={menuOpen} label={label} triggerRef={iconRef}>
-        <LeftRailItemControl
-          item={{
-            className: cx(
-              "comma-sidebar-link",
-              (open || menuOpen) && "comma-sidebar-link-active"
-            ),
-            hideLabel: true,
-            icon: (
-              <span aria-hidden="true" className="flex">
-                <UserAvatar
-                  displayName={auth.userDisplayName}
-                  email={auth.userEmail}
-                  size="sm"
-                  {...(avatarUrl ? { avatarUrl } : {})}
-                />
-              </span>
-            ),
-            iconRef,
-            id: "settings",
-            label,
-            selected: open || menuOpen,
+      {reviewing ? (
+        <Dialog
+          isOpen
+          isDismissable={!reviewingBusy}
+          onOpenChange={(isOpen) => {
+            if (!isOpen) setReviewing(null);
           }}
-        />
-      </SidebarItemTooltip>
-      <MenuPopover placement="right bottom">
-        <Menu aria-label={label} className={cx(menuCompactClasses, "min-w-56")}>
-          <MenuItem
-            id="settings"
-            onAction={openSettings}
-            {...(settingsKeys ? { shortcut: settingsKeys } : {})}
-          >
-            {messages.nav_settings()}
-          </MenuItem>
-          {onCreateTeam ? (
-            <MenuItem id="create-team-workspace" onAction={onCreateTeam}>
-              {messages.workspace_create_team()}
-            </MenuItem>
+          title={messages.workspace_invitation_dialog_title()}
+          description={messages.workspace_invitation_body({
+            orgName: reviewing.orgName,
+            email: reviewing.commaEmail,
+          })}
+          actions={[
+            {
+              label: messages.workspace_invitation_decline(),
+              hierarchy: "secondary-gray",
+              disabled: reviewingBusy,
+              onPress: () => void handleInvitation(reviewing, "decline"),
+            },
+            {
+              label: messages.workspace_invitation_accept(),
+              hierarchy: "primary",
+              disabled: reviewingBusy,
+              onPress: () => void handleInvitation(reviewing, "accept"),
+            },
+          ]}
+        >
+          {reviewing.invitedByName || reviewing.invitedByEmail ? (
+            <p className="text-sm text-tertiary">
+              {messages.workspace_invitation_invited_by({
+                inviter:
+                  reviewing.invitedByName && reviewing.invitedByEmail
+                    ? `${reviewing.invitedByName} (${reviewing.invitedByEmail})`
+                    : (reviewing.invitedByName ?? reviewing.invitedByEmail ?? ""),
+              })}
+            </p>
           ) : null}
-          <MenuSeparator />
-          {others ? (
-            <SubmenuTrigger delay={motionDuration.submenuOpenDelay}>
-              <MenuItem
-                id="switch-account"
-                shortcut={<ChevronRightSmallIcon className="size-4" />}
-              >
-                {messages.nav_switch_account()}
-              </MenuItem>
-              <MenuPopover offset={0} placement="right bottom">
-                <Menu
-                  aria-label={messages.nav_switch_account()}
-                  className={cx(menuCompactClasses, "min-w-64")}
-                  data-testid="sidebar-account-switcher"
-                >
-                  <MenuItem
-                    icon={
-                      <UserAvatar
-                        displayName={auth.userDisplayName}
-                        email={auth.userEmail}
-                        size="xs"
-                        {...(avatarUrl ? { avatarUrl } : {})}
-                      />
-                    }
-                    id="current-account"
-                    shortcut={<CheckIcon className="size-4" />}
-                    textValue={auth.userEmail}
-                  >
-                    {auth.userEmail}
-                  </MenuItem>
-                  {others.list.map((account) => (
-                    <MenuItem
-                      icon={<UserAvatar email={account.email} size="xs" />}
-                      id={`account-${account.userId}`}
-                      key={account.userId}
-                      onAction={() =>
-                        void others
-                          .switchTo(account.userId)
-                          .catch(() =>
-                            toast.error(messages.settings_switch_account_failed())
-                          )
-                      }
-                      textValue={account.email}
-                    >
-                      {account.email}
-                    </MenuItem>
-                  ))}
-                  <MenuSeparator />
-                  <MenuItem
-                    id="add-account"
-                    onAction={() =>
-                      void others
-                        .add()
-                        .catch(() =>
-                          toast.error(messages.settings_add_account_failed())
-                        )
-                    }
-                  >
-                    {messages.nav_add_account()}
-                  </MenuItem>
-                </Menu>
-              </MenuPopover>
-            </SubmenuTrigger>
-          ) : null}
-          <MenuItem id="sign-out" onAction={auth.signOut}>
-            {messages.nav_sign_out()}
-          </MenuItem>
-        </Menu>
-      </MenuPopover>
-    </MenuTrigger>
+        </Dialog>
+      ) : null}
+    </>
   );
 }
 

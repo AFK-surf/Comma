@@ -1745,7 +1745,7 @@ defmodule CommaWeb.ProactiveMailTest do
 
     {:ok, exhausted_status} = CommaWeb.HomeMail.status(f.user, %{}, f.ctx.group_id)
 
-    assert %{"remaining" => 20} = exhausted_status["automatic_budget"]
+    assert %{"remaining" => 12} = exhausted_status["automatic_budget"]
     assert %{"handoff" => %{"remaining" => 0}} = exhausted_status["agent_budget"]
     assert %{"handoff" => %{"remaining" => 40}} = exhausted_status["agent_code_budget"]
 
@@ -1762,7 +1762,7 @@ defmodule CommaWeb.ProactiveMailTest do
                exhausted_now
              )
 
-    assert {:open, 20} =
+    assert {:open, 12} =
              SalixIM.MailInteraction.automatic_budget(
                exhausted_conv,
                f.user["id"],
@@ -3581,7 +3581,7 @@ defmodule CommaWeb.ProactiveMailTest do
              })
 
     {:ok, after_notify} = CommaWeb.HomeMail.status(f.user, %{}, f.ctx.group_id)
-    assert after_notify["notification_budget"]["remaining"] == 10
+    assert after_notify["notification_budget"]["remaining"] == 5
 
     # Long evidence is kept bounded in Home and says it was cut.
     long = String.duplicate("evidence ", 900)
@@ -4838,6 +4838,51 @@ defmodule CommaWeb.ProactiveMailTest do
     refute text =~ "slow-1.png"
     refute text =~ "slow-2.png"
     assert text =~ "[Image: slow-3.png]"
+  end
+
+  test "Home agent replies humanize raw Slack and Feishu IDs from mail_interactions display_names while preserving URLs",
+       f do
+    {:ok, _workspace, ctx, home} = CommaWeb.HomeMail.context(f.user, %{}, f.ctx.group_id)
+    url = "https://acme.slack.com/archives/C0BEVT4QPC7/p1796190000000000"
+
+    assert {:ok, _} =
+             SalixIM.ConversationServer.mail_interaction(
+               f.ctx.group_id,
+               home,
+               f.user["id"],
+               ctx.agent_id,
+               %{
+                 "action" => "present",
+                 "automatic" => true,
+                 "urgency" => "high",
+                 "key" => SalixIM.MailInteraction.key("slack-egress", "t-egress"),
+                 "request_id" => "egress-dn-1",
+                 "account_id" => "slack-egress",
+                 "thread_id" => "t-egress",
+                 "message_id" => "m1",
+                 "source_url" => url,
+                 "channel" => "#comma-ios",
+                 "display_names" => %{
+                   "channels" => %{"C0BEVT4QPC7" => "comma-ios"},
+                   "users" => %{"U09KNU8QD1V" => "pengxiao"}
+                 },
+                 "text" => "Ping"
+               }
+             )
+
+    reply!(ctx, "<@U09KNU8QD1V> 在 #C0BEVT4QPC7 找你，原消息见 #{url}。", "egress-reply-1")
+
+    {:ok, messages} =
+      SalixIM.Conversations.list_group_conversation_messages(f.ctx.group_id, home, limit: 10)
+
+    committed =
+      Enum.find(messages, fn msg ->
+        msg["actor_type"] == "agent" and
+          Enum.any?(msg["content"] || [], &((&1["text"] || "") =~ url))
+      end)
+
+    assert [%{"type" => "text", "text" => body}] = committed["content"]
+    assert body == "@pengxiao 在 #comma-ios 找你，原消息见 #{url}。"
   end
 
   # The toolkit's one consent receipt, or nil.

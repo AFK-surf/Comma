@@ -2160,13 +2160,19 @@ defmodule BridgeForTeams.TriageContext do
       } = entry
       when kind in ~w(project_fact decision follow_up) and is_binary(subject) and
              is_binary(value) and is_binary(source_ref) and count > 0 ->
-        [
-          %{
-            "kind" => "retained_#{kind}",
-            "text" => retained_context_text(kind, subject, value, entry),
-            "source_ref" => source_ref
-          }
-        ]
+        text = retained_context_text(kind, subject, value, entry)
+
+        if IdentityContract.redact_untrusted_text(text) == text do
+          [
+            %{
+              "kind" => "retained_#{kind}",
+              "text" => text,
+              "source_ref" => source_ref
+            }
+          ]
+        else
+          []
+        end
 
       _unavailable ->
         []

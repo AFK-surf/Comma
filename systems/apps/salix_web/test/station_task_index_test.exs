@@ -307,7 +307,7 @@ defmodule SalixWeb.StationTaskIndexTest do
     refute_received {:station_tasks_invalidated, ^group}
     assert StationTaskIndex.list(group) == []
 
-    # Global subscribers (e.g. CFT StationTaskNotifier) still receive still.fail updates.
+    # Global subscribers (`subscribe_all/1`) still receive still.fail updates.
     :ok = StationTaskIndex.subscribe_all(SystemsRuntime.Proc.self())
 
     assert %{"type" => "response", "result" => %{"epoch" => "e1", "through" => 2}} =

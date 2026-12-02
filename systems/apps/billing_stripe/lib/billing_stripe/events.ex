@@ -8,19 +8,51 @@ defmodule BillingStripe.Events do
 
   alias BillingCommerce.{PackageCatalog, Subscriptions}
 
-  @supported_events ~w(invoice.paid invoice.payment_failed checkout.session.completed checkout.session.async_payment_succeeded charge.refunded charge.dispute.created charge.dispute.updated charge.dispute.closed customer.subscription.created customer.subscription.updated customer.subscription.deleted customer.subscription.paused customer.subscription.resumed customer.subscription.pending_update_applied customer.subscription.pending_update_expired subscription_schedule.created subscription_schedule.updated subscription_schedule.released subscription_schedule.canceled subscription_schedule.completed)
+  @supported_events ~w(invoice.paid invoice.payment_failed checkout.session.completed checkout.session.async_payment_succeeded payment_intent.succeeded payment_intent.payment_failed setup_intent.succeeded customer.updated charge.refunded charge.dispute.created charge.dispute.updated charge.dispute.closed customer.subscription.created customer.subscription.updated customer.subscription.deleted customer.subscription.paused customer.subscription.resumed customer.subscription.pending_update_applied customer.subscription.pending_update_expired subscription_schedule.created subscription_schedule.updated subscription_schedule.released subscription_schedule.canceled subscription_schedule.completed)
 
-  def process(%{"type" => type} = event) when type in @supported_events do
+  def process(event) do
+    with {:ok, apply_event} <- prepare(event) do
+      apply_event.()
+    end
+  end
+
+  @doc false
+  def prepare(%{"type" => type} = event) when type in @supported_events do
+    handler = SystemsRuntime.get_env(:billing_stripe, :bridge_event_handler)
+
+    prepared =
+      if handler && Code.ensure_loaded?(handler) && function_exported?(handler, :prepare, 1),
+        do: handler.prepare(event),
+        else: :unhandled
+
+    case prepared do
+      :unhandled -> {:ok, fn -> route(event) end}
+      result -> result
+    end
+  end
+
+  def prepare(_event), do: {:ok, fn -> {:ok, %{ignored: true}} end}
+
+  defp route(%{"type" => type} = event) do
     with {:ok, owner} <- BillingStripe.Ownership.resolve(event) do
       case owner do
         :comma -> do_process(event)
         :bridge -> bridge_event(event)
         :foreign -> {:ok, %{ignored: true, reason: :foreign_product}}
       end
+    else
+      {:error, :stripe_event_ownership_unknown}
+      when type in [
+             "payment_intent.succeeded",
+             "payment_intent.payment_failed",
+             "setup_intent.succeeded"
+           ] ->
+        {:ok, %{ignored: true, reason: :stripe_event_ownership_unknown}}
+
+      {:error, _} = error ->
+        error
     end
   end
-
-  def process(_), do: {:ok, %{ignored: true}}
 
   def process_payment_rights(%{"type" => type} = event)
       when type in [
@@ -33,8 +65,13 @@ defmodule BillingStripe.Events do
 
   defp bridge_event(event) do
     case SystemsRuntime.get_env(:billing_stripe, :bridge_event_handler) do
-      nil -> {:error, :teams_billing_unavailable}
-      handler -> handler.process(event)
+      nil ->
+        {:error, :teams_billing_unavailable}
+
+      handler ->
+        if function_exported?(handler, :process_teams_payment, 1),
+          do: handler.process_teams_payment(event),
+          else: handler.process(event)
     end
   end
 
@@ -95,19 +132,7 @@ defmodule BillingStripe.Events do
          "data" => %{"object" => charge}
        }) do
     BillingCommerce.PaymentRights.apply(required_payment_intent(charge), event_id, fn ->
-      with {:ok, config} <- stripe_config(),
-           {:ok, current} <-
-             config.api.retrieve_charge(required(charge, "id"), %{},
-               api_key: config.secret_key,
-               response_as: :map
-             ) do
-        {:ok,
-         %{
-           type: :refund,
-           amount: current["amount_refunded"],
-           full: current["amount_refunded"] == current["amount"]
-         }}
-      end
+      current_refund(charge)
     end)
   end
 
@@ -116,14 +141,7 @@ defmodule BillingStripe.Events do
     with {:ok, charge} <- BillingStripe.Ownership.charge(dispute),
          pi <- dispute["payment_intent"] || required_payment_intent(charge) do
       BillingCommerce.PaymentRights.apply(payment_intent_id(pi), event_id, fn ->
-        with {:ok, config} <- stripe_config(),
-             {:ok, current} <-
-               config.api.retrieve_dispute(required(dispute, "id"), %{},
-                 api_key: config.secret_key,
-                 response_as: :map
-               ) do
-          {:ok, %{type: :dispute, id: current["id"], status: current["status"]}}
-        end
+        current_dispute(dispute)
       end)
     end
   end
@@ -166,6 +184,88 @@ defmodule BillingStripe.Events do
   end
 
   defp do_process(_event), do: {:ok, %{ignored: true}}
+
+  @doc false
+  def prepare_org_topup_rights(
+        %{"type" => type, "id" => event_id, "data" => %{"object" => object}} = event
+      )
+      when type in [
+             "charge.refunded",
+             "charge.dispute.created",
+             "charge.dispute.updated",
+             "charge.dispute.closed"
+           ] do
+    with {:ok, charge} <- topup_charge(object),
+         pi = payment_intent_id(object["payment_intent"] || charge["payment_intent"]),
+         true <- is_binary(pi) and (org_topup_object?(charge) or org_topup_grant?(pi)),
+         ownership_event = put_in(event, ["data", "object"], Map.merge(charge, object)),
+         {:ok, :bridge} <- BillingStripe.Ownership.resolve(ownership_event),
+         {:ok, action} <-
+           if(type == "charge.refunded",
+             do: current_refund(object),
+             else: current_dispute(object)
+           ) do
+      {:ok, fn -> BillingCommerce.PaymentRights.apply(pi, event_id, fn -> {:ok, action} end) end}
+    else
+      false -> :unhandled
+      {:ok, _owner} -> {:error, :stripe_event_owner_conflict}
+      {:error, _} = error -> error
+    end
+  end
+
+  def prepare_org_topup_rights(_event), do: :unhandled
+
+  defp topup_charge(%{"payment_intent" => pi, "charge" => id} = dispute)
+       when is_binary(pi) and is_binary(id) do
+    if org_topup_grant?(pi), do: {:ok, dispute}, else: BillingStripe.Ownership.charge(dispute)
+  end
+
+  defp topup_charge(object), do: BillingStripe.Ownership.charge(object)
+
+  defp org_topup_object?(object),
+    do: get_in(object, ["metadata", "kind"]) in ["org_prepaid_topup", "org_auto_topup"]
+
+  defp org_topup_grant?(pi) do
+    repo = SystemsRuntime.fetch_env!(:billing_stripe, :repo)
+
+    Ecto.Adapters.SQL.query!(
+      repo,
+      """
+      SELECT 1 FROM credit_grants WHERE metadata ? 'stripe_payment_intent_id'
+        AND metadata->>'stripe_payment_intent_id' = $1
+        AND source_type = 'team_workspace_pool_prepaid'
+      LIMIT 1
+      """,
+      [pi]
+    ).num_rows > 0
+  end
+
+  defp current_refund(charge) do
+    with {:ok, config} <- stripe_config(),
+         {:ok, current} <-
+           config.api.retrieve_charge(required(charge, "id"), %{},
+             api_key: config.secret_key,
+             response_as: :map
+           ) do
+      {:ok,
+       %{
+         type: :refund,
+         amount: current["amount_refunded"],
+         full: current["amount_refunded"] == current["amount"]
+       }}
+    end
+  end
+
+  defp current_dispute(dispute) do
+    with {:ok, config} <- stripe_config(),
+         {:ok, current} <-
+           config.api.retrieve_dispute(required(dispute, "id"), %{},
+             api_key: config.secret_key,
+             response_as: :map
+           ) do
+      {:ok, %{type: :dispute, id: current["id"], status: current["status"]}}
+    end
+  end
 
   defp process_paid_invoice(event_id, invoice, payment) do
     with {:ok, line, plan} <- BillingStripe.Payments.subscription_line(invoice),

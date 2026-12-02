@@ -22,24 +22,36 @@ const style =
   ".logos>svg{display:block;flex:none}" +
   ".text{display:flex;flex-direction:column;gap:4px;width:100%;overflow-wrap:anywhere}" +
   "h1{margin:0;font-size:20px;font-weight:500;line-height:30px;letter-spacing:-.2px;color:#1b1c1d}" +
-  "p{margin:0;font-size:16px;font-weight:400;line-height:24px;letter-spacing:-.16px;color:#5b5e62}";
+  "p{margin:0;font-size:16px;font-weight:400;line-height:24px;letter-spacing:-.16px;color:#5b5e62}" +
+  // The Salix secret form's button.
+  ".action{display:inline-flex;align-items:center;justify-content:center;height:40px;padding:0 16px;" +
+  "font-size:14px;font-weight:500;color:#fff;background:#1b1c1d;border-radius:8px;text-decoration:none}" +
+  ".action:focus-visible{outline:2px solid #1b1c1d;outline-offset:2px}";
 
 export type OAuthCallbackPageState = "success" | "failed" | "plain";
 
 /**
- * Renders the Google sign-in loopback page. `success` and `failed` show the
- * Comma ⇄ Google logos with an arrow or failure mark; `plain` shows only the
- * Comma logo for requests that are not part of a sign-in.
+ * Renders a loopback page that hands a browser back to Comma. `success` and
+ * `failed` show the Comma ⇄ Google logos with an arrow or failure mark; `plain`
+ * shows only the Comma logo. `action` adds one link back to the app.
  */
 export function renderOAuthCallbackPage({
+  action,
   body,
+  bodyAttributes,
   heading,
   locale,
+  script,
   state,
 }: {
+  action?: { id: string; href: string; label: string } | undefined;
   body?: string | undefined;
+  /** Raw attributes for `<body>`; callers pass fixed markup only. */
+  bodyAttributes?: string | undefined;
   heading: string;
   locale: CommaLocale;
+  /** Inline script; the caller's CSP must allow it. */
+  script?: string | undefined;
   state: OAuthCallbackPageState;
 }) {
   const logos =
@@ -51,11 +63,17 @@ export function renderOAuthCallbackPage({
     `<!doctype html><html lang="${escapeHtml(locale)}"><head><meta charset="utf-8">` +
     `<title>${escapeHtml(heading)}</title>` +
     '<meta name="viewport" content="width=device-width,initial-scale=1">' +
-    `<style>${style}</style></head><body><main>` +
+    `<style>${style}</style></head><body${bodyAttributes ? ` ${bodyAttributes}` : ""}><main>` +
     `<div class="logos">${logos}</div>` +
     `<div class="text"><h1>${escapeHtml(heading)}</h1>` +
     (body === undefined ? "" : `<p>${escapeHtml(body)}</p>`) +
-    "</div></main></body></html>"
+    "</div>" +
+    (action === undefined
+      ? ""
+      : `<a id="${escapeHtml(action.id)}" class="action" href="${escapeHtml(action.href)}">${escapeHtml(action.label)}</a>`) +
+    "</main>" +
+    (script === undefined ? "" : `<script>${script}</script>`) +
+    "</body></html>"
   );
 }
 

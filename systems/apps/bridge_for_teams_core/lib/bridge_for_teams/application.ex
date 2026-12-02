@@ -37,6 +37,7 @@ defmodule BridgeForTeams.Application do
   def start(_type, _args) do
     configure_salix_im_diagnostic_sink()
     SystemsRuntime.put_env(:salix_im, :organizations, BridgeForTeams.Orgs)
+    SystemsRuntime.put_env(:salix_im, :group_triage_scope, BridgeForTeams.Triage)
     SystemsRuntime.put_env(:salix_agent, :owner_alerts, BridgeForTeams.OwnerNotifications)
 
     SystemsRuntime.put_env(
@@ -52,6 +53,8 @@ defmodule BridgeForTeams.Application do
       [
         BridgeForTeams.Repo,
         {SystemsRuntime.TaskSupervisor, name: BridgeForTeams.TaskSupervisor},
+        {SystemsRuntime.TaskSupervisor,
+         name: BridgeForTeams.OrgBillingAlertTasks, max_children: 24},
         BridgeForTeams.Cache,
         BridgeForTeams.RateLimit,
         BridgeForTeams.Salix.ReadCache
@@ -94,15 +97,6 @@ defmodule BridgeForTeams.Application do
         )
         |> Keyword.get(:enabled, true),
         BridgeForTeams.DailyBrief.DeliveryWorker
-      )
-      |> maybe_add(
-        SystemsRuntime.get_env(
-          :bridge_for_teams_core,
-          BridgeForTeams.DailyBrief.StationTaskNotifier,
-          []
-        )
-        |> Keyword.get(:enabled, true),
-        BridgeForTeams.DailyBrief.StationTaskNotifier
       )
       |> maybe_add(
         SystemsRuntime.get_env(

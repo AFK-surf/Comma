@@ -26,7 +26,7 @@ export function RecentTasksMenu() {
   return (
     <MenuTrigger>
       <ShellIconButton icon="clock" label={label} />
-      <MenuPopover placement="bottom end">
+      <MenuPopover className="comma-native-surface-popover" placement="bottom end">
         <NativeSurfaceSuppressor />
         <Menu
           aria-label={label}

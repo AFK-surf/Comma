@@ -1,4 +1,12 @@
-import { createContext, useContext, type ReactNode, type Ref } from "react";
+import {
+  createContext,
+  useContext,
+  useMemo,
+  useRef,
+  type ReactNode,
+  type Ref,
+} from "react";
+import { mergeRefs } from "react-aria";
 import type { GroupProps, InputProps as AriaInputProps } from "react-aria-components";
 import { Group as AriaGroup, Input as AriaInput } from "react-aria-components";
 import { cx, definedProps, sortCx } from "../utils";
@@ -40,15 +48,20 @@ export const InputBase = ({
   wrapperClassName,
   inputClassName,
   iconClassName,
+  ref,
   ...inputProps
 }: InputBaseProps) => {
   const context = useContext(TextFieldContext);
+  // The leading text puts the caret in this input, wherever the input sits in the field.
+  const inputRef = useRef<HTMLInputElement>(null);
+  const mergedRef = useMemo(() => (ref ? mergeRefs(inputRef, ref) : inputRef), [ref]);
   const inputSize = context.size ?? size;
   const hasLeadingIcon = Boolean(leadingIcon);
   const hasTrailingIcon = Boolean(trailingIcon);
 
   const sizes = sortCx({
     sm: {
+      text: "text-sm",
       root: cx(
         "px-3 py-2 text-sm",
         hasLeadingIcon && "pl-9",
@@ -60,6 +73,7 @@ export const InputBase = ({
       height: "min-h-9",
     },
     md: {
+      text: "text-sm",
       root: cx(
         "px-3.5 py-2 text-sm",
         hasLeadingIcon && "pl-10",
@@ -114,12 +128,13 @@ export const InputBase = ({
         <span
           aria-hidden="true"
           className={cx(
-            "shrink-0 cursor-text select-none whitespace-nowrap text-sm text-tertiary",
+            "shrink-0 cursor-text select-none whitespace-nowrap text-tertiary",
+            sizes[inputSize].text,
             sizes[inputSize].leadingText
           )}
           onMouseDown={(event) => {
             event.preventDefault();
-            event.currentTarget.parentElement?.querySelector("input")?.focus();
+            inputRef.current?.focus();
           }}
         >
           {leadingText}
@@ -127,6 +142,7 @@ export const InputBase = ({
       )}
       <AriaInput
         {...inputProps}
+        ref={mergedRef}
         {...definedProps({ placeholder })}
         className={cx(
           "w-full min-w-0 bg-transparent text-primary outline-none placeholder:text-placeholder disabled:cursor-not-allowed disabled:text-disabled",

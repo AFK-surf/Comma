@@ -45,6 +45,82 @@ defmodule SalixVerifiedKernel.ProviderRequestTest do
     assert [%{"role" => "user", "content" => [%{"text" => ^placeholder}]}] = anthropic["messages"]
   end
 
+  test "a reply to context alone keeps the placeholder turn in front of it" do
+    placeholder = "[No new user message.]"
+
+    context = %{
+      id: 1,
+      role: "runtime",
+      kind: "runtime_message",
+      type: "time_context",
+      content_kind: "model_context",
+      runtime_message_id: "r1",
+      content: "time"
+    }
+
+    round = [
+      %{id: 2, role: "assistant", content: "", tool_calls: [%{id: "a", name: "read", args: %{}}]},
+      %{id: 3, role: "tool", tool_call_id: "a", content: "result"}
+    ]
+
+    roles = fn messages, protocol ->
+      state = session(%{system_prompt: "Stable instructions", messages: messages})
+      Enum.map(request_body(state, protocol)["messages"], & &1["role"])
+    end
+
+    # The first request sends the placeholder. The next request keeps it, so the
+    # provider still receives a user message and the earlier request stays a prefix.
+    assert roles.([context], "chat") == ["system", "user"]
+    assert roles.([context] ++ round, "chat") == ["system", "user", "assistant", "tool"]
+
+    later = [context] ++ round ++ [%{id: 4, role: "user", content: "question"}]
+    assert roles.(later, "chat") == ["system", "user", "assistant", "tool", "user"]
+
+    state = session(%{system_prompt: "Stable instructions", messages: [context] ++ round})
+
+    assert [%{"role" => "user", "content" => ^placeholder} | _] =
+             tl(request_body(state, "chat")["messages"])
+
+    assert roles.([context] ++ round, "anthropic") == ["user", "assistant", "user"]
+
+    # Without a prompt or context, no request sent the placeholder, so none is added.
+    body = call(:encoded_body, {"chat", %{model: "test"}, round, [], "complete"})
+    assert Enum.map(:json.decode(body)["messages"], & &1["role"]) == ["assistant", "tool"]
+
+    # A blank system message is not context either.
+    blank = %{role: "system", content: "  "}
+    body = call(:encoded_body, {"chat", %{model: "test"}, [blank | round], [], "complete"})
+    refute Enum.any?(:json.decode(body)["messages"], &(&1["role"] == "user"))
+  end
+
+  test "a reply after a blank turn and a runtime message keeps the placeholder turn" do
+    blank = %{id: 1, role: "assistant", content: "", tool_calls: []}
+
+    note = %{
+      id: 2,
+      role: "runtime",
+      kind: "runtime_message",
+      type: "reminder",
+      runtime_message_id: "r2",
+      content: "note"
+    }
+
+    reply = %{id: 3, role: "assistant", content: "Done."}
+
+    body = fn messages ->
+      state = session(%{system_prompt: "Stable instructions", messages: messages})
+      without_cache_markers(request_body(state, "chat"))["messages"]
+    end
+
+    # The runtime message becomes a synthetic call, so the first request ends with
+    # the placeholder turn. The reply follows it, and the first request stays a prefix.
+    first = body.([blank, note])
+    next = body.([blank, note, reply])
+
+    assert %{"role" => "user", "content" => "[No new user message.]"} = List.last(first)
+    assert List.starts_with?(next, first)
+  end
+
   test "a request marks private diagnostics and shows public summaries" do
     call = %{
       id: 2,
@@ -415,8 +491,11 @@ defmodule SalixVerifiedKernel.ProviderRequestTest do
     assert next_wire["system"] == seen_wire["system"]
     assert List.starts_with?(next_wire["messages"], seen_wire["messages"])
 
-    assert [%{"role" => "assistant", "content" => [^thinking | _]} | after_reply] =
-             next_wire["messages"]
+    # The reply answered context alone, so its request opened with the placeholder turn.
+    assert [
+             %{"role" => "user", "content" => "[No new user message.]"},
+             %{"role" => "assistant", "content" => [^thinking | _]} | after_reply
+           ] = next_wire["messages"]
 
     assert JSON.encode!(after_reply) =~ "late result"
     assert JSON.encode!(after_reply) =~ "late question"
@@ -855,5 +934,182 @@ defmodule SalixVerifiedKernel.ProviderRequestTest do
 
     # Untrusted human text stays literal, never interpreted as structured blocks.
     assert projected_human["content"] == content
+  end
+
+  test "Vertex AI thinking_replay_after strips stale thinking up to boundary and replays newer thinking" do
+    stale_thinking = %{"type" => "thinking", "thinking" => "old", "signature" => "sig-old"}
+    redacted = %{"type" => "redacted_thinking", "data" => "enc-old"}
+    fresh_thinking = %{"type" => "thinking", "thinking" => "new", "signature" => "sig-new"}
+
+    messages = [
+      %{id: 1, role: "system", content: "system prompt v2"},
+      %{id: 2, role: "user", content: "first question"},
+      %{
+        id: 3,
+        role: "assistant",
+        content: "checking",
+        tool_calls: [%{"id" => "tc_1", "name" => "lookup", "args" => %{"q" => "x"}}],
+        provider_meta: %{
+          "anthropic_thinking" => [stale_thinking, redacted],
+          "anthropic_thinking_model" => "claude-sonnet-5-5"
+        }
+      },
+      %{id: 4, role: "tool", tool_call_id: "tc_1", content: "tool output"},
+      %{
+        id: 5,
+        role: "assistant",
+        content: "follow-up",
+        provider_meta: %{
+          "anthropic_thinking" => [fresh_thinking],
+          "anthropic_thinking_model" => "claude-sonnet-5-5"
+        }
+      },
+      %{id: 6, role: "user", content: "continue"}
+    ]
+
+    vertex_base = "https://us-east5-aiplatform.googleapis.com/v1/projects/p/locations/us-east5"
+    vertex_cfg = cfg(vertex_base)
+
+    assert 5 =
+             SalixVerifiedKernel.Provider.call(
+               :invalidated_thinking_boundary,
+               {"anthropic", vertex_cfg, messages}
+             )
+
+    bounded_cfg =
+      SalixVerifiedKernel.Provider.call(
+        :config,
+        %{
+          "model" => "claude-sonnet-5-5",
+          "base_url" => vertex_base,
+          "thinking_replay_after" => 3
+        }
+        |> then(&{&1, "", ""})
+      )
+
+    wire =
+      "anthropic"
+      |> SalixVerifiedKernel.Provider.body(bounded_cfg, messages, [], "stream")
+      |> then(&call(:normalize, &1))
+
+    [_, assistant_1, _, assistant_2, _] = wire["messages"]
+
+    # Assistant id 3 (<= 3) stripped both thinking and redacted_thinking, preserving text and tool_use.
+    assert [%{"type" => "text", "text" => "checking"}, %{"type" => "tool_use", "id" => "tc_1"}] =
+             assistant_1["content"]
+
+    # Assistant id 5 (> 3) still replays its fresh thinking.
+    assert [
+             %{"type" => "thinking", "signature" => "sig-new"},
+             %{"type" => "text", "text" => "follow-up"}
+           ] = assistant_2["content"]
+
+    # Boundary 5 leaves no replayed thinking at all.
+    all_cleared_cfg = Map.put(bounded_cfg, :thinking_replay_after, 5)
+
+    assert nil ==
+             SalixVerifiedKernel.Provider.call(
+               :invalidated_thinking_boundary,
+               {"anthropic", all_cleared_cfg, messages}
+             )
+
+    # Pre-encoded body stripping removes thinking/redacted_thinking while preserving cache_control and system.
+    raw_body = SalixVerifiedKernel.Provider.body("anthropic", vertex_cfg, messages, [], "stream")
+
+    stripped_body =
+      SalixVerifiedKernel.Provider.call(:strip_encoded_anthropic_thinking, {vertex_cfg, raw_body})
+
+    assert is_binary(stripped_body)
+    stripped_wire = call(:normalize, stripped_body)
+    assert stripped_wire["system"] == call(:normalize, raw_body)["system"]
+
+    assert Enum.all?(stripped_wire["messages"], fn msg ->
+             not Enum.any?(List.wrap(msg["content"]), fn blk ->
+               is_map(blk) and blk["type"] in ["thinking", "redacted_thinking"]
+             end)
+           end)
+
+    # Stripping again (no thinking blocks left) returns nil so retries never loop.
+    assert nil ==
+             SalixVerifiedKernel.Provider.call(
+               :strip_encoded_anthropic_thinking,
+               {vertex_cfg, stripped_body}
+             )
+
+    # Off Vertex AI, neither boundary detection nor encoded stripping triggers.
+    direct_cfg = cfg("https://api.anthropic.com")
+
+    assert nil ==
+             SalixVerifiedKernel.Provider.call(
+               :invalidated_thinking_boundary,
+               {"anthropic", direct_cfg, messages}
+             )
+
+    assert nil ==
+             SalixVerifiedKernel.Provider.call(
+               :strip_encoded_anthropic_thinking,
+               {direct_cfg, raw_body}
+             )
+  end
+
+  test "Anthropic HTTP 400 thinking signature errors classify specifically without marking ordinary 400s" do
+    sig_body =
+      JSON.encode!(%{
+        "type" => "error",
+        "error" => %{
+          "type" => "invalid_request_error",
+          "message" =>
+            "messages.5.content.0: Invalid `signature` in `thinking` block: Content before this block differs from when it was created."
+        }
+      })
+
+    assert {:error,
+            %{
+              "category" => "permanent_provider_error",
+              "retryable" => false,
+              "status" => 400,
+              "reason" => "thinking_signature_invalid"
+            }} = call(:stream_http_error, {"anthropic", 400, sig_body})
+
+    redacted_body =
+      JSON.encode!(%{
+        "type" => "error",
+        "error" => %{
+          "type" => "invalid_request_error",
+          "message" => "messages.2.content.0: Invalid `signature` in `redacted_thinking` block"
+        }
+      })
+
+    assert {:error, %{"reason" => "thinking_signature_invalid", "retryable" => false}} =
+             call(:http_error, {"anthropic", 400, redacted_body})
+
+    ordinary_400 =
+      JSON.encode!(%{
+        "type" => "error",
+        "error" => %{
+          "type" => "invalid_request_error",
+          "message" => "max_tokens: must be greater than 0"
+        }
+      })
+
+    assert {:error, err} = call(:stream_http_error, {"anthropic", 400, ordinary_400})
+    refute Map.has_key?(err, "reason")
+
+    unrelated_keywords_400 =
+      JSON.encode!(%{
+        "type" => "error",
+        "error" => %{
+          "type" => "invalid_request_error",
+          "message" => "tool parameter thinking_signature is invalid"
+        }
+      })
+
+    assert {:error, unrelated} =
+             call(:stream_http_error, {"anthropic", 400, unrelated_keywords_400})
+
+    refute Map.has_key?(unrelated, "reason")
+
+    assert {:error, non_anthropic} = call(:stream_http_error, {"chat", 400, sig_body})
+    refute Map.has_key?(non_anthropic, "reason")
   end
 end

@@ -14,14 +14,29 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
+import org.json.JSONObject
 import surf.comma.android.R
 import surf.comma.android.auth.AuthState
+import surf.comma.android.people.InvitationSheet
+import surf.comma.android.people.PeopleModel
+import surf.comma.android.people.PersonAvatarView
+import surf.comma.android.people.peopleScope
+import surf.comma.android.people.personRow
+import surf.comma.android.people.rowGlyph
 import surf.comma.android.scroll.widget.LinearLayoutManager
 import surf.comma.android.scroll.widget.RecyclerView
 import surf.comma.android.settings.ConfirmDialog
+import surf.comma.android.settings.desktop.TaskRequestsModel
+import surf.comma.android.settings.desktop.int
+import surf.comma.android.settings.desktop.json
+import surf.comma.android.settings.desktop.string
 import surf.comma.android.shell.Shell
+import surf.comma.android.tasks.TaskStatusBucket
 import surf.comma.android.tasks.TaskSummary
 import surf.comma.android.tasks.list.Checkbox
 import surf.comma.android.tasks.list.FilterChoices
@@ -30,6 +45,8 @@ import surf.comma.android.tasks.list.SwipeAction
 import surf.comma.android.tasks.list.SwipeRow
 import surf.comma.android.tasks.list.TaskListFilter
 import surf.comma.android.tasks.list.TaskRowView
+import surf.comma.android.tasks.ui.statusIconRes
+import surf.comma.android.tasks.ui.statusTintRes
 import surf.comma.android.ui.ActionMenu
 import surf.comma.android.ui.kit.CapsuleButton
 import surf.comma.android.ui.kit.EmptyStateView
@@ -43,14 +60,12 @@ import surf.comma.android.ui.kit.selectionTick
 import surf.comma.android.ui.kit.tactile
 import surf.comma.android.ui.theme.DesignFonts
 import surf.comma.android.ui.theme.DesignTypography.Level
-import surf.comma.android.workspace.wireMillis
-import surf.comma.android.people.personRow
 import java.util.Calendar
 
 /**
- * The Inbox tab: Tasks that finished or need the member's review, newest first by day. Read, unread and cleared
- * are this device's marks, as on the desktop. A row opens its Task, swipes read, clear or mark it done, and the
- * toolbar filters the list or acts on every row it shows. Tapping the tab again scrolls to the top.
+ * The Inbox tab: Tasks that finished or need the member's review plus incoming and sent Task Requests,
+ * Collaborative Task invitations, and People joined notices, merged chronologically by day as on the desktop.
+ * Read, unread and cleared are this device's marks. Tapping the tab again scrolls to the top.
  */
 class InboxPage(private val shell: Shell) : LinearLayout(shell.activity) {
     private val activity = shell.activity
@@ -79,8 +94,18 @@ class InboxPage(private val shell: Shell) : LinearLayout(shell.activity) {
     private var filterSheet: FilterSheet? = null
     private var workspaceId: String? = null
     private var fillPages = 0
-    /** Invitations to Collaborative Tasks others host: they wait here, above the Tasks, until answered. */
-    private var invitations: surf.comma.android.people.PeopleModel? = null
+    /** People & requests model for the active workspace (`taskRequests` + `collaborations`). */
+    private var people: PeopleModel? = null
+    private val mutableHasWaiting = MutableStateFlow(false)
+
+    /** True while an incoming Task Request or Collaborative Task invitation waits on the member (lights the tab dot). */
+    val hasWaiting: StateFlow<Boolean> = mutableHasWaiting.asStateFlow()
+
+    /** Opens a Task Request's detail page in the shell's Inbox stack. */
+    internal var onOpenRequest: ((TaskRequestsModel, JSONObject, Boolean) -> Unit)? = null
+
+    /** Opens a person's page in the People tab (when tapping a people-joined notice). */
+    internal var onOpenPerson: ((String) -> Unit)? = null
 
     init {
         orientation = VERTICAL
@@ -145,7 +170,7 @@ class InboxPage(private val shell: Shell) : LinearLayout(shell.activity) {
                             // Collecting again on each return to the foreground re-reads the same workspace, which keeps its filter.
                             store.auth.state.collect { state ->
                                 val id = (state as? AuthState.Connected)?.selection?.workspace?.id
-                                if (id != workspaceId || invitations?.scope?.current != true) followInvitations()
+                                if (id != workspaceId || people?.scope?.current != true) followPeople()
                                 if (id != workspaceId) {
                                     workspaceId = id
                                     // A new workspace opens on the default filter again.
@@ -157,53 +182,90 @@ class InboxPage(private val shell: Shell) : LinearLayout(shell.activity) {
                         }
                     }
                 } finally {
-                    invitations?.scope?.close()
-                    invitations = null
+                    people?.scope?.close()
+                    people = null
+                    mutableHasWaiting.value = false
                 }
             }
         }
     }
 
-    private fun followInvitations() {
-        invitations?.scope?.close()
-        invitations = surf.comma.android.people.peopleScope(activity)?.let { scope ->
-            surf.comma.android.people.PeopleModel(scope, (store.auth.state.value as? AuthState.Connected)?.account?.id).also { model ->
+    private fun followPeople() {
+        people?.scope?.close()
+        people = peopleScope(activity)?.let { scope ->
+            PeopleModel(scope, (store.auth.state.value as? AuthState.Connected)?.account?.id).also { model ->
                 scope.onChange { render() }
-                model.followCollaborations()
+                model.follow()
             }
         }
+        mutableHasWaiting.value = peopleData().hasWaiting
     }
 
-    private fun invitationRows(out: MutableList<Row>) {
-        val model = invitations ?: return
-        val waiting = model.collaborations.filter { it.invited }
-        if (waiting.isEmpty()) return
-        out += Row("invitations", TYPE_DAY, null, create = {
-            activity.label(Level.SMALL, R.color.token_text_quaternary, DesignFonts.semibold).apply {
-                isAccessibilityHeading = true
-                setPadding(activity.dp(20), activity.dp(16), activity.dp(20), activity.dp(8))
-            }
-        }) { view -> (view as TextView).setText(R.string.people_invitations) }
-        waiting.forEach { item ->
-            out += Row("invitation:${item.id}", TYPE_INVITE, item, create = { parent ->
-                FrameLayout(parent.context).apply {
-                    layoutParams = RecyclerView.LayoutParams(RecyclerView.LayoutParams.MATCH_PARENT, RecyclerView.LayoutParams.WRAP_CONTENT).apply {
-                        marginStart = activity.dp(10); marginEnd = activity.dp(10)
-                    }
-                }
-            }) { view ->
-                val frame = view as FrameLayout
-                frame.removeAllViews()
-                val avatar = surf.comma.android.people.PersonAvatarView(activity, 28).apply {
-                    show(item.hostName, item.hostId?.let(model::person)?.avatar, model.scope.core)
-                    layoutParams = LayoutParams(activity.dp(28), activity.dp(28))
-                }
-                frame.addView(activity.personRow(avatar, item.title, activity.getString(R.string.people_invited_to_collaborate, item.hostName),
-                    waiting = true) {
-                    surf.comma.android.people.InvitationSheet(activity, model, item) { store.openTask(item.taskId, item.groupId) }.show()
-                }.apply { id = R.id.people_invitation })
-            }
+    /** Refreshes `taskRequests` and `collaborations` when the Inbox tab is shown. */
+    fun refreshPeople() {
+        val model = people ?: return
+        model.scope.work.launch { model.refresh() }
+    }
+
+    private fun peopleData(): InboxPeopleData {
+        val model = people ?: return InboxPeopleData.EMPTY
+        val fallbackTitle = activity.getString(R.string.ds_requests_request)
+        val incoming = model.requests.rows("incoming").mapNotNull { raw ->
+            val id = raw.string("id") ?: return@mapNotNull null
+            val sender = raw.optJSONObject("sender")
+            val senderName = sender?.string("name") ?: sender?.string("email").orEmpty()
+            val title = raw.string("title")?.takeIf { it.isNotBlank() } ?: fallbackTitle
+            InboxIncomingRequest(
+                id = id,
+                title = title,
+                senderId = sender?.string("id"),
+                senderName = senderName,
+                createdAtMillis = (raw.int("created_at") ?: 0L) * 1000L,
+            )
         }
+        val invitations = model.collaborations.filter { it.invited }.map { item ->
+            InboxCollaborationInvite(
+                id = item.id,
+                title = item.title,
+                hostId = item.hostId,
+                hostName = item.hostName,
+                invitedAtMillis = (item.invitedAt ?: 0L) * 1000L,
+            )
+        }
+        val sent = model.requests.rows("sent").mapNotNull { raw ->
+            val id = raw.string("id") ?: return@mapNotNull null
+            val status = raw.string("status") ?: "pending"
+            if (status == "withdrawn") return@mapNotNull null
+            val workspace = raw.optJSONObject("workspace")
+            val owner = workspace?.optJSONObject("owner")
+            val recipient = owner?.string("name") ?: owner?.string("email") ?: workspace?.string("name").orEmpty()
+            val title = raw.string("title")?.takeIf { it.isNotBlank() } ?: fallbackTitle
+            val atSec = raw.int("task_updated_at") ?: raw.int("decided_at") ?: raw.int("created_at") ?: 0L
+            InboxSentRequest(
+                id = id,
+                title = title,
+                recipientName = recipient,
+                status = status,
+                taskStatus = raw.string("task_status"),
+                updatedAtMillis = atSec * 1000L,
+            )
+        }
+        val joined = model.requests.rows("grants").mapNotNull { raw ->
+            if (raw.string("status") != "active" || !raw.optBoolean("from_invite")) return@mapNotNull null
+            val id = raw.string("id") ?: return@mapNotNull null
+            val grantee = raw.optJSONObject("grantee") ?: return@mapNotNull null
+            val granteeId = grantee.string("id") ?: return@mapNotNull null
+            val acceptedAt = raw.int("accepted_at") ?: return@mapNotNull null
+            val name = grantee.string("name") ?: grantee.string("email").orEmpty()
+            if (name.isBlank()) return@mapNotNull null
+            InboxPeopleJoined(
+                id = id,
+                granteeId = granteeId,
+                granteeName = name,
+                acceptedAtMillis = acceptedAt * 1000L,
+            )
+        }
+        return InboxPeopleData(incoming = incoming, invitations = invitations, sent = sent, joined = joined)
     }
 
     fun setInsets(top: Int, bottom: Int) {
@@ -225,13 +287,15 @@ class InboxPage(private val shell: Shell) : LinearLayout(shell.activity) {
     private fun render(force: Boolean = false) {
         if (force) minute = System.currentTimeMillis() / 60_000
         val state = store.tasks.state.value
-        val rows = InboxProjection.rows(tasks, marks, filter, unreadOnly)
+        val peopleData = peopleData()
+        mutableHasWaiting.value = peopleData.hasWaiting
+        val entries = InboxProjection.entries(tasks, peopleData, marks, filter, unreadOnly)
+        val taskCount = entries.count { it is InboxEntry.Task }
         val now = System.currentTimeMillis()
         val out = mutableListOf<Row>()
-        invitationRows(out)
         var day: Long? = null
-        rows.forEach { task ->
-            val start = startOfDay(wireMillis(task.changedAt))
+        entries.forEach { entry ->
+            val start = startOfDay(entry.timestampMillis)
             if (start != day) {
                 day = start
                 out += Row("day:$start", TYPE_DAY, start, create = {
@@ -241,14 +305,47 @@ class InboxPage(private val shell: Shell) : LinearLayout(shell.activity) {
                     }
                 }) { view -> (view as TextView).text = dayTitle(start) }
             }
-            val unread = marks.isUnread(task)
-            val pinned = task.id in store.pinned.value
-            val age = TaskRowView.age(activity, wireMillis(task.changedAt), now)
-            out += Row("task:${task.id}", TYPE_TASK, listOf(task, unread, pinned, age), create = ::taskRow) { view ->
-                bindRow(view as SwipeRow, task, unread, pinned, age)
+            when (entry) {
+                is InboxEntry.Task -> {
+                    val task = entry.task
+                    val unread = marks.isUnread(task)
+                    val pinned = task.id in store.pinned.value
+                    val age = TaskRowView.age(activity, entry.timestampMillis, now)
+                    out += Row(entry.entryId, TYPE_TASK, listOf(task, unread, pinned, age), create = ::taskRow) { view ->
+                        bindRow(view as SwipeRow, task, unread, pinned, age)
+                    }
+                }
+                is InboxEntry.IncomingRequest -> {
+                    val age = TaskRowView.age(activity, entry.timestampMillis, now)
+                    out += Row(entry.entryId, TYPE_PEOPLE_ENTRY, listOf(entry.request, age), create = ::peopleEntryContainer) { view ->
+                        bindIncomingRequest(view as FrameLayout, entry.request, age)
+                    }
+                }
+                is InboxEntry.CollaborationInvite -> {
+                    val age = TaskRowView.age(activity, entry.timestampMillis, now)
+                    out += Row(entry.entryId, TYPE_PEOPLE_ENTRY, listOf(entry.invite, age), create = ::peopleEntryContainer) { view ->
+                        bindCollaborationInvite(view as FrameLayout, entry.invite, age)
+                    }
+                }
+                is InboxEntry.SentRequest -> {
+                    val trailing = when (entry.request.status) {
+                        "declined" -> activity.getString(R.string.ds_requests_declined)
+                        "expired" -> activity.getString(R.string.ds_requests_expired)
+                        else -> TaskRowView.age(activity, entry.timestampMillis, now)
+                    }
+                    out += Row(entry.entryId, TYPE_PEOPLE_ENTRY, listOf(entry.request, trailing), create = ::peopleEntryContainer) { view ->
+                        bindSentRequest(view as FrameLayout, entry.request, trailing)
+                    }
+                }
+                is InboxEntry.PeopleJoined -> {
+                    val age = TaskRowView.age(activity, entry.timestampMillis, now)
+                    out += Row(entry.entryId, TYPE_PEOPLE_ENTRY, listOf(entry.joined, age), create = ::peopleEntryContainer) { view ->
+                        bindPeopleJoined(view as FrameLayout, entry.joined, age)
+                    }
+                }
             }
         }
-        val filling = state.hasMore && (state.loading || needsMore(rows.size))
+        val filling = state.hasMore && (state.loading || needsMore(taskCount))
         val loading = filling || !(state.listLoaded || state.problem != null)
         if (loading) out += Row("footer", TYPE_FOOTER, minute, create = {
             FrameLayout(activity).apply {
@@ -267,8 +364,156 @@ class InboxPage(private val shell: Shell) : LinearLayout(shell.activity) {
         adapter.show(out) { list.post { if (!list.canScrollVertically(1)) loadMore() } }
         filterCount.isVisible = appliedCount > 0
         filterCount.text = appliedCount.toString()
-        empty.isVisible = rows.isEmpty() && !loading && !state.hasMore && invitations?.collaborations?.none { it.invited } != false
-        if (empty.isVisible) bindEmpty()
+        empty.isVisible = entries.isEmpty() && !loading && !state.hasMore
+        if (empty.isVisible) bindEmpty(peopleData)
+    }
+
+    private fun peopleEntryContainer(parent: ViewGroup): View = FrameLayout(parent.context).apply {
+        layoutParams = RecyclerView.LayoutParams(RecyclerView.LayoutParams.MATCH_PARENT, RecyclerView.LayoutParams.WRAP_CONTENT).apply {
+            marginStart = activity.dp(10); marginEnd = activity.dp(10); topMargin = activity.dp(1); bottomMargin = activity.dp(1)
+        }
+    }
+
+    private fun bindIncomingRequest(frame: FrameLayout, req: InboxIncomingRequest, age: String) {
+        frame.removeAllViews()
+        val model = people ?: return
+        val raw = model.requests.rows("incoming").firstOrNull { it.string("id") == req.id }
+        val avatarSource = raw?.optJSONObject("sender")?.optJSONObject("avatar")
+            ?: req.senderId?.let(model::person)?.avatar
+        val avatar = PersonAvatarView(activity, 28).apply {
+            show(req.senderName.ifBlank { req.title }, avatarSource, model.scope.core)
+            layoutParams = LayoutParams(activity.dp(28), activity.dp(28))
+        }
+        val detail = req.senderName.takeIf { it.isNotBlank() }?.let { activity.getString(R.string.ds_requests_from_person, it) }
+        val row = activity.personRow(avatar, req.title, detail, waiting = true, trailing = age) {
+            val current = model.requests.rows("incoming").firstOrNull { it.string("id") == req.id }
+                ?: model.requests.rows("received").firstOrNull { it.string("id") == req.id }
+                ?: raw ?: return@personRow
+            onOpenRequest?.invoke(model.requests, current, true)
+        }
+        row.setOnLongClickListener { anchor ->
+            ActionMenu(activity)
+                .item(activity.getString(R.string.ds_requests_decline), destructive = true) {
+                    model.scope.launch("taskRequests.decline", json("request" to req.id))
+                }
+                .show(anchor, haptic = true)
+            true
+        }
+        val decline = SwipeAction(activity.getString(R.string.ds_requests_decline), R.drawable.ic_action_close,
+            activity.getColor(R.color.token_text_error_primary), android.graphics.Color.WHITE) {
+            model.scope.launch("taskRequests.decline", json("request" to req.id))
+        }
+        val swipe = SwipeRow(activity, row).apply {
+            setActions(emptyList(), listOf(decline), fullLeading = false, fullTrailing = false)
+        }
+        frame.addView(swipe)
+    }
+
+    private fun bindCollaborationInvite(frame: FrameLayout, invite: InboxCollaborationInvite, age: String) {
+        frame.removeAllViews()
+        val model = people ?: return
+        val item = model.collaborations.firstOrNull { it.id == invite.id } ?: return
+        val avatar = PersonAvatarView(activity, 28).apply {
+            show(item.hostName, item.hostId?.let(model::person)?.avatar, model.scope.core)
+            layoutParams = LayoutParams(activity.dp(28), activity.dp(28))
+        }
+        frame.addView(activity.personRow(
+            avatar,
+            item.title,
+            activity.getString(R.string.people_invited_to_collaborate, item.hostName),
+            waiting = true,
+            trailing = age,
+        ) {
+            InvitationSheet(activity, model, item) { store.openTask(item.taskId, item.groupId) }.show()
+        }.apply { id = R.id.people_invitation })
+    }
+
+    private fun bindSentRequest(frame: FrameLayout, req: InboxSentRequest, trailing: String) {
+        frame.removeAllViews()
+        val model = people ?: return
+        val raw = model.requests.rows("sent").firstOrNull { it.string("id") == req.id }
+        val bucket = req.taskStatus?.takeIf { it.isNotBlank() }?.let(TaskStatusBucket::fromTaskStatus)
+        val glyph = when (req.status) {
+            "pending" -> activity.rowGlyph(statusIconRes(null), R.color.token_label_orange, sizeDp = 18)
+            "accepted" -> {
+                val resolved = bucket ?: TaskStatusBucket.IN_PROGRESS
+                activity.rowGlyph(statusIconRes(resolved), statusTintRes(resolved), sizeDp = 18)
+            }
+            else -> activity.rowGlyph(statusIconRes(TaskStatusBucket.CANCELLED), R.color.token_fg_quaternary, sizeDp = 18)
+        }
+        val detail = req.recipientName.takeIf { it.isNotBlank() }?.let { activity.getString(R.string.ds_requests_to_person, it) }
+        val clearPair = req.entryId to req.updatedAtMillis
+        val row = activity.personRow(glyph, req.title, detail, waiting = false, trailing = trailing) {
+            val current = model.requests.rows("sent").firstOrNull { it.string("id") == req.id } ?: raw ?: return@personRow
+            onOpenRequest?.invoke(model.requests, current, false)
+        }
+        row.setOnLongClickListener { anchor ->
+            val menu = ActionMenu(activity)
+            if (req.isPending) {
+                menu.item(activity.getString(R.string.ds_requests_withdraw), destructive = true) {
+                    model.scope.launch("taskRequests.withdraw", json("request" to req.id), workspaceParameter = false)
+                }
+            } else {
+                menu.item(activity.getString(R.string.inbox_clear), R.drawable.ic_inbox_clear) {
+                    clear(emptyList(), listOf(clearPair))
+                }
+            }
+            menu.show(anchor, haptic = true)
+            true
+        }
+        val trailingAction = if (req.isPending) {
+            SwipeAction(activity.getString(R.string.ds_requests_withdraw), R.drawable.ic_action_close,
+                activity.getColor(R.color.token_text_error_primary), android.graphics.Color.WHITE) {
+                model.scope.launch("taskRequests.withdraw", json("request" to req.id), workspaceParameter = false)
+            }
+        } else {
+            SwipeAction(activity.getString(R.string.inbox_clear), R.drawable.ic_inbox_clear,
+                activity.getColor(R.color.token_border_primary), activity.getColor(R.color.token_text_primary)) {
+                clear(emptyList(), listOf(clearPair))
+            }
+        }
+        val swipe = SwipeRow(activity, row).apply {
+            setActions(emptyList(), listOf(trailingAction), fullLeading = false, fullTrailing = !req.isPending)
+        }
+        frame.addView(swipe)
+    }
+
+    private fun bindPeopleJoined(frame: FrameLayout, joined: InboxPeopleJoined, age: String) {
+        frame.removeAllViews()
+        val model = people ?: return
+        val avatarSource = model.requests.rows("grants").firstOrNull { it.string("id") == joined.id }
+            ?.optJSONObject("grantee")?.optJSONObject("avatar")
+            ?: model.person(joined.granteeId)?.avatar
+        val avatar = PersonAvatarView(activity, 28).apply {
+            show(joined.granteeName, avatarSource, model.scope.core)
+            layoutParams = LayoutParams(activity.dp(28), activity.dp(28))
+        }
+        val clearPair = joined.entryId to joined.acceptedAtMillis
+        val row = activity.personRow(
+            avatar,
+            activity.getString(R.string.people_joined_your_people, joined.granteeName),
+            null,
+            waiting = false,
+            trailing = age,
+        ) {
+            onOpenPerson?.invoke(joined.granteeId)
+        }
+        row.setOnLongClickListener { anchor ->
+            ActionMenu(activity)
+                .item(activity.getString(R.string.inbox_clear), R.drawable.ic_inbox_clear) {
+                    clear(emptyList(), listOf(clearPair))
+                }
+                .show(anchor, haptic = true)
+            true
+        }
+        val clearAction = SwipeAction(activity.getString(R.string.inbox_clear), R.drawable.ic_inbox_clear,
+            activity.getColor(R.color.token_border_primary), activity.getColor(R.color.token_text_primary)) {
+            clear(emptyList(), listOf(clearPair))
+        }
+        val swipe = SwipeRow(activity, row).apply {
+            setActions(emptyList(), listOf(clearAction), fullLeading = false, fullTrailing = true)
+        }
+        frame.addView(swipe)
     }
 
     /** A full list reads on at its end; a short one reads at most [FILL_LIMIT] pages per filter by itself, as on Home. */
@@ -282,7 +527,7 @@ class InboxPage(private val shell: Shell) : LinearLayout(shell.activity) {
         activity.lifecycleScope.launch { store.tasks.loadMore() }
     }
 
-    private fun bindEmpty() {
+    private fun bindEmpty(peopleData: InboxPeopleData) {
         val state = store.tasks.state.value
         if (state.problem != null && tasks.isEmpty()) {
             empty.show(R.drawable.ic_warning_triangle, activity.getString(R.string.home_tasks_failed),
@@ -290,8 +535,8 @@ class InboxPage(private val shell: Shell) : LinearLayout(shell.activity) {
             return
         }
         val clear = activity.getString(R.string.home_clear_filters) to { filter = InboxProjection.DEFAULT_FILTER; unreadOnly = false; render() }
-        val hidesRead = unreadOnly && InboxProjection.rows(tasks, marks, filter).isNotEmpty()
-        when (val reason = InboxProjection.emptyState(tasks, marks, filter)) {
+        val hidesRead = InboxProjection.hidesRead(tasks, peopleData, marks, filter, unreadOnly)
+        when (val reason = InboxProjection.emptyState(tasks, peopleData, marks, filter)) {
             InboxEmptyState.NothingYet -> empty.show(R.drawable.ic_tab_inbox, activity.getString(R.string.inbox_empty_nothing),
                 activity.getString(R.string.inbox_empty_nothing_detail),
                 *listOfNotNull(shell.notificationsOff()?.let { turnOn -> activity.getString(R.string.inbox_turn_on_notifications) to turnOn }).toTypedArray())
@@ -313,7 +558,7 @@ class InboxPage(private val shell: Shell) : LinearLayout(shell.activity) {
         row.bind(task, pinned, unread = unread, age = age)
         row.setOnClickListener {
             store.changeMarks { it.markRead(listOf(task)) }
-            store.openTask(task.id)
+            store.openTask(task.id, task.groupId)
         }
         row.setOnLongClickListener {
             shell.actions.menu(task, leading = {
@@ -332,12 +577,13 @@ class InboxPage(private val shell: Shell) : LinearLayout(shell.activity) {
     private fun toggleRead(task: TaskSummary) =
         store.changeMarks { if (it.isUnread(task)) it.markRead(listOf(task)) else it.markUnread(listOf(task)) }
 
-    /** Hides rows until their Tasks update again, with Undo; nothing on the server changes. */
-    private fun clear(rows: List<TaskSummary>) {
-        if (rows.isEmpty()) return
-        store.changeMarks { it.clear(rows) }
-        store.showToast(if (rows.size > 1) activity.getString(R.string.inbox_cleared_many, rows.size) else activity.getString(R.string.inbox_cleared),
-            undo = { store.changeMarks { it.undoClear(rows) } })
+    /** Hides rows until their Tasks or People items update again, with Undo; nothing on the server changes. */
+    private fun clear(rows: List<TaskSummary>, entries: List<Pair<String, Long>> = emptyList()) {
+        val total = rows.size + entries.size
+        if (total == 0) return
+        store.changeMarks { it.clear(rows).clearEntries(entries) }
+        store.showToast(if (total > 1) activity.getString(R.string.inbox_cleared_many, total) else activity.getString(R.string.inbox_cleared),
+            undo = { store.changeMarks { it.undoClear(rows).undoClearIds(entries.map { pair -> pair.first }) } })
     }
 
     /** An archive from the menu, with Undo. */
@@ -346,16 +592,20 @@ class InboxPage(private val shell: Shell) : LinearLayout(shell.activity) {
     }
 
     private fun bulkMenu(anchor: View) {
-        val rows = InboxProjection.rows(tasks, marks, filter, unreadOnly)
+        val entries = InboxProjection.entries(tasks, peopleData(), marks, filter, unreadOnly)
+        val rows = entries.filterIsInstance<InboxEntry.Task>().map { it.task }
         val read = rows.filterNot(marks::isUnread)
+        val clearableExtras = entries.mapNotNull { it.clearableEntry }
+        val hasClearableRead = read.isNotEmpty() || clearableExtras.isNotEmpty()
+        val hasClearableAll = rows.isNotEmpty() || clearableExtras.isNotEmpty()
         ActionMenu(activity)
             .item(activity.getString(R.string.inbox_mark_all_read), R.drawable.ic_inbox_mark_unread, enabled = read.size != rows.size) {
                 store.changeMarks { it.markRead(rows) }
             }
-            .item(activity.getString(R.string.inbox_clear_read), R.drawable.ic_inbox_clear, enabled = read.isNotEmpty()) { clear(read) }
-            .item(activity.getString(R.string.inbox_clear_all), R.drawable.ic_inbox_clear, destructive = true, enabled = rows.isNotEmpty()) {
+            .item(activity.getString(R.string.inbox_clear_read), R.drawable.ic_inbox_clear, enabled = hasClearableRead) { clear(read, clearableExtras) }
+            .item(activity.getString(R.string.inbox_clear_all), R.drawable.ic_inbox_clear, destructive = true, enabled = hasClearableAll) {
                 ConfirmDialog(activity, activity.getString(R.string.inbox_clear_all_confirm), activity.getString(R.string.inbox_clear_all_detail),
-                    activity.getString(R.string.inbox_clear_all), destructive = true) { clear(rows) }.show()
+                    activity.getString(R.string.inbox_clear_all), destructive = true) { clear(rows, clearableExtras) }.show()
             }
             .show(anchor)
     }
@@ -414,7 +664,7 @@ class InboxPage(private val shell: Shell) : LinearLayout(shell.activity) {
         const val TYPE_TASK = 2
         const val TYPE_FOOTER = 3
         const val TYPE_MORE = 4
-        const val TYPE_INVITE = 5
+        const val TYPE_PEOPLE_ENTRY = 5
         const val FILL_TARGET = 20
         const val FILL_LIMIT = 5
     }

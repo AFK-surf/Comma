@@ -86,7 +86,7 @@ export class DynamicUis {
   #read(topic: Topic): Effect.Effect<void> {
     const ctx = this.#ctx;
     // A Task together the account joined reads its cards by the member's own route.
-    const path = `${conversationBasePath(ctx, String(topic.group), String(topic.conversation))}${route`/messages/${String(topic.message)}/attachments/${String(topic.index)}`}`;
+    const path = `${conversationBasePath(ctx, { groupId: String(topic.group), conversationId: String(topic.conversation) })}${route`/messages/${String(topic.message)}/attachments/${String(topic.index)}`}`;
     return Effect.gen({ self: this }, function* () {
       const account = yield* ctx.session.account().pipe(Effect.option);
       if (Option.isNone(account)) return;

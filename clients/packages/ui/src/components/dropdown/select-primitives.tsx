@@ -754,7 +754,11 @@ export const useSelectionAlignedPopover = ({
   };
 };
 
-/** The bottom chevron that reveals viewport-clipped rows on hover. */
+/**
+ * The bottom chevron that reveals viewport-clipped rows on hover. Its strip
+ * takes the popover's background, so it covers the clipped row instead of
+ * drawing the chevron over that row's text, as a macOS pop-up does.
+ */
 export const SelectionAlignedRevealIndicator = ({
   onReveal,
 }: {
@@ -762,7 +766,7 @@ export const SelectionAlignedRevealIndicator = ({
 }) => (
   <div
     aria-hidden="true"
-    className="comma-selection-reveal-indicator pointer-events-none absolute inset-x-0 bottom-0 z-10 flex h-4xl items-center justify-center"
+    className="comma-selection-reveal-indicator pointer-events-none absolute inset-x-0 bottom-0 z-10 flex h-4xl items-center justify-center bg-inherit"
     data-slot="dropdown-scroll-down"
   >
     <span

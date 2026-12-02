@@ -150,7 +150,7 @@ defmodule BridgeForTeamsWeb.DashboardAPISwarmAgentsTest do
         create_agent(project, %{
           "name" => "worker-detail",
           "role" => "worker",
-          "model" => %{"kind" => "catalog", "model" => "gpt-5.5", "allow_paid" => false},
+          "model" => %{"kind" => "catalog", "model" => "gpt-5.6-sol", "allow_paid" => false},
           "system_prompt" => "Summarize tickets."
         })
 
@@ -159,7 +159,7 @@ defmodule BridgeForTeamsWeb.DashboardAPISwarmAgentsTest do
       assert %{
                "id" => id,
                "name" => "worker-detail",
-               "model" => "GPT-5.5",
+               "model" => "GPT-5.6 Sol",
                "system_prompt" => "Summarize tickets.",
                "runtime_id" => runtime_id,
                "read_only" => true
@@ -418,7 +418,7 @@ defmodule BridgeForTeamsWeb.DashboardAPISwarmAgentsTest do
     } do
       current = %{"kind" => "catalog", "model" => "deepseek-chat-v3.1", "allow_paid" => false}
       # The picker offers an allowed model only while an account serves it.
-      allowed = %{"kind" => "catalog", "model" => "gpt-5.5", "allow_paid" => false}
+      allowed = %{"kind" => "catalog", "model" => "gpt-5.6-sol", "allow_paid" => false}
 
       {:ok, agent} =
         create_agent(project, %{"name" => "Router", "role" => "router", "model" => current})
@@ -467,27 +467,28 @@ defmodule BridgeForTeamsWeb.DashboardAPISwarmAgentsTest do
     test "a Router on the platform Router keeps it until an admin picks another model, for good",
          %{conn: conn, org: org, project: project} do
       tenant = org.salix_tenant_id
-      put_platform_router!(tenant, "gpt-5.5")
-      marked = %{"kind" => "catalog", "model" => "gpt-5.5", "platform" => true}
+      put_platform_router!(tenant, "gpt-5.6-sol")
+      marked = %{"kind" => "catalog", "model" => "gpt-5.6-sol", "platform" => true}
       {:ok, agent} = Agents.current_router(project)
       assert agent.salix["model"] == marked
 
-      assert %{"agent" => %{"model" => "GPT-5.5", "model_platform_provided" => true}} =
+      assert %{"agent" => %{"model" => "GPT-5.6 Sol", "model_platform_provided" => true}} =
                conn |> get(agent_path(org, project, agent)) |> json_response(200) |> data()
 
       config =
         conn |> get(agent_path(org, project, agent, "/config")) |> json_response(200) |> data()
 
       assert config["platform_provided"] == true
-      assert config["model_key"] == "catalog:gpt-5.5+platform"
+      assert config["model_key"] == "catalog:gpt-5.6-sol+platform"
 
       assert %{
                "disabled" => true,
                "group" => "Platform",
-               "label" => "GPT-5.5 (provided by the platform)"
+               "label" => "GPT-5.6 Sol (provided by the platform)"
              } = Enum.find(config["models"], &(&1["key"] == config["model_key"]))
 
-      assert %{"choice" => plain} = Enum.find(config["models"], &(&1["key"] == "catalog:gpt-5.5"))
+      assert %{"choice" => plain} =
+               Enum.find(config["models"], &(&1["key"] == "catalog:gpt-5.6-sol"))
 
       # Saving with the model untouched keeps the mark.
       assert conn
@@ -515,7 +516,7 @@ defmodule BridgeForTeamsWeb.DashboardAPISwarmAgentsTest do
              |> patch(agent_path(org, project, agent), %{"model" => marked})
              |> json_response(422)
 
-      assert %{"platform_provided" => false, "model_key" => "catalog:gpt-5.5"} =
+      assert %{"platform_provided" => false, "model_key" => "catalog:gpt-5.6-sol"} =
                conn
                |> get(agent_path(org, project, agent, "/config"))
                |> json_response(200)
@@ -524,11 +525,11 @@ defmodule BridgeForTeamsWeb.DashboardAPISwarmAgentsTest do
 
     test "a platform Router that allows pay-per-use is still only the platform's row",
          %{conn: conn, org: org, project: project} do
-      put_platform_router!(org.salix_tenant_id, "gpt-5.5", %{"allow_paid" => true})
+      put_platform_router!(org.salix_tenant_id, "gpt-5.6-sol", %{"allow_paid" => true})
 
       marked = %{
         "kind" => "catalog",
-        "model" => "gpt-5.5",
+        "model" => "gpt-5.6-sol",
         "platform" => true,
         "allow_paid" => true
       }
@@ -539,7 +540,7 @@ defmodule BridgeForTeamsWeb.DashboardAPISwarmAgentsTest do
       config =
         conn |> get(agent_path(org, project, agent, "/config")) |> json_response(200) |> data()
 
-      assert config["model_key"] == "catalog:gpt-5.5+paid+platform"
+      assert config["model_key"] == "catalog:gpt-5.6-sol+paid+platform"
 
       # Only the disabled Platform row carries the mark; no offered row does.
       assert [%{"disabled" => true, "group" => "Platform"}] =

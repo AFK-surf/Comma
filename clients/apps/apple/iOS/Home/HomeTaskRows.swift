@@ -32,7 +32,7 @@ struct HomeTaskRows: View {
         }
         ForEach(rows) { task in
             TaskListRow(task: task, pinned: store.pinnedTaskIDs.contains(task.id)) {
-                Task { await store.openTask(id: task.id) }
+                Task { await store.openTask(id: task.id, group: task.groupID) }
             }
             .contextMenu {
                 TaskActionMenuItems(store: store, task: task, rename: { renaming = task }, share: { sharing = task })

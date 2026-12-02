@@ -7,7 +7,7 @@
 import { normalizeTaskStatus } from "@comma/i18n";
 import type { Topic, Value } from "@comma/core-kernel";
 import { Effect, Option, Result } from "effect";
-import { route } from "./api.ts";
+import { groupConversationPath } from "./collaborations.ts";
 import { normalizeServerMessages } from "./chat/model/conversationChannel.ts";
 import { transcriptMessages } from "./chat/model/taskActivity.ts";
 import { commaConversationSchema } from "./comma/api-schemas.ts";
@@ -105,7 +105,10 @@ export class TaskConversations {
     const ctx = this.#ctx;
     const key = keyOf(topic);
     const limit = String(topic.limit ?? "");
-    const path = route`/v1/comma/groups/${String(topic.group)}/conversations/${String(topic.conversation)}`;
+    const path = groupConversationPath({
+      groupId: String(topic.group),
+      conversationId: String(topic.conversation),
+    });
     return Effect.gen({ self: this }, function* () {
       const account = yield* ctx.session.account().pipe(Effect.option);
       if (Option.isNone(account)) return;
@@ -129,7 +132,12 @@ export class TaskConversations {
           version: String(topic.version ?? ""),
           expiresAt: ctx.now() + (ENDED.has(status) ? ENDED_KEEP_MS : ACTIVE_KEEP_MS),
           messages: transcriptMessages(
-            normalizeServerMessages(conversation.messages ?? [], [], conversation.kind)
+            normalizeServerMessages(
+              conversation.messages ?? [],
+              [],
+              conversation.kind,
+              conversation.id || String(topic.conversation)
+            )
           ),
         });
         this.#failed.delete(key);

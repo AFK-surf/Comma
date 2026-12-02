@@ -1,3 +1,4 @@
+import { resolveTaskRef, type TaskRef } from "@comma/core/chat";
 import { DynamicUiWidget } from "../../dynamic-ui/DynamicUiWidget";
 import { useTaskSummary, useArchiveAction } from "../../../tasks/useTaskArchive";
 import { taskOriginKey } from "../../../tasks/taskOrigin";
@@ -64,10 +65,8 @@ const INLINE_SENTINEL_PATTERN = new RegExp(
 
 export type CompiledMessageMarkdown = CompiledTrustedInlineDocument;
 
-export type InlineTaskLinkTarget = {
+export type InlineTaskLinkTarget = TaskRef & {
   ariaLabel: string;
-  conversationId: string;
-  groupId: string;
   title: string;
   workspaceId: string;
   onOpenTask?: (() => void) | undefined;
@@ -393,7 +392,16 @@ export function MessageInlineTask({
   const [preview, setPreview] = useState<CommaConversationPreview>();
   const [revokedConversationId, setRevokedConversationId] = useState<string>();
   const conversationId = task.conversationId;
-  const taskGroupId = task.groupId ?? groupId;
+  const summaryRef = resolveTaskRef(
+    { ...task, conversationId: conversationId ?? "" },
+    groupId
+  );
+  const canonical = useTaskSummary(summaryRef.groupId, summaryRef.conversationId);
+  const ref = resolveTaskRef(
+    { ...summaryRef, groupId: task.groupId ?? canonical?.group_id },
+    groupId
+  );
+  const taskGroupId = ref.groupId;
   const { value: answer } = useTopic(
     asked && asked.conversationId === conversationId && live
       ? {
@@ -409,7 +417,6 @@ export function MessageInlineTask({
     if (answer?.status === "ready") setPreview(answer.preview);
     if (answer?.status === "revoked") setRevokedConversationId(conversationId);
   }, [answer, asked, conversationId]);
-  const canonical = useTaskSummary(taskGroupId, conversationId ?? "");
   const archiveAction = useArchiveAction(taskGroupId, conversationId ?? "");
   // Only this Task's item: another Task's update leaves this chip as it is.
   const projectedTask = useProductInboxItem(taskGroupId, conversationId ?? "");
@@ -478,6 +485,7 @@ export function MessageInlineTask({
       <InlineTask
         dataTestId={`chat-inline-task-${conversationId}`}
         task={{ ...summary, title, statusBucket: "archived" }}
+        titleIdentity={summary.title ? conversationId : undefined}
       />
     );
   }
@@ -511,8 +519,7 @@ export function MessageInlineTask({
 
   const target = inlineTaskLinkTarget(taskLinkAdapter, {
     ariaLabel: messages.tasks_open({ title }),
-    conversationId,
-    groupId: taskGroupId,
+    ...ref,
     title,
     workspaceId,
   });
@@ -528,6 +535,7 @@ export function MessageInlineTask({
       {...(showHoverPreview ? { onOpenChange: handleOpenChange } : {})}
       showHoverPreview={showHoverPreview}
       task={{ ...summary, title }}
+      titleIdentity={summary.title ? conversationId : undefined}
     />
   );
 }

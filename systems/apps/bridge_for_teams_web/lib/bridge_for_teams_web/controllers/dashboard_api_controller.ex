@@ -34,6 +34,7 @@ defmodule BridgeForTeamsWeb.DashboardAPIController do
     DashboardMembers,
     DashboardModelAccounts,
     DashboardOnboardingWizard,
+    DashboardPersonalLinks,
     DashboardPlugins,
     DashboardProjects,
     DashboardRunners,
@@ -62,6 +63,69 @@ defmodule BridgeForTeamsWeb.DashboardAPIController do
   def session(conn, _params) do
     user = conn.assigns.current_user
     send_ok(conn, %{"user" => public_user(user), "orgs" => public_orgs(user)})
+  end
+
+  def org_billing_overview(conn, %{"org" => slug}) do
+    org_billing_action(conn, slug, fn org, _user ->
+      BridgeForTeams.OrgTopup.get_billing_overview(org)
+    end)
+  end
+
+  def org_topup_checkout(conn, %{"org" => slug} = params) do
+    org_billing_action(conn, slug, fn org, _user ->
+      BridgeForTeams.OrgTopup.create_topup_checkout(org, params, dashboard_base_url(conn))
+    end)
+  end
+
+  def org_billing_setup_checkout(conn, %{"org" => slug}) do
+    org_billing_action(conn, slug, fn org, _user ->
+      with {:ok, session} <-
+             BridgeForTeams.OrgTopup.create_setup_checkout(org, dashboard_base_url(conn)) do
+        {:ok, Map.take(session, ["id", "url"])}
+      end
+    end)
+  end
+
+  def org_billing_setup_intent(conn, %{"org" => slug}) do
+    org_billing_action(
+      conn,
+      slug,
+      fn org, _user -> BridgeForTeams.OrgTopup.create_setup_intent(org) end,
+      fn conn, %{client_secret: secret} ->
+        BridgeForTeamsWeb.JSON.send_json(conn, %{ok: true, data: %{client_secret: secret}})
+      end
+    )
+  end
+
+  def org_billing_auto_topup(conn, %{"org" => slug} = params) do
+    org_billing_action(conn, slug, fn org, user ->
+      BridgeForTeams.OrgTopup.update_auto_topup(org, params, user)
+    end)
+  end
+
+  defp org_billing_action(conn, slug, action, render \\ &send_ok/2) do
+    conn = put_resp_header(conn, "cache-control", "no-store")
+
+    admin_action(
+      conn,
+      slug,
+      fn org, user ->
+        case action.(org, user) do
+          {:ok, _} = result ->
+            result
+
+          {:error, reason}
+          when reason in [:invalid_topup_amount, :invalid_auto_topup, :payment_method_required] ->
+            {:error, 422, Atom.to_string(reason), "Check the billing settings and try again.",
+             %{}}
+
+          {:error, _} ->
+            {:error, 503, "teams_billing_unavailable", "Billing is unavailable. Try again later.",
+             %{}}
+        end
+      end,
+      render
+    )
   end
 
   def teams_billing_portal(conn, %{"org" => slug}) do
@@ -1339,12 +1403,12 @@ defmodule BridgeForTeamsWeb.DashboardAPIController do
   def triage_knowledge(conn, %{"org" => slug} = params),
     do: admin_action(conn, slug, &DashboardTriage.knowledge(&1, &2, params))
 
-  defp admin_action(conn, slug, action) do
+  defp admin_action(conn, slug, action, render \\ &send_ok/2) do
     user = conn.assigns.current_user
 
     with {:ok, org} <- admin_org(slug, user),
          {:ok, data} <- action.(org, user) do
-      send_ok(conn, data)
+      render.(conn, data)
     else
       :not_found -> org_not_found(conn)
       {:error, status, code, message, details} -> send_error(conn, status, code, message, details)
@@ -1691,6 +1755,39 @@ defmodule BridgeForTeamsWeb.DashboardAPIController do
       {:error, status, code, message, details} -> send_error(conn, status, code, message, details)
     end
   end
+
+  # ---- Task handoff switches (owner/admin) and personal Comma links ----
+
+  def settings_task_handoff(conn, %{"org" => slug}),
+    do: settings_read(conn, slug, fn org, _user -> DashboardPersonalLinks.policy(org) end)
+
+  def update_settings_task_handoff(conn, %{"org" => slug} = params) do
+    settings_write(conn, slug, "org.task_handoff.updated", fn org, user ->
+      DashboardPersonalLinks.update_policy(org, user, params)
+    end)
+  end
+
+  def personal_links(conn, _params),
+    do: cli_login_reply(conn, DashboardPersonalLinks.list(conn.assigns.current_user))
+
+  def describe_personal_link(conn, params),
+    do:
+      cli_login_reply(
+        conn,
+        DashboardPersonalLinks.describe(conn.assigns.current_user, params)
+      )
+
+  def approve_personal_link(conn, %{"org" => slug} = params),
+    do:
+      org_action(conn, slug, 200, fn org, user, _role ->
+        DashboardPersonalLinks.approve(org, user, params)
+      end)
+
+  def unlink_personal_link(conn, %{"org" => slug}),
+    do:
+      org_action(conn, slug, 200, fn org, user, _role ->
+        DashboardPersonalLinks.unlink(org, user)
+      end)
 
   # ---- BFT CLI device login (outside any organization) ----
 

@@ -158,6 +158,61 @@ defmodule CommaWeb.RecommendationComposioMemberSource do
   def read(_workspace, _user_id, _source, _now, _deadline),
     do: {:error, :member_source_unsupported}
 
+  @doc """
+  Bounded read of the member's own sent Gmail or Outlook messages through their
+  consented account-pinned Composio proxy, for portrait enrichment.
+  """
+  def own_sent_mail(
+        workspace,
+        user_id,
+        source,
+        now,
+        deadline \\ RecommendationMemberRead.deadline()
+      )
+
+  def own_sent_mail(
+        workspace,
+        user_id,
+        %{"kind" => "composio", "toolkit" => toolkit} = source,
+        now,
+        deadline
+      )
+      when toolkit in ~w(gmail outlook) do
+    id = source["connectionId"]
+
+    with %{"connection_id" => ^id} = consent <-
+           Comma.MemberSourceConsents.binding(workspace["id"], user_id, toolkit, id),
+         true <- workspace["owner_user_id"] == user_id and is_binary(id) and id != "",
+         {:ok, settings} <- settings().get(workspace["salix_tenant_id"]),
+         {:ok, items, identity} <-
+           with_proxy(
+             settings,
+             workspace,
+             id,
+             toolkit,
+             deadline,
+             &provider_own_sent_mail(toolkit, &1, now)
+           ),
+         ^consent <- Comma.MemberSourceConsents.binding(workspace["id"], user_id, toolkit, id) do
+      subject =
+        Map.merge(identity, Map.merge(consent, %{"user_id" => user_id, "toolkit" => toolkit}))
+
+      {:ok, items, subject}
+    else
+      {:error, _} = error -> error
+      _ -> {:error, :member_identity_or_source_unavailable}
+    end
+  end
+
+  def own_sent_mail(_workspace, _user_id, _source, _now, _deadline),
+    do: {:error, :member_source_unsupported}
+
+  defp provider_own_sent_mail("gmail", request, now),
+    do: CommaWeb.RecommendationGoogleMemberSource.own_sent_messages(request, now)
+
+  defp provider_own_sent_mail("outlook", request, now),
+    do: CommaWeb.RecommendationOutlookMemberSource.own_sent_messages(request, now)
+
   @gmail_api "https://gmail.googleapis.com/gmail/v1/users/me"
 
   # Read only an id from an exact, previously collected member item or Home

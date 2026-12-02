@@ -7686,7 +7686,7 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
 
     # Station mock records refused invite_ids (modeling Station SQLite `task_invite_decisions`)
     {:ok, refused_ids_agent} = Agent.start_link(fn -> MapSet.new() end)
-    on_exit(fn -> if Process.alive?(refused_ids_agent), do: Agent.stop(refused_ids_agent) end)
+    on_exit(fn -> stop_if_alive(refused_ids_agent) end)
 
     t4_calls = :atomics.new(1, [])
 
@@ -8470,7 +8470,7 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
       })
 
     p11_invites = Agent.start_link(fn -> [] end) |> elem(1)
-    on_exit(fn -> if Process.alive?(p11_invites), do: Agent.stop(p11_invites) end)
+    on_exit(fn -> stop_if_alive(p11_invites) end)
 
     FakeConnector.on("task.put", fn _params ->
       {:ok, %{"ok" => true, "present" => ["ses_r21_p11_lead"]}}
@@ -8779,7 +8779,7 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
       end)
 
     p01_calls = Agent.start_link(fn -> 0 end) |> elem(1)
-    on_exit(fn -> if Process.alive?(p01_calls), do: Agent.stop(p01_calls) end)
+    on_exit(fn -> stop_if_alive(p01_calls) end)
 
     FakeConnector.on("task.put", fn _params ->
       {:ok, %{"ok" => true, "present" => ["ses_r22_p01_lead", "ses_r22_p01_rev"]}}
@@ -9074,7 +9074,7 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
       )
 
     p1_rpc_count = Agent.start_link(fn -> 0 end) |> elem(1)
-    on_exit(fn -> if Process.alive?(p1_rpc_count), do: Agent.stop(p1_rpc_count) end)
+    on_exit(fn -> stop_if_alive(p1_rpc_count) end)
 
     FakeConnector.on("task.invite", fn _params ->
       Agent.update(p1_rpc_count, &(&1 + 1))
@@ -9445,7 +9445,7 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
       end)
 
     p13_sent_models = Agent.start_link(fn -> [] end) |> elem(1)
-    on_exit(fn -> if Process.alive?(p13_sent_models), do: Agent.stop(p13_sent_models) end)
+    on_exit(fn -> stop_if_alive(p13_sent_models) end)
 
     FakeConnector.on("task.put", fn _params ->
       {:ok, %{"ok" => true, "present" => ["ses_r23_p13_lead", "ses_r23_p13_rev_m2"]}}
@@ -9976,7 +9976,7 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
     )
 
     p13_invited_slots = Agent.start_link(fn -> [] end) |> elem(1)
-    on_exit(fn -> if Process.alive?(p13_invited_slots), do: Agent.stop(p13_invited_slots) end)
+    on_exit(fn -> stop_if_alive(p13_invited_slots) end)
 
     FakeConnector.on("task.put", fn _params ->
       {:ok,
@@ -10187,8 +10187,8 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
 
     leaves_recorded = Agent.start_link(fn -> [] end) |> elem(1)
     invites_recorded = Agent.start_link(fn -> [] end) |> elem(1)
-    on_exit(fn -> if Process.alive?(leaves_recorded), do: Agent.stop(leaves_recorded) end)
-    on_exit(fn -> if Process.alive?(invites_recorded), do: Agent.stop(invites_recorded) end)
+    on_exit(fn -> stop_if_alive(leaves_recorded) end)
+    on_exit(fn -> stop_if_alive(invites_recorded) end)
 
     FakeConnector.on("task.leave", fn params ->
       Agent.update(leaves_recorded, &[params | &1])
@@ -10467,8 +10467,8 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
     test_pid = self()
     events = Agent.start_link(fn -> [] end) |> elem(1)
     fail_leave = Agent.start_link(fn -> true end) |> elem(1)
-    on_exit(fn -> if Process.alive?(events), do: Agent.stop(events) end)
-    on_exit(fn -> if Process.alive?(fail_leave), do: Agent.stop(fail_leave) end)
+    on_exit(fn -> stop_if_alive(events) end)
+    on_exit(fn -> stop_if_alive(fail_leave) end)
 
     FakeConnector.on("task.leave", fn params ->
       if Agent.get(fail_leave, & &1) do
@@ -10693,8 +10693,8 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
     test_pid = self()
     put_claims = Agent.start_link(fn -> [] end) |> elem(1)
     y_invites = Agent.start_link(fn -> [] end) |> elem(1)
-    on_exit(fn -> if Process.alive?(put_claims), do: Agent.stop(put_claims) end)
-    on_exit(fn -> if Process.alive?(y_invites), do: Agent.stop(y_invites) end)
+    on_exit(fn -> stop_if_alive(put_claims) end)
+    on_exit(fn -> stop_if_alive(y_invites) end)
 
     FakeConnector.on("task.put", fn params ->
       if is_list(params["confirmed_claims"]) do
@@ -10804,7 +10804,7 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
       })
 
     qa_invited = Agent.start_link(fn -> [] end) |> elem(1)
-    on_exit(fn -> if Process.alive?(qa_invited), do: Agent.stop(qa_invited) end)
+    on_exit(fn -> stop_if_alive(qa_invited) end)
 
     FakeConnector.on("task.leave", fn _params ->
       {:error, :timeout}
@@ -11112,7 +11112,7 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
     )
 
     put_count = Agent.start_link(fn -> 0 end) |> elem(1)
-    on_exit(fn -> if Process.alive?(put_count), do: Agent.stop(put_count) end)
+    on_exit(fn -> stop_if_alive(put_count) end)
 
     FakeConnector.on("task.put", fn params ->
       c = Agent.get_and_update(put_count, fn n -> {n + 1, n + 1} end)
@@ -11253,7 +11253,7 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
       })
 
     leave_calls = Agent.start_link(fn -> [] end) |> elem(1)
-    on_exit(fn -> if Process.alive?(leave_calls), do: Agent.stop(leave_calls) end)
+    on_exit(fn -> stop_if_alive(leave_calls) end)
 
     FakeConnector.on("task.leave", fn params ->
       Agent.update(leave_calls, &[params | &1])
@@ -11460,7 +11460,7 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
       })
 
     put_throughs_3 = Agent.start_link(fn -> [] end) |> elem(1)
-    on_exit(fn -> if Process.alive?(put_throughs_3), do: Agent.stop(put_throughs_3) end)
+    on_exit(fn -> stop_if_alive(put_throughs_3) end)
 
     FakeConnector.on("task.put", fn params ->
       Agent.update(put_throughs_3, &[params["through"] | &1])
@@ -11526,7 +11526,7 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
       })
 
     put_calls_4 = Agent.start_link(fn -> [] end) |> elem(1)
-    on_exit(fn -> if Process.alive?(put_calls_4), do: Agent.stop(put_calls_4) end)
+    on_exit(fn -> stop_if_alive(put_calls_4) end)
 
     FakeConnector.on("task.put", fn params ->
       Agent.update(put_calls_4, &[params | &1])
@@ -12004,7 +12004,7 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
       })
 
     put_log_2 = Agent.start_link(fn -> [] end) |> elem(1)
-    on_exit(fn -> if Process.alive?(put_log_2), do: Agent.stop(put_log_2) end)
+    on_exit(fn -> stop_if_alive(put_log_2) end)
 
     FakeConnector.on("task.put", fn run_id, params ->
       Agent.update(put_log_2, &[{run_id, params["through"]} | &1])
@@ -12188,7 +12188,7 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
     )
 
     put_log_1 = Agent.start_link(fn -> [] end) |> elem(1)
-    on_exit(fn -> if Process.alive?(put_log_1), do: Agent.stop(put_log_1) end)
+    on_exit(fn -> stop_if_alive(put_log_1) end)
 
     FakeConnector.on("task.put", fn run_id, params ->
       Agent.update(put_log_1, &[{run_id, params["through"]} | &1])
@@ -12549,7 +12549,7 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
     run_b = register_device(ctx, "r33_b", %{"tasks" => 2, "multi_session_tasks" => true})
 
     put_log_a = Agent.start_link(fn -> [] end) |> elem(1)
-    on_exit(fn -> if Process.alive?(put_log_a), do: Agent.stop(put_log_a) end)
+    on_exit(fn -> stop_if_alive(put_log_a) end)
 
     FakeConnector.on("task.put", fn run_id, params ->
       Agent.update(put_log_a, &[{run_id, params["through"]} | &1])
@@ -12623,7 +12623,7 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
       StationTaskSessions.sent(ctx.group, conv_b, ctx.device, 100)
 
     put_log_b = Agent.start_link(fn -> [] end) |> elem(1)
-    on_exit(fn -> if Process.alive?(put_log_b), do: Agent.stop(put_log_b) end)
+    on_exit(fn -> stop_if_alive(put_log_b) end)
 
     FakeConnector.on("task.put", fn run_id, params ->
       Agent.update(put_log_b, &[{run_id, params["through"]} | &1])
@@ -12675,7 +12675,7 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
       )
 
     put_log_c = Agent.start_link(fn -> [] end) |> elem(1)
-    on_exit(fn -> if Process.alive?(put_log_c), do: Agent.stop(put_log_c) end)
+    on_exit(fn -> stop_if_alive(put_log_c) end)
 
     FakeConnector.on("task.put", fn run_id, params ->
       Agent.update(put_log_c, &[{run_id, params["through"]} | &1])
@@ -12905,5 +12905,11 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
       {:ok, [r_done]} = StationTaskSessions.of_task(ctx.group, conv)
       r_done.sent == 1 and r_done.start["claim_confirmed"] == true
     end)
+  end
+
+  defp stop_if_alive(pid) when is_pid(pid) do
+    GenServer.stop(pid)
+  catch
+    :exit, _ -> :ok
   end
 end

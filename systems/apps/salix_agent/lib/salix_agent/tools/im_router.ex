@@ -125,6 +125,52 @@ defmodule SalixAgent.Tools.ImRouter do
   def internal_task_disclosure_entries(ctx),
     do: internal_entries(ctx, [@read_conversation, @task_create])
 
+  # The providers whose manuals mark operations a background Loop may call
+  # (`"loop_read" => true`). A provider joins when its manual marks one.
+  @loop_read_providers ~w(feishu lark)
+
+  @doc """
+  The provider operations a background Loop may call: those whose builtin
+  manual marks `"loop_read" => true` (`SalixAgent.Loops.Capabilities`). Every
+  other provider operation, a read or not, stays out of Loops.
+  """
+  @spec loop_read_tool_names() :: [String.t()]
+  def loop_read_tool_names do
+    for provider <- @loop_read_providers,
+        {:ok, %{"apis" => apis}} when is_list(apis) <- [builtin_manual(provider)],
+        api <- apis,
+        loop_read?(api),
+        do: operation_id(provider, operation_name(api))
+  end
+
+  @doc """
+  The disclosure entry of the one Loop read `tool_name` names, as the Agent of
+  `ctx` discovers it now: only that provider's agent-aware manual is read,
+  and the entry is there only when that manual still lists the operation for
+  the Agent's role, scope and plugins and marks it `loop_read`. The caller's
+  disclosure filters (purpose, guest, plugin) then apply as to any entry.
+  """
+  @spec loop_read_disclosure_entries(map(), String.t()) :: [map()]
+  def loop_read_disclosure_entries(ctx, "im_api." <> rest = tool_name) do
+    mod = SystemsRuntime.get_env(:salix_agent, :im_provider_mod)
+
+    with false <- is_nil(mod),
+         {:ok, provider, _api} <- parse_operation(rest),
+         true <- provider in @loop_read_providers,
+         {:ok, %{"apis" => apis}} when is_list(apis) <- discovery_manual(mod, provider, ctx) do
+      %{"apis" => Enum.filter(apis, &loop_read?/1)}
+      |> manual_entries(provider, ctx)
+      |> Enum.filter(&(&1["name"] == tool_name))
+    else
+      _ -> []
+    end
+  end
+
+  def loop_read_disclosure_entries(_ctx, _tool_name), do: []
+
+  defp loop_read?(api) when is_map(api), do: (api["loop_read"] || api[:loop_read]) == true
+  defp loop_read?(_api), do: false
+
   defp internal_entries(ctx, names) do
     mod = SystemsRuntime.get_env(:salix_agent, :im_provider_mod)
 

@@ -70,7 +70,7 @@ defmodule SalixAgent.CatalogDispatchTest do
 
     for allow_paid <- [false, true] do
       assert {:error, _} =
-               AccountPool.dispatch(route(tenant, "gpt-5.5", allow_paid), fn _ ->
+               AccountPool.dispatch(route(tenant, "gpt-5.6-sol", allow_paid), fn _ ->
                  flunk("the platform must not pay for a member's model")
                end)
     end
@@ -81,14 +81,14 @@ defmodule SalixAgent.CatalogDispatchTest do
 
   test "a catalog route reaches the model through another provider's key", %{tenant: tenant} do
     {:ok, _} = key(tenant, "openrouter", "sk-or-v1-0123456789abcdef")
-    route = route(tenant, "gpt-5.5", true)
+    route = route(tenant, "gpt-5.6-sol", true)
 
     assert AccountPool.catalog_route?(route)
 
     assert {:ok, opts} = AccountPool.dispatch(route, &{:ok, &1})
     assert opts["base_url"] == "https://openrouter.ai/api/v1"
     assert opts["protocol"] == "chat_completions"
-    assert opts["model"] == "openai/gpt-5.5"
+    assert opts["model"] == "openai/gpt-5.6-sol"
     assert opts["api_key"] == "sk-or-v1-0123456789abcdef"
     assert opts["credential_scope"] == "tenant"
     assert opts["reasoning_effort"] == "high"
@@ -125,7 +125,7 @@ defmodule SalixAgent.CatalogDispatchTest do
     {:ok, _} = key(tenant, "openrouter", "sk-or-v1-0123456789abcdef")
 
     assert {:ok, opts} =
-             AccountPool.dispatch(route(tenant, "gpt-5.5", true), &{:ok, &1}, fn -> false end,
+             AccountPool.dispatch(route(tenant, "gpt-5.6-sol", true), &{:ok, &1}, fn -> false end,
                session_id: "s1"
              )
 
@@ -136,11 +136,16 @@ defmodule SalixAgent.CatalogDispatchTest do
     {:ok, _} = key(tenant, "openai", "sk-proj-0123456789abcdef")
 
     assert {:error, error} =
-             AccountPool.dispatch(route(tenant, "gpt-5.5", false), fn _ ->
+             AccountPool.dispatch(route(tenant, "gpt-5.6-sol", false), fn _ ->
                flunk("a pay-per-use key must not be called")
              end)
 
-    assert error["body"] =~ "no enabled profile serves gpt-5.5"
+    # 25df, 2026-11-18: the stop said no Profile served the model, while the
+    # workspace's key did. It now names the choice's missing pay-per-use.
+    assert error["body"] =~
+             "only API keys serve gpt-5.6-sol here, and this model choice does not allow pay-per-use"
+
+    assert error["pay_per_use_required"] == true
 
     # A retry finds no Profile either: the input stops and names the model.
     assert error["retryable"] == false
@@ -153,7 +158,7 @@ defmodule SalixAgent.CatalogDispatchTest do
   } do
     {:ok, _} = key(tenant, "openai", "sk-proj-0123456789abcdef")
     {:ok, _} = key(tenant, "openrouter", "sk-or-v1-0123456789abcdef")
-    route = route(tenant, "gpt-5.5", true)
+    route = route(tenant, "gpt-5.6-sol", true)
     calls = :counters.new(1, [])
 
     fail_first = fn opts ->
@@ -189,7 +194,7 @@ defmodule SalixAgent.CatalogDispatchTest do
       key(tenant, "openai", "sk-proj-0123456789abcdef", %{"name" => "Team OpenAI key"})
 
     assert {:error, meta} =
-             AccountPool.dispatch(route(tenant, "gpt-5.5", true), fn _ ->
+             AccountPool.dispatch(route(tenant, "gpt-5.6-sol", true), fn _ ->
                {:error, %{"status" => 402, "body" => "insufficient_quota"}}
              end)
 
@@ -224,7 +229,7 @@ defmodule SalixAgent.CatalogDispatchTest do
         [level: :info, format: {CommaLog.Formatter, :format}, metadata: :all],
         fn ->
           assert {:error, %{"status" => 503}} =
-                   AccountPool.dispatch(route(tenant, "gpt-5.5", true), fn opts ->
+                   AccountPool.dispatch(route(tenant, "gpt-5.6-sol", true), fn opts ->
                      assert opts["api_key"] == "sk-or-v1-0123456789abcdef"
                      {:error, %{"status" => 503, "body" => "upstream unavailable"}}
                    end)
@@ -389,7 +394,7 @@ defmodule SalixAgent.CatalogDispatchTest do
     {:ok, _router} = key(tenant, "openrouter", "sk-or-v1-0123456789abcdef")
 
     # Keeping to a key is choosing to pay for it, whatever allow_paid says.
-    pinned = route(tenant, "gpt-5.5", false) |> Map.put("profile_id", openai["id"])
+    pinned = route(tenant, "gpt-5.6-sol", false) |> Map.put("profile_id", openai["id"])
     assert {:ok, opts} = AccountPool.dispatch(pinned, &{:ok, &1})
     assert opts["base_url"] == "https://api.openai.com/v1"
 
@@ -404,22 +409,22 @@ defmodule SalixAgent.CatalogDispatchTest do
     assert :counters.get(calls, 1) == 1
 
     subscription = subscription(tenant, "codex")
-    kept = route(tenant, "gpt-5.5", true) |> Map.put("profile_id", subscription["id"])
+    kept = route(tenant, "gpt-5.6-sol", true) |> Map.put("profile_id", subscription["id"])
     assert {:ok, opts} = AccountPool.dispatch(kept, &{:ok, &1})
     assert opts["base_url"] == "subscription://worker/v1"
 
     # A plan pinned for a model it does not serve fails without a call or a crash.
     gemini = subscription(tenant, "gemini")
-    refute AccountPool.profile_serves?(tenant, gemini["id"], "gpt-5.5")
+    refute AccountPool.profile_serves?(tenant, gemini["id"], "gpt-5.6-sol")
 
     assert {:error, _} =
-             route(tenant, "gpt-5.5", false)
+             route(tenant, "gpt-5.6-sol", false)
              |> Map.put("profile_id", gemini["id"])
              |> AccountPool.dispatch(fn _ -> flunk("must not dispatch") end)
 
-    assert AccountPool.profile_serves?(tenant, openai["id"], "gpt-5.5")
+    assert AccountPool.profile_serves?(tenant, openai["id"], "gpt-5.6-sol")
     refute AccountPool.profile_serves?(tenant, openai["id"], "claude-opus-5")
-    refute AccountPool.profile_serves?(tenant, "missing", "gpt-5.5")
+    refute AccountPool.profile_serves?(tenant, "missing", "gpt-5.6-sol")
 
     assert {:error, :invalid_model_configuration} =
              choose(tenant, "claude-opus-5", nil, false, openai["id"])
@@ -474,7 +479,7 @@ defmodule SalixAgent.CatalogDispatchTest do
   describe "accounts that reject a model" do
     setup %{tenant: tenant} do
       {:ok, pool} =
-        AccountPool.resolve_config(%{"account_pool" => "codex", "model" => "gpt-5.5"}, tenant)
+        AccountPool.resolve_config(%{"account_pool" => "codex", "model" => "gpt-5.6-sol"}, tenant)
 
       {:ok, pool: pool}
     end
@@ -485,33 +490,34 @@ defmodule SalixAgent.CatalogDispatchTest do
   } do
     plan = subscription(tenant, "codex")
     {:ok, router} = key(tenant, "openrouter", "sk-or-v1-0123456789abcdef")
-    assert AccountPool.profile_serves?(tenant, plan["id"], "gpt-5.5")
+    assert AccountPool.profile_serves?(tenant, plan["id"], "gpt-5.6-sol")
 
     assert {:ok, off} =
              AccountPool.update(tenant, plan["id"], %{
-               "disabled_models" => ["gpt-5.5", "gpt-5.5"],
+               "disabled_models" => ["gpt-5.6-sol", "gpt-5.6-sol"],
                "version" => plan["version"]
              })
 
-    assert off["disabled_models"] == ["gpt-5.5"]
-    assert {:ok, %{"disabled_models" => ["gpt-5.5"]}} = Store.get(tenant, plan["id"])
-    refute AccountPool.profile_serves?(tenant, plan["id"], "gpt-5.5")
+    assert off["disabled_models"] == ["gpt-5.6-sol"]
+    assert {:ok, %{"disabled_models" => ["gpt-5.6-sol"]}} = Store.get(tenant, plan["id"])
+    refute AccountPool.profile_serves?(tenant, plan["id"], "gpt-5.6-sol")
     assert AccountPool.profile_serves?(tenant, plan["id"], "gpt-6-luna")
-    assert AccountPool.profile_serves?(tenant, router["id"], "gpt-5.5")
+    assert AccountPool.profile_serves?(tenant, router["id"], "gpt-5.6-sol")
 
     # The plan's pool has no account for the model, so the key serves it.
-    assert {:ok, opts} = AccountPool.dispatch(route(tenant, "gpt-5.5", true), &{:ok, &1})
+    assert {:ok, opts} = AccountPool.dispatch(route(tenant, "gpt-5.6-sol", true), &{:ok, &1})
     assert opts["base_url"] == "https://openrouter.ai/api/v1"
 
     assert {:error, error} =
-             AccountPool.dispatch(route(tenant, "gpt-5.5", false), fn _ ->
+             AccountPool.dispatch(route(tenant, "gpt-5.6-sol", false), fn _ ->
                flunk("an account that turned the model off must not serve it")
              end)
 
-    assert error["body"] =~ "no enabled profile serves gpt-5.5"
+    # The key serves the model, but this choice does not allow pay-per-use.
+    assert error["body"] =~ "only API keys serve gpt-5.6-sol here"
 
     assert {:error, _} =
-             route(tenant, "gpt-5.5", false)
+             route(tenant, "gpt-5.6-sol", false)
              |> Map.put("profile_id", plan["id"])
              |> AccountPool.dispatch(fn _ ->
                flunk("a pin must not serve a model it turned off")
@@ -520,11 +526,11 @@ defmodule SalixAgent.CatalogDispatchTest do
     # Another account of the same plan still offers it.
     other = subscription(tenant, "codex")
 
-    assert {:ok, opts} = AccountPool.dispatch(route(tenant, "gpt-5.5", false), &{:ok, &1})
+    assert {:ok, opts} = AccountPool.dispatch(route(tenant, "gpt-5.6-sol", false), &{:ok, &1})
     assert opts["base_url"] == "subscription://worker/v1"
 
     assert {:ok, [only]} =
-             Store.candidates(tenant, "codex", "gpt-5.5", nil, [], "gpt-5.5")
+             Store.candidates(tenant, "codex", "gpt-5.6-sol", nil, [], "gpt-5.6-sol")
 
     assert only["id"] == other["id"]
 
@@ -555,16 +561,16 @@ defmodule SalixAgent.CatalogDispatchTest do
       })
 
     assert on["disabled_models"] == []
-    assert AccountPool.profile_serves?(tenant, plan["id"], "gpt-5.5")
+    assert AccountPool.profile_serves?(tenant, plan["id"], "gpt-5.6-sol")
   end
 
   test "a subscription serves before any pay-per-use key", %{tenant: tenant} do
     subscription(tenant, "codex")
     {:ok, _} = key(tenant, "openai", "sk-proj-0123456789abcdef")
 
-    assert {:ok, opts} = AccountPool.dispatch(route(tenant, "gpt-5.5", true), &{:ok, &1})
+    assert {:ok, opts} = AccountPool.dispatch(route(tenant, "gpt-5.6-sol", true), &{:ok, &1})
     assert opts["base_url"] == "subscription://worker/v1"
-    assert opts["model"] == "gpt-5.5"
+    assert opts["model"] == "gpt-5.6-sol"
     assert is_function(opts["transport"], 2)
   end
 
@@ -587,8 +593,8 @@ defmodule SalixAgent.CatalogDispatchTest do
     sooner = subscription(tenant, "codex", Map.put(used_up.(3), "name", "ChatGPT Plus"))
 
     for route <- [
-          route(tenant, "gpt-5.5", false),
-          Map.put(route(tenant, "gpt-5.5", false), "profile_id", sooner["id"])
+          route(tenant, "gpt-5.6-sol", false),
+          Map.put(route(tenant, "gpt-5.6-sol", false), "profile_id", sooner["id"])
         ] do
       assert {:error, error} =
                AccountPool.dispatch(route, fn _ -> flunk("a used-up plan must not be called") end)
@@ -607,7 +613,7 @@ defmodule SalixAgent.CatalogDispatchTest do
 
     # Kept to the other plan, the stop names that one.
     assert {:error, %{"reason" => "quota_exhausted", "funding" => %{"profile_id" => id}}} =
-             route(tenant, "gpt-5.5", false)
+             route(tenant, "gpt-5.6-sol", false)
              |> Map.put("profile_id", later["id"])
              |> AccountPool.dispatch(fn _ -> flunk("a used-up plan must not be called") end)
 
@@ -615,11 +621,11 @@ defmodule SalixAgent.CatalogDispatchTest do
 
     # A plan with allowance left serves; pay-per-use serves past used-up plans.
     {:ok, _} = key(tenant, "openai", "sk-proj-0123456789abcdef")
-    assert {:ok, opts} = AccountPool.dispatch(route(tenant, "gpt-5.5", true), &{:ok, &1})
+    assert {:ok, opts} = AccountPool.dispatch(route(tenant, "gpt-5.6-sol", true), &{:ok, &1})
     assert opts["base_url"] == "https://api.openai.com/v1"
 
     subscription(tenant, "codex")
-    assert {:ok, opts} = AccountPool.dispatch(route(tenant, "gpt-5.5", false), &{:ok, &1})
+    assert {:ok, opts} = AccountPool.dispatch(route(tenant, "gpt-5.6-sol", false), &{:ok, &1})
     assert opts["base_url"] == "subscription://worker/v1"
   end
 
@@ -641,7 +647,7 @@ defmodule SalixAgent.CatalogDispatchTest do
 
     # Credits alone are not spent: the stop says the plan has some.
     assert {:error, %{"reason" => "quota_exhausted", "funding" => funding}} =
-             AccountPool.dispatch(route(tenant, "gpt-5.5", false), fn _ ->
+             AccountPool.dispatch(route(tenant, "gpt-5.6-sol", false), fn _ ->
                flunk("credits must not be spent unasked")
              end)
 
@@ -658,14 +664,14 @@ defmodule SalixAgent.CatalogDispatchTest do
 
     # Plans a provider asked to wait do not keep it from serving now.
     for _ <- 1..3, do: subscription(tenant, "codex", %{"cooldown_until" => now + 60_000})
-    assert {:ok, [first | _]} = Store.candidates(tenant, "codex", "gpt-5.5")
+    assert {:ok, [first | _]} = Store.candidates(tenant, "codex", "gpt-5.6-sol")
     assert first["id"] == plan["id"]
-    assert {:ok, opts} = AccountPool.dispatch(route(tenant, "gpt-5.5", false), &{:ok, &1})
+    assert {:ok, opts} = AccountPool.dispatch(route(tenant, "gpt-5.6-sol", false), &{:ok, &1})
     assert opts["base_url"] == "subscription://worker/v1"
 
     # A plan with allowance left still serves first.
     fresh = subscription(tenant, "codex")
-    assert {:ok, [first, second | _]} = Store.candidates(tenant, "codex", "gpt-5.5")
+    assert {:ok, [first, second | _]} = Store.candidates(tenant, "codex", "gpt-5.6-sol")
     assert {first["id"], second["id"]} == {fresh["id"], plan["id"]}
   end
 
@@ -688,9 +694,9 @@ defmodule SalixAgent.CatalogDispatchTest do
       {:ok, _} = key(tenant, "openai", "sk-proj-0123456789abcdef")
 
       assert {:ok, %{"allow_paid" => false}} =
-               PlatformRouter.put(tenant, %{"model" => "gpt-5.5", "billing" => "record"})
+               PlatformRouter.put(tenant, %{"model" => "gpt-5.6-sol", "billing" => "record"})
 
-      route = marked_route(tenant, "gpt-5.5")
+      route = marked_route(tenant, "gpt-5.6-sol")
       assert route["platform"] == true
       refute route["allow_paid"]
 
@@ -750,7 +756,7 @@ defmodule SalixAgent.CatalogDispatchTest do
       # choice without `allow_paid` does not keep the key out.
       assert {:ok, %{"allow_paid" => true}} =
                PlatformRouter.put(tenant, %{
-                 "model" => "gpt-5.5",
+                 "model" => "gpt-5.6-sol",
                  "billing" => "record",
                  "allow_paid" => "true"
                })
@@ -766,9 +772,9 @@ defmodule SalixAgent.CatalogDispatchTest do
       # Turned off again without re-applying: a stored choice that still
       # allows pay-per-use does not keep the key path.
       assert {:ok, %{"allow_paid" => false}} =
-               PlatformRouter.put(tenant, %{"model" => "gpt-5.5", "billing" => "record"})
+               PlatformRouter.put(tenant, %{"model" => "gpt-5.6-sol", "billing" => "record"})
 
-      paid = marked_route(tenant, "gpt-5.5", true)
+      paid = marked_route(tenant, "gpt-5.6-sol", true)
       assert paid["platform"] == true
       assert paid["allow_paid"] == true
       assert paid["base_url"] == "catalog://"
@@ -802,7 +808,7 @@ defmodule SalixAgent.CatalogDispatchTest do
       bare = SalixStore.Ids.new_tenant_id()
 
       assert {:error, error} =
-               AccountPool.dispatch(marked_route(bare, "gpt-5.5"), fn _ ->
+               AccountPool.dispatch(marked_route(bare, "gpt-5.6-sol"), fn _ ->
                  flunk("no platform key without the record")
                end)
 
@@ -813,11 +819,11 @@ defmodule SalixAgent.CatalogDispatchTest do
          %{tenant: tenant, platform_key: openrouter} do
       platform = AccountPool.platform_tenant()
       {:ok, openai} = key(platform, "openai", "sk-proj-platform-direct-0000")
-      {:ok, _} = PlatformRouter.put(tenant, %{"model" => "gpt-5.5", "billing" => "record"})
-      route = marked_route(tenant, "gpt-5.5")
+      {:ok, _} = PlatformRouter.put(tenant, %{"model" => "gpt-5.6-sol", "billing" => "record"})
+      route = marked_route(tenant, "gpt-5.6-sol")
 
       first = fn ->
-        {:ok, record, _request, _protocol} = AccountPool.platform_key("gpt-5.5")
+        {:ok, record, _request, _protocol} = AccountPool.platform_key("gpt-5.6-sol")
         record["id"]
       end
 
@@ -849,7 +855,7 @@ defmodule SalixAgent.CatalogDispatchTest do
       assert tried.() == ["sk-or-v1-platform-router-0000", "sk-proj-platform-direct-0000"]
 
       # The first turns the model off: the next serves it, and only it.
-      {:ok, openrouter} = set(openrouter, %{"disabled_models" => ["gpt-5.5"]})
+      {:ok, openrouter} = set(openrouter, %{"disabled_models" => ["gpt-5.6-sol"]})
       assert first.() == openai["id"]
       assert tried.() == ["sk-proj-platform-direct-0000"]
 
@@ -884,7 +890,7 @@ defmodule SalixAgent.CatalogDispatchTest do
       assert {:error, :invalid_input} = set(edited, %{"name" => "Bad", "priority" => 5000})
       assert {:ok, %{"name" => "Primary OpenRouter", "priority" => 7}} = stored(edited)
 
-      {:ok, record, _, _} = AccountPool.platform_key("gpt-5.5")
+      {:ok, record, _, _} = AccountPool.platform_key("gpt-5.6-sol")
 
       assert {:ok, %{"api_key" => "sk-or-v1-platform-rotated-4321"}} =
                Store.open(AccountPool.platform_tenant(), record["id"], record["credentials"])
@@ -892,10 +898,10 @@ defmodule SalixAgent.CatalogDispatchTest do
 
     test "in deduct billing a fee refusal skips the platform keys", %{tenant: tenant} do
       assert {:ok, _} =
-               PlatformRouter.put(tenant, %{"model" => "gpt-5.5", "billing" => "deduct"})
+               PlatformRouter.put(tenant, %{"model" => "gpt-5.6-sol", "billing" => "deduct"})
 
       refuse = fn -> {:error, %{reason: "insufficient_credits"}} end
-      refused = Map.put(marked_route(tenant, "gpt-5.5"), "platform_admit", refuse)
+      refused = Map.put(marked_route(tenant, "gpt-5.6-sol"), "platform_admit", refuse)
 
       # No subscription of the tenant serves, and its API key is not tried
       # without pay-per-use: the stop is the refusal.
@@ -926,10 +932,10 @@ defmodule SalixAgent.CatalogDispatchTest do
     {:ok, openai} = key(tenant, "openai", "sk-proj-0123456789abcdef")
     subscription = subscription(tenant, "codex")
 
-    {:ok, pinned} = choose(tenant, "gpt-5.5", nil, false, openai["id"])
+    {:ok, pinned} = choose(tenant, "gpt-5.6-sol", nil, false, openai["id"])
     assert pinned["allow_paid"] == true
 
-    {:ok, plan} = choose(tenant, "gpt-5.5", nil, false, subscription["id"])
+    {:ok, plan} = choose(tenant, "gpt-5.6-sol", nil, false, subscription["id"])
     assert plan["allow_paid"] == false
   end
 

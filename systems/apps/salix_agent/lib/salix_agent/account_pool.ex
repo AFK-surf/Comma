@@ -132,13 +132,13 @@ defmodule SalixAgent.AccountPool do
         {:ok, data} ->
           Jason.decode(data)
 
-        {:error, 401, _, _} when path == "/prepare" ->
+        {:error, 401, _, _, _} when path == "/prepare" ->
           {:error, :authorization_unavailable}
 
-        {:error, status, _, _} when status in [400, 422] ->
+        {:error, status, _, _, _} when status in [400, 422] ->
           {:error, :invalid_input}
 
-        {:error, status, code, _} ->
+        {:error, status, code, _, _} ->
           if SalixAgent.SubscriptionWorker.rejected_before_execution?(status, code),
             do: {:error, {:worker_rejected, status, code}},
             else: {:error, :unavailable}
@@ -830,7 +830,14 @@ defmodule SalixAgent.AccountPool do
     end
   end
 
-  defp refresh(tenant, record, force \\ false) do
+  defp refresh(tenant, record, force \\ false)
+
+  # CMFT station-managed profiles hand over OAuth refresh tokens to the
+  # station exclusively after one-time handover; cloud refresh must never run.
+  defp refresh(_tenant, %{"managed_by" => "cmft_station"}, _force),
+    do: {:error, :managed_by_cmft_station}
+
+  defp refresh(tenant, record, force) do
     Log.context([tenant_id: tenant, account_id: record["id"], provider: record["source"]], fn ->
       Log.span("subscription_account_refresh", [], fn ->
         with true <- record["status"] == "ok",
@@ -924,6 +931,7 @@ defmodule SalixAgent.AccountPool do
     Log.context([tenant_id: tenant, account_id: id], fn ->
       Log.span("subscription_account_quota", [], fn ->
         with {:ok, record} <- Store.get(tenant, id),
+             true <- record["managed_by"] != "cmft_station",
              true <- subscription?(record),
              {:ok, record, credentials} <- prepare(tenant, record) do
           fetch_quota(tenant, record, credentials)
@@ -1386,7 +1394,7 @@ defmodule SalixAgent.AccountPool do
           Log.emit("catalog_candidates", candidate_count: length(attempts))
 
           if attempts == [] do
-            not_served(tenant, model, config["profile_id"])
+            not_served(tenant, model, config)
           else
             # Output started, or a pool worker already received response bytes:
             # either way no other Profile may take the request over.
@@ -1668,6 +1676,49 @@ defmodule SalixAgent.AccountPool do
       # Without Profile storage no Profile exists.
       {:error, :not_configured} -> {:ok, %{"models" => [], "truncated" => false}}
       error -> error
+    end
+  end
+
+  @doc """
+  Whether an enabled Profile of the Tenant can serve a catalog choice of
+  `model` that names no Profile, checked when the choice is stored
+  (`SalixAgent.ModelChoice.choose/3`). A subscription counts while it is
+  enabled, whatever its sign-in or usage state: those recover, and dispatch
+  names them (`not_served/3`). An API key or Custom endpoint counts only when
+  `allow_paid` is true.
+
+  Answers `:ok`, `{:error, :pay_per_use_required}` when only keys serve the
+  model, or `{:error, :model_not_served}` when no enabled Profile does. Without
+  Profile storage, or with more Profiles than one bounded page, it answers
+  `:ok`: dispatch still stops an unserved choice as `model_unavailable`.
+  """
+  @spec choice_served(String.t(), String.t(), boolean()) ::
+          :ok | {:error, :model_not_served | :pay_per_use_required}
+  def choice_served(tenant, model, allow_paid) do
+    with :ok <- connection(tenant),
+         {:ok, %{profiles: profiles, truncated: false}} <- Store.enabled_profiles(tenant) do
+      {plans, keys} = Enum.split_with(profiles, &(&1["credential"] == "subscription"))
+      plans = Enum.filter(plans, &(&1["source"] in @pool_sources))
+      keys = Enum.map(keys, &with_endpoints/1)
+
+      served =
+        case SalixAgent.Models.get(model) do
+          {:ok, _} ->
+            served_by(model, plans, keys)
+
+          _ ->
+            if Enum.any?(keys, &match?({:ok, _, _}, key_route(&1, model))),
+              do: {"api_key", [], []}
+        end
+
+      case served do
+        {"subscription", _, _} -> :ok
+        {"api_key", _, _} when allow_paid -> :ok
+        {"api_key", _, _} -> {:error, :pay_per_use_required}
+        nil -> {:error, :model_not_served}
+      end
+    else
+      _unknown -> :ok
     end
   end
 
@@ -2044,9 +2095,13 @@ defmodule SalixAgent.AccountPool do
   # `quota_exhausted`, naming the one that refills first and when, so the
   # member waits for it or chooses another model. A plan with credits its
   # owner has not let it spend is named first, with `credits`, since letting
-  # it is the fix at hand. Otherwise no Profile serves the model at all.
-  # `pin`: the Profile the Agent kept to, if any.
-  defp not_served(tenant, model, pin) do
+  # it is the fix at hand. When only the Tenant's API keys serve the model
+  # and the choice does not allow pay-per-use, the stop says so
+  # (`pay_per_use_required`). Otherwise no Profile serves the model at all.
+  # `config["profile_id"]`: the Profile the Agent kept to, if any.
+  defp not_served(tenant, model, config) do
+    pin = config["profile_id"]
+
     held =
       for source <- @pool_sources,
           {:ok, route} <- [plan_route(model, source)],
@@ -2064,12 +2119,40 @@ defmodule SalixAgent.AccountPool do
           else
             _ -> nil
           end
-        end) || not_served(model)
+        end) || unpaid_keys(tenant, model, config) || not_served(model)
 
       held ->
         held
         |> Enum.min_by(&{not unspent_credits?(elem(&1, 1)), elem(&1, 2) || :never})
         |> usage_limit(model)
+    end
+  end
+
+  # Only an unpinned choice of the Tenant's own that does not allow
+  # pay-per-use can be held back from keys that serve its model: a pinned
+  # key or a Custom model is pay-per-use already, and a platform Router mark
+  # takes pay-per-use from its record.
+  defp unpaid_keys(tenant, model, config) do
+    with true <-
+           is_nil(config["profile_id"]) and config["platform"] != true and
+             config["allow_paid"] != true,
+         {:ok, keys} <- Store.usable_api_keys(tenant),
+         true <- Enum.any?(keys, &match?({:ok, _, _}, key_route(with_endpoints(&1), model))),
+         {:error, %{} = meta} <-
+           SalixAgent.LLM.Error.http(
+             "catalog",
+             503,
+             "only API keys serve #{model} here, and this model choice does not allow pay-per-use"
+           ) do
+      {:error,
+       Map.merge(meta, %{
+         "error_class" => "billing_unavailable",
+         "reason" => "model_unavailable",
+         "retryable" => false,
+         "pay_per_use_required" => true
+       })}
+    else
+      _ -> nil
     end
   end
 

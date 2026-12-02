@@ -4,6 +4,7 @@
 // request stops.
 import { Effect } from "effect";
 import type { ChatTaskRunChoice, ManualTaskStatus } from "@comma/chat-contract";
+import type { TaskRef } from "../task-ref.ts";
 import type { ChatApi, CommaLocalFileRef } from "../chat/api.ts";
 import type {
   CommaConversation,
@@ -114,6 +115,48 @@ const signalAt: Partial<Record<keyof ChatApi, number>> = {
   uploadLocalFile: 1,
 };
 
+// Keep the Promise fixtures' arguments while the real API takes one conversation address.
+const conversationMethods = new Set<string>([
+  "acceptTaskReview",
+  "listMessages",
+  "pollConversation",
+  "sendMessage",
+  "setTaskRun",
+  "setTaskStatus",
+  "streamConversationEvents",
+]);
+
+function fixtureArgs(method: string, args: unknown[]): unknown[] {
+  const [target, ...rest] = args;
+  if (conversationMethods.has(method)) {
+    const { groupId, conversationId } = target as TaskRef;
+    return [groupId, conversationId, ...rest];
+  }
+  if (method === "streamConversationListEvents") {
+    const { groupId, conversationId } = target as TaskRef;
+    return [groupId, { ...(rest[0] as object), conversationId }];
+  }
+  if (method === "storeConversationFile") {
+    const { groupId, ...file } = target as TaskRef & {
+      messageId: string;
+      index: number;
+    };
+    return [groupId, file];
+  }
+  if (
+    (method === "uploadGroupFile" ||
+      method === "uploadLocalFile" ||
+      method === "fetchGroupFile") &&
+    typeof target !== "string"
+  ) {
+    const { groupId, conversationId } = target as TaskRef;
+    return method === "fetchGroupFile"
+      ? [groupId, rest[0], { taskId: conversationId }]
+      : [groupId, { ...(rest[0] as object), conversation: conversationId }];
+  }
+  return args;
+}
+
 /** The members that are Effects rather than functions: the fake's method runs each time one runs. */
 const effectMembers = new Set<string>(["bootstrapWorkspace", "listWorkspaces"]);
 
@@ -129,7 +172,7 @@ export function promiseChatApi(fake: object): ChatApi {
         // @effect-diagnostics-next-line globalErrorInEffectCatch:off
         Effect.tryPromise({
           try: (signal) => {
-            const call = [...args];
+            const call = fixtureArgs(name, args);
             if (at !== undefined)
               call[at] = { ...(call[at] as object | undefined), signal };
             return Promise.resolve(

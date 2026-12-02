@@ -59,6 +59,21 @@ internal class ChatTasks(
 
     fun openTask(taskId: String) = TaskPages.openDetail(activity, taskId)
 
+    /** The isolated Group id carried on an inline task chip or ref in the transcript, if any. */
+    fun referencedGroup(taskId: String): String? {
+        val messages = transcript.value?.second ?: return null
+        for (message in messages) {
+            for (part in message.parts) {
+                val chip = part as? surf.comma.android.conversation.MessagePart.TaskChip ?: continue
+                if (!chip.unavailable && chip.conversationId == taskId && !chip.groupId.isNullOrEmpty()) return chip.groupId
+            }
+            for (ref in message.refs) {
+                if (ref.conversationId == taskId && !ref.groupId.isNullOrEmpty()) return ref.groupId
+            }
+        }
+        return null
+    }
+
     /** [timeline] gets the directory its task cards look up. */
     fun attach(timeline: View) {
         refs.install(timeline)

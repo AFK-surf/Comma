@@ -13,9 +13,18 @@ defmodule BillingCore.RepoCharges do
     3. `billing_accounts[pool_id] FOR NO KEY UPDATE`.
     4. `team_workspace_member_caps[member_id] FOR UPDATE`.
     5. Lookup `team_workspace_pool_windows` at `event.metered_at` and lock/upsert
-       `team_workspace_member_usage_windows(org_id, bft_user_id, window_id)`.
+       `team_workspace_member_usage_windows(org_id, bft_user_id, window_id)`
+       or read the member's UTC calendar-month ledger usage.
     6. `meter_rounding_remainders[member_id] FOR UPDATE`.
     7. `credit_grants[pool_id]` ordered by `(expires_at ASC NULLS LAST, priority ASC, id ASC)`.
+  - Shared-pool CFT org accounts (`ba_teams_<org>` / `bridge-ba-*` without active
+    `unlimited_metered` entitlement):
+    1. `pg_advisory_xact_lock(account_id, source_key)` + idempotent `credit_ledger` fast return.
+    2. `billing_accounts[account_id] FOR NO KEY UPDATE`.
+    3. `billing_accounts[pool_id] FOR NO KEY UPDATE`.
+    4. Lookup `team_workspace_pool_windows` at `event.metered_at`.
+    5. `meter_rounding_remainders[account_id] FOR UPDATE`.
+    6. `credit_grants[pool_id]` ordered by `(expires_at ASC NULLS LAST, priority ASC, id ASC)`.
   - Pool issuance / refund / dispute: `ba_teams_<org>` (`FOR NO KEY UPDATE`) ->
     `billing_subscriptions` -> `billing_subscription_cycles` ->
     `ba_team_pool_<org>` (`FOR NO KEY UPDATE`) -> ordered `credit_grants[pool_id]`.
@@ -27,61 +36,153 @@ defmodule BillingCore.RepoCharges do
     database unique key on `(billing_account_id, source_key)`.
   """
 
-  alias BillingCore.{TeamWorkspacePools, Time}
+  require Logger
+
+  alias BillingCore.{Pricing, TeamWorkspacePools, Time}
   alias BillingCore.Entitlements.Policy
+  alias BillingCore.Metering.PricingBackfill
 
   @credits_per_usd 1_000_000
+  @meter_fact_statuses ["pending", "expired_unpriced"]
 
   def charge_meter_event(attrs) when is_map(attrs) do
     repo = attrs[:repo] || SystemsRuntime.fetch_env!(:billing_core, :repo)
     sql = attrs[:sql_runner] || Ecto.Adapters.SQL
-    event = normalize_event!(attrs)
+    validate_required!(attrs, [:billing_account_id, :source_key])
 
     result =
       repo
       |> transaction(fn ->
-        charge_in_transaction(repo, sql, event, attrs)
+        charge_in_transaction(repo, sql, attrs)
       end)
       |> unwrap_transaction()
 
     # Emit analytics sink strictly AFTER the DB transaction commits (§1.3).
     case result do
-      {:ok, %{idempotent: false} = charge} ->
-        emit_charge_event({:ok, charge}, event)
+      {:settled, %{status: "waived_pre_pricing"} = charge, _settled_event} ->
+        {:ok, charge}
+
+      {:settled, charge, settled_event} ->
+        dispatch_org_billing_alert(repo, charge, settled_event)
+        notify_auto_topup(repo, charge)
+        emit_charge_event({:ok, Map.delete(charge, :billing_alert_org_id)}, settled_event)
 
       other ->
         other
     end
   end
 
-  defp charge_in_transaction(repo, sql, event, attrs) do
-    if TeamWorkspacePools.team_workspace_account?(event.billing_account_id) do
-      charge_team_workspace_in_transaction(repo, sql, event)
-    else
-      # The sweeper hoists ensure_account out of the per-charge transaction to
-      # avoid serializing on the same billing_accounts row; it passes
-      # ensure_account: false. Live callers leave it unset and ensure here.
-      unless attrs[:ensure_account] == false do
-        :ok =
-          BillingCore.Accounts.ensure_account(Map.merge(event, %{repo: repo, sql_runner: sql}))
-      end
-
-      lock_idempotency_key(repo, sql, event)
-
-      case existing_ledger(repo, sql, event) do
-        {:ok, ledger} ->
-          {:ok, Map.put(ledger, :idempotent, true)}
-
-        :not_found ->
-          case resolve_pricing(repo, sql, event) do
-            {:ok, components, calculated} ->
-              commit_charge(repo, sql, event, components, calculated)
-
-            :missing_pricing ->
-              {:pending, insert_pending(repo, sql, event)}
-          end
+  defp notify_auto_topup(
+         repo,
+         %{billing_alert_org_id: org_id, charged_credits: charged, id: ledger_id}
+       )
+       when charged > 0 do
+    with callback when is_atom(callback) and not is_nil(callback) <-
+           SystemsRuntime.get_env(:billing_core, :org_auto_topup_callback),
+         false <- function_exported?(repo, :in_transaction?, 0) and repo.in_transaction?() do
+      case callback.notify(org_id, ledger_id) do
+        {:error, _} -> Logger.warning("Organization auto top-up could not start")
+        _ -> :ok
       end
     end
+  rescue
+    _ -> Logger.warning("Organization auto top-up could not start")
+  catch
+    _, _ -> Logger.warning("Organization auto top-up could not start")
+  end
+
+  defp notify_auto_topup(_repo, _charge), do: :ok
+
+  defp charge_in_transaction(repo, sql, attrs) do
+    if TeamWorkspacePools.team_workspace_account?(attrs.billing_account_id) do
+      charge_team_workspace_in_transaction(repo, sql, attrs)
+    else
+      lock_idempotency_key(repo, sql, attrs)
+
+      case existing_charge(repo, sql, attrs) do
+        {:settled, charge} ->
+          {:ok, Map.put(charge, :idempotent, true)}
+
+        {event, pending_id} ->
+          ensure_account(repo, sql, event)
+          price_and_settle(repo, sql, event, pending_id, nil)
+      end
+    end
+  end
+
+  defp ensure_account(repo, sql, event) do
+    # The sweep ensures each account once before it replays its charges.
+    unless event[:ensure_account] == false do
+      :ok = BillingCore.Accounts.ensure_account(Map.merge(event, %{repo: repo, sql_runner: sql}))
+    end
+  end
+
+  defp price_and_settle(repo, sql, event, pending_id, initial_cap) do
+    case resolve_pricing(repo, sql, event) do
+      {:ok, components, calculated} ->
+        result =
+          if initial_cap do
+            commit_team_workspace_charge(repo, sql, event, initial_cap, components, calculated)
+          else
+            commit_charge(repo, sql, event, components, calculated)
+          end
+
+        case result do
+          {:ok, charge} ->
+            if pending_id do
+              sql.query!(repo, "DELETE FROM pending_meter_charges WHERE id = $1", [pending_id])
+            end
+
+            {:settled, charge, event}
+
+          other ->
+            other
+        end
+
+      :missing_pricing ->
+        {:pending, insert_pending(repo, sql, event)}
+
+      :before_pricing ->
+        {:settled, waive(repo, sql, event), event}
+    end
+  end
+
+  # Usage before its SKU's charging start (`BillingCore.Pricing.billable/5`):
+  # no credits and no ledger entry. Its pending charge is kept as
+  # `waived_pre_pricing`, which the sweep does not replay and which
+  # `existing_charge/3` answers for a retry of the same source key.
+  defp waive(repo, sql, event) do
+    sql.query!(
+      repo,
+      """
+      INSERT INTO pending_meter_charges (
+        id, billing_account_id, source_key, resource_kind, provider, sku,
+        meter_snapshot, status, metered_at, expires_at, inserted_at
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7::text::jsonb, 'waived_pre_pricing', $8, $9, now())
+      ON CONFLICT (billing_account_id, source_key)
+      DO UPDATE SET status = 'waived_pre_pricing'
+      """,
+      [
+        id("pending"),
+        event.billing_account_id,
+        event.source_key,
+        to_string(event.resource_kind),
+        event.provider,
+        event.sku,
+        Jason.encode!(PricingBackfill.meter_snapshot(event)),
+        event.metered_at,
+        Time.add_one_month(event.metered_at)
+      ]
+    )
+
+    event
+    |> Map.take([:billing_account_id, :source_key, :provider, :sku, :quantity, :metered_at])
+    |> Map.merge(%{
+      status: "waived_pre_pricing",
+      calculated_credits: 0,
+      charged_credits: 0,
+      idempotent: false
+    })
   end
 
   defp charge_team_workspace_in_transaction(repo, sql, event) do
@@ -94,25 +195,12 @@ defmodule BillingCore.RepoCharges do
         # Step 2: Advisory idempotency lock + existing ledger fast return.
         lock_idempotency_key(repo, sql, event)
 
-        case existing_ledger(repo, sql, event) do
-          {:ok, ledger} ->
-            {:ok, Map.put(ledger, :idempotent, true)}
+        case existing_charge(repo, sql, event) do
+          {:settled, charge} ->
+            {:ok, Map.put(charge, :idempotent, true)}
 
-          :not_found ->
-            case resolve_pricing(repo, sql, event) do
-              {:ok, components, calculated} ->
-                commit_team_workspace_charge(
-                  repo,
-                  sql,
-                  event,
-                  initial_cap,
-                  components,
-                  calculated
-                )
-
-              :missing_pricing ->
-                {:pending, insert_pending(repo, sql, event)}
-            end
+          {event, pending_id} ->
+            price_and_settle(repo, sql, event, pending_id, initial_cap)
         end
     end
   end
@@ -131,9 +219,14 @@ defmodule BillingCore.RepoCharges do
 
     if BillingCore.FeeControl.settlement(event) == "record" do
       pool_balance =
-        compute_pool_balance_at(repo, sql, cap.pool_billing_account_id, SystemsClock.utc_now())
+        TeamWorkspacePools.pool_balance_at(
+          repo,
+          sql,
+          cap.pool_billing_account_id,
+          SystemsClock.utc_now()
+        )
 
-      commit_team_record_charge(repo, sql, event, components, calculated, pool_balance)
+      commit_team_record_charge(repo, sql, event, cap, components, calculated, pool_balance)
     else
       if cap.status == "suspended" and not pre_suspension_authorized?(event, cap) do
         repo.rollback(:team_workspace_member_suspended)
@@ -155,7 +248,14 @@ defmodule BillingCore.RepoCharges do
           if window do
             lock_or_init_member_usage_window(repo, sql, cap, window)
           else
-            0
+            [[_bft_user_id, used, _debited]] =
+              sql.query!(
+                repo,
+                TeamWorkspacePools.calendar_month_usage_sql("$1", "$3", "caps.bft_user_id = $2"),
+                [cap.org_id, cap.bft_user_id, event.metered_at]
+              ).rows
+
+            to_int(used)
           end
 
         # Step 6: Lock member rounding remainder.
@@ -164,22 +264,27 @@ defmodule BillingCore.RepoCharges do
         charged_credits = floor(total)
         next_remainder = total - charged_credits
 
-        # Step 7: Lock active pool grants at event.metered_at in deterministic order.
-        grants =
+        # Admission checks the estimate. A completed PAYG call can cost more,
+        # so record the full charge and limit the pool debit to the remaining cap.
+        debit_limit =
           if window do
-            lock_active_grants_for_account(
-              repo,
-              sql,
-              cap.pool_billing_account_id,
-              event.metered_at,
-              event.resource_kind,
-              charged_credits
-            )
+            charged_credits
           else
-            []
+            min(charged_credits, max(cap.cap_credits - member_used_before, 0))
           end
 
-        {pool_debit, grant_debits, grant_updates} = consume_grants(grants, charged_credits)
+        # Step 7: Lock active pool grants at event.metered_at in deterministic order.
+        grants =
+          lock_active_grants_for_account(
+            repo,
+            sql,
+            cap.pool_billing_account_id,
+            event.metered_at,
+            event.resource_kind,
+            debit_limit
+          )
+
+        {pool_debit, grant_debits, grant_updates} = consume_grants(grants, debit_limit)
         grace_credits = charged_credits - pool_debit
         status = if grace_credits == 0, do: "charged", else: "grace"
         member_used_after = member_used_before + charged_credits
@@ -218,12 +323,13 @@ defmodule BillingCore.RepoCharges do
         # Late-bill balance projection rule: recompute credit_balances[pool_id]
         # at commit time `now` across currently active grants so a late Month-1
         # bill never overwrites Month-2's live balance.
-        commit_now = SystemsClock.utc_now()
-
         pool_balance_now =
-          compute_pool_balance_at(repo, sql, cap.pool_billing_account_id, commit_now)
-
-        update_balance_projection(repo, sql, cap.pool_billing_account_id, pool_balance_now)
+          TeamWorkspacePools.recompute_pool_balance!(
+            repo,
+            cap.pool_billing_account_id,
+            SystemsClock.utc_now(),
+            sql
+          )
 
         sql.query!(
           repo,
@@ -259,8 +365,9 @@ defmodule BillingCore.RepoCharges do
           INSERT INTO credit_ledger (
             id, billing_account_id, source_key, resource_kind, provider, sku,
             pricing_components, credits_per_usd, calculated_credits, charged_credits,
-            grace_credits, balance_after, grant_debits, balance_after_snapshot, status, inserted_at
-          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+            grace_credits, balance_after, grant_debits, balance_after_snapshot, status, inserted_at,
+            org_id, group_id, bft_user_id
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
           ON CONFLICT (billing_account_id, source_key) DO NOTHING
           """,
           [
@@ -279,7 +386,10 @@ defmodule BillingCore.RepoCharges do
             Jason.encode!(grant_debits),
             Jason.encode!(balance_snapshot),
             status,
-            event.metered_at
+            event.metered_at,
+            cap.org_id,
+            event[:group_id],
+            cap.bft_user_id
           ]
         )
 
@@ -292,6 +402,7 @@ defmodule BillingCore.RepoCharges do
            calculated_credits: floor(calculated),
            grace_credits: grace_credits,
            pool_debit: pool_debit,
+           billing_alert_org_id: cap.org_id,
            pool_window_id: window && window.id,
            member_used_after: member_used_after,
            balance_after: pool_balance_now,
@@ -307,7 +418,7 @@ defmodule BillingCore.RepoCharges do
     end
   end
 
-  defp commit_team_record_charge(repo, sql, event, components, calculated, pool_balance) do
+  defp commit_team_record_charge(repo, sql, event, cap, components, calculated, pool_balance) do
     ledger_id = id("ledger")
 
     # Record-only settlement writes only the ledger row and never copies the
@@ -318,8 +429,9 @@ defmodule BillingCore.RepoCharges do
       INSERT INTO credit_ledger (
         id, billing_account_id, source_key, resource_kind, provider, sku,
         pricing_components, credits_per_usd, calculated_credits, charged_credits,
-        grace_credits, balance_after, grant_debits, balance_after_snapshot, status, inserted_at
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 0, 0, $10, '[]'::jsonb, $11, 'unlimited_metered', $12)
+        grace_credits, balance_after, grant_debits, balance_after_snapshot, status, inserted_at,
+        org_id, group_id, bft_user_id
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 0, 0, $10, '[]'::jsonb, $11, 'unlimited_metered', $12, $13, $14, $15)
       ON CONFLICT (billing_account_id, source_key) DO NOTHING
       """,
       [
@@ -334,7 +446,10 @@ defmodule BillingCore.RepoCharges do
         floor(calculated),
         pool_balance,
         Jason.encode!(%{available_credits: pool_balance, entitlement_mode: :unlimited_metered}),
-        event.metered_at
+        event.metered_at,
+        cap.org_id,
+        event[:group_id],
+        cap.bft_user_id
       ]
     )
 
@@ -532,24 +647,6 @@ defmodule BillingCore.RepoCharges do
     to_int(used)
   end
 
-  defp compute_pool_balance_at(repo, sql, pool_id, at) do
-    [[balance]] =
-      sql.query!(
-        repo,
-        """
-        SELECT COALESCE(SUM(GREATEST(remaining_credits, 0)), 0)::bigint
-        FROM credit_grants
-        WHERE billing_account_id = $1
-          AND status = 'active'
-          AND valid_from <= $2
-          AND (expires_at IS NULL OR expires_at > $2)
-        """,
-        [pool_id, at]
-      ).rows
-
-    to_int(balance)
-  end
-
   defp lock_active_grants_for_account(repo, sql, account_id, at, resource_kind, required_credits) do
     do_lock_active_grants(
       repo,
@@ -593,21 +690,34 @@ defmodule BillingCore.RepoCharges do
     :ok
   end
 
-  defp existing_ledger(repo, sql, event) do
+  # Read the ledger, waiver, or pending facts under the source-key lock.
+  defp existing_charge(repo, sql, event) do
     result =
       sql.query!(
         repo,
         """
-        SELECT id, charged_credits, balance_after, status
+        SELECT id, charged_credits, balance_after, status,
+               NULL AS resource_kind, NULL AS provider, NULL AS sku,
+               NULL::jsonb AS meter_snapshot, NULL::timestamptz AS metered_at
         FROM credit_ledger
         WHERE billing_account_id = $1 AND source_key = $2
+        UNION ALL
+        SELECT id, 0, NULL, status, resource_kind, provider, sku, meter_snapshot, metered_at
+        FROM pending_meter_charges
+        WHERE billing_account_id = $1 AND source_key = $2
+          AND status IN ('pending', 'expired_unpriced', 'waived_pre_pricing')
         """,
         [event.billing_account_id, event.source_key]
       )
 
-    case result.rows do
-      [[id, charged_credits, balance_after, status] | _] ->
-        {:ok,
+    # A sweep can leave a pending row until after the ledger commits.
+    rows =
+      Enum.sort_by(result.rows, fn [_, _, _, status | _] -> status in @meter_fact_statuses end)
+
+    case rows do
+      [[id, charged_credits, balance_after, status | _] | _]
+      when status not in @meter_fact_statuses ->
+        {:settled,
          %{
            id: id,
            charged_credits: charged_credits,
@@ -615,28 +725,196 @@ defmodule BillingCore.RepoCharges do
            status: status
          }}
 
+      [[id, _, _, status, resource_kind, provider, sku, snapshot, metered_at]] ->
+        pending = %{
+          billing_account_id: event.billing_account_id,
+          source_key: event.source_key,
+          resource_kind: resource_kind,
+          provider: provider,
+          sku: sku,
+          meter_snapshot: snapshot,
+          metered_at: metered_at
+        }
+
+        cond do
+          not Pricing.fenced?(pending) ->
+            {normalize_event!(event), nil}
+
+          status == "expired_unpriced" ->
+            {:settled, %{id: id, charged_credits: 0, balance_after: nil, status: status}}
+
+          true ->
+            {pending |> PricingBackfill.pending_event(event) |> normalize_event!(), id}
+        end
+
       [] ->
-        :not_found
+        {normalize_event!(event), nil}
     end
   end
 
   defp commit_charge(repo, sql, event, components, calculated) do
     lock_account(repo, sql, event.billing_account_id)
-    entitlement = active_entitlement(repo, sql, event)
+    raw_entitlement = active_entitlement(repo, sql, event)
 
     entitlement = %{
-      entitlement
+      raw_entitlement
       | mode:
           BillingCore.FeeControl.settle(
-            entitlement.mode,
+            raw_entitlement.mode,
             BillingCore.FeeControl.settlement(event)
           )
     }
 
-    if entitlement.mode == :unlimited_metered do
-      commit_unlimited_charge(repo, sql, event, components, calculated, entitlement)
+    cond do
+      entitlement.mode == :unlimited_metered ->
+        commit_unlimited_charge(repo, sql, event, components, calculated, entitlement)
+
+      raw_entitlement.mode != :unlimited_metered and
+          TeamWorkspacePools.org_account?(event.billing_account_id) ->
+        case TeamWorkspacePools.find_shared_org_pool(repo, sql, event.billing_account_id) do
+          {:ok, pool} ->
+            commit_shared_org_pool_charge(repo, sql, event, pool, components, calculated)
+
+          :not_shared ->
+            commit_metered_charge(repo, sql, event, components, calculated, entitlement)
+        end
+
+      true ->
+        commit_metered_charge(repo, sql, event, components, calculated, entitlement)
+    end
+  end
+
+  defp commit_shared_org_pool_charge(repo, sql, event, pool, components, calculated) do
+    # Step 3 (after locking ba_teams_<org>): lock pool billing_accounts row.
+    lock_account(repo, sql, pool.pool_billing_account_id)
+
+    window = find_pool_window(repo, sql, pool.org_id, event.metered_at)
+
+    if window && has_pending_planned_allocation?(repo, sql, window.id, event.metered_at) do
+      {:pending,
+       insert_pending(
+         repo,
+         sql,
+         Map.put(event, :pending_reason, "pool_window_grant_pending"),
+         ttl_days: 365
+       )}
     else
-      commit_metered_charge(repo, sql, event, components, calculated, entitlement)
+      remainder = lock_remainder(repo, sql, event)
+      total = calculated + remainder
+      charged_credits = floor(total)
+      next_remainder = total - charged_credits
+
+      grants =
+        lock_active_grants_for_account(
+          repo,
+          sql,
+          pool.pool_billing_account_id,
+          event.metered_at,
+          event.resource_kind,
+          charged_credits
+        )
+
+      {pool_debit, grant_debits, grant_updates} = consume_grants(grants, charged_credits)
+      grace_credits = charged_credits - pool_debit
+      status = if grace_credits == 0, do: "charged", else: "grace"
+      ledger_id = id("ledger")
+
+      Enum.each(grant_updates, fn {grant_id, remaining} ->
+        sql.query!(
+          repo,
+          "UPDATE credit_grants SET remaining_credits = $2, updated_at = now() WHERE id = $1",
+          [grant_id, remaining]
+        )
+      end)
+
+      pool_balance_now =
+        TeamWorkspacePools.recompute_pool_balance!(
+          repo,
+          pool.pool_billing_account_id,
+          SystemsClock.utc_now(),
+          sql
+        )
+
+      sql.query!(
+        repo,
+        """
+        INSERT INTO meter_rounding_remainders (
+          billing_account_id, resource_kind, provider, sku, remainder_credits, updated_at
+        ) VALUES ($1, $2, $3, $4, $5, now())
+        ON CONFLICT (billing_account_id, resource_kind, provider, sku)
+        DO UPDATE SET remainder_credits = EXCLUDED.remainder_credits, updated_at = now()
+        """,
+        [
+          event.billing_account_id,
+          event.resource_kind,
+          event.provider,
+          event.sku,
+          next_remainder
+        ]
+      )
+
+      balance_snapshot = %{
+        available_credits: pool_balance_now,
+        entitlement_mode: :metered,
+        pool_billing_account_id: pool.pool_billing_account_id,
+        pool_window_id: window && window.id,
+        pool_debit: pool_debit
+      }
+
+      sql.query!(
+        repo,
+        """
+        INSERT INTO credit_ledger (
+          id, billing_account_id, source_key, resource_kind, provider, sku,
+          pricing_components, credits_per_usd, calculated_credits, charged_credits,
+          grace_credits, balance_after, grant_debits, balance_after_snapshot, status, inserted_at,
+          org_id, group_id, bft_user_id
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
+        ON CONFLICT (billing_account_id, source_key) DO NOTHING
+        """,
+        [
+          ledger_id,
+          event.billing_account_id,
+          event.source_key,
+          event.resource_kind,
+          event.provider,
+          event.sku,
+          Jason.encode!(components),
+          @credits_per_usd,
+          floor(calculated),
+          charged_credits,
+          grace_credits,
+          pool_balance_now,
+          Jason.encode!(grant_debits),
+          Jason.encode!(balance_snapshot),
+          status,
+          event.metered_at,
+          pool.org_id,
+          org_group_id(event),
+          event[:bft_user_id]
+        ]
+      )
+
+      {:ok,
+       %{
+         id: ledger_id,
+         billing_account_id: event.billing_account_id,
+         source_key: event.source_key,
+         charged_credits: charged_credits,
+         calculated_credits: floor(calculated),
+         grace_credits: grace_credits,
+         pool_debit: pool_debit,
+         billing_alert_org_id: pool.org_id,
+         pool_window_id: window && window.id,
+         balance_after: pool_balance_now,
+         balance_after_snapshot: balance_snapshot,
+         grant_debits: grant_debits,
+         entitlement_mode: :metered,
+         status: status,
+         pricing_components: components,
+         credits_per_usd: @credits_per_usd,
+         idempotent: false
+       }}
     end
   end
 
@@ -652,6 +930,7 @@ defmodule BillingCore.RepoCharges do
     grace_credits = charged_credits - grant_credits
     status = if grace_credits == 0, do: "charged", else: "grace"
     ledger_id = id("ledger")
+    org_id = ledger_org_id(repo, sql, event)
 
     Enum.each(grant_updates, fn {grant_id, remaining} ->
       sql.query!(
@@ -687,8 +966,9 @@ defmodule BillingCore.RepoCharges do
       INSERT INTO credit_ledger (
         id, billing_account_id, source_key, resource_kind, provider, sku,
         pricing_components, credits_per_usd, calculated_credits, charged_credits,
-        grace_credits, balance_after, grant_debits, balance_after_snapshot, status, inserted_at
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+        grace_credits, balance_after, grant_debits, balance_after_snapshot, status, inserted_at,
+        org_id, group_id, bft_user_id
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
       ON CONFLICT (billing_account_id, source_key) DO NOTHING
       """,
       [
@@ -707,7 +987,10 @@ defmodule BillingCore.RepoCharges do
         Jason.encode!(grant_debits),
         Jason.encode!(%{available_credits: balance_after, entitlement_mode: entitlement.mode}),
         status,
-        event.metered_at
+        event.metered_at,
+        org_id,
+        org_id && org_group_id(event),
+        org_id && event[:bft_user_id]
       ]
     )
 
@@ -736,6 +1019,7 @@ defmodule BillingCore.RepoCharges do
   defp commit_unlimited_charge(repo, sql, event, components, calculated, entitlement) do
     balance_after = entitlement.balance_snapshot
     ledger_id = id("ledger")
+    org_id = ledger_org_id(repo, sql, event)
 
     update_balance_projection(repo, sql, event.billing_account_id, balance_after)
 
@@ -745,8 +1029,9 @@ defmodule BillingCore.RepoCharges do
       INSERT INTO credit_ledger (
         id, billing_account_id, source_key, resource_kind, provider, sku,
         pricing_components, credits_per_usd, calculated_credits, charged_credits,
-        grace_credits, balance_after, grant_debits, balance_after_snapshot, status, inserted_at
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 0, 0, $10, '[]'::jsonb, $11, 'unlimited_metered', $12)
+        grace_credits, balance_after, grant_debits, balance_after_snapshot, status, inserted_at,
+        org_id, group_id, bft_user_id
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 0, 0, $10, '[]'::jsonb, $11, 'unlimited_metered', $12, $13, $14, $15)
       ON CONFLICT (billing_account_id, source_key) DO NOTHING
       """,
       [
@@ -761,7 +1046,10 @@ defmodule BillingCore.RepoCharges do
         floor(calculated),
         balance_after,
         Jason.encode!(%{available_credits: balance_after, entitlement_mode: entitlement.mode}),
-        event.metered_at
+        event.metered_at,
+        org_id,
+        org_id && org_group_id(event),
+        org_id && event[:bft_user_id]
       ]
     )
 
@@ -785,6 +1073,77 @@ defmodule BillingCore.RepoCharges do
        credits_per_usd: @credits_per_usd,
        idempotent: false
      }}
+  end
+
+  defp ledger_org_id(repo, sql, event) do
+    case TeamWorkspacePools.org_id_from_teams_account(event.billing_account_id) do
+      {:ok, org_id} -> org_id
+      :error -> legacy_ledger_org_id(repo, sql, event)
+    end
+  end
+
+  defp legacy_ledger_org_id(repo, sql, %{billing_account_id: "bridge-ba-" <> _ = account} = event) do
+    owner = event[:owner_snapshot] || %{}
+
+    case owner["product_owner_id"] || owner[:product_owner_id] || event[:product_owner_id] do
+      id when is_binary(id) and id not in ["", "unknown"] ->
+        id
+
+      _ ->
+        case sql.query!(
+               repo,
+               """
+               SELECT product_owner_id FROM billing_accounts
+               WHERE id = $1 AND surface = 'bridge' AND product_owner_type = 'organization'
+               """,
+               [account]
+             ).rows do
+          [[id]] when id not in ["", "unknown"] -> id
+          _ -> nil
+        end
+    end
+  end
+
+  defp legacy_ledger_org_id(_repo, _sql, _event), do: nil
+
+  defp org_group_id(event) do
+    owner = event[:owner_snapshot] || %{}
+    event[:group_id] || owner["salix_group_id"] || owner[:salix_group_id]
+  end
+
+  defp dispatch_org_billing_alert(
+         repo,
+         %{billing_alert_org_id: org_id, charged_credits: charged},
+         event
+       )
+       when charged > 0 do
+    # In a nested Repo transaction the enclosing caller still owns the commit.
+    with {supervisor, module, function} <-
+           SystemsRuntime.get_env(:billing_core, :org_billing_alert_callback),
+         false <- function_exported?(repo, :in_transaction?, 0) and repo.in_transaction?() do
+      payload = %{org_id: org_id, metered_at: event.metered_at}
+
+      case SystemsRuntime.TaskSupervisor.start_child(supervisor, fn ->
+             apply_org_billing_alert(module, function, payload)
+           end) do
+        {:ok, _pid} -> :ok
+        {:error, _reason} -> Logger.warning("Organization billing alert task could not start")
+      end
+    end
+  rescue
+    _ -> Logger.warning("Organization billing alert task could not start")
+  catch
+    _, _ -> Logger.warning("Organization billing alert task could not start")
+  end
+
+  defp dispatch_org_billing_alert(_repo, _charge, _event), do: :ok
+
+  defp apply_org_billing_alert(module, function, payload) do
+    apply(module, function, [payload])
+  rescue
+    _ -> Logger.warning("Organization billing alert evaluation failed")
+  catch
+    _, _ -> Logger.warning("Organization billing alert evaluation failed")
   end
 
   defp emit_charge_event({:ok, charge}, event) do
@@ -903,10 +1262,13 @@ defmodule BillingCore.RepoCharges do
         nil ->
           {"", []}
 
-        {expires_at, priority, id} ->
+        {expires_at, priority, valid_from, id} ->
           {
-            "AND (COALESCE(expires_at, 'infinity'::timestamptz), priority, id) > (COALESCE($4::timestamptz, 'infinity'::timestamptz), $5, $6)",
-            [expires_at, priority, id]
+            """
+            AND (COALESCE(expires_at, 'infinity'::timestamptz), priority, valid_from, id)
+                > (COALESCE($4::timestamptz, 'infinity'::timestamptz), $5, $6, $7)
+            """,
+            [expires_at, priority, valid_from, id]
           }
       end
 
@@ -914,7 +1276,7 @@ defmodule BillingCore.RepoCharges do
       sql.query!(
         repo,
         """
-        SELECT id, remaining_credits, expires_at, priority
+        SELECT id, remaining_credits, expires_at, priority, valid_from
         FROM credit_grants
         WHERE billing_account_id = $1
           AND remaining_credits > 0
@@ -923,7 +1285,7 @@ defmodule BillingCore.RepoCharges do
           AND (expires_at IS NULL OR expires_at > $2)
           AND #{BillingCore.Credits.pays_for_sql("$3")}
           #{cursor_clause}
-        ORDER BY expires_at NULLS LAST, priority, id
+        ORDER BY expires_at NULLS LAST, priority, valid_from, id
         LIMIT 512
         FOR UPDATE
         """,
@@ -933,11 +1295,32 @@ defmodule BillingCore.RepoCharges do
 
     page =
       Enum.map(result.rows, fn
+        [id, remaining, expires_at, priority, valid_from] ->
+          %{
+            id: id,
+            remaining_credits: remaining,
+            expires_at: expires_at,
+            priority: priority,
+            valid_from: valid_from
+          }
+
         [id, remaining, expires_at, priority] ->
-          %{id: id, remaining_credits: remaining, expires_at: expires_at, priority: priority}
+          %{
+            id: id,
+            remaining_credits: remaining,
+            expires_at: expires_at,
+            priority: priority,
+            valid_from: event.metered_at
+          }
 
         [id, remaining] ->
-          %{id: id, remaining_credits: remaining, expires_at: nil, priority: 0}
+          %{
+            id: id,
+            remaining_credits: remaining,
+            expires_at: nil,
+            priority: 0,
+            valid_from: event.metered_at
+          }
       end)
 
     next_grants = grants ++ page
@@ -953,7 +1336,7 @@ defmodule BillingCore.RepoCharges do
         sql,
         event,
         next_required,
-        {last.expires_at, last.priority, last.id},
+        {last.expires_at, last.priority, last.valid_from, last.id},
         next_grants
       )
     end
@@ -985,22 +1368,17 @@ defmodule BillingCore.RepoCharges do
        when is_list(components) and components != [] do
     Enum.reduce_while(components, {:ok, [], 0.0}, fn component, {:ok, acc, total} ->
       component = Map.merge(Map.take(event, [:resource_kind, :provider, :sku]), component)
+      lookup = BillingCore.Pricing.lookup_component(event, component)
 
-      case pricing_row(
-             repo,
-             sql,
-             event.billing_account_id,
-             BillingCore.Pricing.lookup_component(event, component),
-             event.metered_at
-           ) do
-        {:ok, price} ->
-          quantity = Map.fetch!(component, :quantity)
+      case billable(repo, sql, event, lookup, component[:quantity]) do
+        {:ok, quantity, price} ->
           credits = quantity * numeric(price.usd_micros_per_unit)
 
           priced =
             component
-            |> Map.take([:resource_kind, :provider, :sku, :component, :meter_unit, :quantity])
+            |> Map.take([:resource_kind, :provider, :sku, :component, :meter_unit])
             |> Map.merge(%{
+              quantity: quantity,
               pricing_version: price.version,
               usd_micros_per_unit: price.usd_micros_per_unit,
               calculated_credits: credits
@@ -1008,11 +1386,15 @@ defmodule BillingCore.RepoCharges do
 
           {:cont, {:ok, [priced | acc], total + credits}}
 
+        :before_pricing ->
+          {:cont, {:ok, acc, total}}
+
         :missing_pricing ->
           {:halt, :missing_pricing}
       end
     end)
     |> case do
+      {:ok, [], _total} -> :before_pricing
       {:ok, priced, total} -> {:ok, Enum.reverse(priced), total}
       :missing_pricing -> :missing_pricing
     end
@@ -1028,28 +1410,47 @@ defmodule BillingCore.RepoCharges do
       meter_unit: event[:meter_unit]
     }
 
-    case pricing_row(
-           repo,
-           sql,
-           event.billing_account_id,
-           BillingCore.Pricing.lookup_component(event, component),
-           event.metered_at
-         ) do
-      {:ok, price} ->
-        credits = event.quantity * numeric(price.usd_micros_per_unit)
-        {:ok, [Map.merge(component, price) |> Map.put(:calculated_credits, credits)], credits}
+    lookup = BillingCore.Pricing.lookup_component(event, component)
 
-      :missing_pricing ->
-        :missing_pricing
+    case billable(repo, sql, event, lookup, event.quantity) do
+      {:ok, quantity, price} ->
+        credits = quantity * numeric(price.usd_micros_per_unit)
+
+        {:ok,
+         [
+           component
+           |> Map.merge(Map.delete(price, :effective_at))
+           |> Map.merge(%{quantity: quantity, calculated_credits: credits})
+         ], credits}
+
+      other ->
+        other
     end
   end
 
-  defp pricing_row(repo, sql, _account_id, component, metered_at) do
+  # The component's price at the usage's end and the part of its quantity that
+  # is charged (`BillingCore.Pricing.billable/5`).
+  defp billable(repo, sql, event, component, quantity) do
+    resolved = pricing_row(repo, sql, component, BillingCore.Pricing.priced_at(event))
+
+    case BillingCore.Pricing.billable(resolved, event, quantity, component[:meter_unit], fn ->
+           charging_start(repo, sql, component)
+         end) do
+      {:ok, billed} ->
+        {:ok, price} = resolved
+        {:ok, billed, price}
+
+      other ->
+        other
+    end
+  end
+
+  defp pricing_row(repo, sql, component, metered_at) do
     result =
       sql.query!(
         repo,
         """
-        SELECT version, usd_micros_per_unit, meter_unit
+        SELECT version, usd_micros_per_unit, meter_unit, effective_at
         FROM meter_pricing_catalog
         WHERE resource_kind = $1
           AND provider = $2
@@ -1060,27 +1461,49 @@ defmodule BillingCore.RepoCharges do
         ORDER BY effective_at DESC, version DESC
         LIMIT 1
         """,
-        [
-          to_string(component.resource_kind),
-          component.provider,
-          component.sku,
-          to_string(component.component),
-          metered_at
-        ]
+        catalog_params(component) ++ [metered_at]
       )
 
     case result.rows do
-      [[version, usd_micros_per_unit, meter_unit] | _] ->
+      [[version, usd_micros_per_unit, meter_unit, effective_at] | _] ->
         {:ok,
          %{
            version: version,
            usd_micros_per_unit: numeric(usd_micros_per_unit),
-           meter_unit: meter_unit
+           meter_unit: meter_unit,
+           effective_at: effective_at
          }}
 
       [] ->
         :missing_pricing
     end
+  end
+
+  defp charging_start(repo, sql, component) do
+    result =
+      sql.query!(
+        repo,
+        """
+        SELECT MIN(effective_at)
+        FROM meter_pricing_catalog
+        WHERE resource_kind = $1 AND provider = $2 AND sku = $3 AND component = $4
+        """,
+        catalog_params(component)
+      )
+
+    case result.rows do
+      [[%DateTime{} = start] | _] -> start
+      _ -> nil
+    end
+  end
+
+  defp catalog_params(component) do
+    [
+      to_string(component.resource_kind),
+      component.provider,
+      component.sku,
+      to_string(component.component)
+    ]
   end
 
   defp insert_pending(repo, sql, event, opts \\ []) do
@@ -1112,7 +1535,7 @@ defmodule BillingCore.RepoCharges do
         event.resource_kind,
         event.provider,
         event.sku,
-        Jason.encode!(Map.drop(event, [:repo, :sql_runner])),
+        Jason.encode!(PricingBackfill.meter_snapshot(event)),
         event.metered_at,
         expires_at
       ]
@@ -1214,13 +1637,14 @@ defmodule BillingCore.RepoCharges do
   defp normalize_number(_value), do: 0
 
   defp normalize_event!(attrs) do
-    required = [:billing_account_id, :source_key, :resource_kind, :provider, :sku, :metered_at]
+    validate_required!(attrs, [:resource_kind, :provider, :sku, :metered_at])
+    Map.put_new(attrs, :quantity, 0)
+  end
 
-    Enum.each(required, fn key ->
+  defp validate_required!(attrs, keys) do
+    Enum.each(keys, fn key ->
       if is_nil(attrs[key]), do: raise(ArgumentError, "missing charge field #{key}")
     end)
-
-    Map.merge(%{quantity: 0}, attrs)
   end
 
   defp numeric(%Decimal{} = value), do: Decimal.to_float(value)

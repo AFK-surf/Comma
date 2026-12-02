@@ -11,7 +11,7 @@ defmodule SalixIM.Application do
     # supervised work): occupancy can only vanish with the application
     # itself, never with any crashable worker (round-11 shape).
     SalixIM.ProviderIdentityScanLimiter.create_table!()
-    SalixIM.ConversationAudience.create_table!()
+    SalixIM.Provider.Slack.AudiencePlacement.create_table!()
     SalixIM.Triage.SourceSpeakerLabels.create_table!()
     # Same ownership shape: the Triage admission-config table lets ingress read
     # a Runtime's static mode/namespace without a call into its mailbox.
@@ -64,6 +64,9 @@ defmodule SalixIM.Application do
       # waits for one. Over the cap a sync is asked for again by the next
       # lookup.
       {SystemsRuntime.TaskSupervisor, name: SalixIM.DirectorySyncTasks, max_children: 8},
+      # Collaborative Task pre-wake classification (`SalixIM.CollaborationWakeGate`).
+      # Over the cap an evaluation is skipped fail-closed to silent.
+      {SystemsRuntime.TaskSupervisor, name: SalixIM.CollaborationWakeGateTasks, max_children: 32},
       conversation_owner_supervisor()
     ] ++
       conversation_recovery_children() ++
@@ -76,6 +79,7 @@ defmodule SalixIM.Application do
       task_files_children() ++
       task_feed_children() ++
       provider_runtime_children() ++
+      chat_presence_children() ++
       lark_socket_children() ++
       wecom_socket_children() ++
       slack_message_mirror_children() ++
@@ -230,6 +234,18 @@ defmodule SalixIM.Application do
         {Supervisor, :start_link,
          [children, [strategy: :rest_for_one, name: SalixIM.SlackRouterStatusSupervisor]]}
     }
+  end
+
+  defp chat_presence_children do
+    if SystemsRuntime.get_env(:salix_store, :start_repo, false) and
+         SystemsRuntime.get_env(:salix_im, :chat_presence_worker, true) do
+      [
+        {SystemsRuntime.TaskSupervisor, name: SalixIM.ChatPresence.Tasks, max_children: 2},
+        SalixIM.ChatPresence.Worker
+      ]
+    else
+      []
+    end
   end
 
   defp provider_runtime_children do

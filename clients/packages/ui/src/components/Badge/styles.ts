@@ -11,7 +11,13 @@ export type BadgeColor =
   | "orange";
 
 export type BadgeSize = "xs" | "sm" | "md" | "lg";
-export type BadgeType = "pill-color" | "pill-outline" | "badge-color" | "badge-modern";
+/** `status`: a state as coloured text, with no fill, padding or dot (a row's status, a group's label). */
+export type BadgeType =
+  | "pill-color"
+  | "pill-outline"
+  | "badge-color"
+  | "badge-modern"
+  | "status";
 
 export const pillColorClasses: Record<BadgeColor, string> = {
   gray: "bg-[color:var(--comma-badge-gray-bg)] text-secondary",
@@ -93,9 +99,24 @@ export const badgeDotColorClasses: Record<BadgeColor, string> = {
   orange: "bg-utility-orange-700",
 };
 
+/** A state's text colour: the dot's colour, so the word carries the state; neutral reads tertiary. */
+export const badgeTextColorClasses: Record<BadgeColor, string> = {
+  gray: "text-tertiary",
+  brand: "text-[color:var(--comma-badge-brand-fg)]",
+  error: "text-utility-error-700",
+  warning: "text-utility-warning-700",
+  success: "text-utility-success-700",
+  blue: "text-utility-blue-700",
+  indigo: "text-utility-indigo-700",
+  purple: "text-utility-purple-700",
+  pink: "text-utility-pink-700",
+  orange: "text-utility-orange-700",
+};
+
 export const typeClasses: Record<BadgeType, (color: BadgeColor) => string> = {
   "pill-color": (c) => `rounded-full ${pillColorClasses[c]}`,
   "pill-outline": (c) => `rounded-full border ${pillOutlineClasses[c]}`,
   "badge-color": (c) => badgeColorClasses[c],
   "badge-modern": (c) => `border ${badgeModernClasses[c]}`,
+  status: (c) => `gap-sm text-sm font-normal ${badgeTextColorClasses[c]}`,
 };

@@ -23,9 +23,10 @@ defmodule SalixStore.MixProject do
     ]
   end
 
-  defp prepare_test_database(_args) do
-    Mix.Task.run("ecto.create", ~w(--quiet -r SalixStore.Repo))
-    Mix.Task.run("ecto.migrate", ~w(--quiet -r SalixStore.Repo))
+  defp prepare_test_database(args) do
+    compile_opts = if "--no-compile" in args, do: ["--no-compile"], else: []
+    Mix.Task.run("ecto.create", ["--quiet", "-r", "SalixStore.Repo" | compile_opts])
+    Mix.Task.run("ecto.migrate", ["--quiet", "-r", "SalixStore.Repo" | compile_opts])
   end
 
   def application do

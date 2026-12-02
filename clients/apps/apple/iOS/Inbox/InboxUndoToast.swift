@@ -4,7 +4,7 @@ import CommaCore
 /// A change to the Inbox that the toast can take back for a few seconds.
 struct InboxUndo: Identifiable {
     enum Change {
-        case cleared([TaskSummary])
+        case cleared([TaskSummary], entries: [InboxClearedEntry] = [])
         case archived(TaskSummary)
     }
 
@@ -13,9 +13,11 @@ struct InboxUndo: Identifiable {
 
     var message: String {
         switch change {
-        case .cleared(let tasks) where tasks.count > 1: String(localized: "Cleared \(tasks.count)")
-        case .cleared: String(localized: "Cleared")
-        case .archived: String(localized: "Archived")
+        case .cleared(let tasks, let entries):
+            let total = tasks.count + entries.count
+            return total > 1 ? String(localized: "Cleared \(total)") : String(localized: "Cleared")
+        case .archived:
+            return String(localized: "Archived")
         }
     }
 }

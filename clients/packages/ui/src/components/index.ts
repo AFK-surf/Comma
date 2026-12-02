@@ -118,9 +118,14 @@ export type {
   SliderLabelPosition,
 } from "./slider";
 export {
+  NATIVE_SURFACE_HIDE_TIMEOUT_MS,
   claimNativeSurfaceSuppression,
+  isNativeSurfaceHiding,
   isNativeSurfaceSuppressed,
+  markNativeSurfaceHidden,
+  markNativeSurfaceVisible,
   releaseNativeSurfaceSuppression,
+  useNativeSurfaceHiding,
   useNativeSurfaceSuppressed,
 } from "./native-surface/nativeSurfaceSuppression";
 export { NativeSurfaceSuppressor } from "./native-surface/NativeSurfaceSuppressor";

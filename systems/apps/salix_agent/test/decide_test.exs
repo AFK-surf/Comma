@@ -148,5 +148,19 @@ defmodule SalixAgent.DecideTest do
     settle_refute_receive({:decision_request, _, _, _})
   end
 
+  test "collaboration_wake_gate_call records settlement=record with system attribution", %{
+    ctx: ctx
+  } do
+    args = DecideFixture.args()
+    deadline = SystemsClock.monotonic_time(:millisecond) + 3_000
+    assert {:ok, _} = Decide.collaboration_wake_gate_call(args, ctx, deadline)
+    settle_receive({:decision_request, _, _, _})
+    settle_receive({:decision_meter_before, before})
+    assert before.entrypoint == "collaboration_wake_gate"
+    assert before.actor_type == "system"
+    assert before.settlement == "record"
+    assert before.billing_context["billing_account_id"] == "decision-account"
+  end
+
   defp error(encoded), do: Jason.decode!(encoded)["error"]["code"]
 end

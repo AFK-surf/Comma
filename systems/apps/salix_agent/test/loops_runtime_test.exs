@@ -16,6 +16,86 @@ defmodule SalixAgent.LoopsRuntimeTest do
   alias SalixStore.Loops, as: Store
   alias SalixStore.S3.Fake
 
+  defmodule ReadSeam do
+    @moduledoc """
+    The IM provider seam with the production Feishu, Lark and internal
+    manuals and the reads a Worker holds. A Feishu read answers with a page
+    whose JSON grows past 16 KiB once encoded again; a Lark read with a small
+    compact page. Each call is reported to the test.
+    """
+    @behaviour SalixAgent.Tools.ImRouter
+
+    @connects [
+      %{"connect_id" => "internal", "provider" => "internal"},
+      %{"connect_id" => "fs1", "provider" => "feishu"},
+      %{"connect_id" => "lk1", "provider" => "lark"}
+    ]
+
+    @impl true
+    def list_connects(_agent_id), do: {:ok, @connects}
+
+    @impl true
+    def list_connects(_agent_id, _context), do: {:ok, @connects}
+
+    @impl true
+    def provider_manual(provider), do: SalixIM.Provider.Manuals.manual(provider)
+
+    @impl true
+    def builtin_provider_manual(provider), do: SalixIM.Provider.Manuals.manual(provider)
+
+    @impl true
+    def provider_manual(provider, _agent_id, _context) do
+      with {:ok, manual} <- provider_manual(provider),
+           do:
+             {:ok,
+              Map.update!(manual, "apis", &Enum.filter(&1, fn api -> api["safety"] == "read" end))}
+    end
+
+    @impl true
+    def call_api(_agent_id, provider, api, args) do
+      SystemsRuntime.Proc.send(
+        SystemsRuntime.PersistentTerm.get({__MODULE__, :test}),
+        {:provider_call, provider, api, args["params"]}
+      )
+
+      {:ok, page(provider)}
+    end
+
+    def page("feishu"),
+      do: %{
+        "messages" => [%{"message_id" => "om_1", "text" => String.duplicate(~s(说"了\\), 1_200)}]
+      }
+
+    def page("lark") do
+      %{
+        "messages" => [
+          %{
+            "message_id" => "om_1",
+            "update_time" => "1700000060000",
+            "updated" => true,
+            "deleted" => false
+          }
+        ],
+        "has_more" => false,
+        "next_page_token" => ""
+      }
+    end
+  end
+
+  defmodule PagePlug do
+    @moduledoc "A page whose head stays while its tail drifts in length."
+    @behaviour Plug
+
+    def head, do: "<h1>release v42</h1>" <> String.duplicate("a", 4_076)
+
+    @impl true
+    def init(opts), do: opts
+
+    @impl true
+    def call(conn, _opts),
+      do: Plug.Conn.send_resp(conn, 200, head() <> String.duplicate("t", 71_695 - 4_096))
+  end
+
   @moduletag :spinfoam
   @moduletag skip:
                if(SpinfoamFixture.available?(),
@@ -198,6 +278,164 @@ defmodule SalixAgent.LoopsRuntimeTest do
 
   defp restore(app, key, nil), do: SystemsRuntime.delete_env(app, key)
   defp restore(app, key, value), do: SystemsRuntime.put_env(app, key, value)
+
+  test "a compiled Loop reads Feishu and Lark compact pages and a capped HTTP page within 16 KiB",
+       %{ctx: ctx} do
+    previous =
+      Map.new(
+        [:im_provider_mod, :http_request_allow_private_hosts],
+        &{&1, SystemsRuntime.get_env(:salix_agent, &1)}
+      )
+
+    SystemsRuntime.put_env(:salix_agent, :im_provider_mod, ReadSeam)
+    SystemsRuntime.put_env(:salix_agent, :http_request_allow_private_hosts, true)
+    SystemsRuntime.PersistentTerm.put({ReadSeam, :test}, SystemsRuntime.Proc.self())
+
+    on_exit(fn ->
+      Enum.each(previous, fn {key, value} -> restore(:salix_agent, key, value) end)
+      SystemsRuntime.PersistentTerm.erase({ReadSeam, :test})
+    end)
+
+    server = start_supervised!({Bandit, plug: PagePlug, port: 0, startup_log: false})
+    {:ok, {_address, port}} = ThousandIsland.listener_info(server)
+
+    program = """
+    #include "spinfoam.h"
+    static const char FEISHU[] = "{\\"connect_id\\":\\"fs1\\",\\"thread_id\\":\\"omt_1\\",\\"compact\\":true}";
+    static const char LARK[] = "{\\"connect_id\\":\\"lk1\\",\\"thread_id\\":\\"omt_1\\",\\"compact\\":true}";
+    SF_MAIN sf_i64 main(void) {
+      sf_handle next = sf_json_object();
+      sf_handle args = sf_json_parse(FEISHU, sizeof(FEISHU) - 1);
+      sf_handle reply = sf_host_call("im_api.feishu.get_thread_replies", args, 10000);
+      if (reply < 0) return 1;
+      sf_handle cut = sf_json_get(reply, "truncated");
+      if (cut < 0) return 2;
+      sf_json_set(next, "feishu_truncated", cut);
+      sf_drop(reply);
+      sf_drop(args);
+      args = sf_json_parse(LARK, sizeof(LARK) - 1);
+      reply = sf_host_call("im_api.lark.get_thread_replies", args, 10000);
+      if (reply < 0) return 3;
+      sf_handle content = sf_json_get(reply, "content");
+      if (content < 0) return 4;
+      sf_json_set(next, "lark", content);
+      sf_drop(reply);
+      sf_drop(args);
+      sf_handle config = sf_config();
+      sf_handle url = sf_json_get(config, "url");
+      if (url < 0) return 5;
+      args = sf_json_object();
+      sf_json_set(args, "url", url);
+      sf_handle cap = sf_json_number(4096);
+      sf_json_set(args, "max_response_bytes", cap);
+      reply = sf_host_call("web.http_request", args, 30000);
+      if (reply < 0) return 6;
+      content = sf_json_get(reply, "content");
+      if (content < 0) return 7;
+      sf_json_set(next, "http", content);
+      sf_handle put = sf_json_object();
+      sf_json_set(put, "state", next);
+      sf_handle stored = sf_host_call("loop.state.put", put, 10000);
+      if (stored < 0) return 8;
+      for (;;) sf_sleep_ms(60000);
+    }
+    """
+
+    loop = create_loop!(ctx, program, %{"url" => "http://127.0.0.1:#{port}/page"})
+    loop_id = loop["loop_id"]
+
+    record =
+      await(
+        fn -> elem(Store.get(loop_id), 1) end,
+        &(is_map(&1["checkpoint"]) or &1["status"] != "active")
+      )
+
+    assert %{"status" => "active", "checkpoint" => checkpoint} = record, inspect(record)
+    assert checkpoint["feishu_truncated"] == true
+
+    assert Jason.decode!(checkpoint["lark"]) == ReadSeam.page("lark")
+
+    http = Jason.decode!(checkpoint["http"])
+    assert %{"status" => 200, "truncated" => true} = http
+    assert http["body_text"] == PagePlug.head()
+
+    assert_received {:provider_call, "feishu", "feishu.get_thread_replies",
+                     %{"thread_id" => "omt_1", "compact" => true}}
+
+    assert_received {:provider_call, "lark", "lark.get_thread_replies",
+                     %{"thread_id" => "omt_1", "compact" => true}}
+
+    # Each read counted against the Loop's read budget.
+    assert {:ok, %{"ifc" => %{"im_read" => %{"window_count" => 2}}}} = Store.get(loop_id)
+    assert {:ok, _} = Loops.pause(ctx.agent_id, loop_id)
+  end
+
+  test "a compiled Loop that reads past its budget is paused, unloaded, and its Session told once",
+       %{ctx: ctx} do
+    previous = SystemsRuntime.get_env(:salix_agent, :im_provider_mod)
+    SystemsRuntime.put_env(:salix_agent, :im_provider_mod, ReadSeam)
+    SystemsRuntime.PersistentTerm.put({ReadSeam, :test}, SystemsRuntime.Proc.self())
+
+    on_exit(fn ->
+      restore(:salix_agent, :im_provider_mod, previous)
+      SystemsRuntime.PersistentTerm.erase({ReadSeam, :test})
+    end)
+
+    # Each event makes the guest read once; a refused read leaves it idle.
+    program = """
+    #include "spinfoam.h"
+    static const char READ[] = "{\\"connect_id\\":\\"lk1\\",\\"thread_id\\":\\"omt_1\\",\\"compact\\":true}";
+    SF_MAIN sf_i64 main(void) {
+      for (;;) {
+        sf_handle event = sf_event_next(60000);
+        if (event == SF_TIMEOUT) continue;
+        if (event < 0) return 1;
+        sf_handle args = sf_json_parse(READ, sizeof(READ) - 1);
+        sf_handle reply = sf_host_call("im_api.lark.get_thread_replies", args, 10000);
+        if (reply < 0) { for (;;) sf_sleep_ms(60000); }
+        sf_drop(reply);
+        sf_drop(args);
+        sf_drop(event);
+      }
+    }
+    """
+
+    loop_id = create_loop!(ctx, program)["loop_id"]
+    assert is_binary(await(fn -> Host.object_for_loop(loop_id) end, &is_binary/1))
+
+    # The Loop has read its whole window, and has been limited for an hour.
+    now = SystemsClock.system_time(:millisecond)
+
+    {:ok, _} =
+      Store.update(loop_id, fn row ->
+        window = %{
+          "window_start_ms" => now,
+          "window_count" => SalixAgent.Loops.im_read_window_limit(),
+          "limited_since_ms" => now - :timer.hours(1)
+        }
+
+        {:ok, Map.put(row, "ifc", Map.put(row["ifc"] || %{}, "im_read", window))}
+      end)
+
+    event = %{"topic" => "poll", "payload" => %{}, "event_id" => "read-1"}
+    assert {:ok, %{"accepted" => true}} = Loops.send_event(ctx.agent_id, loop_id, event)
+
+    record = await(fn -> elem(Store.get(loop_id), 1) end, &(&1["status"] == "paused"))
+    assert %{"status" => "paused", "paused_by" => "budget"} = record
+    assert await(fn -> Host.object_for_loop(loop_id) end, &is_nil/1) == nil
+
+    notice =
+      await(fn -> message_with_source(ctx, "loop:#{loop_id}:lifecycle:budget") end, &(&1 != nil))
+
+    assert to_string(notice[:content] || notice["content"]) =~ "paused: read budget exhausted"
+
+    assert Enum.count(
+             session_messages(ctx),
+             &(to_string(&1[:source_message_id] || "") =~ "loop:#{loop_id}:lifecycle:")
+           ) == 1
+
+    refute_received {:provider_call, _, _, _}
+  end
 
   test "a loop wakes its session through agent.notify and the wake is deduplicated", %{ctx: ctx} do
     loop =

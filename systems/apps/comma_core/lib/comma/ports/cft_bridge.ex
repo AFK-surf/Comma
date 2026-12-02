@@ -41,9 +41,39 @@ defmodule Comma.Ports.CftBridge do
               {:ok, %{binding_version: pos_integer(), status: String.t()}}
               | {:error, :stale_binding_version | term()}
 
-  @callback resolve_member_binding(%{
+  @typedoc """
+  What Comma knows of a chat user, from a server-sealed principal and live
+  provider reads: `provider_subject_type` (Feishu/Lark), `verified_email` (a
+  Slack full member's email from `users.info`, `SalixIM.ProviderAccounts.app_member/2`)
+  and `comma_user_id`, the Comma User their `Comma.ProviderUserLinks` link
+  names, with `link_confirmed`: whether that link was confirmed through a
+  privately sent link. BridgeForTeams resolves the organization member from
+  the first two alone and takes the link only where it agrees with them.
+  `identity_unavailable: true` says Comma could not read what the chat app
+  says of the person: an organization then refuses
+  (`{:error, :identity_unavailable}`), as it does when the connect cannot be
+  read.
+  """
+  @type chat_identity :: %{
+          optional(:provider) => String.t() | nil,
+          optional(:provider_subject_type) => String.t() | nil,
+          optional(:verified_email) => String.t() | nil,
+          optional(:comma_user_id) => String.t() | nil,
+          optional(:link_confirmed) => boolean(),
+          optional(:identity_unavailable) => boolean()
+        }
+
+  # `{:error, :identity_conflict}`: the link names an account that is not the
+  # organization member's own. `{:error, :link_required}`: no organization
+  # identity and no privately confirmed link. A name of its own (not
+  # `resolve_member_binding`), so a BridgeForTeams from before, which took the
+  # link as the identity, has no such function: the call fails closed with
+  # `{:error, :bft_subsystem_unavailable}` while releases are mixed.
+  @callback resolve_verified_member_binding(%{
               org_salix_tenant_id: String.t(),
               comma_user_id: String.t() | nil,
+              link_confirmed: boolean(),
+              verified_email: String.t() | nil,
               connect_id: String.t() | nil,
               provider_subject_type: String.t() | nil,
               subject: String.t() | nil,
@@ -62,7 +92,29 @@ defmodule Comma.Ports.CftBridge do
                  audience_scope: :internal_only | :external_or_mixed | :unknown,
                  can_access_group: boolean()
                }}
-              | {:error, :not_cft_org | :not_member | :not_bound | term()}
+              | {:error,
+                 :not_cft_org
+                 | :not_member
+                 | :not_bound
+                 | :identity_conflict
+                 | :link_required
+                 | term()}
+
+  @doc """
+  Before a chat user's link to `comma_user_id` is confirmed
+  (`org_salix_tenant_id`, `group_id`, `connect_id`, `subject` and the
+  `t:chat_identity/0` facts): when they are an organization member, the
+  account must be their own (their active Team binding's), and with no such
+  binding it must not be another member's.
+  `{:ok, %{org_id, member_user_id}}`, `{:error, :identity_conflict}`, or
+  `{:error, :not_cft_org}` when the Group is not an organization's.
+  """
+  @callback verify_provider_link(map()) ::
+              {:ok, %{org_id: String.t(), member_user_id: String.t() | nil}}
+              | {:error, :identity_conflict | :not_cft_org | term()}
+
+  @doc "Audits a confirmed chat link in the organization (`org_id`, `link_id`, ...)."
+  @callback record_provider_link_confirmed(map()) :: :ok | {:error, term()}
 
   @callback verify_receipt_delivery(%{
               org_id: String.t(),
@@ -283,6 +335,74 @@ defmodule Comma.Ports.CftBridge do
   @callback get_org_icon(org_id :: String.t()) ::
               {:ok, String.t() | nil} | {:error, :not_found | term()}
 
+  @doc """
+  A member's personal Comma link (`BridgeForTeams.PersonalBridge`). Comma
+  passes the Comma account of the signed-in, registered session, never a
+  request body's. Step 1 seals a request for `comma_user_id`, `comma_email`
+  and a PKCE S256 `code_challenge`; the person approves it in the CFT
+  dashboard; step 3 completes it with the approved `grant` and the
+  `code_verifier`. A BridgeForTeams without these functions answers
+  `{:error, :bft_subsystem_unavailable}`.
+  """
+  @callback start_personal_link(%{
+              comma_user_id: String.t(),
+              comma_email: String.t(),
+              code_challenge: String.t()
+            }) :: {:ok, %{request: String.t(), expires_in: pos_integer()}} | {:error, term()}
+
+  @callback complete_personal_link(%{
+              comma_user_id: String.t(),
+              grant: String.t(),
+              code_verifier: String.t()
+            }) :: {:ok, map()} | {:error, term()}
+
+  @doc "The Comma account ends its personal link to the organization `org_id`."
+  @callback unlink_personal_link(%{comma_user_id: String.t(), org_id: String.t()}) ::
+              {:ok, map()} | {:error, :not_found | term()}
+
+  @doc "The organizations where the Comma account is a member's personal link."
+  @callback list_personal_links(comma_user_id :: String.t()) :: {:ok, [map()]} | {:error, term()}
+
+  @doc "A deleted Comma account's personal links end in every organization."
+  @callback erase_personal_links(comma_user_id :: String.t()) ::
+              {:ok, %{cleared: non_neg_integer()}} | {:error, term()}
+
+  @doc """
+  Who asks in an organization's Group for work in their own personal Comma
+  (the `resolve_verified_member_binding/1` params; no Team binding needed):
+  `personal_member_context/2` with `project_id`, `swarm_name`, the live
+  `project_role` (or `nil`) and `audience_scope`.
+  """
+  @callback resolve_personal_sender(map()) :: {:ok, map()} | {:error, term()}
+
+  @doc "A member's live context: switches, role, personal link and Team binding."
+  @callback personal_member_context(org_id :: String.t(), bft_user_id :: String.t()) ::
+              {:ok, map()} | {:error, term()}
+
+  @doc """
+  Whether a request's `(org_id, membership_id, personal_link_version,
+  comma_user_id)` snapshot still holds: `{:ok, context}` or
+  `{:error, :stale_personal_link}`.
+  """
+  @callback verify_personal_recipient(map()) :: {:ok, map()} | {:error, term()}
+
+  @callback personal_project_role(
+              org_id :: String.t(),
+              project_id :: String.t(),
+              bft_user_id :: String.t()
+            ) :: {:ok, String.t()} | {:error, term()}
+
+  @doc "Live audience of an organization conversation; only `:internal_only` allows handoff."
+  @callback personal_conversation_audience(org_id :: String.t(), params :: map()) ::
+              :internal_only | :external_or_mixed | :unknown | {:error, term()}
+
+  @doc """
+  The organizations and active Agent Swarms the Comma account may send work
+  to, each with its `sources` (`"personal_link"`, `"team_binding"`).
+  """
+  @callback list_personal_dispatch_targets(comma_user_id :: String.t()) ::
+              {:ok, [map()]} | {:error, term()}
+
   # Newer than the adapters some tests and older peers implement; `dispatch/2`
   # fails closed when one is missing.
   @optional_callbacks authorize_org_action: 4,
@@ -296,7 +416,20 @@ defmodule Comma.Ports.CftBridge do
                       list_team_admin_members: 4,
                       get_team_admin_icon: 3,
                       leave_org: 3,
-                      get_org_icon: 1
+                      get_org_icon: 1,
+                      verify_provider_link: 1,
+                      record_provider_link_confirmed: 1,
+                      start_personal_link: 1,
+                      complete_personal_link: 1,
+                      unlink_personal_link: 1,
+                      list_personal_links: 1,
+                      erase_personal_links: 1,
+                      resolve_personal_sender: 1,
+                      personal_member_context: 2,
+                      verify_personal_recipient: 1,
+                      personal_project_role: 3,
+                      personal_conversation_audience: 2,
+                      list_personal_dispatch_targets: 1
 
   @doc "Returns the configured adapter module, or `nil` when unconfigured."
   @spec impl() :: module() | nil
@@ -329,11 +462,17 @@ defmodule Comma.Ports.CftBridge do
   def notify_member_account_deleted(params),
     do: dispatch(:notify_member_account_deleted, [params])
 
-  def resolve_member_binding(params),
-    do: dispatch(:resolve_member_binding, [params])
+  def resolve_verified_member_binding(params),
+    do: dispatch(:resolve_verified_member_binding, [params])
 
   def verify_receipt_delivery(params),
     do: dispatch(:verify_receipt_delivery, [params])
+
+  def verify_provider_link(params),
+    do: dispatch(:verify_provider_link, [params])
+
+  def record_provider_link_confirmed(params),
+    do: dispatch(:record_provider_link_confirmed, [params])
 
   def list_active_org_bindings(org_id),
     do: dispatch(:list_active_org_bindings, [org_id])
@@ -394,6 +533,47 @@ defmodule Comma.Ports.CftBridge do
 
   def get_org_icon(org_id),
     do: dispatch(:get_org_icon, [org_id])
+
+  def start_personal_link(params), do: dispatch(:start_personal_link, [params])
+
+  def complete_personal_link(params), do: dispatch(:complete_personal_link, [params])
+
+  def unlink_personal_link(params), do: dispatch(:unlink_personal_link, [params])
+
+  def list_personal_links(comma_user_id), do: dispatch(:list_personal_links, [comma_user_id])
+
+  def erase_personal_links(comma_user_id), do: dispatch(:erase_personal_links, [comma_user_id])
+
+  def resolve_personal_sender(params), do: dispatch(:resolve_personal_sender, [params])
+
+  def personal_member_context(org_id, bft_user_id),
+    do: dispatch(:personal_member_context, [org_id, bft_user_id])
+
+  def verify_personal_recipient(params), do: dispatch(:verify_personal_recipient, [params])
+
+  def personal_project_role(org_id, project_id, bft_user_id),
+    do: dispatch(:personal_project_role, [org_id, project_id, bft_user_id])
+
+  def personal_conversation_audience(org_id, params),
+    do: dispatch(:personal_conversation_audience, [org_id, params])
+
+  def list_personal_dispatch_targets(comma_user_id),
+    do: dispatch(:list_personal_dispatch_targets, [comma_user_id])
+
+  @callback verify_swarm_task_request(map(), :dispatch | :report) ::
+              {:ok, map()} | {:error, term()}
+  @callback dispatch_swarm_task_request(map()) :: {:ok, map()} | {:error, term()}
+  @callback lookup_swarm_task_request(map()) :: {:ok, map()} | {:error, term()}
+  @optional_callbacks verify_swarm_task_request: 2,
+                      dispatch_swarm_task_request: 1,
+                      lookup_swarm_task_request: 1
+
+  def verify_swarm_task_request(request, purpose),
+    do: dispatch(:verify_swarm_task_request, [request, purpose])
+
+  def dispatch_swarm_task_request(request), do: dispatch(:dispatch_swarm_task_request, [request])
+
+  def lookup_swarm_task_request(request), do: dispatch(:lookup_swarm_task_request, [request])
 
   defp dispatch(fun, args) do
     case impl() do

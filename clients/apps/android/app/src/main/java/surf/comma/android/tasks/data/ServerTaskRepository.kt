@@ -149,7 +149,7 @@ class ServerTaskRepository internal constructor(
             launch {
                 // With the Tasks the workspace's stations host among them.
                 running.subscribe(JSONObject().put("topic", "tasks").put("workspace", current.workspaceId).put("hosted", "1")) {
-                    readList(it, group)
+                    readList(it, group, current.workspaceId)
                 }
                     .collect { value -> if (value is TopicValue.Value) update(current) { listed = value.value } }
             }
@@ -237,13 +237,28 @@ class ServerTaskRepository internal constructor(
         )
     }
 
-    private fun readList(value: Any?, group: String): Listed? {
+    private fun readList(value: Any?, group: String, workspaceId: String = ""): Listed? {
         val json = value as? JSONObject ?: return null
+        val workspaces = json.optJSONArray("workspaces")?.let { array ->
+            (0 until array.length()).mapNotNull { index ->
+                val row = array.optJSONObject(index) ?: return@mapNotNull null
+                val id = row.optString("id").takeIf(String::isNotEmpty) ?: return@mapNotNull null
+                surf.comma.android.auth.Workspace(id, row.optString("group_id"), row.optString("name"))
+            }
+        }.orEmpty()
+        val resolvedWorkspaceId = workspaceId.ifEmpty {
+            workspaces.firstOrNull { it.groupId == group }?.id.orEmpty()
+        }
         val items = json.optJSONArray("items") ?: JSONArray()
         val tasks = ArrayList<TaskSummary>(items.length())
         for (index in 0 until items.length()) {
             val item = items.optJSONObject(index) ?: continue
-            if (item.optString("groupId") != group || item.optString("kind") != "agent_task") continue
+            if (item.optString("kind") != "agent_task") continue
+            val itemGroup = item.optString("groupId")
+            val together = wireStrings(item.optJSONArray("together"))
+            val inWorkspace = itemGroup == group ||
+                (together.isNotEmpty() && resolvedWorkspaceId.isNotEmpty() && item.optString("workspaceId") == resolvedWorkspaceId)
+            if (!inWorkspace) continue
             val id = item.optString("conversationId").takeIf { it.isNotEmpty() } ?: continue
             tasks += TaskSummary(id, item.optString("title"), TaskStatusBucket.of(item.optString("statusBucket")),
                 failed = item.optBoolean("statusFailed"),
@@ -260,15 +275,9 @@ class ServerTaskRepository internal constructor(
                 changedAt = wireMillis(item.optLong("updatedAt")),
                 host = item.optJSONObject("host")?.let { readHost(it, item.optString("workspaceId")) },
                 unsupported = wireStrings(item.optJSONArray("unsupported")).toSet(),
-                together = wireStrings(item.optJSONArray("together")))
+                together = together,
+                groupId = itemGroup.takeIf(String::isNotEmpty))
         }
-        val workspaces = json.optJSONArray("workspaces")?.let { array ->
-            (0 until array.length()).mapNotNull { index ->
-                val row = array.optJSONObject(index) ?: return@mapNotNull null
-                val id = row.optString("id").takeIf(String::isNotEmpty) ?: return@mapNotNull null
-                surf.comma.android.auth.Workspace(id, row.optString("group_id"), row.optString("name"))
-            }
-        }.orEmpty()
         return Listed(tasks, json.optBoolean("hasMore"), workspaces, json.optString("source"), json.optLong("lastSyncedAt"),
             json.optString("errorCode").takeIf { it.isNotEmpty() })
     }
@@ -305,7 +314,10 @@ class ServerTaskRepository internal constructor(
     private fun readSummaries(value: Any?, group: String): List<TaskSummary> {
         val rows = (value as? JSONObject)?.optJSONArray("summaries") ?: return emptyList()
         return (0 until rows.length()).mapNotNull { index ->
-            rows.optJSONObject(index)?.takeIf { it.optString("group_id") == group }?.let(::taskSummaryOf)
+            rows.optJSONObject(index)?.takeIf { row ->
+                val rowGroup = row.optString("group_id")
+                rowGroup == group || (rowGroup.isNotEmpty() && wireStrings(row.optJSONArray("together")).isNotEmpty())
+            }?.let(::taskSummaryOf)
         }
     }
 
@@ -411,7 +423,8 @@ class ServerTaskRepository internal constructor(
             ?: return TaskArchiveResult.UNAVAILABLE
         if (task.archiveAllowed != true || task.updatedAt <= 0) return TaskArchiveResult.NOT_ALLOWED
         return try {
-            val done = core?.call("tasks.archive", JSONObject().put("group", current.groupId).put("conversation", taskId)
+            val targetGroup = task.groupId?.takeIf(String::isNotEmpty) ?: current.groupId
+            val done = core?.call("tasks.archive", JSONObject().put("group", targetGroup).put("conversation", taskId)
                 .put("action", "archive").put("version", task.updatedAt))
             if (done == false) TaskArchiveResult.UNAVAILABLE else TaskArchiveResult.ARCHIVED
         } catch (e: CancellationException) {
@@ -473,5 +486,7 @@ internal fun taskSummaryOf(row: JSONObject): TaskSummary? {
         clientPlatform = row.optString("client_platform").takeIf(String::isNotEmpty),
         archivedAt = wireMillis(row.optLong("archived_at")),
         archivedFrom = row.optString("archived_from_bucket").takeIf(String::isNotEmpty)?.let(TaskStatusBucket::of),
-        changedAt = wireMillis(row.optLong("updated_at")))
+        changedAt = wireMillis(row.optLong("updated_at")),
+        together = wireStrings(row.optJSONArray("together")),
+        groupId = row.optString("group_id").takeIf(String::isNotEmpty))
 }

@@ -1,5 +1,7 @@
 import { CoreClient } from "@comma/core-kernel/client";
-import { describe, expect, it } from "vitest";
+import { describe, expect, expectTypeOf, it } from "vitest";
+import type { ChatApi } from "../../src/chat/api.ts";
+import { resolveTaskRef, type TaskRef } from "../../src/task-ref.ts";
 import { base64, fromBase64 } from "../../src/record.ts";
 import {
   FakeHost,
@@ -52,6 +54,49 @@ describe("a conversation read ahead of its opening", () => {
     expect(t.api.requests.map((r) => r.path)).toContain(`${path}?message_limit=24`);
     await t.time.pass(60_000, 1_000);
     expect(t.api.seen("GET", path)).toHaveLength(1);
+  });
+
+  it("uses the isolated Group for a member's Task and keeps a Home read scoped to Home", async () => {
+    const t = setup();
+    const isolatedGroup = "grp_isolated";
+    const ref = resolveTaskRef({ ...ask, groupId: isolatedGroup }, ask.groupId);
+    expectTypeOf<Parameters<ChatApi["sendMessage"]>[0]>().toEqualTypeOf<TaskRef>();
+    expectTypeOf<{ conversationId: string }>().not.toMatchTypeOf<TaskRef>();
+    t.api.on("GET", "/v1/comma/collaborations", {
+      data: [
+        {
+          id: "invite",
+          status: "active",
+          title: "Shared Task",
+          task: {
+            id: ref.conversationId,
+            group_id: isolatedGroup,
+            workspace_id: "wsp_host",
+          },
+          host: null,
+          members: [],
+          invited_at: null,
+        },
+      ],
+    });
+    const memberPath = `/v1/comma/collaborations/${isolatedGroup}/cnv_1`;
+    t.api.on("GET", memberPath, conversation([], { group_id: isolatedGroup }));
+    t.api.on("GET", path, conversation([]));
+
+    try {
+      const shared = t.client.call("chat.prepare", { session, ...ref });
+      await t.time.pass(100);
+      expect(await shared).toMatchObject({ conversation: { group_id: isolatedGroup } });
+      const home = t.client.call("chat.prepare", ask);
+      await t.time.pass(100);
+      expect(await home).toMatchObject({ conversation: { group_id: ask.groupId } });
+      expect(t.api.seen("GET", memberPath)).toHaveLength(1);
+      expect(t.api.seen("GET", path)).toHaveLength(1);
+      expect(t.api.seen("GET", "/v1/comma/collaborations/grp_1/cnv_1")).toHaveLength(0);
+    } finally {
+      t.client.close();
+      await t.core.close();
+    }
   });
 
   it("is nothing when its last messages are all private delivery records", async () => {

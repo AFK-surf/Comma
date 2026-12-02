@@ -87,6 +87,7 @@ defmodule CommaWeb.Router do
   plug(CommaWeb.SessionLifecycleProtocol)
   plug(CommaWeb.Auth)
   plug(:mini_app_backend_body)
+  plug(:station_mcp_body)
 
   # A composer attachment arrives as one multipart body: each read waits as long
   # as a part's (`read_upload_part/1`), not Plug's 15 s, so a slow uplink finishes.
@@ -101,6 +102,13 @@ defmodule CommaWeb.Router do
 
   defp mini_app_backend_body(conn, opts),
     do: CommaWeb.MiniAppEndpoints.capture_backend_body(conn, opts)
+
+  # The CFT MCP endpoint takes up to 12 MiB (`cft_vfs_write` of an 8 MiB file in
+  # base64), above the JSON parser's default, so it reads its own body.
+  defp station_mcp_body(%{method: "POST", request_path: "/v1/comma/stations/mcp"} = conn, _),
+    do: CommaWeb.StationMcp.read_body(conn)
+
+  defp station_mcp_body(conn, _opts), do: conn
 
   defp oauth_idp_telemetry(conn, _opts) do
     CommaWeb.OauthIdpEndpoints.register_telemetry(conn)
@@ -965,6 +973,31 @@ defmodule CommaWeb.Router do
   delete "/v1/comma/workspaces/:workspace_id/team-admin/members/:bft_user_id",
     workspace_policy: :operation do
     CommaWeb.TeamWorkspaceAdminMemberEndpoints.remove(conn, workspace_id, bft_user_id)
+  end
+
+  # Personal links to Comma for Teams organizations (`BridgeForTeams.PersonalBridge`).
+  get "/v1/comma/me/cft-personal-links" do
+    with_profile_management(conn, fn user, _session ->
+      CommaWeb.CftPersonalLinkEndpoints.list(conn, user["id"])
+    end)
+  end
+
+  post "/v1/comma/me/cft-personal-links/requests" do
+    with_profile_management(conn, fn user, _session ->
+      CommaWeb.CftPersonalLinkEndpoints.start(conn, user["id"])
+    end)
+  end
+
+  post "/v1/comma/me/cft-personal-links" do
+    with_profile_management(conn, fn user, _session ->
+      CommaWeb.CftPersonalLinkEndpoints.complete(conn, user["id"])
+    end)
+  end
+
+  delete "/v1/comma/me/cft-personal-links/:org_id" do
+    with_profile_management(conn, fn user, _session ->
+      CommaWeb.CftPersonalLinkEndpoints.unlink(conn, user["id"], org_id)
+    end)
   end
 
   post "/v1/comma/me/team-workspace-invitations/:binding_id/accept" do
@@ -1920,6 +1953,321 @@ defmodule CommaWeb.Router do
     |> send_mini_app_admin_result(conn)
   end
 
+  # ── CMFT (Comma Machine for Teams on CFT Projects / Swarms) ────────────
+
+  get "/v1/comma/admin/cmft/projects" do
+    with_admin_query(conn, fn ->
+      opts =
+        []
+        |> then(fn acc ->
+          case conn.query_params["org_id"] do
+            org_id when is_binary(org_id) and org_id != "" -> Keyword.put(acc, :org_id, org_id)
+            _ -> acc
+          end
+        end)
+        |> maybe_put_cmft_page_opt(:limit, conn.query_params["limit"])
+        |> maybe_put_cmft_page_opt(:offset, conn.query_params["offset"])
+
+      case Comma.Ports.CmftControl.list_projects(opts) do
+        %{"projects" => _} = page ->
+          send_json(conn, 200, page)
+
+        projects when is_list(projects) ->
+          send_json(conn, 200, %{"projects" => projects})
+
+        {:error, reason} ->
+          send_cmft_result({:error, reason}, conn)
+      end
+    end)
+  end
+
+  get "/v1/comma/admin/cmft/projects/:project_id" do
+    with_admin_query(conn, fn ->
+      project_id
+      |> Comma.Ports.CmftControl.get_project_status()
+      |> send_cmft_result(conn)
+    end)
+  end
+
+  put "/v1/comma/admin/cmft/projects/:project_id/mode" do
+    conn
+    |> run_admin_command(
+      "cmft_set_project_mode",
+      "cft_project",
+      project_id,
+      "cmft-set-project-mode:" <> project_id,
+      fn _actor, attrs ->
+        mode = attrs["execution_mode"]
+        opts = [force: attrs["force"] == true, cmft_config: attrs["cmft_config"]]
+        Comma.Ports.CmftControl.set_execution_mode(project_id, mode, opts)
+      end
+    )
+    |> send_cmft_result(conn)
+  end
+
+  get "/v1/comma/admin/cmft/projects/:project_id/workspaces" do
+    with_admin_query(conn, fn ->
+      project_id
+      |> CommaWeb.CmftWorkspaces.list()
+      |> send_cmft_result(conn)
+    end)
+  end
+
+  post "/v1/comma/admin/cmft/projects/:project_id/workspaces/connect_line" do
+    conn
+    |> run_admin_command(
+      "cmft_create_workspace_connect_line",
+      "cft_project",
+      project_id,
+      "cmft-create-workspace-connect-line:" <> project_id,
+      fn _actor, _attrs -> CommaWeb.CmftWorkspaces.connect_line(project_id) end
+    )
+    |> send_cmft_result(conn, 201)
+  end
+
+  put "/v1/comma/admin/cmft/projects/:project_id/workspace" do
+    conn
+    |> run_admin_command(
+      "cmft_bind_workspace",
+      "cft_project",
+      project_id,
+      "cmft-bind-workspace:" <> project_id,
+      fn _actor, attrs -> CommaWeb.CmftWorkspaces.bind(project_id, attrs) end
+    )
+    |> send_cmft_result(conn)
+  end
+
+  put "/v1/comma/admin/cmft/projects/:project_id/workspace/mode" do
+    conn
+    |> run_admin_command(
+      "cmft_set_workspace_mode",
+      "cft_project",
+      project_id,
+      "cmft-set-workspace-mode:" <> project_id,
+      fn _actor, attrs -> CommaWeb.CmftWorkspaces.set_mode(project_id, attrs) end
+    )
+    |> send_cmft_result(conn)
+  end
+
+  delete "/v1/comma/admin/cmft/projects/:project_id/workspace" do
+    conn
+    |> run_admin_command(
+      "cmft_unbind_workspace",
+      "cft_project",
+      project_id,
+      "cmft-unbind-workspace:" <> project_id,
+      fn _actor, _attrs -> CommaWeb.CmftWorkspaces.unbind(project_id) end
+    )
+    |> send_cmft_result(conn)
+  end
+
+  post "/v1/comma/admin/cmft/projects/:project_id/sandboxes" do
+    conn
+    |> run_admin_command(
+      "cmft_create_sandbox",
+      "cft_project",
+      project_id,
+      "cmft-create-sandbox:" <> project_id,
+      fn actor, attrs ->
+        enroller_user_id =
+          case actor do
+            %{"id" => uid} when is_binary(uid) -> uid
+            _ -> "cmft-ops"
+          end
+
+        origin = CommaWeb.StationOrigin.of(conn)
+
+        create_attrs =
+          attrs
+          |> Map.put_new("enroller_user_id", enroller_user_id)
+          |> then(fn m ->
+            if is_binary(origin), do: Map.put_new(m, "cloud_origin", origin), else: m
+          end)
+
+        Comma.Ports.CmftControl.create_sandbox(project_id, create_attrs)
+      end
+    )
+    |> send_cmft_result(conn, 201)
+  end
+
+  post "/v1/comma/admin/cmft/sandboxes/:sandbox_id/start" do
+    conn
+    |> run_admin_command(
+      "cmft_start_sandbox",
+      "cmft_sandbox",
+      sandbox_id,
+      "cmft-start-sandbox:" <> sandbox_id,
+      fn _actor, _attrs -> Comma.Ports.CmftControl.start_sandbox(sandbox_id) end
+    )
+    |> send_cmft_result(conn)
+  end
+
+  post "/v1/comma/admin/cmft/sandboxes/:sandbox_id/stop" do
+    conn
+    |> run_admin_command(
+      "cmft_stop_sandbox",
+      "cmft_sandbox",
+      sandbox_id,
+      "cmft-stop-sandbox:" <> sandbox_id,
+      fn _actor, _attrs -> Comma.Ports.CmftControl.stop_sandbox(sandbox_id) end
+    )
+    |> send_cmft_result(conn)
+  end
+
+  post "/v1/comma/admin/cmft/sandboxes/:sandbox_id/restart" do
+    conn
+    |> run_admin_command(
+      "cmft_restart_sandbox",
+      "cmft_sandbox",
+      sandbox_id,
+      "cmft-restart-sandbox:" <> sandbox_id,
+      fn _actor, _attrs -> Comma.Ports.CmftControl.restart_sandbox(sandbox_id) end
+    )
+    |> send_cmft_result(conn)
+  end
+
+  post "/v1/comma/admin/cmft/sandboxes/:sandbox_id/sync" do
+    conn
+    |> run_admin_command(
+      "cmft_sync_sandbox",
+      "cmft_sandbox",
+      sandbox_id,
+      "cmft-sync-sandbox:" <> sandbox_id,
+      fn _actor, _attrs -> Comma.Ports.CmftControl.sync_sandbox(sandbox_id) end
+    )
+    |> send_cmft_result(conn)
+  end
+
+  delete "/v1/comma/admin/cmft/sandboxes/:sandbox_id" do
+    conn
+    |> run_admin_command(
+      "cmft_delete_sandbox",
+      "cmft_sandbox",
+      sandbox_id,
+      "cmft-delete-sandbox:" <> sandbox_id,
+      fn _actor, _attrs -> Comma.Ports.CmftControl.delete_sandbox(sandbox_id) end
+    )
+    |> send_cmft_result(conn)
+  end
+
+  get "/v1/comma/admin/cmft/pools" do
+    with_admin_query(conn, fn ->
+      opts =
+        []
+        |> maybe_put_cmft_page_opt(:limit, conn.query_params["limit"])
+        |> maybe_put_cmft_page_opt(:offset, conn.query_params["offset"])
+
+      case Comma.Ports.CmftControl.list_pools(opts) do
+        %{"pools" => _} = page ->
+          send_json(conn, 200, page)
+
+        pools when is_list(pools) ->
+          send_json(conn, 200, %{"pools" => pools})
+
+        {:error, reason} ->
+          send_cmft_result({:error, reason}, conn)
+      end
+    end)
+  end
+
+  post "/v1/comma/admin/cmft/pools" do
+    conn
+    |> run_admin_command(
+      "cmft_create_subscription_pool",
+      "cmft_subscription_pool",
+      "new",
+      "cmft-create-pool",
+      fn _actor, attrs -> Comma.Ports.CmftControl.create_pool(attrs) end
+    )
+    |> send_cmft_result(conn, 201)
+  end
+
+  patch "/v1/comma/admin/cmft/pools/:pool_id" do
+    conn
+    |> run_admin_command(
+      "cmft_update_subscription_pool",
+      "cmft_subscription_pool",
+      pool_id,
+      "cmft-update-pool:" <> pool_id,
+      fn _actor, attrs -> Comma.Ports.CmftControl.update_pool(pool_id, attrs) end
+    )
+    |> send_cmft_result(conn)
+  end
+
+  delete "/v1/comma/admin/cmft/pools/:pool_id" do
+    conn
+    |> run_admin_command(
+      "cmft_delete_subscription_pool",
+      "cmft_subscription_pool",
+      pool_id,
+      "cmft-delete-pool:" <> pool_id,
+      fn _actor, _attrs -> Comma.Ports.CmftControl.delete_pool(pool_id) end
+    )
+    |> send_cmft_result(conn)
+  end
+
+  post "/v1/comma/admin/cmft/pools/:pool_id/accounts" do
+    conn
+    |> run_admin_command(
+      "cmft_add_subscription_account",
+      "cmft_subscription_pool",
+      pool_id,
+      "cmft-add-account:" <> pool_id,
+      fn _actor, attrs -> Comma.Ports.CmftControl.add_account(pool_id, attrs) end
+    )
+    |> send_cmft_result(conn, 201)
+  end
+
+  patch "/v1/comma/admin/cmft/accounts/:account_id" do
+    conn
+    |> run_admin_command(
+      "cmft_update_subscription_account",
+      "cmft_subscription_account",
+      account_id,
+      "cmft-update-account:" <> account_id,
+      fn _actor, attrs -> Comma.Ports.CmftControl.update_account(account_id, attrs) end
+    )
+    |> send_cmft_result(conn)
+  end
+
+  delete "/v1/comma/admin/cmft/accounts/:account_id" do
+    conn
+    |> run_admin_command(
+      "cmft_delete_subscription_account",
+      "cmft_subscription_account",
+      account_id,
+      "cmft-delete-account:" <> account_id,
+      fn _actor, _attrs -> Comma.Ports.CmftControl.delete_account(account_id) end
+    )
+    |> send_cmft_result(conn)
+  end
+
+  put "/v1/comma/admin/cmft/accounts/:account_id/assign" do
+    conn
+    |> run_admin_command(
+      "cmft_assign_subscription_account",
+      "cmft_subscription_account",
+      account_id,
+      "cmft-assign-account:" <> account_id,
+      fn _actor, attrs ->
+        Comma.Ports.CmftControl.assign_account(account_id, attrs["sandbox_id"])
+      end
+    )
+    |> send_cmft_result(conn)
+  end
+
+  post "/v1/comma/admin/cmft/accounts/:account_id/refresh" do
+    conn
+    |> run_admin_command(
+      "cmft_refresh_subscription_account",
+      "cmft_subscription_account",
+      account_id,
+      "cmft-refresh-account:" <> account_id,
+      fn _actor, _attrs -> Comma.Ports.CmftControl.refresh_account(account_id) end
+    )
+    |> send_cmft_result(conn)
+  end
+
   get "/v1/comma/admin/guest-mode" do
     with_admin_query(conn, fn ->
       case Comma.GuestMode.get_policy() do
@@ -2242,6 +2590,10 @@ defmodule CommaWeb.Router do
     CommaWeb.StationEndpoints.notify(conn)
   end
 
+  post "/v1/comma/stations/mcp" do
+    CommaWeb.StationMcp.handle(conn)
+  end
+
   get "/v1/comma/station-relay" do
     CommaWeb.StationEndpoints.relay(conn)
   end
@@ -2496,6 +2848,23 @@ defmodule CommaWeb.Router do
     CommaWeb.MiniAppEndpoints.collaboration_bundle(conn, group_id, task_id, app_id, version)
   end
 
+  get "/v1/comma/workspaces/:workspace_id/cft-swarm-targets", workspace_policy: :operation do
+    CommaWeb.SwarmTaskRequestEndpoints.targets(conn, workspace_id)
+  end
+
+  post "/v1/comma/workspaces/:workspace_id/swarm-requests", workspace_policy: :operation do
+    CommaWeb.SwarmTaskRequestEndpoints.create(conn, workspace_id)
+  end
+
+  get "/v1/comma/workspaces/:workspace_id/swarm-requests", workspace_policy: :operation do
+    CommaWeb.SwarmTaskRequestEndpoints.list(conn, workspace_id)
+  end
+
+  get "/v1/comma/workspaces/:workspace_id/swarm-requests/:request_id",
+    workspace_policy: :operation do
+    CommaWeb.SwarmTaskRequestEndpoints.show(conn, workspace_id, request_id)
+  end
+
   # Task Requests: another person asks this Workspace for a Task
   # (CommaWeb.TaskRequestEndpoints).
   get "/v1/comma/workspaces/:workspace_id/task-request-grants", workspace_policy: :operation do
@@ -2546,6 +2915,16 @@ defmodule CommaWeb.Router do
   post "/v1/comma/workspaces/:workspace_id/task-requests/:request_id/decline",
     workspace_policy: :operation do
     CommaWeb.TaskRequestEndpoints.decline(conn, workspace_id, request_id)
+  end
+
+  post "/v1/comma/workspaces/:workspace_id/task-requests/:request_id/cft-reply/publish",
+    workspace_policy: :operation do
+    CommaWeb.TaskRequestEndpoints.publish_cft_reply(conn, workspace_id, request_id)
+  end
+
+  post "/v1/comma/workspaces/:workspace_id/task-requests/:request_id/cft-reply/suppress",
+    workspace_policy: :operation do
+    CommaWeb.TaskRequestEndpoints.suppress_cft_reply(conn, workspace_id, request_id)
   end
 
   get "/v1/comma/task-request-invites/:token" do
@@ -4949,6 +5328,9 @@ defmodule CommaWeb.Router do
         {:error, {:precondition_failed, message}} ->
           send_json(conn, 412, %{error: message})
 
+        {:error, :too_many_stillfail_stations} ->
+          send_error(conn, 409, :too_many_stillfail_stations)
+
         {:error, {:internal, _message}} ->
           send_error(conn, 503, :plugins_unavailable)
 
@@ -5575,6 +5957,7 @@ defmodule CommaWeb.Router do
           stream_context
           |> with_station_tasks(conn.query_params["with"])
           |> with_task_requests(conn.query_params["with"], user)
+          |> with_swarm_task_requests(conn.query_params["with"], user, session)
 
         send_task_list_sse(conn, stream_context, wait_ms)
 
@@ -5617,6 +6000,27 @@ defmodule CommaWeb.Router do
   end
 
   defp with_task_requests(stream_context, _with, _user), do: stream_context
+
+  defp with_swarm_task_requests(
+         %{conversation_id: nil, workspace: workspace} = context,
+         with,
+         user,
+         session
+       )
+       when is_binary(with) do
+    if session["restricted"] != true and "swarm_task_requests" in String.split(with, ",") and
+         Capabilities.allowed?(workspace["kind"], :cft_swarm_requests) do
+      Map.put(
+        context,
+        :swarm_task_requests,
+        Comma.SwarmTaskRequests.subscribe(user["id"], workspace["id"]) == :ok
+      )
+    else
+      context
+    end
+  end
+
+  defp with_swarm_task_requests(context, _with, _user, _session), do: context
 
   defp task_request_stream_domain(workspace) do
     org_id = workspace["org_id"]
@@ -6361,6 +6765,82 @@ defmodule CommaWeb.Router do
       send_error(conn, 403, :forbidden)
     end
   end
+
+  defp maybe_put_cmft_page_opt(opts, _key, nil), do: opts
+  defp maybe_put_cmft_page_opt(opts, _key, ""), do: opts
+
+  defp maybe_put_cmft_page_opt(opts, key, value) when is_binary(value) do
+    case Integer.parse(value) do
+      {n, ""} when n >= 0 -> Keyword.put(opts, key, n)
+      _ -> opts
+    end
+  end
+
+  defp maybe_put_cmft_page_opt(opts, _key, _value), do: opts
+
+  defp send_cmft_result(result, conn, ok_status \\ 200)
+
+  defp send_cmft_result(:ok, conn, _ok_status), do: send_json(conn, 200, %{"ok" => true})
+  defp send_cmft_result({:ok, data}, conn, ok_status), do: send_json(conn, ok_status, data)
+
+  defp send_cmft_result({:error, :not_found}, conn, _),
+    do: send_error(conn, 404, :not_found)
+
+  defp send_cmft_result({:error, :sandbox_not_found}, conn, _),
+    do: send_error(conn, 404, :sandbox_not_found)
+
+  defp send_cmft_result({:error, :forbidden}, conn, _),
+    do: send_error(conn, 403, :forbidden)
+
+  defp send_cmft_result({:error, :no_eligible_cmft_station}, conn, _),
+    do: send_json(conn, 422, %{"error" => "no_eligible_cmft_station"})
+
+  defp send_cmft_result({:error, :pool_not_empty}, conn, _),
+    do: send_json(conn, 409, %{"error" => "pool_not_empty"})
+
+  defp send_cmft_result({:error, :oauth_handover_requires_reimport}, conn, _),
+    do: send_json(conn, 409, %{"error" => "oauth_handover_requires_reimport"})
+
+  defp send_cmft_result({:error, :sandbox_stopping}, conn, _),
+    do: send_json(conn, 409, %{"error" => "sandbox_stopping"})
+
+  defp send_cmft_result({:error, :account_unassigned}, conn, _),
+    do: send_json(conn, 422, %{"error" => "account_unassigned"})
+
+  defp send_cmft_result({:error, :sandbox_not_enrolled}, conn, _),
+    do: send_json(conn, 422, %{"error" => "sandbox_not_enrolled"})
+
+  defp send_cmft_result({:error, {:validation, details}}, conn, _),
+    do: send_json(conn, 422, %{"error" => "validation_error", "details" => details})
+
+  defp send_cmft_result({:error, {:l4es_error, reason, sandbox}}, conn, _),
+    do:
+      send_json(conn, 502, %{
+        "error" => "l4es_error",
+        "detail" => inspect(reason),
+        "sandbox" => sandbox
+      })
+
+  defp send_cmft_result({:error, {:l4es_error, reason}}, conn, _),
+    do: send_json(conn, 502, %{"error" => "l4es_error", "detail" => inspect(reason)})
+
+  defp send_cmft_result({:error, {:roster_remove_failed, reason}}, conn, _),
+    do: send_json(conn, 502, %{"error" => "roster_remove_failed", "detail" => inspect(reason)})
+
+  defp send_cmft_result({:error, :not_configured}, conn, _),
+    do: send_json(conn, 503, %{"error" => "subscription_storage_not_configured"})
+
+  defp send_cmft_result({:error, :credential_open_failed}, conn, _),
+    do: send_json(conn, 500, %{"error" => "credential_open_failed"})
+
+  defp send_cmft_result({:error, :workspace_not_bound}, conn, _),
+    do: send_json(conn, 409, %{"error" => "workspace_not_bound"})
+
+  defp send_cmft_result({:error, :bft_subsystem_unavailable}, conn, _),
+    do: send_json(conn, 503, %{"error" => "bft_subsystem_unavailable"})
+
+  defp send_cmft_result({:error, reason}, conn, _),
+    do: admin_command_error(conn, reason)
 
   defp run_agent_vmm_admin_command(conn, action, tenant_id, target_id, attrs) do
     case {conn.assigns[:admin_actor], conn.assigns[:comma_user]} do
@@ -8842,6 +9322,7 @@ defmodule CommaWeb.Router do
             "pool_total_credits" => pool_total,
             "pool_used_credits" => pool_used,
             "pool_remaining_credits" => pool_remaining,
+            "cft_billed_separately" => not Map.get(summary, :cft_shares_pool, false),
             "purchased_seats" => purchased_seats,
             "seats_unavailable" => seats_unavailable,
             "member_cap_credits" => summary.cap_credits,
@@ -8922,15 +9403,34 @@ defmodule CommaWeb.Router do
       Ecto.Adapters.SQL.query!(
         BillingCore.Repo,
         """
-        SELECT id, package_code, package_version, original_credits, remaining_credits, valid_from,
-               expires_at, source_type, source_id
-        FROM credit_grants
-        WHERE billing_account_id = $1
-          AND status = 'active'
-          AND valid_from <= $2
-          AND (expires_at IS NULL OR expires_at > $2)
+        SELECT g.id, g.package_code, g.package_version, g.original_credits, g.remaining_credits,
+               g.valid_from, g.expires_at, g.source_type, g.source_id,
+               cycle_info.has_next_cycle
+        FROM credit_grants g
+        LEFT JOIN LATERAL (
+          SELECT EXISTS (
+            SELECT 1
+            FROM billing_subscription_cycles next_c
+            JOIN billing_subscriptions s ON s.id = next_c.subscription_id
+            WHERE next_c.subscription_id = c.subscription_id
+              AND s.status IN ('active', 'trialing', 'past_due', 'unpaid', 'paused')
+              AND next_c.status IN ('pending', 'issued', 'failed')
+              AND next_c.period_start >= COALESCE(c.period_end, g.expires_at)
+              AND next_c.id <> c.id
+          ) AS has_next_cycle
+          FROM billing_subscription_cycles c
+          WHERE g.source_type = 'redeem_subscription_cycle'
+            AND c.billing_account_id = g.billing_account_id
+            AND (c.credit_grant_id = g.id OR c.id = g.source_id)
+          ORDER BY (c.credit_grant_id = g.id) DESC, c.id ASC
+          LIMIT 1
+        ) cycle_info ON true
+        WHERE g.billing_account_id = $1
+          AND g.status = 'active'
+          AND g.valid_from <= $2
+          AND (g.expires_at IS NULL OR g.expires_at > $2)
           AND #{BillingCore.Credits.pays_for_sql("'llm'")}
-        ORDER BY expires_at NULLS LAST, id
+        ORDER BY g.expires_at NULLS LAST, g.id
         """,
         [account_id, now]
       )
@@ -8966,9 +9466,10 @@ defmodule CommaWeb.Router do
                             valid_from,
                             expires_at,
                             source_type,
-                            source_id
+                            source_id,
+                            has_next_cycle
                           ] ->
-          %{
+          grant = %{
             "id" => id,
             "package_code" => package_code,
             "package_version" => package_version,
@@ -8979,6 +9480,10 @@ defmodule CommaWeb.Router do
             "source_type" => source_type,
             "source_id" => source_id
           }
+
+          if is_boolean(has_next_cycle),
+            do: Map.put(grant, "has_next_cycle", has_next_cycle),
+            else: grant
         end)
     }
   end
@@ -9642,6 +10147,28 @@ defmodule CommaWeb.Router do
               case chunk_event(conn, "station_tasks_invalidated", %{
                      "type" => "station_tasks_invalidated",
                      "group_id" => group_id
+                   }) do
+                {:ok, conn} ->
+                  task_list_sse_loop(
+                    conn,
+                    deadline_ms,
+                    stream_context,
+                    owner_ref,
+                    heartbeat_at_ms
+                  )
+
+                _error ->
+                  conn
+              end
+            else
+              task_list_sse_loop(conn, deadline_ms, stream_context, owner_ref, heartbeat_at_ms)
+            end
+
+          {:swarm_task_requests_changed, workspace_id} ->
+            if stream_context[:swarm_task_requests] == true and
+                 workspace_id == stream_context.workspace["id"] do
+              case chunk_event(conn, "swarm_task_requests_invalidated", %{
+                     "type" => "swarm_task_requests_invalidated"
                    }) do
                 {:ok, conn} ->
                   task_list_sse_loop(

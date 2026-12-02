@@ -871,6 +871,10 @@ describe("menu, tooltip and selection components in the browser", () => {
     )!;
     const scrollDownFade = popover.querySelector('[data-slot="dropdown-scroll-down"]')!;
     expect(getComputedStyle(scrollDownFade).pointerEvents).toBe("none");
+    // The chevron covers the clipped row; that row's text does not show through it.
+    expect(getComputedStyle(scrollDownFade).backgroundColor).toBe(
+      getComputedStyle(popover).backgroundColor
+    );
     await expect
       .poll(() => ({
         clientHeight: viewport.clientHeight,

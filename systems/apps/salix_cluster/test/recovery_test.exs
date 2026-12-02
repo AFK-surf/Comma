@@ -671,6 +671,51 @@ defmodule SalixCluster.RecoveryTest do
       assert {:error, :not_found} = SalixStore.S3.head(marker_key)
     end
 
+    test "the deep pass prunes orphaned live-sandbox markers while keeping live ones" do
+      me = to_string(node())
+      tenant_id = Ids.new_tenant_id()
+      group_id = Ids.new_group_id(tenant_id)
+      orphan_dev = "dev-sbx-orphan-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+      live_dev = "dev-sbx-live-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+      {:ok, orphan_run, _} =
+        SalixEnv.Registry.connect(me, %{
+          "tenant_id" => tenant_id,
+          "group_id" => group_id,
+          "device_id" => orphan_dev,
+          "connector_id" => "conn-sbx-orphan",
+          "alias" => "sandbox",
+          "name" => "Orphan sandbox"
+        })
+
+      {:ok, live_run, _} =
+        SalixEnv.Registry.connect(me, %{
+          "tenant_id" => tenant_id,
+          "group_id" => group_id,
+          "device_id" => live_dev,
+          "connector_id" => "conn-sbx-live",
+          "alias" => "sandbox",
+          "name" => "Live sandbox"
+        })
+
+      orphan_marker =
+        SalixStore.Keys.ctl_group_live_sandbox_run(tenant_id, group_id, orphan_dev, orphan_run)
+
+      live_marker =
+        SalixStore.Keys.ctl_group_live_sandbox_run(tenant_id, group_id, live_dev, live_run)
+
+      assert {:ok, _} = SalixStore.S3.head(orphan_marker)
+      assert {:ok, _} = SalixStore.S3.head(live_marker)
+
+      # Simulate deletion residue: run record removed, live-sandbox marker leaked.
+      :ok = SalixStore.S3.delete(SalixStore.Keys.connector_run(orphan_run))
+
+      _ = Recovery.sweep_envs(live_nodes: [me])
+
+      assert {:error, :not_found} = SalixStore.S3.head(orphan_marker)
+      assert {:ok, _} = SalixStore.S3.head(live_marker)
+    end
+
     test "a run whose by-node marker never landed is still swept by the deep pass" do
       # The index may lie in the other direction too (connect wrote the record
       # but the marker PUT failed): the fast path cannot see this run, so the

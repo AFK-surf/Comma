@@ -61,6 +61,11 @@ theorem cat_binary {xs : List Term} {v : Term} {j k : List Term} (h : cat xs j =
   simp only [Session.pure_ok_iff, Prod.mk.injEq] at h
   exact ⟨_, h.1⟩
 
+theorem boundedCallId_binary {v : Term} (h : ∃ raw, v = .binary raw) :
+    ∃ raw, boundedCallId v = .binary raw := by
+  obtain ⟨raw, rfl⟩ := h
+  by_cases hs : raw.size ≤ maxCallIdSize <;> simp [boundedCallId, hs]
+
 theorem freeWireId_ok {issued : Std.HashSet CallKey} {id : Term} :
     ∀ {n fuel : Nat} {w : Term} {n' : Nat} {j k : List Term},
       freeWireId issued id n fuel j = .ok ((w, n'), k) → issued.contains ⟨w⟩ = false ∧ ∃ raw, w = .binary raw
@@ -73,7 +78,7 @@ theorem freeWireId_ok {issued : Std.HashSet CallKey} {id : Term} :
     · rename_i hfree
       simp only [Session.pure_ok_iff, Prod.mk.injEq] at h
       obtain ⟨⟨rfl, -⟩, -⟩ := h
-      exact ⟨by simpa using hfree, cat_binary hc⟩
+      exact ⟨by simpa using hfree, boundedCallId_binary (cat_binary hc)⟩
 
 /-- A wire id is a text id or the nil id. -/
 def WireShape (w : Term) : Prop := w.truthy = true ∨ w = nil

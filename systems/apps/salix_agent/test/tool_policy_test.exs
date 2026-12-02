@@ -105,8 +105,8 @@ defmodule SalixAgent.ToolPolicyTest do
 
       assert concise_prompt =~ "## Reply style: concise"
       assert concise_prompt =~ "30 words (30 characters"
+      assert concise_prompt =~ "60 words (60 characters)"
       assert concise_prompt =~ "100 words (100 characters)"
-      assert concise_prompt =~ "200 words (200 characters)"
       refute concise_prompt =~ "## Reply style: default"
     end
 
@@ -329,6 +329,32 @@ defmodule SalixAgent.ToolPolicyTest do
 
     assert prompt =~
              "retry the site directly in the Comma in-app browser on that computer without asking first"
+  end
+
+  test "Triage keeps its completion protocol when Worker isolation owns identity and reply style" do
+    prompts = %{"reply_style" => "concise"}
+
+    for {policy, identity} <- [
+          {"restricted", "You are the isolated Worker for this Collaborative Task."},
+          {"sandbox_restricted", "You are the isolated sandbox sub-task Worker"}
+        ] do
+      disclosure = %{
+        "collaboration_policy" => policy,
+        "triage_investigation" => true,
+        "cloud_vm_retired" => true,
+        "tools" => [%{"name" => "ui.create", "callable" => true}]
+      }
+
+      prompt = ToolPolicy.session_prompt("worker", prompts, nil, :internal, disclosure)
+
+      assert prompt =~ identity
+      assert prompt =~ "## Triage investigation protocol"
+      refute prompt =~ "You are a Triage Worker agent"
+      refute prompt =~ "## Reply style:"
+      refute prompt =~ "## Presentation intent"
+      refute prompt =~ "## Doing the work"
+      refute prompt =~ "You may create a child Task"
+    end
   end
 
   test "router prompt maps Monoid (still.fail) requests to station.list stillfail_stations and runs_on station" do

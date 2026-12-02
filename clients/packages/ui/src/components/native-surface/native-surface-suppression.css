@@ -1,0 +1,39 @@
+/* Hold native-surface-suppressing overlays invisible while an Electron
+   WebContentsView finishes swapping to its DOM stand-in and hiding, so an
+   entering modal or popover is never sliced by a native view compositing above
+   the DOM. Rightmost selectors are explicit classes to keep style matching O(1). */
+:root[data-native-surface-hiding="true"]
+  .comma-native-surface-overlay:not([data-exiting]) {
+  opacity: 0 !important;
+  animation-play-state: paused !important;
+  transition: none !important;
+}
+
+:root[data-native-surface-hiding="true"]
+  .comma-native-surface-modal:not([data-exiting]) {
+  opacity: 0 !important;
+  animation-play-state: paused !important;
+  transition: none !important;
+}
+
+:root[data-native-surface-hiding="true"]
+  .comma-command-palette-modal:not([data-exiting]) {
+  transform: scale(var(--motion-scale-menu-enter)) !important;
+}
+
+:root[data-native-surface-hiding="true"]
+  .comma-native-surface-popover:not([data-exiting]) {
+  opacity: 0 !important;
+  scale: var(--motion-scale-menu-enter) !important;
+  transition: none !important;
+}
+
+/* If the user dismisses an overlay before it ever became visible, drop any
+   exit animation so React Aria unmounts it immediately without flashing. */
+:root[data-native-surface-hiding="true"] .comma-native-surface-overlay[data-exiting],
+:root[data-native-surface-hiding="true"] .comma-native-surface-modal[data-exiting],
+:root[data-native-surface-hiding="true"] .comma-native-surface-popover[data-exiting] {
+  opacity: 0 !important;
+  animation: none !important;
+  transition: none !important;
+}

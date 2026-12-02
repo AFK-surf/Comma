@@ -57,24 +57,28 @@ defmodule SalixAgent.TaskModel do
   @doc """
   Check a requested default Task model and answer the value to store: a
   catalog choice as `agent.create_worker` takes it, or the platform model.
+  `opts` go to `SalixAgent.ModelChoice.choose/3`.
   """
-  @spec choose(term(), String.t()) :: {:ok, map()} | {:error, term()}
-  def choose(@platform, _tenant_id), do: {:ok, @platform}
+  @spec choose(term(), String.t(), keyword()) :: {:ok, map()} | {:error, term()}
+  def choose(choice, tenant_id, opts \\ [])
+  def choose(@platform, _tenant_id, _opts), do: {:ok, @platform}
 
-  def choose(%{"kind" => "catalog"} = choice, tenant_id),
-    do: ModelChoice.choose(choice, tenant_id)
+  def choose(%{"kind" => "catalog"} = choice, tenant_id, opts),
+    do: ModelChoice.choose(choice, tenant_id, opts)
 
-  def choose(_choice, _tenant_id), do: {:error, :invalid_model_configuration}
+  def choose(_choice, _tenant_id, _opts), do: {:error, :invalid_model_configuration}
 
   @doc """
   Check `choice` and store it as the default Task model of the Group of
-  `tenant_id`. `nil` clears it: the Group has set none again.
+  `tenant_id`. `nil` clears it: the Group has set none again. `opts` go to
+  `choose/3`.
   """
-  @spec put(String.t(), String.t(), term()) :: {:ok, map() | nil} | {:error, term()}
-  def put(tenant_id, group_id, nil), do: write(tenant_id, group_id, fn _current -> nil end)
+  @spec put(String.t(), String.t(), term(), keyword()) :: {:ok, map() | nil} | {:error, term()}
+  def put(tenant_id, group_id, choice, opts \\ [])
+  def put(tenant_id, group_id, nil, _opts), do: write(tenant_id, group_id, fn _current -> nil end)
 
-  def put(tenant_id, group_id, choice) do
-    with {:ok, value} <- choose(choice, tenant_id),
+  def put(tenant_id, group_id, choice, opts) do
+    with {:ok, value} <- choose(choice, tenant_id, opts),
          do: write(tenant_id, group_id, fn _current -> value end)
   end
 

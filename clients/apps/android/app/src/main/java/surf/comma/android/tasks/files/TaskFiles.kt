@@ -73,6 +73,7 @@ class TaskFilesModel(
     private var generation = 0
 
     val current: Boolean get() = calls.current
+    val groupId: String get() = calls.groupId
 
     /** The first page again, or with [more] the page after the last one read. */
     suspend fun load(more: Boolean = false) {

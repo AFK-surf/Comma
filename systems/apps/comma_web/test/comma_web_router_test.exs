@@ -4640,6 +4640,206 @@ defmodule CommaWeb.RouterTest do
     assert billing_summary["active_subscription"] == nil
   end
 
+  test "billing summary reports has_next_cycle on redeemed subscription cycle grants" do
+    unique = SystemsRuntime.Proc.unique_integer([:positive])
+
+    # Annual redeemed subscription (12 monthly cycles): month 1 has_next_cycle=true.
+    annual_session = email_login!("annual-redeem-summary-#{unique}@example.com")
+    annual_ws = create_ready_workspace!(annual_session["user"]["id"], "Annual Redeem")
+    annual_pkg = "comma_annual_redeem_#{unique}"
+
+    {:ok, _} =
+      BillingCommerce.create_package(%{
+        code: annual_pkg,
+        surface: "comma",
+        name: "Annual Redeem Test"
+      })
+
+    {:ok, _} =
+      BillingCommerce.create_package_version(%{
+        package_code: annual_pkg,
+        version: "2026-07",
+        surface: "comma",
+        kind: "subscription",
+        billing_period: "year",
+        grant_credits: 60_000_000,
+        grant_period: "current_period",
+        currency: "usd",
+        amount_minor: 0,
+        usage_policy: BillingCore.Entitlements.Policy.default(),
+        effective_at: ~U[2026-07-01 00:00:00Z],
+        status: "active"
+      })
+
+    {:ok, annual_code} =
+      BillingCommerce.create_redeem_code(%{
+        "code" => "annual-redeem-#{unique}",
+        "package_code" => annual_pkg,
+        "package_version" => "2026-07",
+        "code_type" => "internal_subscription",
+        "surface" => "comma",
+        "max_redemptions" => 1,
+        "per_account_limit" => 1
+      })
+
+    :post
+    |> json_conn("/v1/comma/workspaces/#{annual_ws["id"]}/billing/redeem", %{
+      "code" => annual_code.code,
+      "client_request_id" => "annual-redeem-#{unique}"
+    })
+    |> user_auth(annual_session["token"])
+    |> call()
+    |> expect_json(201)
+
+    annual_summary =
+      :get
+      |> conn("/v1/comma/workspaces/#{annual_ws["id"]}/billing/summary")
+      |> user_auth(annual_session["token"])
+      |> call()
+      |> expect_json(200)
+
+    annual_grant =
+      Enum.find(
+        annual_summary["active_grants"],
+        &(&1["source_type"] == "redeem_subscription_cycle")
+      )
+
+    assert annual_grant["has_next_cycle"] == true
+
+    # Final month of a multi-cycle redeemed subscription has no subsequent cycle: has_next_cycle=false.
+    now = SystemsClock.utc_now()
+    final_session = email_login!("annual-final-redeem-#{unique}@example.com")
+    final_ws = create_ready_workspace!(final_session["user"]["id"], "Annual Final Month")
+
+    {:ok, %{cycles: [_prev_cycle, final_cycle]}} =
+      BillingCommerce.create_subscription(%{
+        billing_account_id: final_ws["billing_account_id"],
+        surface: "comma",
+        product_owner_type: "workspace",
+        product_owner_id: final_ws["id"],
+        package_code: annual_pkg,
+        package_version: "2026-07",
+        source_type: "internal_subscription",
+        source_id: "annual_final_#{unique}",
+        source_event_id: "evt_annual_final_#{unique}",
+        idempotency_key: "annual_final:#{unique}",
+        periods: [
+          %{
+            cycle_key: "month-11",
+            valid_from: DateTime.add(now, -60 * 86_400, :second),
+            expires_at: DateTime.add(now, -30 * 86_400, :second),
+            grant_source_type: "redeem_subscription_cycle"
+          },
+          %{
+            cycle_key: "month-12",
+            valid_from: DateTime.add(now, -30 * 86_400, :second),
+            expires_at: DateTime.add(now, 86_400, :second),
+            grant_source_type: "redeem_subscription_cycle"
+          }
+        ]
+      })
+
+    {:ok, _} =
+      BillingCommerce.Subscriptions.run_due_cycles(%{
+        at: now,
+        cycle_ids: [final_cycle.id]
+      })
+
+    final_summary =
+      :get
+      |> conn("/v1/comma/workspaces/#{final_ws["id"]}/billing/summary")
+      |> user_auth(final_session["token"])
+      |> call()
+      |> expect_json(200)
+
+    final_grant =
+      Enum.find(
+        final_summary["active_grants"],
+        &(&1["source_type"] == "redeem_subscription_cycle")
+      )
+
+    assert final_grant["has_next_cycle"] == false
+
+    # Monthly redeemed subscription (1 cycle): has_next_cycle=false.
+    monthly_session = email_login!("monthly-redeem-summary-#{unique}@example.com")
+    monthly_ws = create_ready_workspace!(monthly_session["user"]["id"], "Monthly Redeem")
+    monthly_pkg = "comma_monthly_redeem_#{unique}"
+
+    seed_billing_package!(
+      monthly_pkg,
+      "2026-07",
+      "comma",
+      "subscription",
+      "Monthly Redeem",
+      20_000_000
+    )
+
+    {:ok, monthly_code} =
+      BillingCommerce.create_redeem_code(%{
+        "code" => "monthly-redeem-#{unique}",
+        "package_code" => monthly_pkg,
+        "package_version" => "2026-07",
+        "code_type" => "internal_subscription",
+        "surface" => "comma",
+        "max_redemptions" => 1,
+        "per_account_limit" => 1
+      })
+
+    :post
+    |> json_conn("/v1/comma/workspaces/#{monthly_ws["id"]}/billing/redeem", %{
+      "code" => monthly_code.code,
+      "client_request_id" => "monthly-redeem-#{unique}"
+    })
+    |> user_auth(monthly_session["token"])
+    |> call()
+    |> expect_json(201)
+
+    monthly_summary =
+      :get
+      |> conn("/v1/comma/workspaces/#{monthly_ws["id"]}/billing/summary")
+      |> user_auth(monthly_session["token"])
+      |> call()
+      |> expect_json(200)
+
+    monthly_grant =
+      Enum.find(
+        monthly_summary["active_grants"],
+        &(&1["source_type"] == "redeem_subscription_cycle")
+      )
+
+    assert monthly_grant["has_next_cycle"] == false
+
+    # Orphan redeem_subscription_cycle grant without a cycle row omits has_next_cycle (unknown).
+    now = SystemsClock.utc_now()
+
+    {:ok, orphan_grant} =
+      BillingCore.Credits.issue_grant(%{
+        repo: BillingCore.Repo,
+        billing_account_id: monthly_ws["billing_account_id"],
+        credits: 5_000_000,
+        valid_from: DateTime.add(now, -60, :second),
+        expires_at: DateTime.add(now, 86_400, :second),
+        source_type: "redeem_subscription_cycle",
+        source_id: "orphan_cycle_#{unique}",
+        source_event_id: "evt_orphan_#{unique}",
+        idempotency_key: "grant:orphan:#{unique}",
+        policy_snapshot: BillingCore.Entitlements.Policy.default()
+      })
+
+    updated_summary =
+      :get
+      |> conn("/v1/comma/workspaces/#{monthly_ws["id"]}/billing/summary")
+      |> user_auth(monthly_session["token"])
+      |> call()
+      |> expect_json(200)
+
+    projected_orphan =
+      Enum.find(updated_summary["active_grants"], &(&1["id"] == orphan_grant[:id]))
+
+    assert projected_orphan != nil
+    refute Map.has_key?(projected_orphan, "has_next_cycle")
+  end
+
   test "v1 workspace HTTP authorization and projection remain owner-only" do
     owner_session = email_login!("workspace-owner-only@example.com")
     attacker_session = email_login!("workspace-future-member@example.com")
@@ -5944,6 +6144,8 @@ defmodule CommaWeb.RouterTest do
     login = email_login!("catalog-agent-models@example.com")
     token = login["token"]
     workspace = create_ready_workspace!(login["user"])
+    # A standard Workspace's own Profiles run its catalog choices.
+    SalixAgent.TestSupport.subscription!(workspace["salix_tenant_id"], "codex")
     base = "/v1/comma/workspaces/#{workspace["id"]}"
     models = fn -> :get |> conn(base <> "/agent-models") |> user_auth(token) |> call() end
 
@@ -5953,7 +6155,7 @@ defmodule CommaWeb.RouterTest do
 
     selection = %{
       "kind" => "catalog",
-      "model" => "gpt-5.5",
+      "model" => "gpt-6.1-sol",
       "reasoning_effort" => "high",
       "allow_paid" => false
     }
@@ -5966,7 +6168,7 @@ defmodule CommaWeb.RouterTest do
       |> expect_json(200)
 
     assert chosen["selection"] == Map.put(selection, "profile_id", nil)
-    assert chosen["model_display_name"] == "GPT-5.5"
+    assert chosen["model_display_name"] == "GPT-6.1 Sol"
 
     assert {:ok, %{"model" => stored}} =
              SalixAgent.Control.get(router["agent_id"], workspace["salix_tenant_id"])
@@ -6139,6 +6341,8 @@ defmodule CommaWeb.RouterTest do
     login = email_login!("task-model@example.com")
     token = login["token"]
     workspace = create_ready_workspace!(login["user"])
+    # A standard Workspace's own Profiles run its catalog choices.
+    SalixAgent.TestSupport.subscription!(workspace["salix_tenant_id"], "codex")
     group_id = workspace["default_group_id"]
     base = "/v1/comma/workspaces/#{workspace["id"]}"
 
@@ -6157,7 +6361,7 @@ defmodule CommaWeb.RouterTest do
 
     selection = %{
       "kind" => "catalog",
-      "model" => "gpt-5.5",
+      "model" => "gpt-6.1-sol",
       "reasoning_effort" => "high",
       "allow_paid" => false
     }
@@ -6197,8 +6401,11 @@ defmodule CommaWeb.RouterTest do
     workspace =
       login["user"] |> create_ready_workspace!() |> CommaWeb.TestWorkers.with_default_worker!()
 
+    # A standard Workspace's own Profiles run its catalog choices.
+    SalixAgent.TestSupport.subscription!(workspace["salix_tenant_id"], "codex")
+
     base = "/v1/comma/workspaces/#{workspace["id"]}/agent-models"
-    selection = %{"kind" => "catalog", "model" => "gpt-5.5", "allow_paid" => false}
+    selection = %{"kind" => "catalog", "model" => "gpt-6.1-sol", "allow_paid" => false}
 
     # Even a Worker with its own model is listed nowhere.
     :put
@@ -6234,11 +6441,14 @@ defmodule CommaWeb.RouterTest do
     workspace =
       login["user"] |> create_ready_workspace!() |> CommaWeb.TestWorkers.with_default_worker!()
 
+    # A standard Workspace's own Profiles run its catalog choices.
+    SalixAgent.TestSupport.subscription!(workspace["salix_tenant_id"], "codex")
+
     group_id = workspace["default_group_id"]
 
     selection = %{
       "kind" => "catalog",
-      "model" => "gpt-5.5",
+      "model" => "gpt-6.1-sol",
       "reasoning_effort" => "high",
       "allow_paid" => false
     }
@@ -6275,10 +6485,12 @@ defmodule CommaWeb.RouterTest do
     login = email_login!("worker-choices@example.com")
     token = login["token"]
     workspace = create_ready_workspace!(login["user"])
+    # A standard Workspace's own Profiles run its catalog choices.
+    SalixAgent.TestSupport.subscription!(workspace["salix_tenant_id"], "codex")
     workspace = CommaWeb.TestWorkers.with_default_worker!(workspace)
     tenant_id = workspace["salix_tenant_id"]
     base = "/v1/comma/workspaces/#{workspace["id"]}"
-    selection = %{"kind" => "catalog", "model" => "gpt-5.5", "allow_paid" => false}
+    selection = %{"kind" => "catalog", "model" => "gpt-6.1-sol", "allow_paid" => false}
 
     choose = fn agent_id ->
       :put
@@ -7061,6 +7273,9 @@ defmodule CommaWeb.RouterTest do
     workspace = create_ready_workspace!(target_user)
     workspace = CommaWeb.TestWorkers.with_default_worker!(workspace)
     tenant_id = workspace["salix_tenant_id"]
+    # A standard Workspace's own Profiles run its catalog choices.
+    SalixAgent.TestSupport.subscription!(tenant_id, "codex")
+    SalixAgent.TestSupport.subscription!(tenant_id, "claude")
     group_id = workspace["default_group_id"]
     worker_agent_id = workspace["default_worker_agent_id"]
     rotated_router_id = SalixStore.Ids.new_agent_id(group_id)
@@ -7131,7 +7346,7 @@ defmodule CommaWeb.RouterTest do
     refute read_conn.resp_body =~ group_id
 
     for {role, model, expected_agent_id} <- [
-          {"router", "gpt-5.5", rotated_router_id},
+          {"router", "gpt-6.1-sol", rotated_router_id},
           {"worker", "claude-opus-5", worker_agent_id}
         ] do
       choice = %{"kind" => "catalog", "model" => model, "allow_paid" => false}
@@ -7152,7 +7367,7 @@ defmodule CommaWeb.RouterTest do
 
     assert %{
              "agents" => %{
-               "router" => %{"selection" => %{"model" => "gpt-5.5"}},
+               "router" => %{"selection" => %{"model" => "gpt-6.1-sol"}},
                "worker" => %{"selection" => %{"model" => "claude-opus-5"}}
              }
            } =

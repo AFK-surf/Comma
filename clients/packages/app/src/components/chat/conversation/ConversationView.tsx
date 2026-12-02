@@ -184,7 +184,7 @@ import {
 import type {
   AttachmentUploadInput,
   ChatImagePreviewRef,
-  ChatConversationRef,
+  ResolvedConversationRef,
   ChatParticipantStatus,
   LocalFilePreview,
 } from "@comma/core/chat";
@@ -291,8 +291,9 @@ export type ConversationComposerPresentation = {
   submitDisabled?: boolean | undefined;
 };
 
-/** A line that names a Task together's Worker, which is what wakes it: `@Comma` (or `@Worker`). */
-const NAMES_WORKER = /@(comma|worker)\b/i;
+/** A line that names a Task together's Worker, which wakes it immediately: `@Comma` (or `@Worker`). */
+const NAMES_WORKER =
+  /(?:^|[\s\p{P}\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}])@(?:comma|worker)(?![A-Za-z0-9_])/iu;
 
 export const ConversationView = memo(function ConversationView({
   actions,
@@ -340,7 +341,9 @@ export const ConversationView = memo(function ConversationView({
    * attachments). A static view (a share preview) shows only what it was given.
    */
   live?: boolean | undefined;
-  onOpenConversationRef?: ((conversationRef: ChatConversationRef) => void) | undefined;
+  onOpenConversationRef?:
+    | ((conversationRef: ResolvedConversationRef) => void)
+    | undefined;
   /** Opens an http(s) URL in Comma's embedded browser sidebar. */
   onOpenInCommaBrowser?: ((url: string) => void) | undefined;
   /** Opens the Tasks page narrowed to a label or platform chip of the Task. */
@@ -2420,12 +2423,12 @@ export const ConversationView = memo(function ConversationView({
       return renderInlineTaskLink(resolvedInlineTaskLinkAdapter, {
         ariaLabel: messages.tasks_open({ title: taskTitle }),
         conversationId: task.conversationId,
-        groupId: task.groupId ?? threadGroupId,
+        groupId: task.groupId,
         title: taskTitle,
         workspaceId: threadWorkspaceId,
       });
     },
-    [messages, resolvedInlineTaskLinkAdapter, threadGroupId, threadWorkspaceId]
+    [messages, resolvedInlineTaskLinkAdapter, threadWorkspaceId]
   );
 
   const workerVendor = state.taskRun?.vendor;
@@ -2579,8 +2582,8 @@ export const ConversationView = memo(function ConversationView({
         : [...(labelProposalsTails ?? []), ...requestTails],
     [labelProposalsTails, requestTails]
   );
-  // In a Task together the Worker answers only when named. The account's own newest line that did not name it gets
-  // one chip under it that does, so asking without @Comma is not left with no answer.
+  // In a Task together an unmentioned line is evaluated asynchronously by the pre-wake gate. Keep the chip on the
+  // account's own newest unmentioned line as an immediate fallback so anyone can wake Comma explicitly right away.
   const auth = useContext(CommaAuthContext);
   const lastMessage = state.messages.at(-1);
   const askCommaShown =
@@ -2877,6 +2880,7 @@ export const ConversationView = memo(function ConversationView({
             ) : null}
             <SourcedComposer
               controlCommandsEnabled={state.conversation?.kind === "user_chat"}
+              dictationScopeKey={conversationId}
               disabled={unboundComposerDisabled}
               draftSource={draftSource}
               suggestion={isArchived ? undefined : suggestionItems[0]?.prompt}
@@ -2903,11 +2907,11 @@ export const ConversationView = memo(function ConversationView({
               onRemoveSnippet={removeDraftSnippet}
               onRetryAttachment={actions.retryAttachment}
               onSend={handleSend}
+              showVoiceButton={!isArchived}
               {...(showHomeStarterControls
                 ? {
                     placeholder: messages.home_prompt_placeholder(),
                     sendLabel: messages.common_send(),
-                    showVoiceButton: true,
                   }
                 : {})}
               {...(composerPresentation?.placeholder

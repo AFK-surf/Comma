@@ -75,9 +75,7 @@ const SettingsDialogFrame = memo(function SettingsDialogFrame({
       className={(state) =>
         cx(
           dialogOverlay,
-          // Same weight as the command palette; the dialog scrim is meant for
-          // the small dialogs raised over content, not for a full surface.
-          "comma-settings-overlay bg-transparent",
+          "comma-native-surface-overlay",
           state.isEntering && overlayMotion.enter,
           state.isExiting && overlayMotion.exit
         )
@@ -91,7 +89,7 @@ const SettingsDialogFrame = memo(function SettingsDialogFrame({
       <Modal
         className={(state) =>
           cx(
-            "flex h-[750px] max-h-full w-[1180px] max-w-full outline-none [--comma-overlay-safe-top:2.75rem]",
+            "comma-native-surface-modal flex h-[750px] max-h-full w-[1180px] max-w-full outline-none [--comma-overlay-safe-top:2.75rem]",
             state.isEntering && modalMotion.enter,
             state.isExiting && modalMotion.exit
           )

@@ -690,7 +690,7 @@ internal class ChatViewReader(private val scope: ConversationScope, private val 
         val attachments = objects(json.optJSONArray("attachments")).mapIndexed(::attachment)
         val refs = objects(json.optJSONArray("refs")).mapNotNull { ref ->
             ConversationRef(ref.string("conversationId") ?: return@mapNotNull null, ref.string("kind"), ref.string("title"),
-                ref.string("status"), ref.string("activityStatus"))
+                ref.string("status"), ref.string("activityStatus"), ref.string("groupId"))
         }
         if (parts.isEmpty() && attachments.isEmpty() && refs.isEmpty() && files.isEmpty()) return null
         return ChatMessage(
@@ -714,7 +714,8 @@ internal class ChatViewReader(private val scope: ConversationScope, private val 
         "inline-task" -> json.optJSONObject("task")?.let { task ->
             val unavailable = task.optBoolean("unavailable")
             MessagePart.TaskChip(task.string("conversationId").takeIf { !unavailable }, task.string("title"),
-                task.string("status"), task.string("activityStatus"), unavailable || task.string("conversationId") == null)
+                task.string("status"), task.string("activityStatus"), unavailable || task.string("conversationId") == null,
+                task.string("groupId"))
         }
         "dynamic-ui" -> MessagePart.InteractiveSummary(json.string("summary"), json.string("uiRef"),
             json.optLongOrNull("version"), json.string("originTaskId"), json.optInt("attachmentIndex"),

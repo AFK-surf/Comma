@@ -90,6 +90,13 @@ defmodule BridgeForTeams.Salix.Client do
   @optional_callbacks create_placed_task_conversation: 3
   @callback create_placed_task_conversation(String.t(), String.t(), attrs(), map()) :: result()
   @optional_callbacks create_placed_task_conversation: 4
+
+  @callback create_swarm_request_task_conversation(String.t(), String.t(), attrs(), map()) ::
+              result()
+  @callback lookup_swarm_request_task_conversation(String.t(), String.t()) :: result()
+  @optional_callbacks create_swarm_request_task_conversation: 4,
+                      lookup_swarm_request_task_conversation: 2
+
   @callback get_group_conversation(group_id :: String.t(), conversation_id :: String.t()) ::
               result()
   @callback get_group_conversation_with_messages(

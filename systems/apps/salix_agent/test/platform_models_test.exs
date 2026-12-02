@@ -314,7 +314,7 @@ defmodule SalixAgent.PlatformModelsTest do
 
     {:ok, cloudflare} =
       AccountPool.update(platform, cloudflare["id"], %{
-        "disabled_models" => ["gemini-2.5-pro", "retired-model"],
+        "disabled_models" => ["gemini-3.1-pro-preview", "retired-model"],
         "version" => cloudflare["version"]
       })
 
@@ -331,7 +331,11 @@ defmodule SalixAgent.PlatformModelsTest do
         "schema_version" => 2,
         "revision" => "r1",
         "entries" => [
-          %{"key" => "code", "description" => "Code", "model" => routed.("gemini-2.5-pro")},
+          %{
+            "key" => "code",
+            "description" => "Code",
+            "model" => routed.("gemini-3.1-pro-preview")
+          },
           %{"key" => "x", "description" => "Gone", "model" => routed.("no-key-serves-this")}
         ]
       })
@@ -375,8 +379,13 @@ defmodule SalixAgent.PlatformModelsTest do
                do: id
              )
 
-    assert Enum.find(cf_offered, &(&1["id"] == "gemini-2.5-pro"))["disabled"]
-    assert profiles[cloudflare["id"]]["disabled_models"] == ["gemini-2.5-pro", "retired-model"]
+    assert Enum.find(cf_offered, &(&1["id"] == "gemini-3.1-pro-preview"))["disabled"]
+
+    assert profiles[cloudflare["id"]]["disabled_models"] == [
+             "gemini-3.1-pro-preview",
+             "retired-model"
+           ]
+
     assert profiles[lmhub["id"]]["offered_models"] == []
 
     assert profiles[lmhub["id"]]["tier_pins"] == [
@@ -399,14 +408,14 @@ defmodule SalixAgent.PlatformModelsTest do
     end
 
     # Cloudflare (priority 5) turned the routed model off: OpenRouter serves it.
-    pro = rows["gemini-2.5-pro"]
+    pro = rows["gemini-3.1-pro-preview"]
     assert pro["in_route_table"]
     assert pro["primary"]["profile_id"] == openrouter["id"]
     assert pro["fallbacks"] == []
     assert [%{"profile_id" => cf_id, "state" => "model_disabled"}] = pro["off"]
     assert cf_id == cloudflare["id"]
 
-    flash = rows["gemini-2.5-flash"]
+    flash = rows["gemini-3.5-flash"]
     assert Enum.map(flash["serving"], & &1["profile_id"]) == [cloudflare["id"], openrouter["id"]]
 
     # A route table model no key serves still shows, as unserved.
@@ -421,10 +430,12 @@ defmodule SalixAgent.PlatformModelsTest do
       })
 
     {:ok, snapshot} = AccountPool.platform_snapshot(settings)
-    pro = Enum.find(snapshot["models"], &(&1["id"] == "gemini-2.5-pro"))
+    pro = Enum.find(snapshot["models"], &(&1["id"] == "gemini-3.1-pro-preview"))
     assert pro["unserved"]
     assert Enum.map(pro["off"], & &1["state"]) == ["model_disabled", "profile_disabled"]
-    assert {:error, :platform_model_unavailable} = AccountPool.platform_key("gemini-2.5-pro")
+
+    assert {:error, :platform_model_unavailable} =
+             AccountPool.platform_key("gemini-3.1-pro-preview")
 
     # No key or sealed credential leaves.
     text = inspect(snapshot)

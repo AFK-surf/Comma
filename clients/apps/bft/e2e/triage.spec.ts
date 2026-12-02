@@ -211,7 +211,7 @@ test("Overview turns monitoring on, pauses channels and adds channels", async ({
   ).toBeVisible();
   const nav = page.getByRole("navigation", { name: "Organization navigation" });
   await expect(
-    nav.getByRole("link", { name: "Timeline", exact: true })
+    nav.getByRole("link", { name: "Slack timeline", exact: true })
   ).toHaveAttribute("href", "/orgs/acme/triage/timeline");
   await expect(page.getByText("Available", { exact: true })).toBeVisible();
 
@@ -440,7 +440,7 @@ test("the Agent picker keeps the chosen Agent in the address and across pages", 
   await expect(page).toHaveURL(/[?&]agent=agt-2$/);
   await expect(picker).toContainText(name);
 
-  await page.getByRole("link", { name: "Timeline", exact: true }).click();
+  await page.getByRole("link", { name: "Slack timeline", exact: true }).click();
   await expect(
     page.getByRole("heading", { level: 1, name: "Triage timeline" })
   ).toBeVisible();

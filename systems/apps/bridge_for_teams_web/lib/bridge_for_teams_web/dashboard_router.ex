@@ -36,6 +36,13 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
   pipeline :dashboard_api do
     plug(:put_runtime_auth_no_store)
     plug(:accepts, ["json"])
+  end
+
+  pipeline :dashboard_download_api do
+    plug(:accepts, ["json", "csv"])
+  end
+
+  pipeline :dashboard_api_session do
     plug(:fetch_session)
     plug(:protect_from_forgery)
     plug(:put_secure_browser_headers)
@@ -128,9 +135,15 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
     post("/billing/m2square/webhook", M2squareWebhookController, :webhook)
   end
 
+  scope "/dashboard/api/v1", BridgeForTeamsWeb.Dashboard do
+    pipe_through([:dashboard_download_api, :dashboard_api_session, :dashboard_locale])
+
+    get("/orgs/:org/billing/usage-audit/export", BillingUsageAuditController, :export)
+  end
+
   # JSON API for the React dashboard; same browser session and locale as the pages.
   scope "/dashboard/api/v1", BridgeForTeamsWeb do
-    pipe_through([:dashboard_api, :dashboard_locale])
+    pipe_through([:dashboard_api, :dashboard_api_session, :dashboard_locale])
 
     post(
       "/orgs/:org/projects/:project/compute-nodes/agent-vmm/install-commands",
@@ -559,7 +572,23 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
 
     get("/orgs/:org/settings/general", DashboardAPIController, :settings_general)
     patch("/orgs/:org/settings/general", DashboardAPIController, :update_settings_general)
+    get("/orgs/:org/billing/overview", DashboardAPIController, :org_billing_overview)
+    post("/orgs/:org/billing/topup-checkout", DashboardAPIController, :org_topup_checkout)
+    post("/orgs/:org/billing/setup-checkout", DashboardAPIController, :org_billing_setup_checkout)
+    post("/orgs/:org/billing/setup-intent", DashboardAPIController, :org_billing_setup_intent)
+    patch("/orgs/:org/billing/auto-topup", DashboardAPIController, :org_billing_auto_topup)
+
     post("/orgs/:org/settings/billing/portal", DashboardAPIController, :teams_billing_portal)
+
+    get("/orgs/:org/billing/controls", Dashboard.BillingControlsController, :show)
+    patch("/orgs/:org/billing/controls", Dashboard.BillingControlsController, :update)
+
+    get(
+      "/orgs/:org/billing/usage-audit",
+      Dashboard.BillingUsageAuditController,
+      :index
+    )
+
     post("/orgs/:org/settings/billing/renew", DashboardAPIController, :teams_billing_renew)
 
     delete(
@@ -588,6 +617,20 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
       post("/accounts/:id/reset", DashboardAPIController, :reset_model_account_quota)
       get("/accounts/:id/usage", DashboardAPIController, :model_account_usage)
     end
+
+    get("/orgs/:org/settings/task-handoff", DashboardAPIController, :settings_task_handoff)
+
+    put(
+      "/orgs/:org/settings/task-handoff",
+      DashboardAPIController,
+      :update_settings_task_handoff
+    )
+
+    # The signed-in user's personal Comma links (`BridgeForTeams.PersonalBridge`).
+    get("/personal-links", DashboardAPIController, :personal_links)
+    post("/personal-links/describe", DashboardAPIController, :describe_personal_link)
+    post("/orgs/:org/personal-link/approve", DashboardAPIController, :approve_personal_link)
+    delete("/orgs/:org/personal-link", DashboardAPIController, :unlink_personal_link)
 
     get("/orgs/:org/settings/sso", DashboardAPIController, :settings_sso)
     put("/orgs/:org/settings/sso", DashboardAPIController, :update_settings_sso)
@@ -653,7 +696,7 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
   end
 
   scope "/dashboard", BridgeForTeamsWeb do
-    pipe_through(:dashboard_api)
+    pipe_through([:dashboard_api, :dashboard_api_session])
 
     post(
       "/orgs/:org/projects/:project/runtime-auth",
@@ -919,6 +962,12 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
     post("/slack/setup", CLIController, :slack_setup)
     get("/meetings/calendar/status", CLIController, :meeting_calendar_status)
     post("/meetings/replay", CLIController, :meeting_summary_replay)
+    get("/triage/status", CLIController, :triage_status)
+    get("/triage/chats", CLIController, :triage_chats)
+    post("/triage/source", CLIController, :triage_set_source)
+    post("/triage/chats/add", CLIController, :triage_add_chats)
+    post("/triage/chat", CLIController, :triage_set_chat)
+    get("/triage/timeline", CLIController, :triage_timeline)
   end
 
   scope "/v1", BridgeForTeamsWeb do
@@ -1021,6 +1070,7 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
     # retired OAuth, Signal and Feishu tab URLs open the Integrations page.
     get("/orgs/:org/settings", SPAController, :index)
     get("/orgs/:org/settings/general", SPAController, :settings_general)
+    get("/orgs/:org/settings/billing", SPAController, :index)
     get("/orgs/:org/settings/models", SPAController, :index)
     get("/orgs/:org/settings/sso", SPAController, :index)
     get("/orgs/:org/settings/oauth", SPAController, :index)

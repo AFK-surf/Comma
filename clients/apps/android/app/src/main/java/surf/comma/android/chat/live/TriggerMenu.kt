@@ -37,23 +37,66 @@ internal enum class ComposerTrigger(val char: Char) { MENTION('@'), SKILL('/') }
 /** An open menu: its trigger, where it sits (from the trigger to the caret) and what has been typed after it. */
 internal data class TriggerMatch(val trigger: ComposerTrigger, val start: Int, val end: Int, val query: String) {
     companion object {
+        private val MENTION_DISALLOWED_PRECEDING = intArrayOf(
+            '.'.code, '_'.code, '%'.code, '+'.code, '-'.code,
+            '/'.code, '\\'.code, '@'.code, '＠'.code, '／'.code,
+        )
+
         /**
-         * The menu the caret opens in [text]: the run between the last whitespace before the caret and the caret
-         * must start with a trigger that does not appear again in it. A CJK input method's fullwidth ＠ and ／ count.
+         * Whether the character immediately before [index] may precede `@` / `＠`: whitespace, CJK scripts that do not
+         * separate words with spaces, or punctuation outside email/path/trigger characters.
+         */
+        internal fun canPrecedeMention(text: CharSequence, index: Int): Boolean {
+            if (index <= 0) return true
+            val cp = Character.codePointBefore(text, index)
+            if (Character.isWhitespace(cp) || Character.isSpaceChar(cp)) return true
+            val script = Character.UnicodeScript.of(cp)
+            if (script == Character.UnicodeScript.HAN ||
+                script == Character.UnicodeScript.HIRAGANA ||
+                script == Character.UnicodeScript.KATAKANA
+            ) return true
+            return when (Character.getType(cp)) {
+                Character.CONNECTOR_PUNCTUATION.toInt(),
+                Character.DASH_PUNCTUATION.toInt(),
+                Character.START_PUNCTUATION.toInt(),
+                Character.END_PUNCTUATION.toInt(),
+                Character.INITIAL_QUOTE_PUNCTUATION.toInt(),
+                Character.FINAL_QUOTE_PUNCTUATION.toInt(),
+                Character.OTHER_PUNCTUATION.toInt(),
+                -> cp !in MENTION_DISALLOWED_PRECEDING
+                else -> false
+            }
+        }
+
+        /**
+         * The menu the caret opens in [text]: `/` opens at the start of the text or after whitespace, `@` also opens
+         * after CJK characters and non-email/path punctuation, and the query runs to the caret without whitespace.
+         * A CJK input method's fullwidth ＠ and ／ count.
          */
         fun find(text: CharSequence, caret: Int): TriggerMatch? {
             if (caret < 0 || caret > text.length) return null
-            var start = caret
-            while (start > 0 && !text[start - 1].isWhitespace()) start--
-            if (start >= caret) return null
-            val trigger = when (text[start]) {
-                '@', '＠' -> ComposerTrigger.MENTION
-                '/', '／' -> ComposerTrigger.SKILL
-                else -> return null
+            var runStart = caret
+            while (runStart > 0 && !text[runStart - 1].isWhitespace()) runStart--
+            if (runStart >= caret) return null
+            var closest: TriggerMatch? = null
+            for (alias in charArrayOf('@', '＠', '/', '／')) {
+                var start = caret - 1
+                while (start >= runStart && text[start] != alias) start--
+                if (start < runStart) continue
+                val trigger = when (alias) {
+                    '@', '＠' -> ComposerTrigger.MENTION
+                    '/', '／' -> ComposerTrigger.SKILL
+                    else -> continue
+                }
+                val boundaryOk = when (trigger) {
+                    ComposerTrigger.SKILL -> start == runStart
+                    ComposerTrigger.MENTION -> start == 0 || canPrecedeMention(text, start)
+                }
+                if (!boundaryOk) continue
+                if (closest != null && start <= closest.start) continue
+                closest = TriggerMatch(trigger, start, caret, text.substring(start + 1, caret))
             }
-            val query = text.substring(start + 1, caret)
-            if (query.contains(text[start])) return null
-            return TriggerMatch(trigger, start, caret, query)
+            return closest
         }
     }
 }
@@ -80,10 +123,10 @@ internal sealed interface ComposerMention {
             val unused = mentions.sortedByDescending { it.label.length }.toMutableList()
             val out = StringBuilder()
             var index = 0
-            var afterSpace = true
+            var canStart = true
             while (index < text.length) {
                 val c = text[index]
-                if (c == '@' && afterSpace) {
+                if (c == '@' && canStart) {
                     val found = unused.firstOrNull { m ->
                         text.startsWith(m.label, index + 1) &&
                             (index + 1 + m.label.length == text.length || !text[index + 1 + m.label.length].isLetterOrDigit())
@@ -92,13 +135,15 @@ internal sealed interface ComposerMention {
                         out.append(found.wireText)
                         unused.remove(found)
                         index += 1 + found.label.length
-                        afterSpace = false
+                        canStart = false
                         continue
                     }
                 }
-                out.append(c)
-                afterSpace = c.isWhitespace()
-                index++
+                val cp = Character.codePointAt(text, index)
+                val step = Character.charCount(cp)
+                out.append(text, index, index + step)
+                index += step
+                canStart = TriggerMatch.canPrecedeMention(text, index)
             }
             return out.toString()
         }

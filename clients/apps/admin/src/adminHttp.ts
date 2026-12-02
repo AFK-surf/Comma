@@ -52,7 +52,7 @@ export interface HttpAnswer {
 export interface HttpSend {
   readonly body?: unknown;
   readonly headers: Readonly<Record<string, string>>;
-  readonly method: "GET" | "PATCH" | "POST" | "PUT";
+  readonly method: "DELETE" | "GET" | "PATCH" | "POST" | "PUT";
   /** A path under the API base URL, such as `/v1/comma/admin/users`. */
   readonly path: string;
 }

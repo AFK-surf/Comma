@@ -1500,6 +1500,11 @@ p.bft-health-reasons {
   color: var(--bft-text-3);
 }
 
+.bft-member-ws-meta {
+  font-size: 12px;
+  color: var(--bft-text-4);
+}
+
 .bft-member-usage-numbers {
   font-size: 12px;
   font-variant-numeric: tabular-nums;
@@ -1523,7 +1528,8 @@ p.bft-health-reasons {
   display: inline-flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 2px;
+  column-gap: 12px;
+  row-gap: 2px;
 }
 
 .bft-members td {
@@ -4477,4 +4483,105 @@ p.bft-health-reasons {
 
 .bft-lark-triage-message > p {
   margin: 0;
+}
+
+/* Organization credit settings and audit. Use the Settings page's fields and rows. */
+.bft-org-billing {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--spacing-md);
+}
+
+.bft-billing-balance .bft-metrics {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, var(--spacing-11xl)), 1fr));
+}
+
+.bft-billing-balance .bft-metric-label,
+.bft-billing-balance .bft-metric-value,
+.bft-billing-balance .bft-metric-detail {
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.bft-billing-row,
+.bft-billing-actions {
+  display: flex;
+  flex-wrap: wrap-reverse;
+  align-items: flex-start;
+  gap: var(--spacing-md);
+}
+
+.bft-billing-row {
+  justify-content: space-between;
+}
+
+.bft-billing-card-name {
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.bft-billing-card-name[data-has-brand="true"] {
+  text-transform: capitalize;
+}
+
+.bft-billing-spent {
+  display: grid;
+  gap: var(--spacing-xs);
+}
+
+.bft-billing-spent p {
+  margin: 0;
+}
+
+.bft-billing-spent .bft-meter {
+  margin: 0;
+}
+
+.bft-billing-payment {
+  align-items: center;
+}
+
+.bft-billing-filters {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, var(--spacing-11xl)), 1fr));
+}
+
+.bft-billing-breakdown {
+  align-items: baseline;
+  justify-content: space-between;
+}
+
+.bft-billing-table-wrap {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.bft-billing-table {
+  table-layout: auto;
+}
+
+.bft-billing-table th,
+.bft-billing-table td {
+  vertical-align: top;
+}
+
+.bft-billing-table td {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.bft-billing-num {
+  font-variant-numeric: tabular-nums;
+}
+
+.bft-billing-page-number {
+  align-self: center;
+  color: var(--bft-text-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.bft-billing-target {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
 }

@@ -22,6 +22,15 @@ defmodule BridgeForTeams.Schema.Project do
     # The Project <-> Salix link (design §2): the canonical Salix group id.
     field :salix_group_id, :string
     field :archived_at, :utc_datetime_usec
+    field :execution_mode, :string, default: "cloud"
+    field :cmft_config, :map, default: %{}
+    field :mcp_revision, :integer, default: 1
+    # An existing Monoid (still.fail) workspace bound as this Swarm's CMFT
+    # runtime: its `stillfail` Device id in the Swarm's Salix group, and which
+    # agents it runs (`"workers_only"`: Workers, the Router stays in the cloud;
+    # `"full"`: Router and Workers). Both nil when no workspace is bound.
+    field :cmft_workspace_device_id, :string
+    field :cmft_workspace_mode, :string
 
     belongs_to :org, BridgeForTeams.Schema.Organization
     belongs_to :department, BridgeForTeams.Schema.Department
@@ -73,6 +82,38 @@ defmodule BridgeForTeams.Schema.Project do
   @spec department_changeset(t(), Ecto.UUID.t() | nil) :: Ecto.Changeset.t()
   def department_changeset(%__MODULE__{} = project, department_id) do
     project |> change() |> put_department(department_id)
+  end
+
+  @doc "Changeset for CMFT execution mode and configuration on a Project."
+  @spec cmft_changeset(t(), map()) :: Ecto.Changeset.t()
+  def cmft_changeset(%__MODULE__{} = project, attrs) do
+    project
+    |> cast(attrs, [:execution_mode, :cmft_config, :mcp_revision])
+    |> validate_inclusion(:execution_mode, ["cloud", "cmft"])
+    |> validate_number(:mcp_revision, greater_than_or_equal_to: 1)
+  end
+
+  @doc "Changeset binding (or unbinding, with nils) an existing Monoid workspace as CMFT runtime."
+  @spec cmft_workspace_changeset(t(), map()) :: Ecto.Changeset.t()
+  def cmft_workspace_changeset(%__MODULE__{} = project, attrs) do
+    project
+    |> cast(attrs, [:cmft_workspace_device_id, :cmft_workspace_mode, :mcp_revision])
+    |> validate_inclusion(:cmft_workspace_mode, ["workers_only", "full"])
+    |> validate_length(:cmft_workspace_device_id, min: 1, max: 255)
+    |> validate_workspace_binding()
+    |> check_constraint(:cmft_workspace_mode, name: :projects_cmft_workspace_mode_valid)
+    |> check_constraint(:cmft_workspace_device_id,
+      name: :projects_cmft_workspace_binding_complete
+    )
+  end
+
+  defp validate_workspace_binding(changeset) do
+    device = get_field(changeset, :cmft_workspace_device_id)
+    mode = get_field(changeset, :cmft_workspace_mode)
+
+    if is_nil(device) == is_nil(mode),
+      do: changeset,
+      else: add_error(changeset, :cmft_workspace_mode, "must be set together with the device")
   end
 
   defp reject_identity_update(%Ecto.Changeset{data: %{id: nil}} = changeset, _attrs, _field),

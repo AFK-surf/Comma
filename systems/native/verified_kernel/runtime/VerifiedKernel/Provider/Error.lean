@@ -40,6 +40,32 @@ private def overflowValue : Nat → Term → Bool
 
 def overflow (value : Term) : Bool := overflowValue 8 value
 
+private def thinkingSignatureText (text : String) : Bool :=
+  let text := text.toLower
+  text.contains "invalid `signature` in `thinking` block" ||
+    text.contains "invalid signature in thinking block" ||
+    text.contains "invalid `signature` in `redacted_thinking` block" ||
+    text.contains "invalid signature in redacted_thinking block" ||
+    (text.contains "thinking" && text.contains "signature" &&
+      text.contains "differs from when it was created")
+
+/-- Inspect Anthropic HTTP 400 error payloads for a rejected replayed thinking block signature. -/
+private def thinkingSignatureValue : Nat → Term → Bool
+  | 0, _ => false
+  | fuel + 1, value =>
+    match value with
+    | .binary raw =>
+      match Json.decode raw with
+      | some decoded => thinkingSignatureValue fuel decoded
+      | none => thinkingSignatureText (String.fromUTF8! raw)
+    | .map _ =>
+      ["error", "errors", "message", "reason", "details", "response"].any
+        (fun key => thinkingSignatureValue fuel (field value key))
+    | .list values => values.any (thinkingSignatureValue fuel)
+    | _ => false
+
+def thinkingSignatureInvalid (value : Term) : Bool := thinkingSignatureValue 8 value
+
 def base (provider category message : Term) (retryable := false) : Term :=
   obj [("type", b "llm_error"), ("provider", provider), ("category", category),
     ("message", message), ("retryable", Term.bool retryable)]
@@ -56,9 +82,12 @@ def transport (provider : Term) (reason : Term) : Term :=
 def http (provider status body : Term) : KernelM Term := do
   let retryable := match status with | .integer n => n == 408 || n == 429 || n ≥ 500 | _ => false
   let over := status != i 429 && status != i 401 && status != i 403 && overflow body
+  let thinkingSig := provider == b "anthropic" && status == i 400 && !over && thinkingSignatureInvalid body
   let category := if over then "context_overflow" else if retryable then "retryable_provider_error" else "permanent_provider_error"
   let message ← if over then pure (b "LLM provider rejected the request as over context") else cat [b "LLM provider returned HTTP ", status]
-  return .tuple [a "error", (base provider (b category) message (!over && retryable)).put (b "status") status |>.put (b "body") (preview body)]
+  let err := (base provider (b category) message (!over && retryable)).put (b "status") status |>.put (b "body") (preview body)
+  let err := if thinkingSig then err.put (b "reason") (b "thinking_signature_invalid") else err
+  return .tuple [a "error", err]
 
 def state (provider status details : Term) : KernelM Term := do
   if !member status ["incomplete", "failed", "cancelled", "expired"] then return nil

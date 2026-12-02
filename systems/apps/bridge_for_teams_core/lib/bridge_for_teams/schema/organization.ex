@@ -50,6 +50,12 @@ defmodule BridgeForTeams.Schema.Organization do
     # (`BridgeForTeams.TeamWorkspaceProjection`). Only that module advances
     # it, so it is not cast.
     field :team_projection_version, :integer, default: 0
+    # Task handoff switches (`BridgeForTeams.PersonalBridge`), both off by
+    # default: work may go from the organization to a member's linked personal
+    # Comma, and from a member's personal Comma to the organization's Agent
+    # Swarms. Only `handoff_policy_changeset/2` writes them.
+    field :allow_cft_to_personal, :boolean, default: false
+    field :allow_personal_to_cft, :boolean, default: false
 
     has_many :memberships, BridgeForTeams.Schema.OrgMembership, foreign_key: :org_id
     has_many :projects, BridgeForTeams.Schema.Project, foreign_key: :org_id
@@ -92,6 +98,14 @@ defmodule BridgeForTeams.Schema.Organization do
     |> unique_constraint(:slug)
     |> unique_constraint(:billing_account_id)
     |> unique_constraint(:salix_tenant_id)
+  end
+
+  @doc "Changeset for the task handoff switches (owner or admin, audited by the caller)."
+  @spec handoff_policy_changeset(t(), map()) :: Ecto.Changeset.t()
+  def handoff_policy_changeset(org, attrs) do
+    org
+    |> cast(attrs, [:allow_cft_to_personal, :allow_personal_to_cft])
+    |> validate_required([:allow_cft_to_personal, :allow_personal_to_cft])
   end
 
   defp reject_identity_update(%Ecto.Changeset{data: %{id: nil}} = changeset, _attrs, _field),

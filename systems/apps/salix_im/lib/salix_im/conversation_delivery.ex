@@ -19,7 +19,7 @@ defmodule SalixIM.ConversationDelivery do
   alias SalixIM.ProviderConnects
   alias SalixIM.{FeishuTaskCard, LarkTaskCard, SlackTaskCard}
   alias SalixIM.MessageRenderer.Surface
-  alias SalixStore.Ids
+  alias SalixStore.{Ids, PrincipalRef}
 
   @inline_task_ref_limit SalixIM.ConversationLimits.inline_task_ref_limit()
 
@@ -1456,6 +1456,11 @@ defmodule SalixIM.ConversationDelivery do
   # tla/salix/ScheduledTaskFailure.tla. Initial dry-run rolling compatibility
   # is modeled separately in tla/salix/ScheduledTaskDryRunUpgrade.tla.
   defp agent_trusted_origin(rec, source_id) do
+    source_provider =
+      if rec["source_actor_type"] != "user", do: get_in(rec, ["message_metadata", "provider"])
+
+    principal_ref = sealed_principal_ref(rec, source_provider)
+
     %{
       "provider" => "internal",
       "source_message_id" => source_id,
@@ -1466,6 +1471,7 @@ defmodule SalixIM.ConversationDelivery do
         if(rec["conversation_kind"] == "user_chat", do: rec["thread_root_message_id"]),
       "participant_id" => rec["participant_id"],
       "source_actor_type" => rec["source_actor_type"],
+      "owner_comma_interaction_v1" => if(rec["owner_comma_interaction_v1"] == true, do: true),
       # When the source Message entered its Conversation, sealed by the owner.
       "source_sent_at_ms" =>
         if(is_integer(rec["message_created_at"]), do: rec["message_created_at"]),
@@ -1473,10 +1479,11 @@ defmodule SalixIM.ConversationDelivery do
       # Agent sends from this turn carry it on (internal.send_message).
       "source_timezone" => source_timezone(rec),
       "agent_group_id" => rec["agent_group_id"],
-      "principal_ref" => sealed_principal_ref(rec),
+      "principal_ref" => principal_ref,
+      "source_provider" => if(principal_ref && principal_ref["connect_id"], do: source_provider),
       "task_schedule" => scheduled_task_invocation(rec),
       # Who commanded this message, sealed beside the identity it entered with.
-      "authority" => conversation_authority(rec)
+      "authority" => conversation_authority(principal_ref, source_provider)
     }
     |> Enum.reject(fn {_key, value} -> value in [nil, ""] end)
     |> Map.new()
@@ -1516,26 +1523,12 @@ defmodule SalixIM.ConversationDelivery do
 
   # A message with a sealed member principal is a person's command; any other
   # is data. Only the record in hand decides.
-  defp conversation_authority(rec) do
-    case rec |> sealed_principal_ref() |> ref_principal() do
-      nil -> %{"integrity" => "data"}
-      principal -> SalixAgent.Principal.command(principal)
-    end
-  end
-
-  defp ref_principal(%{"connect_id" => connect, "subject_id" => subject})
-       when is_binary(connect) and connect != "" and is_binary(subject) and subject != "",
-       do: encoded_principal({:provider_user, connect, subject})
-
-  defp ref_principal(%{"subject_id" => subject}) when is_binary(subject) and subject != "",
-    do: encoded_principal({:comma_user, subject})
-
-  defp ref_principal(_ref), do: nil
-
-  defp encoded_principal(principal) do
-    case SalixAgent.Principal.encode(principal) do
-      {:ok, encoded} -> encoded
-      :error -> nil
+  defp conversation_authority(ref, source_provider) do
+    with principal when not is_nil(principal) <- PrincipalRef.decode(ref, source_provider),
+         {:ok, encoded} <- SalixAgent.Principal.encode(principal) do
+      SalixAgent.Principal.command(encoded)
+    else
+      _ -> %{"integrity" => "data"}
     end
   end
 
@@ -1543,10 +1536,10 @@ defmodule SalixIM.ConversationDelivery do
   # identified provider app messages. Anonymous system, scheduled and
   # background activations do not manufacture a sender.
   # subject_id is the canonical source Message's user id, never its recipient.
-  defp sealed_principal_ref(rec) do
+  defp sealed_principal_ref(rec, source_provider) do
     ProviderPrincipalRef.seal(%{
       "source_actor_type" => rec["source_actor_type"],
-      "provider" => get_in(rec, ["message_metadata", "provider"]),
+      "provider" => source_provider,
       "group_id" => rec["agent_group_id"],
       "subject_id" => rec["source_user_id"],
       "provider_context" => rec["message_metadata"],

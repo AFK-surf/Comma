@@ -427,16 +427,16 @@ async function download(part: string, target: Target, k: string): Promise<string
   }
   const url = `${STORE}/${name}`;
   const started = Date.now();
-  let response: Response;
+  let result: { status: number; ok: boolean; bytes?: Buffer };
   try {
-    response = await fetchRetrying(url, 300_000);
+    result = await downloadBytesRetrying(url, 90_000);
   } catch (e) {
     log(`${part} ${target}: could not reach ${STORE} (${(e as Error).message})`);
     return null;
   }
-  if (response.status === 404) return null;
-  if (!response.ok) { log(`${part} ${target}: ${url} answered ${response.status}`); return null; }
-  const bytes = Buffer.from(await response.arrayBuffer());
+  if (result.status === 404) return null;
+  if (!result.ok || !result.bytes) { log(`${part} ${target}: ${url} answered ${result.status}`); return null; }
+  const bytes = result.bytes;
   const tgz = join(tmpdir(), `${name}.${process.pid}`);
   writeFileSync(tgz, bytes);
   try {
@@ -456,6 +456,31 @@ async function download(part: string, target: Target, k: string): Promise<string
 function keptDownload(name: string): string | undefined {
   const cache = process.env.COMMA_TOOL_CACHE;
   return cache ? join(cache, "station-native", name) : undefined;
+}
+
+/// GET and read the full body, retrying dropped connections, mid-body stalls/resets, or 5xx (up to 3 tries, 2 s apart).
+async function downloadBytesRetrying(
+  url: string,
+  timeoutMs: number
+): Promise<{ status: number; ok: boolean; bytes?: Buffer }> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const response = await fetch(url, { method: "GET", redirect: "follow", signal: AbortSignal.timeout(timeoutMs) });
+      if (response.status >= 500 && attempt < 3) {
+        await response.body?.cancel().catch(() => {});
+        log(`${url} answered ${response.status}; trying again`);
+      } else if (!response.ok) {
+        await response.body?.cancel().catch(() => {});
+        return { status: response.status, ok: false };
+      } else {
+        return { status: response.status, ok: true, bytes: Buffer.from(await response.arrayBuffer()) };
+      }
+    } catch (e) {
+      if (attempt === 3) throw e;
+      log(`${url}: ${(e as Error).message}; trying again`);
+    }
+    await new Promise((r) => setTimeout(r, 2_000));
+  }
 }
 
 /// fetch, again after a dropped connection or a 5xx (up to 3 tries, 2 s apart).

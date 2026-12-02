@@ -920,6 +920,9 @@ defmodule Comma.Conversations do
   def task_participant_statuses(stream_context) do
     worker_sessions_entries = Map.get(stream_context, :worker_sessions, [])
 
+    credits_availability =
+      maybe_check_task_credits_availability(stream_context, worker_sessions_entries)
+
     bound_worker =
       Enum.find_value(worker_sessions_entries, fn session ->
         if session.is_primary do
@@ -943,7 +946,9 @@ defmodule Comma.Conversations do
         match?(%{"activity" => %{"state" => "active"}, "wait" => %{}}, participant.status)
       end)
       |> Enum.flat_map(fn {_id, participant} ->
-        case public_participant_status(participant.status["activity"], participant) do
+        participant_ctx = put_credits_availability(participant, credits_availability)
+
+        case public_participant_status(participant.status["activity"], participant_ctx) do
           nil ->
             []
 
@@ -968,7 +973,7 @@ defmodule Comma.Conversations do
     worker_sessions =
       worker_sessions_entries
       |> Enum.take(6)
-      |> Enum.map(&public_worker_session/1)
+      |> Enum.map(&public_worker_session(&1, credits_availability))
 
     %{
       "type" => "task_participant_statuses",
@@ -985,12 +990,15 @@ defmodule Comma.Conversations do
     |> put_optional("run", stream_context[:task_run])
   end
 
-  defp public_worker_session(session) do
+  defp public_worker_session(session, credits_availability) do
     waiting? = match?(%{"activity" => %{"state" => "active"}, "wait" => %{}}, session.status)
 
     activity_status =
       if is_map(session.status) do
-        public_participant_status(session.status["activity"], session)
+        public_participant_status(
+          session.status["activity"],
+          put_credits_availability(session, credits_availability)
+        )
       end
 
     base =
@@ -1186,6 +1194,10 @@ defmodule Comma.Conversations do
              version
            ),
          {:ok, [task]} <- present_tasks(workspace, [conversation], user) do
+      if action in [:archive, :unarchive] do
+        Comma.Collaborations.notify_invited_changed(conversation_id)
+      end
+
       {:ok, task}
     else
       {:error, _} = error -> error
@@ -1209,9 +1221,7 @@ defmodule Comma.Conversations do
               workspace
 
             collab_group_id ->
-              workspace
-              |> Map.put("default_group_id", collab_group_id)
-              |> Map.put("home_group_id", workspace["default_group_id"])
+              Workspaces.scope_collaboration_group(workspace, collab_group_id)
           end
 
         with :ok <- Workspaces.group_session_scope(session, group_id, id),
@@ -1315,16 +1325,12 @@ defmodule Comma.Conversations do
   defp hosted_collaboration_tasks(_workspace, _user, _archive, _limit, _cursor), do: {[], false}
 
   defp hosted_collaboration_tasks_fallback(workspace, user, archive, limit, cursor, pairs) do
-    default_group_id = workspace["default_group_id"]
     decoded_cursor = decode_task_list_cursor(cursor)
 
     items =
       pairs
       |> Enum.flat_map(fn {collab_group_id, conversation_id} ->
-        collab_ws =
-          workspace
-          |> Map.put("default_group_id", collab_group_id)
-          |> Map.put("home_group_id", default_group_id)
+        collab_ws = Workspaces.scope_collaboration_group(workspace, collab_group_id)
 
         with {:ok, resolved} <- Comma.Salix.Client.impl().resolve_workspace_scope(collab_ws),
              {:ok, %{"kind" => "agent_task"} = salix_conv} <-
@@ -1343,16 +1349,11 @@ defmodule Comma.Conversations do
   end
 
   defp present_multi_group_tasks(workspace, salix_conversations, user, archive) do
-    home_group_id = workspace["default_group_id"]
-
     presented =
       for conversation <- salix_conversations,
-          conv_group_id =
-            conversation["group_id"] || conversation["agent_group_id"] || home_group_id,
-          conv_ws =
-            workspace
-            |> Map.put("default_group_id", conv_group_id)
-            |> Map.put("home_group_id", home_group_id),
+          conv_group_id = conversation["group_id"] || conversation["agent_group_id"],
+          is_binary(conv_group_id) and conv_group_id != "",
+          conv_ws = Workspaces.scope_collaboration_group(workspace, conv_group_id),
           binding = canonical_binding(conv_ws, conversation, user),
           archive_kept?(binding, archive),
           do: {binding, conversation}
@@ -1496,6 +1497,12 @@ defmodule Comma.Conversations do
             "conversation_id" => conversation_id,
             "initiator_kind" => "human"
           }
+        )
+      end
+
+      if status == "cancelled" do
+        Comma.Collaborations.notify_invited_changed(
+          ended["conversation_id"] || salix_conversation_id(binding)
         )
       end
 
@@ -2026,25 +2033,132 @@ defmodule Comma.Conversations do
       when state in ["active", "error", "stopped"] and is_binary(status) and
              is_number(updated_at) and is_binary(participant_id) and
              is_binary(conversation_id) do
-    %{
-      "type" => "participant_status",
-      "conversation_id" => conversation_id,
-      "participant_id" => participant_id,
-      "state" => state,
-      "status" => status,
-      "updated_at" => updated_at
-    }
-    |> put_public_participant_issue(activity)
-    |> put_public_issue_detail(activity)
-    |> put_public_working_provider(activity)
-    |> put_public_loop_wake(activity)
-    |> put_public_waiting(activity)
-    |> put_public_wait_tool(activity)
-    |> put_public_wait_started_at(activity)
-    |> put_public_working_conversations(activity, stream_context)
+    if stale_insufficient_credits?(activity, stream_context) do
+      %{
+        "type" => "participant_status",
+        "conversation_id" => conversation_id,
+        "participant_id" => participant_id,
+        "state" => "stopped",
+        "status" => "",
+        "updated_at" => updated_at
+      }
+    else
+      %{
+        "type" => "participant_status",
+        "conversation_id" => conversation_id,
+        "participant_id" => participant_id,
+        "state" => state,
+        "status" => status,
+        "updated_at" => updated_at
+      }
+      |> put_public_participant_issue(activity)
+      |> put_public_issue_detail(activity)
+      |> put_public_working_provider(activity)
+      |> put_public_loop_wake(activity)
+      |> put_public_waiting(activity)
+      |> put_public_wait_tool(activity)
+      |> put_public_wait_started_at(activity)
+      |> put_public_working_conversations(activity, stream_context)
+    end
   end
 
   def public_participant_status(_activity, _stream_context), do: nil
+
+  defp maybe_check_task_credits_availability(stream_context, worker_sessions_entries) do
+    keys =
+      (Enum.map(stream_context.task_participants, fn {_id, participant} ->
+         is_map(participant.status) && participant.status["activity"]
+       end) ++
+         Enum.map(worker_sessions_entries, fn session ->
+           is_map(session.status) && session.status["activity"]
+         end))
+      |> Enum.map(&insufficient_credits_recheck_key/1)
+      |> Enum.reject(&is_nil/1)
+      |> Enum.uniq()
+
+    existing = Map.get(stream_context, :credits_availability, %{})
+
+    Enum.reduce(keys, existing, fn key, acc ->
+      if Map.has_key?(acc, key) do
+        acc
+      else
+        {account_id, settlement} = key
+        Map.put(acc, key, credits_available_for_recheck?(account_id, settlement))
+      end
+    end)
+  end
+
+  defp put_credits_availability(context, availability)
+       when is_map(availability) and map_size(availability) > 0,
+       do: Map.put(context, :credits_availability, availability)
+
+  defp put_credits_availability(context, _availability), do: context
+
+  defp insufficient_credits_recheck_key(%{
+         "state" => "error",
+         "issue" => "insufficient_credits",
+         "issue_detail" => %{
+           "billing_account_id" => account_id,
+           "settlement" => settlement
+         }
+       })
+       when is_binary(account_id) and account_id != "" and
+              settlement in ["default", "deduct", "record"] do
+    {account_id, settlement}
+  end
+
+  defp insufficient_credits_recheck_key(_activity), do: nil
+
+  defp stale_insufficient_credits?(activity, stream_context) do
+    case insufficient_credits_recheck_key(activity) do
+      nil ->
+        false
+
+      {account_id, settlement} = key ->
+        case stream_context[:credits_availability] do
+          %{^key => available?} ->
+            available? == true
+
+          _ ->
+            credits_available_for_recheck?(account_id, settlement)
+        end
+    end
+  end
+
+  defp credits_available_for_recheck?(account_id, settlement)
+       when is_binary(account_id) and account_id != "" and
+              settlement in ["default", "deduct", "record"] do
+    request =
+      %{
+        billing_account_id: account_id,
+        resource_kind: :llm,
+        action: :start,
+        mode: :enforce,
+        estimated_credits: 1,
+        provider: "runtime",
+        sku: "llm",
+        surface: "comma",
+        source: "participant_status_recheck",
+        state: BillingCore.State.new()
+      }
+      |> maybe_put_recheck_settlement(settlement)
+
+    case BillingCore.FeeControl.authorize(request) do
+      {:ok, %{allowed?: true}} -> true
+      _ -> false
+    end
+  rescue
+    _ -> false
+  catch
+    :exit, _ -> false
+  end
+
+  defp credits_available_for_recheck?(_account_id, _settlement), do: false
+
+  defp maybe_put_recheck_settlement(request, settlement) when settlement in ["deduct", "record"],
+    do: Map.put(request, :settlement, settlement)
+
+  defp maybe_put_recheck_settlement(request, "default"), do: request
 
   defp put_public_working_provider(%{"state" => "active"} = public, %{
          "working_provider" => provider
@@ -2364,7 +2478,11 @@ defmodule Comma.Conversations do
         |> message_client_metadata(workspace, attrs)
         |> put_optional("locale", user["locale"]),
         attrs["reply_to_message_id"],
-        opts
+        Keyword.put(
+          opts,
+          :comma_owner_interaction,
+          match?(%{"id" => id, "restricted" => false} when is_binary(id), session)
+        )
       )
     end
   end
@@ -2392,6 +2510,7 @@ defmodule Comma.Conversations do
                  reply_to_message_id
                )
                |> put_server_requester_email(user)
+               |> Map.put(:comma_owner_interaction, opts[:comma_owner_interaction])
              ),
            message_id when is_binary(message_id) <- result["message_id"],
            true <- SalixStore.Ids.valid_message_id?(message_id) do

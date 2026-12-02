@@ -220,7 +220,9 @@ class TaskDock(private val shell: Shell, private val onState: (open: Boolean, ra
             // The window dispatched its insets before this chat existed; without them the composer sits on the gesture bar.
             ViewCompat.requestApplyInsets(screen.root)
             screen.setTopChrome(activity.dp(BAR_DP))
-            screen.onOpenTaskCard = { taskId, _ -> store.openTask(taskId) }
+            screen.onOpenTaskCard = { taskId, summary ->
+                store.openTask(taskId, summary?.groupId ?: screen.referencedTaskGroup(taskId) ?: store.task(taskId)?.groupId ?: taskGroup)
+            }
             screen.shareTitle = { task()?.title.orEmpty() }
             screen.bind()
             life.lifecycleScope.launch {
@@ -237,7 +239,7 @@ class TaskDock(private val shell: Shell, private val onState: (open: Boolean, ra
             }
             header.render()
             details.render()
-            if (group == null) activity.lifecycleScope.launch { details.load(id) }
+            if (group == null || isOwnTask(task())) activity.lifecycleScope.launch { details.load(id) }
         }
         if (visibility != VISIBLE) {
             visibility = VISIBLE
@@ -542,6 +544,9 @@ class TaskDock(private val shell: Shell, private val onState: (open: Boolean, ra
 
     private fun task(): TaskSummary? = taskId?.let(store::task)
 
+    private fun isOwnTask(task: TaskSummary?): Boolean =
+        task != null && (taskGroup == null || task.groupId == taskGroup || taskGroup == store.tasks.state.value.groupId)
+
     /** Close, title and status, and the Task's actions. Tapping the title opens the details; minimized, it raises. */
     private inner class Header : FrameLayout(activity) {
         private val close = GlassIconButton(activity, R.drawable.ic_action_close, activity.getString(R.string.task_close))
@@ -580,7 +585,7 @@ class TaskDock(private val shell: Shell, private val onState: (open: Boolean, ra
             close.setOnClickListener { close() }
             titleBlock.setOnClickListener {
                 if (progress < 0.5f) expand()
-                else if (task() != null && taskGroup == null) details.toggle(!details.open)
+                else if (isOwnTask(task())) details.toggle(!details.open)
             }
             more.setOnClickListener { anchor ->
                 val task = task() ?: return@setOnClickListener
@@ -605,13 +610,16 @@ class TaskDock(private val shell: Shell, private val onState: (open: Boolean, ra
             return false
         }
 
+        fun isOwnTask(task: TaskSummary?): Boolean = this@TaskDock.isOwnTask(task)
+
         fun render() {
             val task = task()
+            val ownTask = isOwnTask(task)
             title.text = task?.title?.ifBlank { null } ?: activity.getString(R.string.task_title_fallback)
-            status.isVisible = task != null && taskGroup == null
-            statusText.isVisible = task != null && taskGroup == null
-            chevron.isVisible = task != null && taskGroup == null
-            more.isVisible = task != null && taskGroup == null
+            status.isVisible = ownTask
+            statusText.isVisible = ownTask
+            chevron.isVisible = ownTask
+            more.isVisible = ownTask
             if (task != null) {
                 val bucket = task.bucket.takeIf { it != TaskStatusBucket.ARCHIVED } ?: TaskStatusBucket.IN_PROGRESS
                 status.setStatus(bucket, statusTint(activity, bucket))
@@ -831,6 +839,7 @@ class TaskDock(private val shell: Shell, private val onState: (open: Boolean, ra
             showGrabber(!show)
             outside.visibility = if (show) VISIBLE else GONE
             if (show) {
+                if (catalog == null && isOwnTask(task())) taskId?.let { id -> activity.lifecycleScope.launch { load(id) } }
                 render()
                 // Opening, the card drops down first and widens behind it; the rows come in with the growth.
                 axis(tallMotion, 1f, LEADING_STIFFNESS)
@@ -881,7 +890,7 @@ class TaskDock(private val shell: Shell, private val onState: (open: Boolean, ra
                 val name = bound.name.ifEmpty { activity.getString(R.string.task_details_worker) }
                 worker.addView(pill(workerAvatar(bound.vendor, name), name, chevron = true, forward = true).apply {
                     stateDescription = activity.getString(R.string.task_details_worker_steps)
-                    setOnClickListener { WorkerHistorySheet(activity, store, task.id, bound).show() }
+                    setOnClickListener { WorkerHistorySheet(activity, store, task.id, bound, task.groupId ?: taskGroup).show() }
                 })
             }
             if (hasMultiSessions) {
@@ -992,7 +1001,7 @@ class TaskDock(private val shell: Shell, private val onState: (open: Boolean, ra
 
         /** The Task's files; adding one stages it in this Task's draft. */
         private fun openFiles(task: TaskSummary) {
-            val calls = store.workspaceCalls() ?: return
+            val calls = store.workspaceCalls(task.groupId ?: taskGroup) ?: return
             val view = conversation?.view ?: return
             val model = surf.comma.android.tasks.files.TaskFilesModel(calls, task.id) { files -> view.attachConversationFiles(files) }
             surf.comma.android.tasks.files.TaskFilesSheet(activity, model) { view.state.value.attachments.size }.show()

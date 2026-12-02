@@ -246,14 +246,45 @@ defmodule SalixIM.TaskPlacement do
           {:ok, map()} | {:error, term()}
   def create_task_conversation(group_id, router_agent_id, attrs, trusted_context \\ %{})
       when is_map(attrs) do
+    do_create_task_conversation(
+      group_id,
+      router_agent_id,
+      attrs,
+      Map.take(trusted_context, [:requester_user_id]),
+      %{}
+    )
+  end
+
+  @doc "Create a Swarm request Task with its immutable source and member attribution."
+  def create_swarm_request_task_conversation(group_id, router_agent_id, attrs, %{
+        request_id: "srq_" <> _ = id,
+        bft_user_id: user
+      })
+      when is_map(attrs) and byte_size(id) in 5..64 and is_binary(user) and user != "" do
+    attrs =
+      attrs
+      |> Map.delete(:client_request_id)
+      |> Map.put("client_request_id", "swarm-request:" <> id)
+
+    do_create_task_conversation(group_id, router_agent_id, attrs, %{}, %{
+      swarm_task_request_id: id,
+      bft_user_id: user
+    })
+  end
+
+  def create_swarm_request_task_conversation(_group, _router, _attrs, _requester),
+    do: {:error, :invalid_swarm_request}
+
+  defp do_create_task_conversation(group_id, router_agent_id, attrs, scope_context, swarm_context) do
     attrs = Map.new(attrs, fn {key, value} -> {to_string(key), value} end)
     started = SystemsClock.monotonic_time(:millisecond)
 
     with false <- Enum.any?(~w(requester_user_id automatic_task_place), &Map.has_key?(attrs, &1)),
+         {:ok, attrs} <- SalixIM.TaskRequesterRefs.bind_swarm_request(attrs, swarm_context),
          {:ok, group} <- group(group_id),
          :ok <- router(group, router_agent_id),
          scope =
-           Map.merge(Map.take(trusted_context, [:requester_user_id]), %{
+           Map.merge(scope_context, %{
              tenant_id: group["tenant_id"],
              group_id: group_id,
              task_request_identity: attrs["client_request_id"]
@@ -979,6 +1010,17 @@ defmodule SalixIM.TaskPlacement do
         "Omit model to run the workspace's own default model, or give model {kind: runtime, provider} with " <>
         "a runtime it lists and a model id only from its list (a runtime listed with no model ids runs its " <>
         "default). Do not do this work with env.exec: a Monoid (still.fail) station runs no command. The Task was not made."
+
+  defp model_refusal(:model_not_served),
+    do:
+      "no enabled account of this workspace serves this model, so the Task would stop at its first round. " <>
+        "Choose a model agent.models lists, or its platform model when it lists one. The Task was not made."
+
+  defp model_refusal(:pay_per_use_required),
+    do:
+      "only pay-per-use API keys serve this model here. Set allow_paid true only after telling the user that " <>
+        "pay-per-use credentials will serve the Task, or choose a model a subscription serves (agent.models). " <>
+        "The Task was not made."
 
   defp model_refusal(reason),
     do: "model is not usable here: #{inspect(reason)}; check agent.models"

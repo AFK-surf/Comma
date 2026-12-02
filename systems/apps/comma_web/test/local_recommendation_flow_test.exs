@@ -2896,8 +2896,8 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
 
     assert {:ok,
             %{
-              "automatic_budget" => %{"remaining" => 17, "next_at" => nil},
-              "notification_budget" => %{"remaining" => 10, "next_at" => nil},
+              "automatic_budget" => %{"remaining" => 9, "next_at" => nil},
+              "notification_budget" => %{"remaining" => 5, "next_at" => nil},
               "sources" => sources
             }} = CommaWeb.Proactive.state(%{}, ctx)
 
@@ -3328,7 +3328,7 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
     # As on the owner's staging days: twenty automatic handoffs that the
     # Router kept quiet about, and ten notifications, spend the ordinary
     # pools through the production handoff and decision paths.
-    for i <- 1..20 do
+    for i <- 1..12 do
       key = SalixIM.MailInteraction.key("internal", "earlier-#{i}")
 
       assert {:ok, _} =
@@ -3354,7 +3354,7 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
                  "text" => "Earlier notice #{i}"
                })
 
-      decision = if i <= 10, do: "notify", else: "quiet"
+      decision = if i <= 5, do: "notify", else: "quiet"
 
       assert {:ok, _} =
                CommaWeb.Proactive.act(
@@ -3588,7 +3588,7 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
     }
 
     # Ordinary matters spend the ordinary handoff and notification pools.
-    for i <- 1..20 do
+    for i <- 1..12 do
       key = SalixIM.MailInteraction.key("internal", "earlier-#{i}")
 
       assert {:ok, _} =
@@ -3650,7 +3650,7 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
                router_ctx
              )
 
-    assert {:ok, %{"notification_budget" => %{"remaining" => 10}}} =
+    assert {:ok, %{"notification_budget" => %{"remaining" => 5}}} =
              CommaWeb.Proactive.state(%{}, router_ctx)
   end
 
@@ -3663,7 +3663,7 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
 
     # Both handoff pools, the reserve included, are spent through the
     # production handoff path.
-    for i <- 1..26 do
+    for i <- 1..18 do
       assert {:ok, _} =
                SalixIM.ConversationServer.mail_interaction(group, home, owner, ctx.agent_id, %{
                  "action" => "present",

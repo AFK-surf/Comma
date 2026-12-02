@@ -109,7 +109,8 @@ func inference(ctx context.Context, c Credential, op string, payload json.RawMes
 			if errors.As(err, &upstream) && upstream.StatusCode() >= 400 && upstream.StatusCode() <= 599 {
 				status = upstream.StatusCode()
 			}
-			observeSDKFailure(ctx, err, status)
+			class := sdkFailureClass(err)
+			observeSDKFailure(ctx, class, status)
 			code := "subscription_request_failed"
 			detail := strings.ToLower(err.Error())
 			for _, marker := range []string{"context_length_exceeded", "context_window_exceeded", "prompt is too long", "maximum context length"} {
@@ -118,7 +119,7 @@ func inference(ctx context.Context, c Credential, op string, payload json.RawMes
 					break
 				}
 			}
-			return &operationError{status, code}
+			return &subscriptionFailure{operationError{status, code}, class}
 		} else if in.Stream {
 			return &operationError{503, "upstream_stream_failed"}
 		}

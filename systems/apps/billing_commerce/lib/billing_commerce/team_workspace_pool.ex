@@ -10,9 +10,8 @@ defmodule BillingCommerce.TeamWorkspacePool do
   - `issued <= due` (TLA+ `StripeCredits.tla`): monthly windows and `planned`
     allocations are pre-created for a paid cycle, and `credit_grants` are only
     issued once `window.period_start <= now` with `grant.valid_from = window.period_start`.
-  - Zero-collision with Stripe/store payment attribution: pool `credit_grants`
-    never store `stripe_payment_intent_id` or `provider_payment_id` in columns
-    or `metadata`.
+  - Seat grants use payment attribution on the allocation. Prepaid grants can
+    carry their own Stripe PaymentIntent attribution in metadata.
   """
 
   require Logger
@@ -23,6 +22,61 @@ defmodule BillingCommerce.TeamWorkspacePool do
   @default_limit 50
   @max_limit 200
   @backfill_batch_size 100
+
+  @doc """
+  Issue a non-expiring grant to an organization's shared pool. The idempotency
+  key identifies one top-up within the pool. Pass the returned grant ID to
+  `Credits.payment_rights/1` to compensate that payment.
+  """
+  @spec issue_prepaid_topup_grant(map()) :: {:ok, map()} | {:error, term()}
+  def issue_prepaid_topup_grant(%{org_id: org_id, credits: credits, idempotency_key: key} = attrs)
+      when is_binary(org_id) and org_id != "" and is_integer(credits) and credits > 0 and
+             is_binary(key) and key != "" do
+    repo = attrs[:repo] || default_repo()
+
+    run_tx(repo, fn ->
+      org_account_id =
+        case Ecto.Adapters.SQL.query!(
+               repo,
+               """
+               SELECT id FROM billing_accounts
+               WHERE surface = 'bridge' AND product_owner_type = 'organization'
+                 AND product_owner_id = $1
+               FOR NO KEY UPDATE
+               """,
+               [org_id]
+             ).rows do
+          [[id]] -> id
+          [] -> TeamWorkspacePools.org_billing_account_id(org_id)
+        end
+
+      with {:ok, %{pool_billing_account_id: pool_id}} <-
+             TeamWorkspacePools.ensure_pool(org_id, org_account_id, repo: repo) do
+        lock_account!(repo, pool_id)
+        now = SystemsClock.utc_now()
+
+        with {:ok, grant} <-
+               Credits.issue_grant(%{
+                 repo: repo,
+                 billing_account_id: pool_id,
+                 credits: credits,
+                 valid_from: now,
+                 expires_at: nil,
+                 source_type: "team_workspace_pool_prepaid",
+                 source_id: attrs[:source_id] || key,
+                 source_event_id: attrs[:source_event_id],
+                 idempotency_key: "team_pool:prepaid:" <> key,
+                 metadata: attrs[:metadata] || %{},
+                 now: now
+               }) do
+          unless grant.idempotent, do: recompute_pool_balance!(repo, pool_id, now)
+          {:ok, grant}
+        end
+      end
+    end)
+  end
+
+  def issue_prepaid_topup_grant(_attrs), do: {:error, :invalid_prepaid_topup}
 
   @doc """
   Normalizes a cycle payment source into `{provider, payment_key}`.
@@ -951,36 +1005,7 @@ defmodule BillingCommerce.TeamWorkspacePool do
   end
 
   @doc false
-  def recompute_pool_balance!(repo, pool_billing_account_id, %DateTime{} = now) do
-    [[balance]] =
-      Ecto.Adapters.SQL.query!(
-        repo,
-        """
-        SELECT COALESCE(SUM(GREATEST(remaining_credits, 0)), 0)::bigint
-        FROM credit_grants
-        WHERE billing_account_id = $1
-          AND status = 'active'
-          AND valid_from <= $2
-          AND (expires_at IS NULL OR expires_at > $2)
-        """,
-        [pool_billing_account_id, now]
-      ).rows
-
-    balance_int = to_int(balance)
-
-    Ecto.Adapters.SQL.query!(
-      repo,
-      """
-      INSERT INTO credit_balances (billing_account_id, balance_credits, updated_at)
-      VALUES ($1, $2, now())
-      ON CONFLICT (billing_account_id)
-      DO UPDATE SET balance_credits = EXCLUDED.balance_credits, updated_at = now()
-      """,
-      [pool_billing_account_id, balance_int]
-    )
-
-    balance_int
-  end
+  defdelegate recompute_pool_balance!(repo, pool_id, now), to: TeamWorkspacePools
 
   defp materialize_due_allocation(repo, org_id, alloc_id, now) do
     org_ba_id = TeamWorkspacePools.org_billing_account_id(org_id)

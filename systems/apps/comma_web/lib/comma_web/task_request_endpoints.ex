@@ -31,7 +31,10 @@ defmodule CommaWeb.TaskRequestEndpoints do
   A chat app's user linking their Comma account (`Comma.ProviderUserLinks`):
 
     * `GET /v1/comma/provider-link-requests/:token`: which chat account a link
-      names; `POST …/:token/accept` links it to the caller.
+      names; `POST …/:token/accept` links it to the caller
+      (`CommaWeb.PrivateProviderLinks.accept/3`; `409 identity_conflict` when
+      the chat user's organization knows them as a member with another
+      account).
     * `GET /v1/comma/provider-links`, `DELETE …/:id`: the caller's links.
   """
 
@@ -93,6 +96,19 @@ defmodule CommaWeb.TaskRequestEndpoints do
   def decline(conn, workspace_id, request_id),
     do:
       run(conn, 200, &TaskRequests.decline_request(&1, &2, workspace_id, request_id, body(conn)))
+
+  @doc "The owner publishes the reply draft of a request from their organization's chat."
+  def publish_cft_reply(conn, workspace_id, request_id),
+    do:
+      run(
+        conn,
+        200,
+        &CommaWeb.CftPersonalReplies.publish(&1, &2, workspace_id, request_id, body(conn))
+      )
+
+  @doc "The owner keeps the reply draft of a request from their organization's chat."
+  def suppress_cft_reply(conn, workspace_id, request_id),
+    do: run(conn, 200, &CommaWeb.CftPersonalReplies.suppress(&1, &2, workspace_id, request_id))
 
   def sender_avatar(conn, workspace_id, request_id, avatar_id),
     do:
@@ -191,7 +207,7 @@ defmodule CommaWeb.TaskRequestEndpoints do
     do: run(conn, 200, &Comma.ProviderUserLinks.preview(&1, &2, token))
 
   def accept_link(conn, token),
-    do: run(conn, 200, &Comma.ProviderUserLinks.accept(&1, &2, token))
+    do: run(conn, 200, &CommaWeb.PrivateProviderLinks.accept(&1, &2, token))
 
   def links(conn) do
     run(conn, 200, fn user, session ->
@@ -219,6 +235,8 @@ defmodule CommaWeb.TaskRequestEndpoints do
       _ -> []
     end
   end
+
+  @cft_refusals Comma.CftPersonalHandoff.refusals()
 
   defp grant_json(grant) do
     case Map.pop(grant, "invite_token") do
@@ -261,6 +279,9 @@ defmodule CommaWeb.TaskRequestEndpoints do
 
   defp error(conn, :own_workspace), do: json(conn, 409, %{error: "own_workspace"})
 
+  # The chat user is an organization member whose own account this is not.
+  defp error(conn, :identity_conflict), do: json(conn, 409, %{error: "identity_conflict"})
+
   defp error(conn, reason)
        when reason in [
               :task_request_closed,
@@ -269,6 +290,20 @@ defmodule CommaWeb.TaskRequestEndpoints do
               :task_request_pending
             ],
        do: json(conn, 409, %{error: Atom.to_string(reason)})
+
+  defp error(conn, reason)
+       when reason in [
+              :cft_reply_not_pending,
+              :cft_reply_frozen,
+              :cft_reply_uncertain,
+              :cft_reply_in_flight,
+              :cft_reply_not_uncertain
+            ],
+       do: json(conn, 409, %{error: Atom.to_string(reason)})
+
+  # A live check of a request from an organization refused (`Comma.CftPersonalHandoff`).
+  defp error(conn, reason) when reason in @cft_refusals,
+    do: json(conn, 403, %{error: Atom.to_string(reason)})
 
   defp error(conn, reason)
        when reason in [:task_request_daily_limit, :task_request_pending_limit],

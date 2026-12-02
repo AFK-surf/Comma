@@ -14,7 +14,13 @@ struct InboxMarks: Equatable, Sendable {
 
     /// Hidden until the Task updates past the revision it was cleared at.
     func isCleared(_ task: TaskSummary) -> Bool {
-        cleared[task.id].map { Self.revision(of: task) <= $0 } ?? false
+        isCleared(id: task.id, revision: Self.revision(of: task))
+    }
+
+    /// Hidden until an Inbox entry (`task-request-sent:<id>`, `people-joined:<grantId>`) updates past the
+    /// revision (Unix milliseconds) it was cleared at, matching the desktop's `inboxDeleted` marks.
+    func isCleared(id: String, revision: Double) -> Bool {
+        cleared[id].map { revision <= $0 } ?? false
     }
 
     /// Marked unread by the member, or a Needs review Task not viewed since it last updated.

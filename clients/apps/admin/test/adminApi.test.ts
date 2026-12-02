@@ -1134,6 +1134,420 @@ describe("AdminApi", () => {
       _tag: "AdminResponseError",
     });
   });
+
+  it("reads every page of CMFT Swarms and pools so the 51st is reachable", async () => {
+    const requested: string[] = [];
+    const fetchMock = vi.fn(async (input: string) => {
+      const url = new URL(input);
+      requested.push(`${url.pathname}?${url.searchParams.toString()}`);
+      const offset = Number(url.searchParams.get("offset"));
+      const first = offset === 0;
+      const page = {
+        total: 51,
+        limit: 50,
+        offset,
+        has_more: first,
+      };
+      if (url.pathname === "/v1/comma/admin/cmft/projects") {
+        // The second page repeats the first page's last Swarm, as a shifted boundary would.
+        return jsonResponse({
+          ...page,
+          projects: first
+            ? cmftRange(1, 50).map(cmftPageProject)
+            : [cmftPageProject(50), cmftPageProject(51)],
+        });
+      }
+      return jsonResponse({
+        ...page,
+        pools: first ? cmftRange(1, 50).map(cmftPagePool) : [cmftPagePool(51)],
+      });
+    });
+    const api = createAdminApi({
+      baseUrl: "https://salix.example",
+      fetch: fetchMock,
+      sessionTransport: sessionTransport(),
+    });
+
+    const projects = await api.listCmftProjects();
+    expect(projects).toHaveLength(51);
+    expect(projects.at(-1)?.project_id).toBe("prj_51");
+    const { pools } = await api.listCmftPools();
+    expect(pools.map((item) => item.id)).toEqual(
+      cmftRange(1, 51).map((n) => `pool_${n}`)
+    );
+    expect(requested).toEqual([
+      "/v1/comma/admin/cmft/projects?limit=100&offset=0",
+      "/v1/comma/admin/cmft/projects?limit=100&offset=50",
+      "/v1/comma/admin/cmft/pools?limit=100&offset=0",
+      "/v1/comma/admin/cmft/pools?limit=100&offset=50",
+    ]);
+  });
+
+  it("stops reading CMFT pages after 20 when the server never ends the list", async () => {
+    const fetchMock = vi.fn(async (input: string) => {
+      const offset = Number(new URL(input).searchParams.get("offset"));
+      return jsonResponse({
+        has_more: true,
+        pools: [{ id: `pool_${offset}`, name: "Pool", provider: "anthropic" }],
+      });
+    });
+    const api = createAdminApi({
+      baseUrl: "https://salix.example",
+      fetch: fetchMock,
+      sessionTransport: sessionTransport(),
+    });
+
+    const { pools } = await api.listCmftPools();
+    expect(pools).toHaveLength(20);
+    expect(fetchMock).toHaveBeenCalledTimes(20);
+  });
+
+  it("calls the CMFT workspace endpoints with their exact confirmations", async () => {
+    const boundWorkspace = {
+      device_id: "dev_1",
+      mode: "full",
+      connected: true,
+      cmft_v2: true,
+      session_scoped_mcp: true,
+      name: "Design Studio",
+      ready: true,
+    };
+    const project = {
+      project_id: "prj_1",
+      project_name: "Design Swarm",
+      org_id: "org_1",
+      org_name: "Acme Engineering",
+      execution_mode: "cloud",
+      eligible_station_ids: [],
+      ready_for_cmft: true,
+      cmft_workspace: boundWorkspace,
+      sandboxes: [],
+    };
+    const requests: Array<{ method: string; path: string; body: unknown }> = [];
+    const fetchMock = vi.fn(async (input: string, init?: RequestInit) => {
+      const method = init?.method ?? "GET";
+      const path = new URL(input).pathname;
+      requests.push({
+        body:
+          typeof init?.body === "string"
+            ? (JSON.parse(init.body) as unknown)
+            : undefined,
+        method,
+        path,
+      });
+      if (path.endsWith("/workspaces")) {
+        return jsonResponse({
+          project_id: "prj_1",
+          execution_mode: "cloud",
+          ready_for_cmft: true,
+          bound: boundWorkspace,
+          workspaces: [
+            {
+              id: "dev_1",
+              name: "Design Studio",
+              workspace_id: "ws_1",
+              connected: true,
+              connected_at: "2026-12-01T01:00:00Z",
+              task_models: {},
+              workspace: {
+                name: "Design Studio",
+                emoji: null,
+                station: "studio-mac",
+                station_count: 1,
+              },
+              cmft_v2: true,
+              bound: true,
+            },
+          ],
+        });
+      }
+      if (path.endsWith("/connect_line")) {
+        return jsonResponse({ command: "comma https://salix.example cmt_token" }, 201);
+      }
+      return jsonResponse(project);
+    });
+    const api = createAdminApi({
+      baseUrl: "https://salix.example",
+      fetch: fetchMock,
+      sessionTransport: sessionTransport(),
+    });
+    const cmd = { idempotencyKey: "cmft:test:ws", reason: "Ops change" };
+
+    const list = await api.listCmftWorkspaces("prj_1");
+    expect(list.workspaces[0]).toMatchObject({
+      id: "dev_1",
+      bound: true,
+      cmft_v2: true,
+    });
+    expect(await api.createCmftWorkspaceConnectLine("prj_1", cmd)).toBe(
+      "comma https://salix.example cmt_token"
+    );
+    const bound = await api.bindCmftWorkspace(
+      "prj_1",
+      { deviceId: "dev_1", mode: "workers_only" },
+      cmd
+    );
+    expect(bound.cmft_workspace?.ready).toBe(true);
+    await api.setCmftWorkspaceMode("prj_1", "full", cmd);
+    await api.unbindCmftWorkspace("prj_1", cmd);
+
+    const root = "/v1/comma/admin/cmft/projects/prj_1";
+    expect(requests.map((r) => `${r.method} ${r.path}`)).toEqual([
+      `GET ${root}/workspaces`,
+      `POST ${root}/workspaces/connect_line`,
+      `PUT ${root}/workspace`,
+      `PUT ${root}/workspace/mode`,
+      `DELETE ${root}/workspace`,
+    ]);
+    const envelope = { idempotency_key: "cmft:test:ws", reason: "Ops change" };
+    expect(requests.slice(1).map((r) => r.body)).toEqual([
+      { ...envelope, confirmation: "cmft-create-workspace-connect-line:prj_1" },
+      {
+        ...envelope,
+        confirmation: "cmft-bind-workspace:prj_1",
+        device_id: "dev_1",
+        mode: "workers_only",
+      },
+      { ...envelope, confirmation: "cmft-set-workspace-mode:prj_1", mode: "full" },
+      { ...envelope, confirmation: "cmft-unbind-workspace:prj_1" },
+    ]);
+  });
+
+  it("calls the CMFT project, sandbox, pool, and account endpoints with an audit envelope", async () => {
+    const sampleSandbox = {
+      id: "sbx_1",
+      org_id: "org_1",
+      project_id: "prj_1",
+      salix_group_id: "grp_1",
+      sandbox_name: "cmft-core-1a2b",
+      image: "ghcr.io/example/cmft:latest",
+      size: "standard",
+      state: "running",
+      desired_state: "running",
+      station_id: "st_1",
+      station_online: true,
+      enabled_accounts_count: 1,
+      eligible: true,
+      profile_revision: 3,
+      applied_profile_revision: 3,
+      profile_sync_error: null,
+      last_l4es_state: "running",
+      last_error: null,
+      last_synced_at: "2026-12-01T02:00:00Z",
+      created_at: "2026-12-01T01:00:00Z",
+      updated_at: "2026-12-01T02:00:00Z",
+    };
+    const sampleProject = {
+      project_id: "prj_1",
+      project_name: "Core Swarm",
+      project_slug: "core",
+      org_id: "org_1",
+      org_name: "Acme Corp",
+      org_slug: "acme",
+      salix_tenant_id: "ten_1",
+      salix_group_id: "grp_1",
+      execution_mode: "cmft",
+      cmft_config: {},
+      mcp_revision: 2,
+      eligible_station_ids: ["st_1"],
+      ready_for_cmft: true,
+      sandboxes: [sampleSandbox],
+    };
+    const sampleAccount = {
+      id: "acct_1",
+      pool_id: "pool_1",
+      sandbox_id: "sbx_1",
+      sandbox_name: "cmft-core-1a2b",
+      project_id: "prj_1",
+      station_id: "st_1",
+      label: "team1@example.com",
+      provider: "anthropic",
+      auth_kind: "oauth_token",
+      credential_fingerprint: "9f2a",
+      enabled: true,
+      quota: { state: "ok", windows: [{ label: "5 hours", usedPercent: 40 }] },
+      last_error: null,
+      rate_limit_until_ms: null,
+      last_reported_at: "2026-12-01T02:00:00Z",
+      metadata: {},
+      created_at: "2026-12-01T01:00:00Z",
+      updated_at: "2026-12-01T02:00:00Z",
+    };
+    const samplePool = {
+      id: "pool_1",
+      name: "Claude Max Pool",
+      provider: "anthropic",
+      description: null,
+      metadata: {},
+      created_at: "2026-12-01T01:00:00Z",
+      updated_at: "2026-12-01T02:00:00Z",
+    };
+
+    const requests: Array<{ method: string; url: string; body: unknown }> = [];
+    const fetchMock = vi.fn(async (input: string, init?: RequestInit) => {
+      const method = init?.method ?? "GET";
+      const body =
+        typeof init?.body === "string" ? (JSON.parse(init.body) as unknown) : undefined;
+      requests.push({ body, method, url: input });
+      const path = new URL(input).pathname;
+
+      if (path === "/v1/comma/admin/cmft/projects") {
+        return jsonResponse({ projects: [sampleProject] });
+      }
+      if (path.startsWith("/v1/comma/admin/cmft/projects/prj_1/sandboxes")) {
+        return jsonResponse(sampleSandbox, 201);
+      }
+      if (path.startsWith("/v1/comma/admin/cmft/projects/prj_1")) {
+        return jsonResponse(sampleProject);
+      }
+      if (path.startsWith("/v1/comma/admin/cmft/sandboxes/")) {
+        return jsonResponse(sampleSandbox);
+      }
+      if (path === "/v1/comma/admin/cmft/pools" && method === "GET") {
+        return jsonResponse({
+          pools: [
+            {
+              ...samplePool,
+              accounts: [
+                sampleAccount,
+                { ...sampleAccount, id: "acct_2", quota: {} },
+                {
+                  ...sampleAccount,
+                  id: "acct_3",
+                  quota: { windows: [{ used_pct: 5 }] },
+                },
+              ],
+              account_count: 3,
+              assigned_count: 3,
+            },
+          ],
+        });
+      }
+      if (path === "/v1/comma/admin/cmft/pools") {
+        return jsonResponse(samplePool, 201);
+      }
+      if (path === "/v1/comma/admin/cmft/pools/pool_1/accounts") {
+        return jsonResponse(sampleAccount, 201);
+      }
+      if (path.endsWith("/refresh")) {
+        return jsonResponse({
+          account_id: "acct_1",
+          station_id: "st_1",
+          requested: true,
+        });
+      }
+      if (method === "DELETE") {
+        return jsonResponse({ ok: true });
+      }
+      if (path.startsWith("/v1/comma/admin/cmft/accounts/acct_1")) {
+        return jsonResponse(sampleAccount);
+      }
+      return jsonResponse({ error: "unexpected" }, 404);
+    });
+
+    const api = createAdminApi({
+      baseUrl: "https://salix.example",
+      fetch: fetchMock,
+      sessionTransport: sessionTransport(),
+    });
+    const cmd = { idempotencyKey: "cmft:test:0001", reason: "Ops change" };
+
+    const projects = await api.listCmftProjects({ orgId: "org_1" });
+    expect(projects[0]?.sandboxes[0]?.eligible).toBe(true);
+    await api.getCmftProject("prj_1");
+    await api.setCmftProjectMode("prj_1", { executionMode: "cmft", force: true }, cmd);
+    await api.createCmftSandbox("prj_1", { size: "large" }, cmd);
+    await api.controlCmftSandbox("sbx_1", "restart", cmd);
+    await api.deleteCmftSandbox("sbx_1", cmd);
+
+    const { accounts, pools } = await api.listCmftPools();
+    expect(pools).toEqual([
+      expect.objectContaining({ id: "pool_1", account_count: 3 }),
+    ]);
+    expect(pools[0]).not.toHaveProperty("accounts");
+    // A report the client cannot read, or an empty one, shows as "not checked" rather than failing the list.
+    expect(accounts.map((account) => account.quota?.windows?.[0]?.usedPercent)).toEqual(
+      [40, undefined, undefined]
+    );
+    expect(accounts[1]).not.toHaveProperty("quota");
+
+    await api.createCmftPool({ name: "Claude Max Pool", provider: "anthropic" }, cmd);
+    await api.deleteCmftPool("pool_1", cmd);
+    await api.createCmftAccount(
+      "pool_1",
+      {
+        authKind: "oauth_token",
+        credential: "oauth-secret",
+        label: "team1@example.com",
+        provider: "anthropic",
+        sandboxId: "sbx_1",
+      },
+      cmd
+    );
+    await api.updateCmftAccount("acct_1", { enabled: false }, cmd);
+    await api.assignCmftAccount("acct_1", null, cmd);
+    expect(await api.refreshCmftAccount("acct_1", cmd)).toEqual({
+      account_id: "acct_1",
+      station_id: "st_1",
+      requested: true,
+    });
+    await api.deleteCmftAccount("acct_1", cmd);
+
+    expect(requests.map((r) => `${r.method} ${r.url}`)).toEqual([
+      "GET https://salix.example/v1/comma/admin/cmft/projects?limit=100&offset=0&org_id=org_1",
+      "GET https://salix.example/v1/comma/admin/cmft/projects/prj_1",
+      "PUT https://salix.example/v1/comma/admin/cmft/projects/prj_1/mode",
+      "POST https://salix.example/v1/comma/admin/cmft/projects/prj_1/sandboxes",
+      "POST https://salix.example/v1/comma/admin/cmft/sandboxes/sbx_1/restart",
+      "DELETE https://salix.example/v1/comma/admin/cmft/sandboxes/sbx_1",
+      "GET https://salix.example/v1/comma/admin/cmft/pools?limit=100&offset=0",
+      "POST https://salix.example/v1/comma/admin/cmft/pools",
+      "DELETE https://salix.example/v1/comma/admin/cmft/pools/pool_1",
+      "POST https://salix.example/v1/comma/admin/cmft/pools/pool_1/accounts",
+      "PATCH https://salix.example/v1/comma/admin/cmft/accounts/acct_1",
+      "PUT https://salix.example/v1/comma/admin/cmft/accounts/acct_1/assign",
+      "POST https://salix.example/v1/comma/admin/cmft/accounts/acct_1/refresh",
+      "DELETE https://salix.example/v1/comma/admin/cmft/accounts/acct_1",
+    ]);
+    // Each command names its exact target, the server's expected confirmation for the audited command.
+    expect(requests.filter((r) => r.method !== "GET").map((r) => r.body)).toEqual([
+      {
+        confirmation: "cmft-set-project-mode:prj_1",
+        execution_mode: "cmft",
+        force: true,
+        idempotency_key: "cmft:test:0001",
+        reason: "Ops change",
+      },
+      expect.objectContaining({
+        confirmation: "cmft-create-sandbox:prj_1",
+        size: "large",
+      }),
+      expect.objectContaining({ confirmation: "cmft-restart-sandbox:sbx_1" }),
+      expect.objectContaining({ confirmation: "cmft-delete-sandbox:sbx_1" }),
+      expect.objectContaining({
+        confirmation: "cmft-create-pool",
+        name: "Claude Max Pool",
+        provider: "anthropic",
+      }),
+      expect.objectContaining({ confirmation: "cmft-delete-pool:pool_1" }),
+      expect.objectContaining({
+        auth_kind: "oauth_token",
+        confirmation: "cmft-add-account:pool_1",
+        credential: "oauth-secret",
+        sandbox_id: "sbx_1",
+      }),
+      expect.objectContaining({
+        confirmation: "cmft-update-account:acct_1",
+        enabled: false,
+      }),
+      expect.objectContaining({
+        confirmation: "cmft-assign-account:acct_1",
+        sandbox_id: null,
+      }),
+      expect.objectContaining({ confirmation: "cmft-refresh-account:acct_1" }),
+      expect.objectContaining({ confirmation: "cmft-delete-account:acct_1" }),
+    ]);
+  });
 });
 
 const sessionId = "11111111-1111-4111-8111-111111111111";
@@ -1233,3 +1647,22 @@ function createAdminApi(options: {
 function sessionTransport(refused: (status: 401 | 409) => void = vi.fn()) {
   return { refused };
 }
+
+const cmftPageProject = (n: number) => ({
+  project_id: `prj_${n}`,
+  project_name: `Swarm ${n}`,
+  org_id: "org_1",
+  org_name: "Acme Corp",
+  execution_mode: "cloud",
+  eligible_station_ids: [],
+  ready_for_cmft: false,
+  sandboxes: [],
+});
+const cmftPagePool = (n: number) => ({
+  id: `pool_${n}`,
+  name: `Pool ${n}`,
+  provider: "anthropic",
+  accounts: [],
+});
+const cmftRange = (from: number, to: number) =>
+  Array.from({ length: to - from + 1 }, (_, i) => from + i);

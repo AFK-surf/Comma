@@ -4,15 +4,19 @@ import {
   type McpServer,
   type OrganizationMcpServer,
 } from "@comma/core-client";
-import { Badge, type BadgeColor } from "@comma/ui/components/Badge";
+import { settingsCompactButtonClassName } from "@comma/ui/components/settings-panel";
+import type { BadgeColor } from "@comma/ui/components/Badge";
 import { Button } from "@comma/ui/components/Button";
 import { Dialog } from "@comma/ui/components/dialog";
-import { MoreHorizontalIcon } from "@comma/ui/components/icons";
-import type { SettingsCategoryDefinition } from "@comma/ui/components/settings";
 import {
-  SettingsControlView,
-  type SettingsPanelItem,
-  type SettingsPanelSection,
+  CubeIcon,
+  MoreHorizontalIcon,
+  PlusSmallIcon,
+} from "@comma/ui/components/icons";
+import type { SettingsCategoryDefinition } from "@comma/ui/components/settings";
+import type {
+  SettingsPanelItem,
+  SettingsPanelSection,
 } from "@comma/ui/components/settings-panel";
 import { useEffect, useRef, useState } from "react";
 import { openNativePlatformExternalUrl } from "../../nativePlatformActions";
@@ -49,6 +53,17 @@ function forbidden(reason: unknown): boolean {
   );
 }
 
+/** The address's host, for a row; the whole address where it does not parse. */
+function hostOf(url: string): string {
+  try {
+    return new URL(url).host || url;
+  } catch {
+    return url;
+  }
+}
+
+const cubeIcon = <CubeIcon className="text-fg-tertiary" />;
+
 type Operation = "mcpServer.bind" | "mcpServer.connect" | "mcpServer.remove";
 type DefinitionDialog =
   | { kind: "add" }
@@ -67,19 +82,23 @@ export function useTeamSettingsMcpTab(
     active && overview ? { topic: "mcpServers", workspace } : null
   );
   const [dialog, setDialog] = useState<DefinitionDialog>();
-  const [pending, setPending] = useState(false);
-  const pendingRequest = useRef<symbol | undefined>(undefined);
+  // One operation at a time per row; the other rows stay live.
+  const [pending, setPending] = useState<ReadonlyMap<string, Operation>>(
+    () => new Map()
+  );
+  const pendingRequests = useRef(new Map<string, symbol>());
   const [failure, setFailure] = useState<{ id: string; message: string }>();
   useEffect(() => {
     setDialog(undefined);
     setFailure(undefined);
   }, [active, workspace]);
   useEffect(() => {
-    pendingRequest.current = undefined;
-    setPending(false);
+    pendingRequests.current = new Map();
+    setPending(new Map());
   }, [workspace]);
 
   const base = {
+    compact: true,
     id: teamCategoryIds.mcp,
     icon: "team-mcp" as const,
     label: m.team_settings_mcp(),
@@ -94,32 +113,46 @@ export function useTeamSettingsMcpTab(
     itemId: string,
     fallback: string
   ) => {
-    if (pendingRequest.current) return;
+    const requests = pendingRequests.current;
+    if (requests.has(itemId)) return;
     const request = Symbol();
-    pendingRequest.current = request;
-    setPending(true);
-    setFailure(undefined);
+    requests.set(itemId, request);
+    setPending((current) => new Map(current).set(itemId, operation));
+    setFailure((current) => (current?.id === itemId ? undefined : current));
     void call(operation, { workspace, server: server.id })
       .then(async (answer) => {
         if (answer?.authorizationUrl)
           await openNativePlatformExternalUrl(answer.authorizationUrl);
       })
       .catch((reason: unknown) => {
-        if (pendingRequest.current !== request) return;
+        // A request of a workspace no longer shown answers into nothing.
+        if (pendingRequests.current.get(itemId) !== request) return;
         setFailure({
           id: itemId,
           message: forbidden(reason) ? m.plugins_error_forbidden() : fallback,
         });
       })
       .finally(() => {
-        if (pendingRequest.current !== request) return;
-        pendingRequest.current = undefined;
-        setPending(false);
+        if (pendingRequests.current.get(itemId) !== request) return;
+        pendingRequests.current.delete(itemId);
+        setPending((current) => {
+          const next = new Map(current);
+          next.delete(itemId);
+          return next;
+        });
       });
   };
 
   const rowError = (id: string) =>
     failure?.id === id ? { errorMessage: failure.message } : {};
+  const busyStatus = (operation: Operation) => ({
+    label:
+      operation === "mcpServer.remove"
+        ? m.team_settings_mcp_disconnecting()
+        : m.plugins_mcp_connecting(),
+    color: "gray" as const,
+    loading: true,
+  });
   const count = (n: number) => formatCount(locale, n);
   const closeDialog = () =>
     setDialog((current) => (current === dialog ? undefined : current));
@@ -129,6 +162,7 @@ export function useTeamSettingsMcpTab(
   const unavailable = servers == null && !!value?.error;
   const orgItems: SettingsPanelItem[] = (organization ?? []).map((server) => {
     const id = `team.mcp.org.${server.id}`;
+    const busy = pending.get(id);
     const remote =
       !!server.url &&
       (server.transport === "streamable-http" || server.transport === "sse");
@@ -143,8 +177,14 @@ export function useTeamSettingsMcpTab(
     return {
       id,
       title: server.name,
-      ...(server.url ? { description: server.url } : {}),
+      icon: cubeIcon,
+      ...(server.url ? { description: hostOf(server.url) } : {}),
       density: "dense",
+      status: busy
+        ? busyStatus(busy)
+        : server.bound
+          ? { label: m.team_settings_mcp_enabled(), color: "success" }
+          : { label: m.team_settings_mcp_not_enabled(), color: "gray" },
       ...rowError(id),
       ...(canManage
         ? {
@@ -152,9 +192,10 @@ export function useTeamSettingsMcpTab(
               ? {
                   controlLeading: (
                     <Button
+                      className={settingsCompactButtonClassName}
                       hierarchy="secondary-gray"
                       size="sm"
-                      isDisabled={pending}
+                      isDisabled={!!busy}
                       onPress={enable}
                     >
                       {m.team_settings_mcp_enable()}
@@ -166,14 +207,17 @@ export function useTeamSettingsMcpTab(
               type: "menu",
               icon: <MoreHorizontalIcon />,
               label: m.team_settings_mcp_definition_actions({ name: server.name }),
-              disabled: pending,
+              disabled: !!busy,
               items: [
-                {
-                  id: "edit",
-                  label: m.settings_system_prompt_edit(),
-                  disabled: !remote,
-                  onPress: () => setDialog({ kind: "edit", server }),
-                },
+                ...(remote
+                  ? [
+                      {
+                        id: "edit",
+                        label: m.team_settings_mcp_edit(),
+                        onPress: () => setDialog({ kind: "edit", server }),
+                      },
+                    ]
+                  : []),
                 {
                   id: "delete",
                   label: m.team_settings_mcp_delete(),
@@ -188,7 +232,7 @@ export function useTeamSettingsMcpTab(
               control: {
                 type: "button",
                 label: m.team_settings_mcp_enable(),
-                disabled: pending,
+                disabled: !!busy,
                 onPress: enable,
               },
             }
@@ -197,6 +241,7 @@ export function useTeamSettingsMcpTab(
   });
   const connectionItems: SettingsPanelItem[] = (servers ?? []).map((server) => {
     const id = `team.mcp.connection.${server.id}`;
+    const busy = pending.get(id);
     const disconnect = () =>
       run(
         "mcpServer.remove",
@@ -211,71 +256,47 @@ export function useTeamSettingsMcpTab(
         id,
         m.plugins_mcp_reconnect_failed({ name: server.name })
       );
-    const status = serverStatus(m, server.status);
     return {
       id,
       title: server.name,
+      icon: cubeIcon,
       density: "dense",
-      description: m.team_settings_mcp_tools({ count: count(server.tools) }),
+      // The tool count says something only once the server answers.
+      ...(server.status === "connected"
+        ? { description: m.team_settings_mcp_tools({ count: count(server.tools) }) }
+        : {}),
+      status: busy ? busyStatus(busy) : serverStatus(m, server.status),
       ...rowError(id),
       ...(server.status === "connected"
-        ? {
-            status,
-            control: {
-              type: "button",
-              label: m.team_settings_mcp_disconnect(),
-              disabled: pending,
-              onPress: disconnect,
-            },
-          }
+        ? {}
         : {
-            control: {
-              type: "custom",
-              content: (
-                <div className="flex min-w-0 flex-wrap items-center gap-md">
-                  <Badge
-                    className="border-0 bg-transparent p-0 font-normal text-tertiary"
-                    color={status.color}
-                    data-slot="settings-status"
-                    dot
-                    size="sm"
-                  >
-                    {status.label}
-                  </Badge>
-                  <div className="flex items-center gap-md">
-                    <Button
-                      hierarchy="secondary-gray"
-                      size="sm"
-                      isDisabled={pending}
-                      onPress={reconnect}
-                    >
-                      {server.status === "needs_authorization"
-                        ? m.plugins_mcp_sign_in()
-                        : m.plugins_mcp_reconnect()}
-                    </Button>
-                    <SettingsControlView
-                      label={server.name}
-                      control={{
-                        type: "menu",
-                        label: m.team_settings_mcp_connection_actions({
-                          name: server.name,
-                        }),
-                        icon: <MoreHorizontalIcon />,
-                        disabled: pending,
-                        items: [
-                          {
-                            id: "disconnect",
-                            label: m.team_settings_mcp_disconnect(),
-                            onPress: disconnect,
-                          },
-                        ],
-                      }}
-                    />
-                  </div>
-                </div>
-              ),
-            },
+            controlLeading: (
+              <Button
+                className={settingsCompactButtonClassName}
+                hierarchy="secondary-gray"
+                size="sm"
+                isDisabled={!!busy}
+                onPress={reconnect}
+              >
+                {server.status === "needs_authorization"
+                  ? m.plugins_mcp_sign_in()
+                  : m.plugins_mcp_reconnect()}
+              </Button>
+            ),
           }),
+      control: {
+        type: "menu",
+        icon: <MoreHorizontalIcon />,
+        label: m.team_settings_mcp_connection_actions({ name: server.name }),
+        disabled: !!busy,
+        items: [
+          {
+            id: "disconnect",
+            label: m.team_settings_mcp_disconnect(),
+            onPress: disconnect,
+          },
+        ],
+      },
     };
   });
 
@@ -289,55 +310,67 @@ export function useTeamSettingsMcpTab(
         void call("mcpServers.refresh", { workspace }).catch(() => undefined),
     },
   };
-  const sections: SettingsPanelSection[] = [
-    {
-      id: "team.mcp.organization",
-      title: m.team_settings_mcp_organization(),
-      ...(canManage && organization
-        ? {
-            titleAction: (
-              <Button
-                hierarchy="secondary-gray"
-                size="sm"
-                isDisabled={pending}
-                onPress={() => setDialog({ kind: "add" })}
-              >
-                {m.team_settings_mcp_add_organization()}
-              </Button>
-            ),
-          }
-        : {}),
-      items: orgItems.length
-        ? orgItems
-        : [
-            {
-              id: "team.mcp.org-state",
-              title: loading
-                ? m.team_settings_loading()
-                : organization
-                  ? m.team_settings_mcp_organization_empty()
-                  : m.team_settings_unavailable(),
-            },
-          ],
-      ...(organization && !canManage
-        ? { description: m.team_settings_mcp_organization_read_only() }
-        : {}),
-    },
-    {
-      id: "team.mcp.workspace",
-      title: m.team_settings_mcp_workspace(),
-      items: loading
-        ? [{ id: "team.mcp.loading", title: m.team_settings_loading() }]
-        : unavailable
-          ? [retry]
-          : [
+  // One row for the whole page until the first read lands, or why it did not.
+  const sections: SettingsPanelSection[] =
+    loading || unavailable
+      ? [
+          {
+            id: "team.mcp.state",
+            title: "",
+            items: [
+              loading
+                ? {
+                    id: "team.mcp.loading",
+                    title: m.team_settings_mcp_loading(),
+                    status: { label: m.common_loading(), color: "gray", loading: true },
+                  }
+                : retry,
+            ],
+          },
+        ]
+      : [
+          ...(organization
+            ? [
+                {
+                  id: "team.mcp.organization",
+                  title: m.team_settings_mcp_organization(),
+                  ...(canManage
+                    ? {
+                        titleAction: (
+                          <Button
+                            hierarchy="secondary-gray"
+                            className={settingsCompactButtonClassName}
+                            iconLeading={<PlusSmallIcon />}
+                            size="sm"
+                            onPress={() => setDialog({ kind: "add" })}
+                          >
+                            {m.team_settings_mcp_add_server()}
+                          </Button>
+                        ),
+                      }
+                    : { description: m.team_settings_mcp_organization_read_only() }),
+                  items: orgItems.length
+                    ? orgItems
+                    : [
+                        {
+                          id: "team.mcp.org-state",
+                          title: m.team_settings_mcp_organization_empty(),
+                        },
+                      ],
+                },
+              ]
+            : []),
+          {
+            id: "team.mcp.workspace",
+            title: m.team_settings_mcp_workspace(),
+            items: [
               ...(connectionItems.length
                 ? connectionItems
                 : [{ id: "team.mcp.none", title: m.team_settings_mcp_none() }]),
               ...(value?.error ? [retry] : []),
             ],
-    },
-  ];
+          },
+        ];
 
   let overlay;
   if (canManage && dialog) {
@@ -353,6 +386,7 @@ export function useTeamSettingsMcpTab(
             organization={{
               title: m.team_settings_mcp_add_organization(),
               description: m.team_settings_mcp_add_organization_description(),
+              submitLabel: m.team_settings_mcp_add(),
               errorMessage: definitionError,
             }}
           />
@@ -372,7 +406,7 @@ export function useTeamSettingsMcpTab(
             nameLabel={m.team_settings_name()}
             transportLabel={m.team_settings_mcp_transport()}
             submitLabel={m.settings_profile_save()}
-            pendingLabel={m.team_settings_loading()}
+            pendingLabel={m.team_settings_mcp_saving()}
             onClose={closeDialog}
             onSave={(fields) =>
               call("mcpServer.editDefinition", {
@@ -393,7 +427,8 @@ export function useTeamSettingsMcpTab(
             key={`${workspace}:${dialog.server.id}`}
             m={m}
             name={dialog.server.name}
-            connections={count(dialog.server.bound_groups_count)}
+            connections={dialog.server.bound_groups_count}
+            count={count(dialog.server.bound_groups_count)}
             onClose={closeDialog}
             onDelete={() =>
               call("mcpServer.removeDefinition", {
@@ -417,13 +452,15 @@ function DeleteOrganizationMcpDialog({
   m,
   name,
   connections,
+  count,
   onClose,
   onDelete,
   errorMessage,
 }: {
   m: Messages;
   name: string;
-  connections: string;
+  connections: number;
+  count: string;
   onClose(): void;
   onDelete(): Promise<null>;
   errorMessage(reason: unknown): string;
@@ -444,7 +481,6 @@ function DeleteOrganizationMcpDialog({
       isOpen
       isDismissable={!pending}
       title={m.team_settings_mcp_delete_organization()}
-      description={m.team_settings_mcp_delete_organization_description()}
       onOpenChange={(open) => {
         if (!open && !pending) onClose();
       }}
@@ -456,7 +492,7 @@ function DeleteOrganizationMcpDialog({
           onPress: onClose,
         },
         {
-          label: m.team_settings_mcp_delete(),
+          label: m.team_settings_mcp_delete_confirm(),
           hierarchy: "destructive",
           disabled: pending,
           onPress: remove,
@@ -464,12 +500,13 @@ function DeleteOrganizationMcpDialog({
       ]}
     >
       <div className="flex w-full flex-col gap-sm" aria-busy={pending}>
-        <div className="flex flex-col gap-xxs rounded-lg bg-secondary px-lg py-md">
-          <p className="m-0 break-words text-sm font-medium text-primary">{name}</p>
-          <p className="m-0 text-xs text-tertiary tabular-nums">
-            {m.team_settings_mcp_bound_workspaces({ count: connections })}
-          </p>
-        </div>
+        <p className="m-0 break-words text-sm text-secondary">
+          {connections === 0
+            ? m.team_settings_mcp_delete_unused({ name })
+            : connections === 1
+              ? m.team_settings_mcp_delete_used_one({ name })
+              : m.team_settings_mcp_delete_used({ name, count })}
+        </p>
         {failure ? (
           <p className="m-0 text-sm text-error-primary" role="alert">
             {failure}

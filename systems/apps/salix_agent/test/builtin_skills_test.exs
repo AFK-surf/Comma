@@ -186,6 +186,22 @@ defmodule SalixAgent.BuiltinSkillsTest do
     assert {:error, _} = SalixAgent.SkillFrontmatter.parse_builtin_roles(meta["roles"])
   end
 
+  test "Loop Task reference source is readable in the Worker skill projection", %{ctx: ctx} do
+    SystemsRuntime.delete_env(:salix_agent, :builtin_skills_path)
+
+    path = SkillProjection.skill_path("loop-tasks", "scripts/poll.c")
+
+    source =
+      Path.expand(
+        "../../../../resources/salix-system-files/skills/loop-tasks/scripts/poll.c",
+        __DIR__
+      )
+
+    assert {:ok, body} = SkillProjection.read(Map.put(ctx, :role, "worker"), path)
+    assert body == File.read!(source)
+    assert {:error, "skill is read-only"} = FileBackend.prepare_write(ctx, path, "overwrite")
+  end
+
   test "shipped regular builtin skills have valid roles and concise prompt summaries" do
     SystemsRuntime.delete_env(:salix_agent, :builtin_skills_path)
     assert {:ok, %{skills: skills}} = SalixAgent.BuiltinSkills.snapshot()

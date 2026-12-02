@@ -326,6 +326,11 @@ defmodule SalixAgent.AgentRoleActor do
     end
   end
 
+  # A Worker's delivery is offered to the CMFT inbound dispatcher too: a Swarm in
+  # full CMFT mode runs its Workers on its CMFT station (`CommaWeb.ChannelBridge`).
+  defp stage(%{role: "worker"} = data, entry, _owner),
+    do: SessionDelivery.stage(data.agent_id, entry, cmft_check: true)
+
   defp stage(data, entry, _owner), do: SessionDelivery.stage(data.agent_id, entry)
 
   defp begin_stage_reply(data, request_id, from, fun, read_scope) do

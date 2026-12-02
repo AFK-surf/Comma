@@ -18,7 +18,7 @@ defmodule SalixIM.ProviderRecipientIdentity do
   @owner_field "owner_recipient_im_identity_v1"
   @field_limit 256
   @identity_fields ~w(provider display_name username user_id bot_id app_id status)
-  @providers ~w(slack telegram feishu wechat imessage voice signal qq lark line wecom)
+  @providers SalixStore.IMProviders.connect_providers()
 
   @spec put(map(), map()) :: map()
   def put(metadata, connect) when is_map(metadata) and is_map(connect) do

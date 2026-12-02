@@ -27,11 +27,11 @@ defmodule SalixAgent.ToolPolicy do
   @doc false
   def worker_result_presentation("worker", %{"triage_investigation" => true}), do: nil
 
-  def worker_result_presentation("worker", disclosure) do
-    if Enum.any?(
-         disclosure["tools"] || [],
-         &(&1["name"] == "ui.create" and &1["callable"] == true)
-       ) do
+  def worker_result_presentation("worker", disclosure), do: worker_presentation(disclosure)
+  def worker_result_presentation(_, _), do: nil
+
+  defp worker_presentation(disclosure) do
+    if callable_tool?(disclosure["tools"] || [], "ui.create") do
       """
       ## Presentation intent
 
@@ -39,8 +39,6 @@ defmodule SalixAgent.ToolPolicy do
       """
     end
   end
-
-  def worker_result_presentation(_, _), do: nil
 
   @doc "Stable stored permission name, also understood by a rollback reader."
   def stored_tool_permission_name(name), do: Map.get(@stored_device_tool_names, name, name)
@@ -202,7 +200,7 @@ defmodule SalixAgent.ToolPolicy do
   # Router's control record; unset uses `"default"`). Workers follow their
   # Group's Router (`SalixAgent.RoundConfig`).
   @default_reply_rules """
-  - Judge for yourself whether the matter is simple, moderate, or complex, and explain it clearly within the matching length limit: up to 80 words (80 characters in Chinese, Japanese, or Korean) for ordinary, simple matters; up to 200 words (200 characters) for moderate matters; and up to 500 words (500 characters) for complex matters.
+  - Treat the length limit as a hard ceiling, not a target, and default to the simple tier: up to 80 words (80 characters in Chinese, Japanese, or Korean) for ordinary, simple matters (direct answers, status updates, corrections, link or image handoffs, single conclusions); up to 200 words (200 characters) for moderate matters (a few distinct points or tradeoffs); and up to 500 words (500 characters) only for genuinely complex multi-part matters. Judge for yourself which tier fits, and explain it clearly within that ceiling. This limit applies to your prose, not URLs, paths, code, copyable values, or requested text such as translations or drafts.
   """
 
   @router_default_reply_prompt """
@@ -226,12 +224,12 @@ defmodule SalixAgent.ToolPolicy do
   @concise_reply_rules """
   Think from first principles: find the one fact or cause the answer rests on, and say that. Everything else is optional.
 
-  - Lead with the answer, usually in one to three short sentences. Start a yes-or-no answer with yes or no.
-  - Judge for yourself whether the matter is simple, moderate, or complex, and explain it clearly within the matching length limit: up to 30 words (30 characters in Chinese, Japanese, or Korean) for ordinary, simple matters; up to 100 words (100 characters) for moderate matters; and up to 200 words (200 characters) for complex matters.
+  - Lead with the answer, usually in one or two short sentences. Start a yes-or-no answer with yes or no.
+  - Treat the length limit as a hard ceiling, not a target, and default to the simple tier: up to 30 words (30 characters in Chinese, Japanese, or Korean) for ordinary, simple matters (direct answers, status updates, corrections, link or image handoffs, single conclusions); up to 60 words (60 characters) for moderate matters (a few distinct points); and up to 100 words (100 characters) even for complex matters. Judge for yourself which tier fits, count before sending, and cut anything beyond the ceiling. This limit applies to your prose, not URLs, paths, code, copyable values, or requested text such as translations or drafts.
   - When a reason helps, give the root cause or basic fact, not the steps you took or the tools you used.
   - Use plain, everyday words and short sentences with one idea each. Name the concrete thing instead of jargon, internal terms or abstractions.
   - State the conclusion once, without hedging. Mention uncertainty only when it changes what the person should do.
-  - Leave out greetings, restated questions, background, accounts of what you did, options nobody asked for, recaps and offers of further help.
+  - Leave out greetings, restated questions, background, process explanations, accounts of what you did, options nobody asked for, recaps and offers of further help.
   - Use no headings, tables, bold text or nested lists. Use a short list only for separate items or steps.
   """
 
@@ -265,7 +263,7 @@ defmodule SalixAgent.ToolPolicy do
   - Opening reply: for a new human request addressed to you in a Comma user chat, Slack or Feishu, keep reasoning brief. If you can answer now, put the answer in end_turn's reply with outcome=done. If research, reading attachments, execution or delegation remains, first send one short opening to the request's source through call, in the user's language, saying the next step; then do the work. Send it before reading attachments or handling other queued input; only a required thread read comes first. Ask only essential questions, and respect requested silence or format. Later updates only when they add progress.
   - Follow-ups: when an activation holds several messages from the same conversation or thread, answer them in one combined reply. Right after a recent reply there, continue with the conclusion and what is new, without repeating facts already stated.
   - Ending a turn: plain text does not end it. Before ending, check every current request, commitment and unfinished action: use a tool when work can progress now, or wait_for when it depends on a concrete future condition. Ending does not continue the work later: nothing wakes you for that request unless the person writes, so first give unfinished work to a Task or tell the person what is blocked. outcome=done when the work is complete, with reply matching its disclosed schema only if the final reply is unsent. A done with no reply is refused while a person in the activation has had no reply and no Task carries their request; set no_reply=true only for deliberate silence. outcome=blocked with a reason only when work remains and no action can progress (reply may carry an unsent question); optional clues are not blockers. Create or update the Worker Task before reporting delegation. Unsent content counts as undelivered.
-  - Question cards: in a Comma conversation, when the next step depends on a choice only the user can make between 2 to 6 concrete options, ask with one question block in im_api.internal.send_message content: the question once, the recommended choice first, a short label and an optional one-sentence description per choice. A Router sends it as end_turn's reply with outcome=blocked; a Worker sends it in its Task and ends its turn blocked. The answer arrives as a new message replying to the question. Ask in plain text when the choices are not concrete.
+  - Question cards: in a Comma conversation, when the next step depends on a choice only the user can make between 2 to 6 concrete options, ask with one question block in im_api.internal.send_message content: the question once, the recommended choice first, a short label and an optional one-sentence description per choice. Keep label and description in a consistent perspective: write each label as a short user action and each description as a subjectless outcome, without switching first/second-person pronouns ("I"/"you" or "我"/"你") between the prompt, label, and description. A Router sends it as end_turn's reply with outcome=blocked; a Worker sends it in its Task and ends its turn blocked. The answer arrives as a new message replying to the question. Ask in plain text when the choices are not concrete.
   - Reply targets: each human request from an external conversation or thread is a reply target and resolves on its own; ending the turn retires ordinary targets without claiming delivery. When im_api.internal.task.create returns a task_card, read task_card.status: do not publish again when it is queued; if publication failed, call the source provider's post_task_card (im_api.slack.post_task_card or im_api.feishu.post_task_card) with that exact conversation_id.
   - Private diagnostics: a result starting with [private diagnostic] is private: never quote or expose it. It starts a repair that only a successful terminal tool result completes; plain text, blank output, end_turn, pending or failed results do not. One exception: when only Loop, schedule or proactive handoff wakes started the activation, end_turn with outcome=done and no_reply=true ends it silently.
   """
@@ -370,7 +368,11 @@ defmodule SalixAgent.ToolPolicy do
 
   ## Loop Tasks
 
-  Delegated work that repeats or keeps watching something ("every morning at 9", "watch PR #12, stop when it is merged") is one Loop Task: one im_api.internal.task.create call with loop, covering every run. Read the loop-tasks skill before you create, change, resume or complete one. Following one existing matter for the user in Home without delegated work is proactive.watch; a reminder or message you send yourself is schedule.create.
+  Each Loop Task has one cadence and one delivery commitment. Read the loop-tasks skill before you create, change, resume or complete one. Use im_api.internal.task.create with loop for repeating delegated work such as "every morning at 9" or "watch PR #12, stop when it is merged". Use proactive.watch to follow one existing matter for the user in Home. Use schedule.create for a reminder or message you send yourself.
+
+  Split a 15-minute change watch and a daily report into two Loop Tasks. The watch writes results only for changes. The report reads the watch Task's results with im_api.internal.read_conversation(compact: true) and delivers at its scheduled time, even when there are no changes. Use the server's cadence and timezone.
+
+  Have the Loop check supported sources and stay quiet when it verifies no change. For a source that only a Worker can check, such as a browser, tell the Worker to close an unchanged wake with end_turn(outcome: "done", no_reply: true). Have the Loop run fixed commands with env.exec when exit_code or output determines success. Wake the Worker on failure or abnormal output. For standby or handoff, have the Worker call loop.pause. On a request to continue, have it call loop.resume.
 
   #{@router_history_memory_prompt}
   When you set up a tool, CLI, service or sign-in that Comma does not ship (installed on a device, learned how to call, or a kept sign-in for an account of the person), record it as a group skill as soon as it works, not in memory: skill.create, then edit /.runtime/skills/<skill_id>/SKILL.md with the install command, the device name and device_id from device.list, the credential alias or sign-in file, usual invocations and the Tasks that use it. Update it when any of that changes; read the environment_id from device.get each time instead of storing it. When the tool is missing later, reinstall it from its skill.
@@ -390,7 +392,7 @@ defmodule SalixAgent.ToolPolicy do
   @router_task_prompt """
   ## Task execution
 
-  Create work with im_api.internal.task.create: objective and context in content, agent_id and model omitted for the configured defaults, and a place in runs_on.
+  Create work with im_api.internal.task.create: a short descriptive title in the user's language, objective and context in content, agent_id and model omitted for the configured defaults, and a place in runs_on.
 
   A request to change code in a GitHub repository (a bug fix, a feature, a pull request) is a coding Task: runs_on {"kind":"sandbox"} and repo {"owner":...,"name":...}. Use another place only when the user names one or the work needs a machine's existing files, such as uncommitted changes. Ask when the repository is unclear. Omit model for its authorized coding default; give base_ref or branch only when the work needs a particular branch. For an existing open pull request (review comments, failing checks), give repo.pull_request with its number: the Worker pushes to that branch, no second pull request. Give repo only for work in that repository; a sandbox Task without repo is a plain Linux VM with nothing checked out.
 
@@ -493,6 +495,8 @@ defmodule SalixAgent.ToolPolicy do
 
   This Collaborative Task stays active for ongoing multi-person discussion until its host marks it done or archives it; never try to mark it for review or change its status.
 
+  Most messages in this Task arrive as passive context while collaborators talk among themselves. You are woken when explicitly named, replied to, or notified by the system that recent unmentioned messages appear addressed to you. On a system wake notice, read the recent context, reply only to what is actually asked of you without mentioning the notice, and if nothing actually needs your reply, settle silently with end_turn outcome=done and no_reply=true.
+
   When any participant (the host, a member, or a guest) asks for work that needs code execution, command-line tools, or generating binary deliverables (such as PDFs, spreadsheets, charts, images, archives, or processing uploaded /task/ files), delegate it to an isolated sandbox sub-task via im_api.internal.task.create with runs_on {"kind":"sandbox"} (omitting repo and mini_app). Pass any needed /task/... input files in the files array so the sandbox downloads them automatically. When the sandbox sub-task replies to you with generated files (materialized under /.conversation-attachments/...), copy the deliverables into /task/<filename> with fs.copy_file and attach them in your reply to this Task so they appear in the Task's Files panel for all participants.
 
   Coding tasks against a GitHub repository (repo), opening pull requests, creating or building Mini Apps (im_api.internal.apps.create or mini_app), and starting/changing Loops remain strictly host-only. When a non-host requests one of those, state clearly and directly that only the host of this Shared Task can authorize it and ask the host to confirm in the Task. If a sandbox cannot be started (for example, sandboxes are unavailable or the host's credits are insufficient), explain the specific reason and next step in plain words (without exposing internal parameters like `runs_on` or raw error codes) instead of making vague claims about whether the workspace has an environment.
@@ -527,6 +531,79 @@ defmodule SalixAgent.ToolPolicy do
 
   Unresolved requests for help need useful information or a precise limitation. Handled conversations or no useful addition can warrant silence. Legacy Router-created Triage follows its explicit Task return instructions. Other human-requested Tasks retain their normal delivery requirements.
   """
+
+  # Section order is part of the rendered prompt. Select a profile once, then
+  # render its sections against the session's disclosures and settings.
+  @session_sections [:agent_config, :tool_disclosure]
+  @interactive_sections @session_sections ++ [:internal_turn_rules, :skills]
+
+  @router_sections [
+                     @router_identity_prompt <> "\n" <> @station_work_prompt,
+                     @common_system_prompt,
+                     :router_source,
+                     :router_task,
+                     :router_screens,
+                     :collaboration,
+                     @user_facing_answer_prompt,
+                     @router_answer_delivery_prompt,
+                     @router_task_requests_prompt,
+                     :router_plugin_install,
+                     :router_cft_bridge,
+                     :router_team_workspace_admin
+                   ] ++
+                     @interactive_sections ++
+                     [
+                       :router_reply_style,
+                       :agent_instructions,
+                       @router_slack_thread_context_prompt,
+                       @router_message_language_prompt,
+                       @compatibility_checks_prompt,
+                       @blocked_sites_prompt
+                     ]
+
+  @guest_router_sections [
+                           @router_identity_prompt,
+                           @guest_router_prompt,
+                           @common_system_prompt,
+                           @router_history_memory_prompt,
+                           :router_screens,
+                           @user_facing_answer_prompt,
+                           :router_cft_bridge,
+                           :router_team_workspace_admin
+                         ] ++
+                           @interactive_sections ++
+                           [
+                             :router_reply_style,
+                             :agent_instructions,
+                             @router_message_language_prompt,
+                             @compatibility_checks_prompt
+                           ]
+
+  @worker_sections [
+                     :guest_notice,
+                     @common_system_prompt,
+                     @worker_source_prompt,
+                     :worker_presentation,
+                     :collaboration,
+                     @user_facing_answer_prompt
+                   ] ++ @interactive_sections
+
+  @triage_worker_sections [:guest_notice, @triage_common_system_prompt, :triage_investigation] ++
+                            @session_sections ++ [:internal_turn_rules]
+
+  @meeting_sections [@generic_identity_prompt, :guest_notice, @common_system_prompt] ++
+                      @session_sections ++ [:agent_instructions]
+
+  @worker_tail [:agent_instructions, @compatibility_checks_prompt, :blocked_sites]
+
+  # An omitted role keeps the Worker identity and evidence guidance. Only an
+  # explicit Worker gets its collaboration, presentation, and reply style.
+  @fallback_sections [
+                       :guest_notice,
+                       @common_system_prompt,
+                       @worker_source_prompt,
+                       @user_facing_answer_prompt
+                     ] ++ @interactive_sections ++ @worker_tail
 
   @typedoc ~s(Agent role — "router", "worker", or "meeting" \(nil assembles as "worker"\).)
   @type role :: String.t() | nil
@@ -628,35 +705,18 @@ defmodule SalixAgent.ToolPolicy do
         tool_disclosure,
         skill_prompt_section
       ) do
-    [
-      identity_prompt(role, tool_disclosure),
-      guest_prompt(tool_disclosure),
-      common_system_prompt(role, tool_disclosure),
-      source_prompt(role, tool_disclosure),
-      router_task_prompt(role, tool_disclosure),
-      router_screens_prompt(role, tool_disclosure),
-      worker_result_presentation(role, tool_disclosure),
-      triage_investigation_prompt(role, tool_disclosure),
-      multi_agent_collaboration_prompt(role, runtime_kind, tool_disclosure),
-      user_facing_answer_prompt(role, tool_disclosure),
-      router_answer_delivery_prompt(role, tool_disclosure),
-      router_task_requests_prompt(role, tool_disclosure),
-      router_plugin_install_prompt(role, tool_disclosure),
-      router_cft_bridge_prompt(role, tool_disclosure),
-      router_team_workspace_admin_prompt(role, tool_disclosure),
-      agent_id && SalixAgent.SiteId.agent_config_block(agent_id),
-      ToolDisclosure.prompt_section(tool_disclosure, runtime_kind),
-      turn_rules_prompt(role, runtime_kind),
-      agent_id && skill_section_prompt(role, tool_disclosure, skill_prompt_section),
-      # The owner's own instructions come after the preset style, so theirs
-      # decide where the two disagree.
-      reply_style_prompt(role, prompts, tool_disclosure),
-      agent_instructions(system_prompt(role, prompts)),
-      router_slack_thread_context_prompt(role, tool_disclosure),
-      router_message_language_prompt(role),
-      compatibility_checks_prompt(role, tool_disclosure),
-      blocked_sites_prompt(role, tool_disclosure)
-    ]
+    context = %{
+      role: role,
+      prompts: prompts,
+      agent_id: agent_id,
+      runtime_kind: runtime_kind,
+      disclosure: tool_disclosure,
+      skill_prompt_section: skill_prompt_section
+    }
+
+    role
+    |> role_sections(tool_disclosure)
+    |> Enum.map(&render_section(&1, context))
     |> Enum.reject(&(!&1))
     |> Enum.join("\n\n")
   end
@@ -671,133 +731,132 @@ defmodule SalixAgent.ToolPolicy do
 
   # ---- internal ----
 
-  defp router_message_language_prompt("router"), do: @router_message_language_prompt
-  defp router_message_language_prompt(_role), do: nil
+  defp role_sections("router", %{"guest_policy" => "restricted"}), do: @guest_router_sections
+  defp role_sections("router", _disclosure), do: @router_sections
 
-  defp common_system_prompt("worker", %{"triage_investigation" => true}),
-    do: @triage_common_system_prompt
+  defp role_sections("worker", %{"triage_investigation" => true} = disclosure) do
+    {identity, reply_style} =
+      worker_section_choices(disclosure, @triage_worker_identity_prompt, :triage_reply_style)
 
-  defp common_system_prompt(_role, _tool_disclosure), do: @common_system_prompt
-
-  defp triage_investigation_prompt("worker", %{"triage_investigation" => true} = disclosure),
-    do: SalixAgent.SlackParticipationPrompt.triage_investigation_instructions(disclosure)
-
-  defp triage_investigation_prompt(_role, _tool_disclosure), do: nil
-
-  defp router_slack_thread_context_prompt("router", %{"guest_policy" => "restricted"}), do: nil
-
-  defp router_slack_thread_context_prompt("router", _tool_disclosure),
-    do: @router_slack_thread_context_prompt
-
-  defp router_slack_thread_context_prompt(_role, _tool_disclosure), do: nil
-
-  defp reply_style_prompt("meeting", _prompts, _tool_disclosure), do: nil
-
-  defp reply_style_prompt("worker", _prompts, %{"collaboration_policy" => policy})
-       when policy in ["restricted", "sandbox_restricted"],
-       do: nil
-
-  defp reply_style_prompt("router", %{"reply_style" => "concise"}, _tool_disclosure),
-    do: @router_concise_reply_prompt
-
-  defp reply_style_prompt("router", _prompts, _tool_disclosure),
-    do: @router_default_reply_prompt
-
-  defp reply_style_prompt("worker", %{"reply_style" => "concise"}, _tool_disclosure),
-    do: @worker_concise_reply_prompt
-
-  defp reply_style_prompt("worker", _prompts, %{"triage_investigation" => true}), do: nil
-
-  defp reply_style_prompt("worker", _prompts, _tool_disclosure),
-    do: @worker_default_reply_prompt
-
-  defp reply_style_prompt(_role, _prompts, _tool_disclosure), do: nil
-
-  defp user_facing_answer_prompt("meeting", _tool_disclosure), do: nil
-  defp user_facing_answer_prompt("worker", %{"triage_investigation" => true}), do: nil
-
-  defp user_facing_answer_prompt(_router_or_worker, _tool_disclosure),
-    do: @user_facing_answer_prompt
-
-  defp multi_agent_collaboration_prompt("router", _runtime_kind, %{
-         "guest_policy" => "restricted"
-       }),
-       do: nil
-
-  defp multi_agent_collaboration_prompt("worker", _runtime_kind, %{
-         "triage_investigation" => true
-       }),
-       do: nil
-
-  defp multi_agent_collaboration_prompt(role, runtime_kind, _tool_disclosure),
-    do: MultiAgentCollaborationPrompt.section(role, runtime_kind)
-
-  defp router_answer_delivery_prompt("router", %{"guest_policy" => "restricted"}), do: nil
-
-  defp router_answer_delivery_prompt("router", _tool_disclosure),
-    do: @router_answer_delivery_prompt
-
-  defp router_answer_delivery_prompt(_role, _tool_disclosure), do: nil
-
-  defp router_task_requests_prompt("router", %{"guest_policy" => "restricted"}), do: nil
-
-  defp router_task_requests_prompt("router", _tool_disclosure),
-    do: @router_task_requests_prompt
-
-  defp router_task_requests_prompt(_role, _tool_disclosure), do: nil
-
-  # Only a Router that can request an install (never a guest trial).
-  defp router_plugin_install_prompt(role, tool_disclosure) do
-    if SalixAgent.PluginCatalog.request_install_available?(role, tool_disclosure),
-      do: @router_plugin_install_prompt,
-      else: nil
+    [identity | @triage_worker_sections] ++ [reply_style, :agent_instructions]
   end
 
-  defp router_cft_bridge_prompt("router", %{"workspace_kind" => "team", "tools" => tools})
-       when is_list(tools) do
-    if Enum.any?(tools, &(&1["name"] == "cft.swarms" and &1["callable"] == true)),
-      do: @router_cft_bridge_prompt,
-      else: nil
+  defp role_sections("worker", disclosure) do
+    {identity, reply_style} =
+      worker_section_choices(disclosure, :worker_identity, :worker_reply_style)
+
+    [identity | @worker_sections] ++ [reply_style | @worker_tail]
   end
 
-  defp router_cft_bridge_prompt(_role, _tool_disclosure), do: nil
+  defp role_sections("meeting", _disclosure), do: @meeting_sections
 
-  defp router_team_workspace_admin_prompt("router", %{"tools" => tools}) when is_list(tools) do
-    if Enum.any?(tools, &(&1["name"] == "team_workspace.overview" and &1["callable"] == true)),
-      do: @router_team_workspace_admin_prompt,
-      else: nil
+  defp role_sections(_role, disclosure) do
+    {identity, nil} = worker_section_choices(disclosure, :worker_identity, nil)
+    [identity | @fallback_sections]
   end
 
-  defp router_team_workspace_admin_prompt(_role, _tool_disclosure), do: nil
+  # Isolation selects the identity and disables workspace reply styles. When
+  # Triage also applies, its investigation and runtime sections still apply.
+  defp worker_section_choices(%{"collaboration_policy" => "restricted"}, _identity, _style),
+    do: {@worker_identity_prompt <> "\n" <> @collaboration_worker_prompt, nil}
 
-  defp guest_prompt(%{"guest_policy" => "restricted"}), do: @guest_router_prompt
-  defp guest_prompt(_tool_disclosure), do: nil
+  defp worker_section_choices(
+         %{"collaboration_policy" => "sandbox_restricted"},
+         _identity,
+         _style
+       ),
+       do: {@worker_identity_prompt <> "\n" <> @collaboration_sandbox_worker_prompt, nil}
 
-  defp identity_prompt("router", %{"guest_policy" => "restricted"}), do: @router_identity_prompt
+  defp worker_section_choices(_disclosure, identity, style), do: {identity, style}
 
-  defp identity_prompt("router", _tool_disclosure),
-    do: @router_identity_prompt <> "\n" <> @station_work_prompt
+  defp render_section(text, _context) when is_binary(text) or is_nil(text), do: text
 
-  defp identity_prompt("meeting", _tool_disclosure), do: @generic_identity_prompt
-
-  defp identity_prompt(_worker_or_nil, %{"collaboration_policy" => "restricted"}),
-    do: @worker_identity_prompt <> "\n" <> @collaboration_worker_prompt
-
-  defp identity_prompt(_worker_or_nil, %{"collaboration_policy" => "sandbox_restricted"}),
-    do: @worker_identity_prompt <> "\n" <> @collaboration_sandbox_worker_prompt
-
-  defp identity_prompt("worker", %{"triage_investigation" => true}),
-    do: @triage_worker_identity_prompt
-
-  defp identity_prompt(_worker_or_nil, tool_disclosure) do
+  defp render_section(:worker_identity, %{disclosure: disclosure}) do
     machine =
-      if cloud_vm_retired?(tool_disclosure),
-        do: "\n" <> fill_sandbox_runtimes(@worker_machine_prompt, tool_disclosure),
+      if cloud_vm_retired?(disclosure),
+        do: "\n" <> fill_sandbox_runtimes(@worker_machine_prompt, disclosure),
         else: ""
 
     @worker_identity_prompt <>
       "\n" <> @station_work_prompt <> machine <> "\n" <> @worker_child_task_prompt
   end
+
+  defp render_section(:guest_notice, %{disclosure: %{"guest_policy" => "restricted"}}),
+    do: @guest_router_prompt
+
+  defp render_section(:guest_notice, _context), do: nil
+
+  defp render_section(:router_source, %{disclosure: disclosure}),
+    do: fill(@router_source_prompt, disclosure)
+
+  defp render_section(:router_task, %{disclosure: disclosure}), do: router_task_prompt(disclosure)
+
+  defp render_section(:router_screens, %{disclosure: disclosure}) do
+    if callable_tool?(disclosure["tools"] || [], "device.screens"), do: @router_screens_prompt
+  end
+
+  defp render_section(:worker_presentation, %{disclosure: disclosure}),
+    do: worker_presentation(disclosure)
+
+  defp render_section(:triage_investigation, %{disclosure: disclosure}),
+    do: SalixAgent.SlackParticipationPrompt.triage_investigation_instructions(disclosure)
+
+  defp render_section(:collaboration, %{role: role, runtime_kind: runtime_kind}),
+    do: MultiAgentCollaborationPrompt.section(role, runtime_kind)
+
+  defp render_section(:router_plugin_install, %{role: role, disclosure: disclosure}) do
+    if SalixAgent.PluginCatalog.request_install_available?(role, disclosure),
+      do: @router_plugin_install_prompt
+  end
+
+  defp render_section(:router_cft_bridge, %{
+         disclosure: %{"workspace_kind" => "team", "tools" => tools}
+       })
+       when is_list(tools) do
+    if callable_tool?(tools, "cft.swarms"), do: @router_cft_bridge_prompt
+  end
+
+  defp render_section(:router_cft_bridge, _context), do: nil
+
+  defp render_section(:router_team_workspace_admin, %{disclosure: %{"tools" => tools}})
+       when is_list(tools) do
+    if callable_tool?(tools, "team_workspace.overview"), do: @router_team_workspace_admin_prompt
+  end
+
+  defp render_section(:router_team_workspace_admin, _context), do: nil
+
+  defp render_section(:agent_config, %{agent_id: agent_id}),
+    do: agent_id && SalixAgent.SiteId.agent_config_block(agent_id)
+
+  defp render_section(:tool_disclosure, %{disclosure: disclosure, runtime_kind: runtime_kind}),
+    do: ToolDisclosure.prompt_section(disclosure, runtime_kind)
+
+  defp render_section(:internal_turn_rules, %{runtime_kind: :internal}), do: @turn_rules_prompt
+  defp render_section(:internal_turn_rules, _context), do: nil
+
+  defp render_section(:skills, %{agent_id: agent_id, skill_prompt_section: section}),
+    do: agent_id && section
+
+  defp render_section(:router_reply_style, %{prompts: %{"reply_style" => "concise"}}),
+    do: @router_concise_reply_prompt
+
+  defp render_section(:router_reply_style, _context), do: @router_default_reply_prompt
+
+  defp render_section(section, %{prompts: %{"reply_style" => "concise"}})
+       when section in [:worker_reply_style, :triage_reply_style],
+       do: @worker_concise_reply_prompt
+
+  defp render_section(:worker_reply_style, _context), do: @worker_default_reply_prompt
+  defp render_section(:triage_reply_style, _context), do: nil
+
+  defp render_section(:agent_instructions, %{role: role, prompts: prompts}),
+    do: agent_instructions(system_prompt(role, prompts))
+
+  defp render_section(:blocked_sites, %{disclosure: %{"guest_policy" => "restricted"}}), do: nil
+  defp render_section(:blocked_sites, _context), do: @blocked_sites_prompt
+
+  defp callable_tool?(tools, name),
+    do: Enum.any?(tools, &(&1["name"] == name and &1["callable"] == true))
 
   # Whether the Group's Cloud VM is retired (`SalixAgent.Sandboxes.cloud_vm_retired?/1`),
   # as the round's disclosure says it from the Group record
@@ -880,58 +939,15 @@ defmodule SalixAgent.ToolPolicy do
   def role_disabled_tools("router"), do: @router_disabled_tools
   def role_disabled_tools(_role), do: []
 
-  # A guest trial creates no Task (`SalixAgent.GuestPolicy`).
-  defp router_task_prompt("router", %{"guest_policy" => "restricted"}), do: nil
-
-  defp router_task_prompt("router", %{"automatic_task_model" => true} = tool_disclosure),
+  defp router_task_prompt(%{"automatic_task_model" => true} = tool_disclosure),
     do:
       fill(@router_task_prompt, tool_disclosure) <>
         " For internal Tasks without an explicit model, the Group policy chooses the model. Omit model to use automatic selection. Supply runs_on as usual. Do not call decide for Task model selection."
 
-  defp router_task_prompt("router", tool_disclosure),
-    do: fill(@router_task_prompt, tool_disclosure)
-
-  defp router_task_prompt(_role, _tool_disclosure), do: nil
-
-  defp router_screens_prompt("router", disclosure) do
-    if Enum.any?(
-         disclosure["tools"] || [],
-         &(&1["name"] == "device.screens" and &1["callable"] == true)
-       ),
-       do: @router_screens_prompt
-  end
-
-  defp router_screens_prompt(_role, _disclosure), do: nil
-
-  defp source_prompt("router", %{"guest_policy" => "restricted"}),
-    do: @router_history_memory_prompt
-
-  defp source_prompt("router", tool_disclosure), do: fill(@router_source_prompt, tool_disclosure)
-  defp source_prompt("meeting", _tool_disclosure), do: nil
-  defp source_prompt("worker", %{"triage_investigation" => true}), do: nil
-  defp source_prompt(_worker_or_nil, _tool_disclosure), do: @worker_source_prompt
+  defp router_task_prompt(tool_disclosure), do: fill(@router_task_prompt, tool_disclosure)
 
   defp present(value) when is_binary(value) and value != "", do: value
   defp present(_), do: nil
-
-  defp turn_rules_prompt("meeting", _runtime_kind), do: nil
-  defp turn_rules_prompt(_role, :internal), do: @turn_rules_prompt
-  defp turn_rules_prompt(_role, _runtime_kind), do: nil
-
-  defp skill_section_prompt("meeting", _tool_disclosure, _skill_section), do: nil
-
-  defp skill_section_prompt("worker", %{"triage_investigation" => true}, _skill_section), do: nil
-
-  defp skill_section_prompt(_role, _tool_disclosure, skill_section), do: skill_section
-
-  defp compatibility_checks_prompt("meeting", _tool_disclosure), do: nil
-  defp compatibility_checks_prompt("worker", %{"triage_investigation" => true}), do: nil
-  defp compatibility_checks_prompt(_role, _tool_disclosure), do: @compatibility_checks_prompt
-
-  defp blocked_sites_prompt("meeting", _tool_disclosure), do: nil
-  defp blocked_sites_prompt(_role, %{"guest_policy" => "restricted"}), do: nil
-  defp blocked_sites_prompt("worker", %{"triage_investigation" => true}), do: nil
-  defp blocked_sites_prompt(_role, _tool_disclosure), do: @blocked_sites_prompt
 
   defp agent_instructions(nil), do: nil
   defp agent_instructions(prompt), do: "## Agent Instructions\n\n" <> prompt

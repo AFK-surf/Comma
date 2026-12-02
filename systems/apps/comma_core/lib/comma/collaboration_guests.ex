@@ -421,7 +421,9 @@ defmodule Comma.CollaborationGuests do
                  {:ok, resolved} <- Comma.Salix.Client.impl().resolve_workspace_scope(scoped),
                  {:ok, task} <-
                    Comma.Salix.Client.impl().get_group_conversation(resolved, row.conversation_id),
-                 false <- task["status"] in ["archived", "deleted"] do
+                 false <-
+                   task["status"] in ["archived", "deleted"] or
+                     (row.status == "invited" and task["status"] == "cancelled") do
               {:ok, row, resolved, task}
             else
               _ -> {:error, :invite_expired}

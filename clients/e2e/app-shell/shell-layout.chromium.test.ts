@@ -4104,7 +4104,8 @@ test("Settings returns to the complete Home without committing the startup page"
   const assistantMessage = page.locator('[data-message-id="msg-assistant-smoke"]');
   await expect(assistantMessage).toBeVisible();
   await expect(page.getByTestId("chat-empty")).toHaveCount(0);
-  await expect(page.getByRole("button", { name: "Voice input" })).toHaveCount(0);
+  // Voice dictation stays available in active conversations, not only empty startup.
+  await expect(page.getByRole("button", { name: "Voice input" })).toBeVisible();
   const homeLayout = page.getByTestId("home-responsive-layout");
   await homeLayout.evaluate((element) => {
     Reflect.set(element, "__commaRetainedHome", true);
@@ -4244,7 +4245,8 @@ test("Settings returns to the complete Home without committing the startup page"
   );
   await expect(assistantMessage).toBeVisible();
   await expect(page.getByTestId("chat-empty")).toHaveCount(0);
-  await expect(page.getByRole("button", { name: "Voice input" })).toHaveCount(0);
+  // Voice dictation stays available in active conversations, not only empty startup.
+  await expect(page.getByRole("button", { name: "Voice input" })).toBeVisible();
   expect(await app.stub().call("workspaceChatRequestCount")).toBe(1);
 
   await expect(homeLayout).toBeVisible();

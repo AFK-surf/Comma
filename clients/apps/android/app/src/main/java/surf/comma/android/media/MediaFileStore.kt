@@ -79,9 +79,12 @@ class MediaFileStore(
     }
 
     /** Null while signed out or when the attachment has nothing to download. */
-    fun download(attachment: MediaAttachment): MediaDownload? = synchronized(lock) {
+    fun download(attachment: MediaAttachment, groupId: String? = null): MediaDownload? = synchronized(lock) {
         refreshSession()
-        val current = session ?: return null
+        val base = session ?: return null
+        val resolvedGroup = groupId?.takeIf(String::isNotEmpty) ?: base.id.groupId
+        val current = if (resolvedGroup == base.id.groupId) base
+            else base.copy(id = base.id.copy(groupId = resolvedGroup))
         val source = attachment.source ?: return null
         val key = mediaCacheKey(current, source)
         entries.getOrPut(key) { Entry(key, attachment, source, current) }

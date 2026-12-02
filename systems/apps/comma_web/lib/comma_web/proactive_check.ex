@@ -20,7 +20,15 @@ defmodule CommaWeb.ProactiveCheck do
   import Ecto.Query, only: [from: 2]
   alias Comma.{MemberSourceItems, Repo}
   alias Comma.Data.{MemberSourceItem, MemberSourceState, RecommendationProfile}
-  alias CommaWeb.{HomeMail, ProactiveMatters, ProactiveNotebook, ProactiveRoutine}
+
+  alias CommaWeb.{
+    HomeMail,
+    ProactiveAttentionSource,
+    ProactiveMatters,
+    ProactiveNotebook,
+    ProactiveRoutine
+  }
+
   alias CommaWeb.RecommendationRenderer
   alias CommaWeb.RecommendationRuntime
   alias SalixIM.{ConversationServer, Conversations, MailInteraction}
@@ -65,6 +73,7 @@ defmodule CommaWeb.ProactiveCheck do
   @repeat_ms 24 * 60 * 60 * 1000
   @handled_repeat_ms 7 * 24 * 60 * 60 * 1000
   @levels_by_rank ~w(low normal ask high critical)
+  @trailing_url_punct ~r/[.,;:!?)\]\}'"]+$/
 
   def enqueue(profile_id),
     do: %{"profile_id" => profile_id} |> new() |> then(&Oban.insert(Comma.Oban, &1))
@@ -348,7 +357,7 @@ defmodule CommaWeb.ProactiveCheck do
         profile.user_id,
         profile.sources,
         matter,
-        owner_named?: &text_names_member?(&1, identity, matter["facts"])
+        owner_named?: &ProactiveAttentionSource.text_names_member?(&1, identity, matter["facts"])
       )
     )
   end
@@ -462,10 +471,23 @@ defmodule CommaWeb.ProactiveCheck do
 
   def matched_portrait_terms(matter, terms) when is_map(matter) and is_list(terms) do
     linked_texts =
-      for %{} = entry <- List.wrap(matter["linked"]),
-          field <- [entry["title"], entry["text"]],
-          is_binary(field),
-          do: field
+      Enum.flat_map(List.wrap(matter["linked"]), fn
+        %{} = entry ->
+          slack_messages =
+            [entry["root"], entry["owner_reply"]] ++
+              List.wrap(entry["latest"]) ++ List.wrap(entry["first"])
+
+          slack_texts =
+            for %{"text" => text} <- slack_messages, is_binary(text), do: text
+
+          direct_texts =
+            for field <- [entry["title"], entry["text"]], is_binary(field), do: field
+
+          direct_texts ++ slack_texts
+
+        _ ->
+          []
+      end)
 
     haystack =
       ([matter["title"], matter["excerpt"], get_in(matter, ["context", "text"])] ++ linked_texts)
@@ -654,7 +676,7 @@ defmodule CommaWeb.ProactiveCheck do
         "relationship" => slice_utf8(matter["relationship"] || "", 80),
         "url" => slice_utf8(matter["url"] || "", 300),
         "linked" => pregate_linked(matter["linked"]),
-        "portrait" => pregate_portrait(statements),
+        "portrait" => pregate_portrait(matter, statements),
         "notebook" => pregate_notebook(notebook)
       }
       |> Map.reject(fn {_k, v} -> v in [nil, "", []] end)
@@ -710,17 +732,15 @@ defmodule CommaWeb.ProactiveCheck do
 
   defp pregate_linked(_other), do: []
 
-  defp pregate_portrait(statements) do
+  defp pregate_portrait(matter, statements) do
     alias_labels = CommaWeb.MemberPortrait.kind_labels("alias")
 
     guard_labels =
       CommaWeb.MemberPortrait.kind_labels("exclusion") ++
         CommaWeb.MemberPortrait.kind_labels("preference")
 
-    work_labels =
-      CommaWeb.MemberPortrait.kind_labels("duty") ++
-        CommaWeb.MemberPortrait.kind_labels("ongoing")
-
+    duty_labels = CommaWeb.MemberPortrait.kind_labels("duty")
+    ongoing_labels = CommaWeb.MemberPortrait.kind_labels("ongoing")
     interest_labels = CommaWeb.MemberPortrait.kind_labels("interest")
 
     lines =
@@ -728,17 +748,74 @@ defmodule CommaWeb.ProactiveCheck do
       |> CommaWeb.MemberPortrait.view()
       |> Enum.reject(&portrait_kind?(&1, alias_labels))
 
+    newest_first = fn list ->
+      list
+      |> Enum.with_index()
+      |> Enum.sort_by(fn {line, idx} -> {portrait_line_date(line), -idx} end, :desc)
+      |> Enum.map(&elem(&1, 0))
+    end
+
     {guards, non_guards} = Enum.split_with(lines, &portrait_kind?(&1, guard_labels))
-    {work, non_work} = Enum.split_with(non_guards, &portrait_kind?(&1, work_labels))
+    {matched, unmatched} = Enum.split_with(non_guards, &portrait_line_matches_matter?(&1, matter))
+    {duties, after_duties} = Enum.split_with(unmatched, &portrait_kind?(&1, duty_labels))
+    {ongoing, non_work} = Enum.split_with(after_duties, &portrait_kind?(&1, ongoing_labels))
     {interests, rest} = Enum.split_with(non_work, &portrait_kind?(&1, interest_labels))
 
+    work = newest_first.(duties) ++ newest_first.(ongoing)
     {primary_work, extra_work} = Enum.split(work, 8)
-    {primary_interests, extra_interests} = Enum.split(interests, 3)
+    {primary_interests, extra_interests} = Enum.split(newest_first.(interests), 3)
 
-    (guards ++ primary_work ++ primary_interests ++ extra_work ++ rest ++ extra_interests)
+    (newest_first.(guards) ++
+       newest_first.(matched) ++
+       primary_work ++
+       primary_interests ++ extra_work ++ newest_first.(rest) ++ extra_interests)
     |> Enum.take(12)
-    |> Enum.map(&slice_utf8(&1, 160))
+    |> Enum.map(&slice_utf8(&1, 280))
   end
+
+  defp portrait_line_date(line) when is_binary(line) do
+    case Regex.run(~r/·\s*(\d{4}-\d{2}-\d{2})\b/, line) do
+      [_, date] -> date
+      _ -> "0000-00-00"
+    end
+  end
+
+  defp portrait_line_date(_other), do: "0000-00-00"
+
+  defp portrait_line_matches_matter?(line, %{} = matter) when is_binary(line) do
+    down_line = String.downcase(line)
+
+    matched_precomputed? =
+      Enum.any?(List.wrap(matter["matchedPortraitTerms"]), fn term ->
+        is_binary(term) and term != "" and String.contains?(down_line, String.downcase(term))
+      end)
+
+    if matched_precomputed? do
+      true
+    else
+      targets = CommaWeb.MemberPortrait.targets([%{"text" => line}])
+      terms = (targets["terms"] || []) ++ (targets["repos"] || [])
+
+      channel =
+        matter
+        |> get_in(["facts", "channelName"])
+        |> case do
+          name when is_binary(name) and name != "" ->
+            "#" <> String.downcase(String.trim_leading(String.trim(name), "#"))
+
+          _ ->
+            nil
+        end
+
+      channel_hit? =
+        is_binary(channel) and
+          Enum.any?(targets["channels"] || [], &(String.downcase(&1) == channel))
+
+      channel_hit? or matched_portrait_terms(matter, terms) != []
+    end
+  end
+
+  defp portrait_line_matches_matter?(_line, _matter), do: false
 
   defp portrait_kind?(line, kinds) when is_binary(line) do
     down = String.downcase(line)
@@ -841,17 +918,15 @@ defmodule CommaWeb.ProactiveCheck do
 
   defp calendar_events(profile_id) do
     for %{collected: true, items: items} <- MemberSourceItems.current(profile_id),
-        %MemberSourceItem{toolkit: toolkit, facts: facts} = item <- items,
-        toolkit in ~w(googlecalendar outlook),
-        is_map(facts),
-        Map.has_key?(facts, "start") and Map.has_key?(facts, "end") do
-      context = if is_map(item.context), do: Map.take(item.context, ~w(status)), else: %{}
-      Map.merge(context, facts)
-    end
+        item <- items,
+        event = ProactiveAttentionSource.calendar_event(item),
+        do: event
   end
 
   @addressed_to_others_veto_reason "Watched-channel Slack message addressed to other user(s)."
   @uninvolved_other_thread_veto_reason "Watched-channel Slack thread reply belongs to other participant(s)."
+  @unaddressed_group_veto_reason "Watched-channel Slack message does not address this member and shows no urgent owner obligation."
+  @started_calendar_veto_reason "Calendar event has already started."
 
   # One screened matter: settled now, or a handoff to dispose.
   defp settle_screened(matter, result, now) do
@@ -870,6 +945,9 @@ defmodule CommaWeb.ProactiveCheck do
           assessment["reason"] == @uninvolved_other_thread_veto_reason ->
             Logger.info("proactive_attention_veto reason=uninvolved_other_thread")
 
+          assessment["reason"] == @unaddressed_group_veto_reason ->
+            Logger.info("proactive_attention_veto reason=unaddressed_group_message")
+
           true ->
             :ok
         end
@@ -880,7 +958,7 @@ defmodule CommaWeb.ProactiveCheck do
         settle([matter], outcome, @urgency[decision], Map.delete(assessment, "reason"),
           decision: decision,
           reason: assessment["reason"],
-          due_at: due_wake(assessment, now)
+          due_at: due_wake_for(matter, assessment, now)
         )
 
         []
@@ -1092,10 +1170,8 @@ defmodule CommaWeb.ProactiveCheck do
 
   defp synthetic?(item), do: item["meeting_prep"] == true or item["web_radar"] == true
 
-  defp promotion_rescue?(item),
-    do: item["toolkit"] == "gmail" and item["relationship"] == "mentions_your_work"
-
-  defp signal_only?(item), do: synthetic?(item) or promotion_rescue?(item)
+  defp signal_only?(item),
+    do: synthetic?(item) or ProactiveAttentionSource.promotion_rescue?(item)
 
   defp failures(view), do: get_in(view, ["record", Access.key(:attention), "failures"]) || 0
 
@@ -1172,7 +1248,7 @@ defmodule CommaWeb.ProactiveCheck do
         # Someone else has the next move, or it only informs the owner. A
         # matter with a due time is looked at again as it comes near.
         settle([item], outcome(item["role"]), item["urgency"], item["assessment"],
-          due_at: due_wake(item["assessment"], now_ms)
+          due_at: due_wake_for(item, item["assessment"], now_ms)
         )
 
         {:ok, :quiet}
@@ -1249,7 +1325,7 @@ defmodule CommaWeb.ProactiveCheck do
       next_at: next_at,
       # The matter's own time is a separate wake, kept also after the
       # budget rechecks run out.
-      due_at: due_wake(item["assessment"], now_ms),
+      due_at: due_wake_for(item, item["assessment"], now_ms),
       rechecks: rechecks(item),
       pool: pool
     )
@@ -1279,7 +1355,8 @@ defmodule CommaWeb.ProactiveCheck do
               profile.user_id,
               profile.sources,
               item,
-              owner_named?: &text_names_member?(&1, identity, item["facts"])
+              owner_named?:
+                &ProactiveAttentionSource.text_names_member?(&1, identity, item["facts"])
             )
         }
       end
@@ -1427,15 +1504,49 @@ defmodule CommaWeb.ProactiveCheck do
   def reserve_eligible?(%{"meeting_prep" => true}, _now), do: false
   def reserve_eligible?(%{"web_radar" => true}, _now), do: false
 
-  def reserve_eligible?(%{"toolkit" => "gmail", "relationship" => "mentions_your_work"}, _now),
-    do: false
-
   def reserve_eligible?(item, now) do
-    MailInteraction.reserve_eligible?(
-      Map.put(item["assessment"] || %{}, "role", item["role"]),
-      DateTime.to_unix(now, :millisecond)
-    )
+    not ProactiveAttentionSource.promotion_rescue?(item) and
+      not started_calendar_event?(item, now) and
+      MailInteraction.reserve_eligible?(
+        Map.put(item["assessment"] || %{}, "role", item["role"]),
+        DateTime.to_unix(now, :millisecond)
+      )
   end
+
+  @doc false
+  def due_wake_for(matter, assessment, now_ms) do
+    if calendar_event_matter?(matter) and
+         ((assessment || %{})["role"] == "calendar" or started_calendar_event?(matter, now_ms)) do
+      nil
+    else
+      due_wake(assessment, now_ms)
+    end
+  end
+
+  defp calendar_event_matter?(matter) when is_map(matter) do
+    facts = matter["facts"] || %{}
+    rel = matter["relationship"]
+
+    rel != "invited_you" and
+      (matter["toolkit"] == "googlecalendar" or
+         (matter["toolkit"] == "outlook" and is_map(facts) and
+            Map.has_key?(facts, "start") and Map.has_key?(facts, "end")))
+  end
+
+  defp calendar_event_matter?(_matter), do: false
+
+  defp started_calendar_event?(matter, %DateTime{} = now),
+    do: started_calendar_event?(matter, DateTime.to_unix(now, :millisecond))
+
+  defp started_calendar_event?(matter, now_ms) when is_map(matter) and is_integer(now_ms) do
+    not (matter["meeting_prep"] == true) and calendar_event_matter?(matter) and
+      case SalixStore.ProactiveKernel.calendar_start_ms(matter["facts"] || %{}) do
+        {:ok, start_ms} -> now_ms >= start_ms
+        _ -> false
+      end
+  end
+
+  defp started_calendar_event?(_matter, _now), do: false
 
   # When a matter with a due time is judged again: as it enters the reserve
   # window, then at the due time itself, whichever is still ahead. Each
@@ -1523,8 +1634,9 @@ defmodule CommaWeb.ProactiveCheck do
   # account, with the text of its small text attachments. Other items or a
   # failed read leave the item as it is.
   defp full_mail(ctx, %{"toolkit" => toolkit, "messageId" => id, "context" => context} = item)
-       when toolkit in ~w(gmail outlook) and is_binary(id) and is_map(context) do
-    with true <- context["truncated"] == true or context["attachments"] == "unread",
+       when is_binary(id) and is_map(context) do
+    with true <- ProactiveAttentionSource.full_mail?(toolkit),
+         true <- context["truncated"] == true or context["attachments"] == "unread",
          {:ok, mail} <-
            CommaWeb.ProactiveMail.read(
              %{"message_id" => id, "connection_id" => item["sourceId"]},
@@ -1854,12 +1966,17 @@ defmodule CommaWeb.ProactiveCheck do
   `mentions_your_work`) cannot escalate above `signal`, a watched-channel
   Slack matter (`posted_where_your_work_is`) addressed only to other Slack user
   ID(s) settles as `briefing` (`role: "reference"`, `link: "watch"`) when
-  screening claims `link: "named"`, and a watched-channel Slack thread reply
+  screening claims `link: "named"`, a watched-channel Slack thread reply
   whose linked thread shows other human participant(s) with `owner_in_thread:
   false` and no mention, broadcast, member name, or Home-tracked continuity
   settles as `briefing` (`role: "reference"`, `link: "watch"`) for `interrupt`
-  or `ask`. Any other `interrupt`, `ask` or `signal`
-  matter that is not routable settles as `briefing`.
+  or `ask`, and an unaddressed watched-channel Slack message (no `@mention`,
+  broadcast, or member name, excluding bot-only alert threads and truncated
+  threads) settles as `briefing` (`role: "reference"`, `link: "watch"`) for
+  `interrupt` or `ask` when screening claims `link: "named"` or when the
+  assessment is reversible with no `due` time and `link != "conversation"`. Any
+  other `interrupt`, `ask` or `signal` matter that is not routable settles as
+  `briefing`.
   """
   def decide(answer, matter, now \\ SystemsClock.utc_now(), matters \\ [], opts \\ [])
 
@@ -1887,7 +2004,7 @@ defmodule CommaWeb.ProactiveCheck do
   def decide(
         %{"id" => id, "decision" => decision} = answer,
         %{"id" => id} = matter,
-        _now,
+        now,
         matters,
         opts
       )
@@ -1940,11 +2057,25 @@ defmodule CommaWeb.ProactiveCheck do
       signal_only? and decision in ~w(interrupt ask) ->
         {:ok, {:settle, "briefing", assessment}}
 
+      # A confirmed calendar pool item whose meeting start time has already
+      # passed is never an interrupt/ask: pre-meeting prep owns the before-start
+      # window, and mid-meeting human follow-ups arrive through Slack or mail.
+      decision in ~w(interrupt ask) and started_calendar_event?(matter, now) ->
+        vetoed =
+          assessment
+          |> Map.put("role", "calendar")
+          |> Map.put("reason", @started_calendar_veto_reason)
+
+        {:ok, {:settle, "briefing", vetoed}}
+
       # A watched-channel Slack message (`posted_where_your_work_is`) that
       # explicitly @mentions only other user ID(s) across the matter cannot
       # claim `link: "named"` unless the member is addressed or named in text.
       decision in ~w(interrupt ask) and answer["link"] == "named" and
-          addressed_to_others_only?(matter, Keyword.get(opts, :member_identity)) ->
+          ProactiveAttentionSource.addressed_to_others_only?(
+            matter,
+            Keyword.get(opts, :member_identity)
+          ) ->
         vetoed =
           assessment
           |> Map.put("role", "reference")
@@ -1956,15 +2087,42 @@ defmodule CommaWeb.ProactiveCheck do
       # A watched-channel Slack thread reply (`posted_where_your_work_is`) whose
       # complete thread evidence shows other human participant(s) and no owner
       # participation/mention is another person's thread, not a pending action
-      # for a bystander, unless the owner already tracks it in Home.
+      # for a bystander, unless the owner already tracks it in Home or literal
+      # portrait terms ground an irreversible/deadline duty handoff.
       decision in ~w(interrupt ask) and answer["link"] != "conversation" and
         is_nil(assessment["continues"]) and
-          uninvolved_other_thread?(matter, Keyword.get(opts, :member_identity)) ->
+        not (answer["link"] == "portrait" and
+               match?([_ | _], matter["matchedPortraitTerms"]) and
+                 (assessment["reversible"] == false or not is_nil(assessment["due"]))) and
+          ProactiveAttentionSource.uninvolved_other_thread?(
+            matter,
+            Keyword.get(opts, :member_identity)
+          ) ->
         vetoed =
           assessment
           |> Map.put("role", "reference")
           |> Map.put("link", "watch")
           |> Map.put("reason", @uninvolved_other_thread_veto_reason)
+
+        {:ok, {:settle, "briefing", vetoed}}
+
+      # A watched-channel Slack message (`posted_where_your_work_is`) posted to
+      # the channel without addressing, broadcasting to, or naming the member
+      # cannot claim `link: "named"`, and reversible undated group chatter
+      # settles as `briefing` unless tied to the member's own Home conversation.
+      decision in ~w(interrupt ask) and
+        (answer["link"] == "named" or
+           (answer["link"] != "conversation" and assessment["reversible"] != false and
+              is_nil(assessment["due"]))) and
+          ProactiveAttentionSource.unaddressed_group_message?(
+            matter,
+            Keyword.get(opts, :member_identity)
+          ) ->
+        vetoed =
+          assessment
+          |> Map.put("role", "reference")
+          |> Map.put("link", "watch")
+          |> Map.put("reason", @unaddressed_group_veto_reason)
 
         {:ok, {:settle, "briefing", vetoed}}
 
@@ -2028,8 +2186,8 @@ defmodule CommaWeb.ProactiveCheck do
         ~r/https?:\/\/[^\s<>\]\)"'）】，。；、|]+/iu,
         text,
         fn full ->
-          clean = String.trim_trailing(full, ".,;:!?)]}'\"")
-          punct = String.slice(full, String.length(clean)..-1//1)
+          clean = Regex.replace(@trailing_url_punct, full, "")
+          punct = String.replace_prefix(full, clean, "")
 
           if String.starts_with?(clean, "https://") and MapSet.member?(allowed, clean),
             do: full,
@@ -2093,7 +2251,7 @@ defmodule CommaWeb.ProactiveCheck do
     ~r/https:\/\/[^\s<>\]\)"'）】，。；、|]+/u
     |> Regex.scan(text)
     |> List.flatten()
-    |> Enum.map(&String.trim_trailing(&1, ".,;:!?)]}'\""))
+    |> Enum.map(&Regex.replace(@trailing_url_punct, &1, ""))
   end
 
   # What the answer says happens if the owner does nothing, kept with the
@@ -2109,11 +2267,7 @@ defmodule CommaWeb.ProactiveCheck do
           nil
       end
 
-    due =
-      with due when is_binary(due) <- answer["due"],
-           {:ok, at, _offset} <- DateTime.from_iso8601(due),
-           do: DateTime.to_iso8601(at),
-           else: (_ -> nil)
+    due = parse_due(answer["due"])
 
     %{
       "cost" => if(is_binary(answer["cost"]), do: String.trim(answer["cost"]), else: ""),
@@ -2125,16 +2279,47 @@ defmodule CommaWeb.ProactiveCheck do
     |> then(&if(continues, do: Map.put(&1, "continues", continues), else: &1))
   end
 
+  defp parse_due(due) when is_binary(due) do
+    trimmed = String.trim(due)
+
+    case DateTime.from_iso8601(trimmed) do
+      {:ok, at, _offset} ->
+        DateTime.to_iso8601(at)
+
+      {:error, _} ->
+        case Date.from_iso8601(trimmed) do
+          {:ok, date} ->
+            date
+            |> DateTime.new!(~T[23:59:59], "Etc/UTC")
+            |> DateTime.to_iso8601()
+
+          {:error, _} ->
+            nil
+        end
+    end
+  end
+
+  defp parse_due(_), do: nil
+
   # Mail age starts at provider receipt. Collection can find an expired code
   # for the first time. An unknown receipt time does not make the mail fresh.
   defp model_view(item, now, member_identity) do
-    at = age_from(item)
+    at = ProactiveAttentionSource.age_from(item)
     facts = item["facts"] || %{}
     display_facts = if is_map(facts), do: Map.drop(facts, ~w(userNames channelNames)), else: facts
-    mentioned_others = mentioned_other_users(item, facts, member_identity)
-    addressed_others_only? = addressed_to_others_only?(item, member_identity)
-    uninvolved_thread? = uninvolved_other_thread?(item, member_identity)
-    recipient_name = recipient_display_name(item, facts, member_identity)
+
+    mentioned_others =
+      ProactiveAttentionSource.mentioned_other_users(item, facts, member_identity)
+
+    addressed_others_only? =
+      ProactiveAttentionSource.addressed_to_others_only?(item, member_identity)
+
+    uninvolved_thread? = ProactiveAttentionSource.uninvolved_other_thread?(item, member_identity)
+
+    unaddressed_group? =
+      ProactiveAttentionSource.unaddressed_group_message?(item, member_identity)
+
+    recipient_name = ProactiveAttentionSource.recipient_display_name(item, facts, member_identity)
 
     context =
       case item["context"] do
@@ -2160,6 +2345,7 @@ defmodule CommaWeb.ProactiveCheck do
       "mentionedOthers" => mentioned_others,
       "addressedToOthersOnly" => if(addressed_others_only?, do: true),
       "uninvolvedOtherThread" => if(uninvolved_thread?, do: true),
+      "unaddressedGroupMessage" => if(unaddressed_group?, do: true),
       "context" => context,
       "facts" => display_facts,
       "burstCount" => item["burst_count"],
@@ -2170,9 +2356,6 @@ defmodule CommaWeb.ProactiveCheck do
     |> Enum.reject(fn {_key, value} -> value in [nil, "", %{}, []] end)
     |> Map.new()
   end
-
-  @slack_user_mention_re ~r/<@([UW][A-Z0-9]+)(?:\|([^>]*))?>/
-  @slack_broadcast_re ~r/<!(here|channel|everyone|subteam\^[A-Z0-9]+)(?:\|[^>]*)?>/
 
   defp member_identity(%RecommendationProfile{} = profile) do
     user_result =
@@ -2201,7 +2384,7 @@ defmodule CommaWeb.ProactiveCheck do
       {{:ok, user}, {:ok, states}} ->
         accounts =
           states
-          |> Enum.flat_map(&format_member_account/1)
+          |> Enum.flat_map(&ProactiveAttentionSource.member_account/1)
           |> Enum.uniq()
 
         identity =
@@ -2222,62 +2405,6 @@ defmodule CommaWeb.ProactiveCheck do
 
   defp member_identity(_profile), do: nil
 
-  defp member_slack_user_id(%{"accounts" => accounts}) when is_list(accounts) do
-    Enum.find_value(accounts, fn
-      %{"toolkit" => "slack", "userId" => id} -> blank_to_nil(id)
-      _ -> nil
-    end)
-  end
-
-  defp member_slack_user_id(_identity), do: nil
-
-  defp format_member_account({"slack", %{} = subject}) do
-    user_id = blank_to_nil(subject["provider_user_id"])
-    team_id = blank_to_nil(subject["provider_workspace_id"])
-
-    cached_name =
-      case CommaWeb.SlackLocalMirror.cached_user_name(team_id, user_id) do
-        {:ok, name} -> blank_to_nil(name)
-        _ -> nil
-      end
-
-    entry =
-      %{"toolkit" => "slack", "userId" => user_id, "name" => cached_name}
-      |> Enum.reject(fn {_k, v} -> is_nil(v) end)
-      |> Map.new()
-
-    if Map.has_key?(entry, "userId"), do: [entry], else: []
-  end
-
-  defp format_member_account({"github", %{} = subject}) do
-    case blank_to_nil(subject["provider_login"]) do
-      nil -> []
-      login -> [%{"toolkit" => "github", "login" => login}]
-    end
-  end
-
-  defp format_member_account({"gmail", %{} = subject}) do
-    case blank_to_nil(subject["provider_mailbox"]) do
-      nil -> []
-      mailbox -> [%{"toolkit" => "gmail", "mailbox" => mailbox}]
-    end
-  end
-
-  defp format_member_account({toolkit, %{} = subject}) when toolkit in ~w(outlook lark feishu) do
-    entry =
-      %{
-        "toolkit" => toolkit,
-        "mailbox" => blank_to_nil(subject["provider_mailbox"]),
-        "userId" => blank_to_nil(subject["provider_user_id"])
-      }
-      |> Enum.reject(fn {_k, v} -> is_nil(v) end)
-      |> Map.new()
-
-    if map_size(entry) > 1, do: [entry], else: []
-  end
-
-  defp format_member_account(_other), do: []
-
   defp blank_to_nil(value) when is_binary(value) do
     case String.trim(value) do
       "" -> nil
@@ -2286,302 +2413,6 @@ defmodule CommaWeb.ProactiveCheck do
   end
 
   defp blank_to_nil(_other), do: nil
-
-  defp slack_mentions(item) when is_map(item) do
-    raw =
-      [item["title"], item["excerpt"]]
-      |> Enum.filter(&is_binary/1)
-      |> Enum.join("\n")
-
-    mentions =
-      @slack_user_mention_re
-      |> Regex.scan(raw)
-      |> Enum.map(fn
-        [_, id] -> {id, nil}
-        [_, id, label] -> {id, blank_to_nil(label)}
-      end)
-      |> Enum.uniq_by(&elem(&1, 0))
-
-    {mentions, Regex.match?(@slack_broadcast_re, raw)}
-  end
-
-  defp mentioned_other_users(%{"toolkit" => "slack"} = item, facts, member_identity) do
-    recipient = blank_to_nil(item["recipient"]) || member_slack_user_id(member_identity)
-    user_names = if is_map(facts["userNames"]), do: facts["userNames"], else: %{}
-    {mentions, _broadcast?} = slack_mentions(item)
-
-    mentions
-    |> Enum.reject(fn {id, _label} -> is_binary(recipient) and id == recipient end)
-    |> Enum.map(fn {id, label} ->
-      name =
-        cond do
-          is_binary(label) and String.upcase(label) != String.upcase(id) -> label
-          is_binary(user_names[id]) and user_names[id] != "" -> user_names[id]
-          true -> nil
-        end
-
-      if is_binary(name), do: "@#{name} (#{id})", else: id
-    end)
-  end
-
-  defp mentioned_other_users(_item, _facts, _member_identity), do: []
-
-  defp addressed_to_others_only?(
-         %{"toolkit" => "slack", "relationship" => "posted_where_your_work_is"} = item,
-         %{} = member_identity
-       )
-       when map_size(member_identity) > 0 do
-    recipient = blank_to_nil(item["recipient"]) || member_slack_user_id(member_identity)
-    head_facts = item["facts"] || %{}
-    {head_mentions, head_broadcast?} = slack_mentions(item)
-    head_ids = Enum.map(head_mentions, &elem(&1, 0))
-    head_other_ids = Enum.reject(head_ids, &(&1 == recipient))
-
-    if is_nil(recipient) or head_other_ids == [] or head_broadcast? or recipient in head_ids do
-      false
-    else
-      entries =
-        [item] ++
-          Enum.filter(List.wrap(item["members"]), &is_map/1) ++
-          Enum.filter(List.wrap(item["related"]), &is_map/1)
-
-      not Enum.any?(
-        entries,
-        &addresses_or_names_member?(&1, recipient, head_facts, member_identity)
-      )
-    end
-  end
-
-  defp addressed_to_others_only?(_item, _member_identity), do: false
-
-  defp uninvolved_other_thread?(
-         %{"toolkit" => "slack", "relationship" => "posted_where_your_work_is"} = item,
-         %{} = member_identity
-       )
-       when map_size(member_identity) > 0 do
-    recipient = blank_to_nil(item["recipient"]) || member_slack_user_id(member_identity)
-    head_facts = item["facts"] || %{}
-
-    slack_threads =
-      item["linked"]
-      |> List.wrap()
-      |> Enum.filter(&match?(%{"kind" => "slack_thread"}, &1))
-
-    if is_nil(recipient) or slack_threads == [] or
-         not Enum.all?(slack_threads, &other_human_uninvolved_thread?/1) do
-      false
-    else
-      entries =
-        [item] ++
-          Enum.filter(List.wrap(item["members"]), &is_map/1) ++
-          Enum.filter(List.wrap(item["related"]), &is_map/1)
-
-      thread_texts =
-        Enum.flat_map(slack_threads, fn thread ->
-          root = if is_map(thread["root"]), do: [thread["root"]], else: []
-          latest = Enum.filter(List.wrap(thread["latest"]), &is_map/1)
-          root ++ latest
-        end)
-
-      not Enum.any?(
-        entries,
-        &addresses_or_names_member?(&1, recipient, head_facts, member_identity)
-      ) and
-        not Enum.any?(thread_texts, fn msg ->
-          text = msg["text"]
-
-          (is_binary(text) and Regex.match?(@slack_broadcast_re, text)) or
-            text_names_member?(text, member_identity, head_facts)
-        end)
-    end
-  end
-
-  defp uninvolved_other_thread?(_item, _member_identity), do: false
-
-  defp other_human_uninvolved_thread?(
-         %{
-           "kind" => "slack_thread",
-           "replies" => replies,
-           "owner_in_thread" => false,
-           "human_participants" => [_ | _]
-         } = thread
-       )
-       when is_integer(replies) and replies >= 1 do
-    thread["has_broadcast"] != true and thread["owner_named"] != true
-  end
-
-  defp other_human_uninvolved_thread?(_thread), do: false
-
-  defp addresses_or_names_member?(entry, recipient, fallback_facts, member_identity) do
-    entry_recipient = blank_to_nil(entry["recipient"]) || recipient
-    entry_relationship = entry["relationship"]
-    {mentions, broadcast?} = slack_mentions(entry)
-    ids = Enum.map(mentions, &elem(&1, 0))
-
-    (is_binary(entry_relationship) and entry_relationship != "posted_where_your_work_is") or
-      broadcast? or
-      (is_binary(entry_recipient) and entry_recipient in ids) or
-      names_member_in_text?(entry, member_identity, fallback_facts)
-  end
-
-  defp recipient_display_name(item, facts, member_identity) do
-    recipient = blank_to_nil(item["recipient"]) || member_slack_user_id(member_identity)
-    user_names = if is_map(facts["userNames"]), do: facts["userNames"], else: %{}
-
-    cond do
-      is_nil(recipient) ->
-        nil
-
-      is_binary(user_names[recipient]) and user_names[recipient] != "" ->
-        user_names[recipient]
-
-      is_map(member_identity) ->
-        member_identity
-        |> Map.get("accounts", [])
-        |> List.wrap()
-        |> Enum.find_value(fn
-          %{"userId" => ^recipient, "name" => name} when is_binary(name) and name != "" -> name
-          _ -> nil
-        end)
-
-      true ->
-        nil
-    end
-  end
-
-  defp names_member_in_text?(item, %{} = member_identity, fallback_facts) do
-    facts = item["facts"] || fallback_facts || %{}
-
-    [item["title"], item["excerpt"]]
-    |> Enum.filter(&is_binary/1)
-    |> Enum.join("\n")
-    |> text_names_member?(member_identity, facts)
-  end
-
-  defp names_member_in_text?(_item, _member_identity, _fallback_facts), do: false
-
-  defp text_names_member?(text, %{} = member_identity, facts)
-       when is_binary(text) and map_size(member_identity) > 0 do
-    facts = facts || %{}
-
-    # Strip explicit `<@U...>` mentions before humanizing so resolving another
-    # user's ID whose display name matches this member cannot flip the check.
-    haystack_raw =
-      text
-      |> String.replace(@slack_user_mention_re, " ")
-      |> Comma.ProviderDisplay.humanize_text(facts)
-
-    haystack_down = String.downcase(haystack_raw)
-    {ci_aliases, cs_tokens} = member_identity_aliases(member_identity)
-
-    Enum.any?(ci_aliases, fn alias_name ->
-      down = String.downcase(alias_name)
-      alias_in_text?(haystack_down, down, false)
-    end) or
-      Enum.any?(cs_tokens, fn token ->
-        alias_in_text?(haystack_raw, token, true)
-      end)
-  end
-
-  defp text_names_member?(_text, _member_identity, _facts), do: false
-
-  defp alias_in_text?(haystack, alias_name, case_sensitive?) do
-    if Regex.match?(~r/^[A-Za-z0-9._ -]+$/u, alias_name) do
-      pattern =
-        if case_sensitive? do
-          escaped = Regex.escape(alias_name)
-          upper = Regex.escape(String.upcase(alias_name))
-          "(?:^|[^\\p{L}\\p{N}_])(?:#{escaped}|#{upper})(?:$|[^\\p{L}\\p{N}_])"
-        else
-          "(?:^|[^\\p{L}\\p{N}_])#{Regex.escape(alias_name)}(?:$|[^\\p{L}\\p{N}_])"
-        end
-
-      case Regex.compile(pattern, "u") do
-        {:ok, regex} -> Regex.match?(regex, haystack)
-        _ -> false
-      end
-    else
-      String.contains?(haystack, alias_name)
-    end
-  end
-
-  defp member_identity_aliases(%{} = member_identity) do
-    email_local =
-      case blank_to_nil(member_identity["email"]) do
-        email when is_binary(email) ->
-          case String.split(email, "@", parts: 2) do
-            [local, _domain] when byte_size(local) >= 3 -> [local]
-            _ -> []
-          end
-
-        nil ->
-          []
-      end
-
-    account_aliases =
-      member_identity
-      |> Map.get("accounts", [])
-      |> List.wrap()
-      |> Enum.flat_map(fn
-        %{} = acc ->
-          [acc["name"], acc["login"]]
-          |> Enum.map(&blank_to_nil/1)
-          |> Enum.filter(&usable_account_alias?/1)
-
-        _ ->
-          []
-      end)
-
-    {full_name, name_tokens} =
-      case blank_to_nil(member_identity["name"]) do
-        name when is_binary(name) ->
-          full = if String.length(name) >= 2, do: [name], else: []
-
-          parts =
-            name
-            |> String.split(~r/\s+/u, trim: true)
-            |> Enum.reject(&(&1 == name))
-            |> Enum.filter(&usable_name_part?/1)
-
-          {full, parts}
-
-        nil ->
-          {[], []}
-      end
-
-    ci_aliases =
-      (full_name ++ email_local ++ account_aliases)
-      |> Enum.uniq_by(&String.downcase/1)
-
-    {ci_aliases, Enum.uniq(name_tokens)}
-  end
-
-  defp usable_account_alias?(value) when is_binary(value) do
-    if Regex.match?(~r/^[A-Za-z0-9._ -]+$/u, value),
-      do: String.length(value) >= 3,
-      else: String.length(value) >= 2
-  end
-
-  defp usable_account_alias?(_other), do: false
-
-  defp usable_name_part?(part) when is_binary(part) do
-    if Regex.match?(~r/^[A-Za-z0-9._-]+$/u, part),
-      do: String.length(part) >= 3 and Regex.match?(~r/^[A-Z]/, part),
-      else: String.length(part) >= 2
-  end
-
-  defp usable_name_part?(_other), do: false
-
-  defp age_from(%{"toolkit" => toolkit} = item) when toolkit in ~w(gmail outlook) do
-    with timestamp when is_binary(timestamp) <- get_in(item, ["facts", "messageTimestamp"]),
-         {:ok, at, _offset} <- DateTime.from_iso8601(timestamp) do
-      at
-    else
-      _ -> nil
-    end
-  end
-
-  defp age_from(item), do: item["arrivedAt"]
 
   # The latest visible messages, newest kept first when the budget runs out.
   defp history(messages) do
@@ -2659,6 +2490,12 @@ defmodule CommaWeb.ProactiveCheck do
                get_in(item, ["facts", "channelName"])
              ) do
           channel when is_binary(channel) -> Map.put(map, "channel", channel)
+          _ -> map
+        end
+      end)
+      |> then(fn map ->
+        case Comma.ProviderDisplay.display_names(item) do
+          names when map_size(names) > 0 -> Map.put(map, "display_names", names)
           _ -> map
         end
       end)

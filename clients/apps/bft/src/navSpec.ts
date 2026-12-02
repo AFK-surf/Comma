@@ -56,6 +56,7 @@ export function orgHref(org: string, path = "") {
 /** The Settings pages, all rendered by the SPA. */
 export const settingsPaths: Record<SettingsPage, string> = {
   general: "/settings",
+  billing: "/settings/billing",
   models: "/settings/models",
   sso: "/settings/sso",
   integrations: "/settings/integrations",
@@ -159,16 +160,14 @@ export function buildOrgNav({
       ]),
     capabilities.daily_brief &&
       page("daily-brief", "dailyBrief", t.dailyBrief, "/daily-brief"),
+    // One Triage entry: Slack triage and group chat triage keep their pages.
     capabilities.triage &&
-      page("triage", "triage", t.slackTriage, triagePaths.overview, [
-        sub("triage:overview", t.triageOverview, triagePaths.overview),
-        sub("triage:timeline", t.triageTimeline, triagePaths.timeline),
+      page("triage", "triage", t.triage, triagePaths.overview, [
+        sub("triage:overview", t.slackTriageOverview, triagePaths.overview),
+        sub("triage:timeline", t.slackTriageTimeline, triagePaths.timeline),
         sub("triage:knowledge", t.triageKnowledge, triagePaths.knowledge),
-      ]),
-    capabilities.triage &&
-      page("lark-triage", "triage", t.larkTriage, larkTriagePaths.overview, [
-        sub("lark-triage:overview", t.triageOverview, larkTriagePaths.overview),
-        sub("lark-triage:timeline", t.triageTimeline, larkTriagePaths.timeline),
+        sub("lark-triage:overview", t.groupTriageOverview, larkTriagePaths.overview),
+        sub("lark-triage:timeline", t.groupTriageTimeline, larkTriagePaths.timeline),
       ]),
     capabilities.data_policy &&
       page("data-policy", "dataPolicy", t.dataPolicy, "/data-policy"),
@@ -179,6 +178,7 @@ export function buildOrgNav({
     capabilities.settings &&
       page("settings", "settings", t.settings, "/settings", [
         setting("general", t.settingsGeneral),
+        setting("billing", t.settingsBilling),
         setting("models", t.settingsModels),
         setting("sso", t.settingsSso),
         setting("integrations", t.settingsIntegrations),
@@ -187,10 +187,12 @@ export function buildOrgNav({
   return items.filter((item): item is NavItem => item !== false);
 }
 
+/** An item is current on its own addresses and on any of its sub-pages. */
 export function isNavItemActive(item: NavItem, pathname: string) {
   const path = normalizePath(pathname);
   if (path === item.href) return true;
-  return item.match === "prefix" && path.startsWith(`${item.href}/`);
+  if (item.match === "prefix" && path.startsWith(`${item.href}/`)) return true;
+  return item.children.some((child) => isNavLinkActive(child, pathname));
 }
 
 /**

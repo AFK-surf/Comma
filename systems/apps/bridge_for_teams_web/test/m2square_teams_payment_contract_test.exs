@@ -473,6 +473,18 @@ defmodule BridgeForTeamsWeb.M2squareTeamsPaymentContractTest do
     assert post_signed_webhook(build_conn(), late_body).status == 200
     assert {:ok, org} = Orgs.get_org(purchase_id)
     assert {:ok, 32} = TeamsAccess.check(org.billing_account_id)
+
+    %{rows: [[unlimited_count]]} =
+      Ecto.Adapters.SQL.query!(
+        BillingCore.Repo,
+        "SELECT count(*) FROM credit_grants WHERE billing_account_id = $1 AND package_code = 'bridge_platform_unlimited'",
+        [org.billing_account_id]
+      )
+
+    assert unlimited_count == 0
+    assert {:ok, %{pool: pool}} = BillingCore.TeamWorkspacePools.get_org_usage_snapshot(org.id)
+    assert pool.cft_shares_pool == true
+    assert pool.granted_credits == 32 * 80_000_000
   end
 
   test "3. duplicate payment suffix (_1) is verified and appended to duplicate_events without granting a second cycle" do

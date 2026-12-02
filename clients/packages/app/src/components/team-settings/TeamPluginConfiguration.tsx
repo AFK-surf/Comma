@@ -1,4 +1,5 @@
 import type { PluginRow } from "@comma/core-client";
+import { settingsCompactButtonClassName } from "@comma/ui/components/settings-panel";
 import { useCommaMessages } from "@comma/i18n/react";
 import { Button } from "@comma/ui/components/Button";
 import { PluginDetailSection, PluginResourceRow } from "@comma/ui/components/plugins";
@@ -70,7 +71,7 @@ export function TeamPluginConfiguration({
       ) : null}
       {plugin.credentialSetup && plugin.credentialSetup.format !== "show" ? (
         <Button
-          className="w-fit"
+          className={`w-fit ${settingsCompactButtonClassName}`}
           hierarchy="secondary-gray"
           size="sm"
           isDisabled={plugin.activity !== "idle"}

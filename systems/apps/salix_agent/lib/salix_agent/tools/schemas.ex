@@ -509,6 +509,13 @@ defmodule SalixAgent.Tools.Schemas do
           "description" =>
             "Time to wait for the response, 1000 to 60000 milliseconds (default 20000)."
         },
+        "max_response_bytes" => %{
+          "type" => "integer",
+          "minimum" => 256,
+          "maximum" => 262_144,
+          "description" =>
+            "Read at most this many bytes of the response body, 256 to 262144 (default 262144). A longer body is cut there and the result says truncated: true, with the start of the body as body_text. A background loop that only needs the start of a page (a version, the newest entry) passes a small cap such as 4096, so its result stays small and does not change when only the rest of the page does."
+        },
         "via_tailnet" => %{
           "type" => "boolean",
           "description" =>
@@ -702,6 +709,16 @@ defmodule SalixAgent.Tools.Schemas do
         "login" => %{"type" => "string", "maxLength" => 40}
       },
       "required" => ["login"]
+    },
+    "daily_brief.set_profile" => %{
+      "type" => "object",
+      "additionalProperties" => false,
+      "properties" => %{
+        "kind" => %{"type" => "string", "enum" => ["role", "duty", "exclusion"]},
+        "value" => %{"type" => "string", "maxLength" => 128},
+        "mode" => %{"type" => "string", "enum" => ["add", "remove"]}
+      },
+      "required" => ["kind", "value", "mode"]
     },
     "meeting.settings.get_destination" => %{
       "type" => "object",

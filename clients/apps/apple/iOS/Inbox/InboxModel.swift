@@ -3,11 +3,13 @@ import Observation
 import CommaCore
 
 /// The Inbox on this device for the signed-in account: the read, unread and cleared marks (the core's `marks`), the
-/// filter and Unread only. `providingInbox(store:)` owns it for the shell; the Inbox tab and the tab bar's unread dot
-/// read it from the environment.
+/// filter, Unread only, and the active workspace's People/Request items (`taskRequests` and `collaborations`).
+/// `providingInbox(store:)` owns it for the shell; the Inbox tab and the tab bar's unread dot read it from the
+/// environment.
 @MainActor @Observable
 final class InboxModel {
     private(set) var marks = InboxMarks()
+    private(set) var people: PeopleModel?
     var filter = InboxProjection.defaultFilter
     var unreadOnly = false
     @ObservationIgnored private var core: (any CoreAPI)?
@@ -21,6 +23,7 @@ final class InboxModel {
         for task in watching { task.cancel() }
         watching = []
         marks = InboxMarks()
+        people = nil
         clearFilters()
         guard next != nil else { core = nil; return }
         core = store.core
@@ -45,28 +48,115 @@ final class InboxModel {
         }
     }
 
+    /// Returns the shared `PeopleModel` for `workspace`, creating one if needed, so `InboxView`, the tab bar's
+    /// unread dot and `PeopleTabView` share a single subscription to `taskRequests` and `collaborations`.
+    func sharedPeople(store: CommaStore, workspace: Workspace) -> PeopleModel {
+        if let current = people, current.workspace.id == workspace.id, current.scope.current {
+            return current
+        }
+        let created = PeopleModel(store: store, workspace: workspace)
+        people = created
+        return created
+    }
+
+    /// Follows `taskRequests` and `collaborations` for the active workspace so both the Inbox tab and the tab bar's
+    /// unread dot stay current across all tabs.
+    func followPeople(store: CommaStore) async {
+        guard let workspace = store.workspace else { people = nil; return }
+        await sharedPeople(store: store, workspace: workspace).follow()
+    }
+
     // MARK: Reading
 
-    /// The rows the filter and Unread only let through, newest first.
+    /// Snapshot of waiting invitations, incoming/sent Task Requests and joined People for projection.
+    var peopleData: InboxPeopleData {
+        guard let people else { return .empty }
+        let incoming: [InboxIncomingRequest] = people.requests.rows("incoming").compactMap { raw in
+            guard let id = raw.string("id"), !id.isEmpty else { return nil }
+            let sender = raw.object("sender")
+            let senderName = sender?.string("name") ?? sender?.string("email") ?? ""
+            let title = raw.text("title")?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return InboxIncomingRequest(
+                id: id,
+                title: (title?.isEmpty == false ? title! : String(localized: "Task request")),
+                senderID: sender?.string("id"),
+                senderName: senderName,
+                createdAt: Date(timeIntervalSince1970: raw.double("created_at") ?? 0)
+            )
+        }
+        let invitations: [InboxCollaborationInvite] = people.collaborations.filter(\.invited).map { item in
+            InboxCollaborationInvite(
+                id: item.id,
+                title: item.title,
+                hostID: item.hostID,
+                hostName: item.hostName,
+                invitedAt: item.invitedAt ?? Date(timeIntervalSince1970: 0)
+            )
+        }
+        let sent: [InboxSentRequest] = people.requests.rows("sent").compactMap { raw in
+            guard let id = raw.string("id"), !id.isEmpty else { return nil }
+            let status = raw.string("status") ?? "pending"
+            guard status != "withdrawn" else { return nil }
+            let workspace = raw.object("workspace")
+            let owner = workspace?.object("owner")
+            let recipient = owner?.string("name") ?? owner?.string("email") ?? workspace?.string("name") ?? ""
+            let title = raw.text("title")?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let at = raw.double("task_updated_at") ?? raw.double("decided_at") ?? raw.double("created_at") ?? 0
+            return InboxSentRequest(
+                id: id,
+                title: (title?.isEmpty == false ? title! : String(localized: "Task request")),
+                recipientName: recipient,
+                status: status,
+                taskStatus: raw.string("task_status"),
+                updatedAt: Date(timeIntervalSince1970: at)
+            )
+        }
+        let joined: [InboxPeopleJoined] = people.requests.rows("grants").compactMap { raw in
+            guard raw.string("status") == "active",
+                  raw.bool("from_invite"),
+                  let id = raw.string("id"), !id.isEmpty,
+                  let grantee = raw.object("grantee"),
+                  let granteeID = grantee.string("id"), !granteeID.isEmpty,
+                  let acceptedAt = raw.double("accepted_at") else { return nil }
+            let name = grantee.string("name") ?? grantee.string("email") ?? ""
+            guard !name.isEmpty else { return nil }
+            return InboxPeopleJoined(
+                id: id,
+                granteeID: granteeID,
+                granteeName: name,
+                acceptedAt: Date(timeIntervalSince1970: acceptedAt)
+            )
+        }
+        return InboxPeopleData(incoming: incoming, invitations: invitations, sent: sent, joined: joined)
+    }
+
+    /// The Task rows the filter and Unread only let through, newest first.
     func rows(tasks: [TaskSummary]) -> [TaskSummary] {
         InboxProjection.rows(tasks, marks: marks, filter: filter, unreadOnly: unreadOnly)
+    }
+
+    /// Merged Tasks and People/Request entries, newest first.
+    func entries(tasks: [TaskSummary]) -> [InboxEntry] {
+        InboxProjection.entries(tasks, people: peopleData, marks: marks, filter: filter, unreadOnly: unreadOnly)
     }
 
     /// The rows before any filter, which the filter sheet counts.
     func listed(tasks: [TaskSummary]) -> [TaskSummary] { InboxProjection.listed(tasks, marks: marks) }
 
-    /// The tab bar's dot: a row the Inbox can show is unread.
-    func hasUnread(tasks: [TaskSummary]) -> Bool { InboxProjection.hasUnread(tasks, marks: marks) }
+    /// The tab bar's dot: an unread Task, pending incoming request, or pending collaboration invitation waits.
+    func hasUnread(tasks: [TaskSummary]) -> Bool {
+        InboxProjection.hasUnread(tasks, people: peopleData, marks: marks)
+    }
 
     func isUnread(_ task: TaskSummary) -> Bool { marks.isUnread(task) }
 
     func emptyState(tasks: [TaskSummary]) -> InboxEmptyState {
-        InboxProjection.emptyState(tasks, marks: marks, filter: filter)
+        InboxProjection.emptyState(tasks, people: peopleData, marks: marks, filter: filter)
     }
 
     /// Unread only is what empties the list: the filter alone would show read rows.
     func hidesRead(tasks: [TaskSummary]) -> Bool {
-        unreadOnly && !InboxProjection.rows(tasks, marks: marks, filter: filter).isEmpty
+        InboxProjection.hidesRead(tasks, people: peopleData, marks: marks, filter: filter, unreadOnly: unreadOnly)
     }
 
     /// How many filters differ from the default Inbox, shown on the filter button.
@@ -94,11 +184,31 @@ final class InboxModel {
     /// Keeps the dot on these rows until they are read.
     func markUnread(_ tasks: [TaskSummary]) { mark("inboxUnread", tasks) }
 
-    /// Hides these rows until their Tasks update again. Nothing on the server changes.
+    /// Hides Task rows until they update again. Nothing on the server changes.
     func clear(_ tasks: [TaskSummary]) { mark("inboxDeleted", tasks) }
 
-    /// Shows rows `clear` hid, for Undo.
+    /// Shows Task rows `clear` hid, for Undo.
     func undoClear(_ tasks: [TaskSummary]) { unmark("inboxDeleted", tasks) }
+
+    /// Hides non-task entries (`task-request-sent:<id>`, `people-joined:<grantId>`) until they update again.
+    func clearEntries(_ entries: [InboxClearedEntry]) {
+        guard let core, !entries.isEmpty else { return }
+        for entry in entries {
+            if (marks.cleared[entry.id] ?? -.infinity) < entry.revision {
+                marks.cleared[entry.id] = entry.revision
+            }
+        }
+        let payload = entries.map { [$0.id, $0.revision] as [Any] }
+        Task { _ = try? await core.call("marks.mark", ["kind": "inboxDeleted", "entries": payload]) }
+    }
+
+    /// Shows non-task entries `clearEntries` hid, for Undo.
+    func undoClearEntries(_ entries: [InboxClearedEntry]) {
+        guard let core, !entries.isEmpty else { return }
+        for entry in entries { marks.cleared.removeValue(forKey: entry.id) }
+        let ids = entries.map(\.id)
+        Task { _ = try? await core.call("marks.unmark", ["kind": "inboxDeleted", "ids": ids]) }
+    }
 
     private func mark(_ kind: String, _ tasks: [TaskSummary]) {
         guard let core, !tasks.isEmpty else { return }
@@ -129,11 +239,20 @@ private struct InboxProvider: ViewModifier {
         let revision: Double?
     }
 
+    private struct PeopleKey: Equatable {
+        let account: String?
+        let workspace: String?
+        let boundary: Int
+    }
+
     func body(content: Content) -> some View {
         let open = store.task?.summary
         content
             .environment(inbox)
             .onChange(of: store.session?.user.id, initial: true) { _, account in inbox.load(account: account, store: store) }
+            .task(id: PeopleKey(account: store.session?.user.id, workspace: store.workspace?.id, boundary: store.boundaryToken)) {
+                await inbox.followPeople(store: store)
+            }
             .onChange(of: open.map { Viewing(id: $0.id, revision: $0.updatedAt) }, initial: true) { _, _ in
                 if let open { inbox.markSeen(open) }
             }

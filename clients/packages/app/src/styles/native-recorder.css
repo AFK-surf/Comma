@@ -1,0 +1,26 @@
+/* Native recorder viewport follows this card, never a screen-sized overlay. */
+.comma-native-recorder {
+  position: fixed;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: max-content;
+  touch-action: none;
+  cursor: grab;
+}
+.comma-native-recorder[data-dragging] {
+  cursor: grabbing;
+}
+.comma-native-recorder .comma-recorder-motion {
+  max-width: none;
+}
+.comma-native-recorder button {
+  cursor: default;
+}
+
+/* Avoid viewport-height feedback while fitting the native menu window. */
+body[data-comma-window-role="meeting-recorder"]
+  .comma-recorder-menu
+  [data-slot="scroll-area"] {
+  max-height: 224px;
+}

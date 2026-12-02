@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptrace"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -34,7 +35,10 @@ func observeCall(ctx context.Context, cmd command) (context.Context, func(event)
 		PromptCacheKey  string `json:"prompt_cache_key"`
 	}
 	_ = json.Unmarshal(cmd.Body, &body)
-	fields := logrus.Fields{"worker_request_id": logRequestID(cmd.ID), "operation": operation, "stream": body.Stream}
+	// The GKE log agent keeps the container stream in a top-level stream
+	// field. A record with its own stream field makes the agent drop its whole
+	// flush, including the host's lines from the same seconds.
+	fields := logrus.Fields{"worker_request_id": logRequestID(cmd.ID), "operation": operation, "app_stream": body.Stream}
 	fields["request_body_bytes"] = len(cmd.Body)
 	fields["prompt_cache_key_present"] = body.PromptCacheKey != ""
 	if strings.HasPrefix(body.Model, "gpt-") || strings.HasPrefix(body.Model, "claude-") {
@@ -77,6 +81,9 @@ func observeCall(ctx context.Context, cmd command) (context.Context, func(event)
 		if result.Type == "error" {
 			end["outcome"] = "error"
 			end["http_status"] = result.Status
+			if result.FailureClass != "" {
+				end["failure_class"] = result.FailureClass
+			}
 		}
 		logObservation("subscription_sdk_call_finish", end)
 	}
@@ -109,9 +116,9 @@ func logObservation(event string, fields logrus.Fields) {
 	logrus.WithFields(fields).Info(event)
 }
 
-// SDK errors can contain entire provider responses. Only these closed classes
-// enter logs; the original error and public response contract stay unchanged.
-func observeSDKFailure(ctx context.Context, err error, status int) {
+// SDK errors can contain entire provider responses. Only the closed class
+// from sdkFailureClass enters logs and the host's error event.
+func observeSDKFailure(ctx context.Context, class string, status int) {
 	fields, ok := ctx.Value(observationFieldsKey{}).(logrus.Fields)
 	if !ok {
 		return
@@ -121,7 +128,7 @@ func observeSDKFailure(ctx context.Context, err error, status int) {
 		f[key] = value
 	}
 	f["http_status"] = status
-	f["failure_class"] = sdkFailureClass(err)
+	f["failure_class"] = class
 	logObservation("subscription_sdk_failure", f)
 }
 
@@ -135,10 +142,16 @@ func sdkFailureClass(err error) string {
 	}
 	// Check only structured fields, never arbitrary message substrings.
 	for _, path := range []string{"error.code", "error.type"} {
-		switch value := gjson.Get(detail, path).String(); value {
-		case "server_error", "rate_limit_exceeded", "rate_limit_error", "usage_limit_reached", "auth_unavailable", "authentication_error", "invalid_request_error", "context_too_large", "context_length_exceeded", "thinking_signature_invalid", "previous_response_not_found", "service_unavailable_error", "server_is_overloaded":
+		if value := gjson.Get(detail, path).String(); slices.Contains(structuredFailureClasses, value) {
 			return value
 		}
 	}
 	return "unclassified"
 }
+
+// structuredFailureClasses are the error.code and error.type values that
+// become a failure class. model_not_found, invalid_value and cyber_policy are
+// Codex refusals that the pinned SDK's executor tests reproduce. Salix keeps
+// only the classes @failure_classes in salix_agent's SubscriptionLog lists;
+// TestHostKnowsEveryFailureClass checks the two lists agree.
+var structuredFailureClasses = []string{"model_not_found", "invalid_value", "cyber_policy", "server_error", "rate_limit_exceeded", "rate_limit_error", "usage_limit_reached", "auth_unavailable", "authentication_error", "invalid_request_error", "context_too_large", "context_length_exceeded", "thinking_signature_invalid", "previous_response_not_found", "service_unavailable_error", "server_is_overloaded"}

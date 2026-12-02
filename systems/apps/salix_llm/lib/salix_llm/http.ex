@@ -140,23 +140,24 @@ defmodule SalixLlm.Http do
     observer = if observe?, do: ProviderConfig.before_send(opts)
 
     with :ok <- observe(observer, body) do
-      case post(cfg, url,
-             body: body,
-             headers: headers,
-             receive_timeout: receive_timeout(opts),
-             retry: retry,
-             redirect: redirect
-           ) do
-        {:ok, %{status: 200, body: response}} ->
-          Kernel.call(:complete, {protocol, normalize(response), cfg.model, mode == "compact"})
+      case complete_once(protocol, cfg, body, url, headers, mode, opts, retry, redirect) do
+        {:error, %{"reason" => "thinking_signature_invalid"}} = error ->
+          retry_complete_without_replayed_thinking(
+            protocol,
+            cfg,
+            messages,
+            tools,
+            mode,
+            url,
+            headers,
+            observer,
+            opts,
+            redirect,
+            error
+          )
 
-        {:ok, %{status: status, body: response} = resp} ->
-          {protocol, status, response}
-          |> then(&Kernel.call(:http_error, &1))
-          |> with_retry_after(resp)
-
-        {:error, reason} ->
-          Kernel.call(:transport_error, {protocol, Error.preview(reason)})
+        result ->
+          result
       end
     else
       {:error, reason} ->
@@ -164,13 +165,184 @@ defmodule SalixLlm.Http do
     end
   end
 
+  defp complete_once(protocol, cfg, body, url, headers, mode, opts, retry, redirect) do
+    case post(cfg, url,
+           body: body,
+           headers: headers,
+           receive_timeout: receive_timeout(opts),
+           retry: retry,
+           redirect: redirect
+         ) do
+      {:ok, %{status: 200, body: response}} ->
+        Kernel.call(:complete, {protocol, normalize(response), cfg.model, mode == "compact"})
+
+      {:ok, %{status: status, body: response} = resp} ->
+        {protocol, status, response}
+        |> then(&Kernel.call(:http_error, &1))
+        |> with_retry_after(resp)
+
+      {:error, reason} ->
+        Kernel.call(:transport_error, {protocol, Error.preview(reason)})
+    end
+  end
+
+  defp retry_complete_without_replayed_thinking(
+         "anthropic" = protocol,
+         cfg,
+         messages,
+         tools,
+         "complete" = mode,
+         url,
+         headers,
+         observer,
+         opts,
+         redirect,
+         error
+       ) do
+    case stripped_thinking_retry(cfg, messages, tools, mode) do
+      {:ok, boundary, retry_cfg, retry_body} ->
+        notify_thinking_replay_invalidated(opts, boundary, retry_body)
+
+        Logger.warning(
+          "Vertex AI rejected replayed Anthropic thinking signature; retrying once without replayed thinking (model=#{cfg.model}, boundary=#{inspect(boundary)})"
+        )
+
+        with :ok <- observe(observer, retry_body) do
+          complete_once(
+            protocol,
+            retry_cfg,
+            retry_body,
+            url,
+            headers,
+            mode,
+            opts,
+            false,
+            redirect
+          )
+        else
+          {:error, reason} ->
+            Kernel.call(:configuration_error, {protocol, Error.preview(reason)})
+        end
+
+      :none ->
+        error
+    end
+  end
+
+  defp retry_complete_without_replayed_thinking(
+         _protocol,
+         _cfg,
+         _messages,
+         _tools,
+         _mode,
+         _url,
+         _headers,
+         _observer,
+         _opts,
+         _redirect,
+         error
+       ),
+       do: error
+
   def complete_stream(protocol, messages, tools, on_delta, opts, transport_opts \\ []) do
     cfg = ProviderConfig.resolve(opts)
     body = Kernel.body(protocol, cfg, messages, tools, "stream")
     endpoint = Kernel.endpoint(protocol, cfg, "stream")
     callbacks = {on_delta, ProviderConfig.tool_delta(opts), ProviderConfig.reasoning_delta(opts)}
     attempts = Kernel.call(:stream_attempts, {protocol, is_function(cfg.transport, 2)})
-    stream(protocol, cfg, body, endpoint, callbacks, attempts, transport_opts)
+
+    case stream(protocol, cfg, body, endpoint, callbacks, attempts, transport_opts) do
+      {:error, %{"reason" => "thinking_signature_invalid"}} = error ->
+        retry_stream_without_replayed_thinking(
+          protocol,
+          cfg,
+          messages,
+          tools,
+          endpoint,
+          callbacks,
+          transport_opts,
+          opts,
+          error
+        )
+
+      result ->
+        result
+    end
+  end
+
+  defp retry_stream_without_replayed_thinking(
+         "anthropic" = protocol,
+         cfg,
+         messages,
+         tools,
+         endpoint,
+         callbacks,
+         transport_opts,
+         opts,
+         error
+       ) do
+    case stripped_thinking_retry(cfg, messages, tools, "stream") do
+      {:ok, boundary, retry_cfg, retry_body} ->
+        notify_thinking_replay_invalidated(opts, boundary, retry_body)
+
+        Logger.warning(
+          "Vertex AI rejected replayed Anthropic thinking signature; retrying once without replayed thinking (model=#{cfg.model}, boundary=#{inspect(boundary)})"
+        )
+
+        stream(protocol, retry_cfg, retry_body, endpoint, callbacks, 1, transport_opts)
+
+      :none ->
+        error
+    end
+  end
+
+  defp retry_stream_without_replayed_thinking(
+         _protocol,
+         _cfg,
+         _messages,
+         _tools,
+         _endpoint,
+         _callbacks,
+         _transport_opts,
+         _opts,
+         error
+       ),
+       do: error
+
+  defp stripped_thinking_retry(cfg, messages, tools, mode) when is_list(messages) do
+    case Kernel.call(
+           :invalidated_thinking_boundary,
+           {"anthropic", Map.delete(cfg, :transport), messages}
+         ) do
+      boundary when is_integer(boundary) or boundary == :all ->
+        retry_cfg = Map.put(cfg, :thinking_replay_after, boundary)
+        retry_body = Kernel.body("anthropic", retry_cfg, messages, tools, mode)
+        {:ok, boundary, retry_cfg, retry_body}
+
+      _ ->
+        :none
+    end
+  end
+
+  defp stripped_thinking_retry(cfg, {:encoded_provider_request, "anthropic", body}, _tools, _mode)
+       when is_binary(body) do
+    case Kernel.call(:strip_encoded_anthropic_thinking, {Map.delete(cfg, :transport), body}) do
+      retry_body when is_binary(retry_body) ->
+        {:ok, :all, Map.put(cfg, :thinking_replay_after, :all), retry_body}
+
+      _ ->
+        :none
+    end
+  end
+
+  defp stripped_thinking_retry(_cfg, _messages, _tools, _mode), do: :none
+
+  defp notify_thinking_replay_invalidated(opts, boundary, retry_body) do
+    case ProviderConfig.thinking_replay_invalidated(opts) do
+      callback when is_function(callback, 2) -> callback.(boundary, retry_body)
+      callback when is_function(callback, 1) -> callback.(boundary)
+      _ -> :ok
+    end
   end
 
   defp stream(protocol, cfg, body, {url, headers} = endpoint, callbacks, attempts, opts) do

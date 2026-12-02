@@ -34,7 +34,8 @@
 @import "./components/task-feed/task-feed.css";
 @import "./components/right-sidebar/right-sidebar-browser-toolbar.css";
 @import "./components/right-sidebar/right-sidebar-tabs.css";
-/* Composed onto elements the sheets above already style — keep it last. */
+/* Composed onto elements the sheets above already style — keep these last. */
+@import "./components/native-surface/native-surface-suppression.css";
 @import "./styles/chat-notice.css";
 
 @custom-variant dark (&:where(.dark, .dark *, [data-theme="Dark mode"], [data-theme="Dark mode"] *));
@@ -590,14 +591,14 @@
   }
 }
 
-/* Settings is the other full-surface overlay raised over the shell, so its
-   scrim reads at the same weight as the command palette's rather than the
-   heavier one shared by the small dialogs. */
-.comma-settings-overlay {
+/* Modal scrim shared by Settings and every dialog, at the same weight as the
+   command palette's so all overlays raised over the shell read alike. */
+.comma-dialog-scrim {
   background-color: var(--color-alpha-black-10);
 }
 
-[data-theme="Dark mode"] .comma-settings-overlay {
+.dark .comma-dialog-scrim,
+[data-theme="Dark mode"] .comma-dialog-scrim {
   background-color: var(--color-alpha-black-30);
 }
 
@@ -1513,63 +1514,59 @@
     transform: translateX(var(--task-list-item-dot-width));
   }
 
-  /* A title an agent renames on screen. The new text rises into place through
-     a light blur while the old one lifts away over it, faster, so the two
-     never read as separate words. Only opacity, transform and filter move,
-     and only during the swap. The host sizes to the new title at once: the
-     leaving text is out of flow and clipped to it. */
+  /* TitleSwap: a Task title refined while it is on screen. It changes rarely
+     and on its own, so it moves just enough to read as the same title getting
+     sharper, not as a new item: the old text lifts away while the new one
+     rises into the place it rests, a quarter line each way. Only opacity and
+     transform move (no blur: a renamed batch would paint a filter per row).
+
+     Two texts at half ink in one place read as one smeared word, so they
+     barely overlap. The old text clears in stateSwapExit on the strong
+     surface curve, most of its ink gone in the first two frames. The new one
+     waits a revealStagger, then arrives over stateSwapEnter: transform on the
+     same strong curve, opacity on the calmer cubic so its fade spreads over
+     the frames instead of landing in one, which reads as a cut.
+
+     These are transitions with @starting-style, not keyframes: a title that is
+     still arriving when the next rename comes keeps its element and turns to
+     leave from where it stands. The host sizes to the new title at once; the
+     leaving text is out of flow over it. Global reduced-motion rules make the
+     swap instant. */
   .comma-title-swap {
     position: relative;
     display: block;
   }
 
   .comma-title-swap-text {
+    --title-swap-travel: 0.25em;
+
     display: block;
     overflow: hidden;
     text-overflow: ellipsis;
   }
 
   .comma-title-swap-text[data-motion="enter"] {
-    animation: comma-title-swap-enter var(--motion-duration-icon-swap)
-      var(--motion-easing-smooth-out) both;
-    will-change: filter, opacity, transform;
+    transition:
+      opacity var(--motion-duration-state-swap-enter) var(--motion-easing-calm-out)
+        var(--motion-duration-reveal-stagger),
+      transform var(--motion-duration-state-swap-enter)
+        var(--motion-easing-surface-smooth-out) var(--motion-duration-reveal-stagger);
+
+    @starting-style {
+      opacity: 0;
+      transform: translateY(var(--title-swap-travel));
+    }
   }
 
   .comma-title-swap-text[data-motion="exit"] {
     position: absolute;
     inset: 0;
     pointer-events: none;
-    animation: comma-title-swap-exit var(--motion-duration-state-swap-enter)
-      var(--motion-easing-smooth-out) both;
-    will-change: filter, opacity, transform;
-  }
-
-  @keyframes comma-title-swap-enter {
-    from {
-      opacity: 0;
-      filter: blur(var(--motion-blur-menu-enter));
-      transform: translate3d(0, 0.25em, 0);
-    }
-
-    to {
-      opacity: 1;
-      filter: blur(0);
-      transform: translate3d(0, 0, 0);
-    }
-  }
-
-  @keyframes comma-title-swap-exit {
-    from {
-      opacity: 1;
-      filter: blur(0);
-      transform: translate3d(0, 0, 0);
-    }
-
-    to {
-      opacity: 0;
-      filter: blur(var(--motion-blur-menu-enter));
-      transform: translate3d(0, -0.25em, 0);
-    }
+    opacity: 0;
+    transform: translateY(calc(-1 * var(--title-swap-travel)));
+    transition-duration: var(--motion-duration-state-swap-exit);
+    transition-property: opacity, transform;
+    transition-timing-function: var(--motion-easing-surface-smooth-out);
   }
 
   @keyframes task-list-item-icon-enter {

@@ -19,7 +19,9 @@ defmodule BridgeForTeams.TeamWorkspaceBridge do
 
   alias BridgeForTeams.{
     Agents,
+    ChatIdentity,
     Memberships,
+    OrgCommaAccounts,
     Orgs,
     Projects,
     Repo,
@@ -39,7 +41,6 @@ defmodule BridgeForTeams.TeamWorkspaceBridge do
     Organization,
     OrgMemberCommaBinding,
     OrgMembership,
-    OrgSsoIdentity,
     Project,
     ProjectMembership,
     User
@@ -386,10 +387,27 @@ defmodule BridgeForTeams.TeamWorkspaceBridge do
 
   Fail-closed: `origin_message_ref` flags may only tighten to
   `:external_or_mixed`, never relax or bypass live Salix verification.
+
+  The sender is the member the organization knows the chat user as
+  (`BridgeForTeams.ChatIdentity`); their chat link (`comma_user_id`) must
+  agree with it or the answer is `{:error, :identity_conflict}`. A chat user
+  the organization does not know is taken through a privately confirmed link
+  (`link_confirmed`) only, else `{:error, :link_required}`. An identity that
+  cannot be read (the live connect, or `identity_unavailable`) is
+  `{:error, :identity_unavailable}`.
   """
-  @spec resolve_member_binding(map()) ::
-          {:ok, map()} | {:error, :not_cft_org | :not_member | :not_bound | term()}
-  def resolve_member_binding(%{org_salix_tenant_id: tenant_id, group_id: group_id} = params)
+  @spec resolve_verified_member_binding(map()) ::
+          {:ok, map()}
+          | {:error,
+             :not_cft_org
+             | :not_member
+             | :not_bound
+             | :identity_conflict
+             | :link_required
+             | term()}
+  def resolve_verified_member_binding(
+        %{org_salix_tenant_id: tenant_id, group_id: group_id} = params
+      )
       when is_binary(tenant_id) and tenant_id != "" and is_binary(group_id) and group_id != "" do
     origin_message_ref = Map.get(params, :origin_message_ref)
     origin_thread_id = Map.get(params, :origin_thread_id)
@@ -398,7 +416,7 @@ defmodule BridgeForTeams.TeamWorkspaceBridge do
     with {:ok, org} <- get_org_by_salix_tenant(tenant_id),
          {:ok, project} <- get_active_org_project_by_group(org.id, group_id),
          connect_info = fetch_live_connect(group_id, connect_id),
-         {:ok, binding} <- find_active_binding_for_sender(org.id, params, connect_info),
+         {:ok, binding} <- resolve_sender_binding(org.id, params, connect_info),
          {:ok, _org_role} <- ensure_org_member(org.id, binding.user_id) do
       can_access_group = match?({:ok, _}, Memberships.project_role(project.id, binding.user_id))
 
@@ -426,7 +444,188 @@ defmodule BridgeForTeams.TeamWorkspaceBridge do
     end
   end
 
-  def resolve_member_binding(_), do: {:error, :invalid_resolve_params}
+  def resolve_verified_member_binding(_), do: {:error, :invalid_resolve_params}
+
+  @doc """
+  The name a Comma from before calls: the same verified resolution
+  (`resolve_verified_member_binding/1`). Such a Comma sends no
+  `link_confirmed`, so its link counts only where it agrees with the
+  organization's identity.
+  """
+  @spec resolve_member_binding(map()) :: {:ok, map()} | {:error, term()}
+  def resolve_member_binding(params), do: resolve_verified_member_binding(params)
+
+  @doc """
+  The member a chat user of an organization's Group is, with or without a
+  Team binding (`BridgeForTeams.PersonalBridge.resolve_personal_sender/1`):
+  the same identity rules as `resolve_verified_member_binding/1`, except
+  that a member with no Team binding is still the member. A chat user the
+  organization does not know is the member whose personal link or Team
+  binding names their privately confirmed link's account.
+  `{:ok, %{org, project, member_user_id, identity_source, audience_scope}}`,
+  `identity_source` `:organization` (its own record names the chat user) or
+  `:chat_link` (only the confirmed link does, which the caller then keeps
+  checking).
+  """
+  @spec resolve_chat_member(map()) ::
+          {:ok,
+           %{
+             org: Organization.t(),
+             project: Project.t(),
+             member_user_id: Ecto.UUID.t(),
+             identity_source: :organization | :chat_link,
+             audience_scope: :internal_only | :external_or_mixed | :unknown
+           }}
+          | {:error,
+             :not_cft_org
+             | :not_found
+             | :not_member
+             | :identity_conflict
+             | :link_required
+             | :identity_unavailable
+             | :member_inactive
+             | :invalid_resolve_params}
+  def resolve_chat_member(%{org_salix_tenant_id: tenant_id, group_id: group_id} = params)
+      when is_binary(tenant_id) and tenant_id != "" and is_binary(group_id) and group_id != "" do
+    origin_message_ref = Map.get(params, :origin_message_ref)
+    connect_id = Map.get(params, :connect_id) || extract_connect_id(origin_message_ref)
+
+    with {:ok, org} <- get_org_by_salix_tenant(tenant_id),
+         {:ok, project} <- get_active_org_project_by_group(org.id, group_id),
+         connect_info = fetch_live_connect(group_id, connect_id),
+         {:ok, provider, params} <- live_identity(params, connect_info),
+         {:ok, member_user_id, identity_source} <- chat_member(org.id, provider, params) do
+      {:ok,
+       %{
+         org: org,
+         project: project,
+         member_user_id: member_user_id,
+         identity_source: identity_source,
+         audience_scope:
+           evaluate_audience_scope(
+             org.salix_tenant_id,
+             group_id,
+             connect_id,
+             origin_message_ref,
+             Map.get(params, :origin_thread_id),
+             connect_info
+           )
+       }}
+    end
+  end
+
+  def resolve_chat_member(_params), do: {:error, :invalid_resolve_params}
+
+  defp chat_member(org_id, provider, params) do
+    link_user = Map.get(params, :comma_user_id)
+
+    case ChatIdentity.member(org_id, provider, params) do
+      {:ok, member_id} ->
+        binding = ChatIdentity.active_binding(org_id, member_id)
+
+        with :ok <- ChatIdentity.check_link(org_id, member_id, binding, link_user),
+             do: {:ok, member_id, :organization}
+
+      :none ->
+        cond do
+          not (is_binary(link_user) and link_user != "") ->
+            {:error, :link_required}
+
+          Map.get(params, :link_confirmed) != true ->
+            {:error, :link_required}
+
+          member_id = ChatIdentity.linked_member(org_id, link_user) ->
+            {:ok, member_id, :chat_link}
+
+          true ->
+            {:error, :not_member}
+        end
+
+      {:error, reason} = refused when reason in [:identity_unavailable, :member_inactive] ->
+        refused
+    end
+  end
+
+  @doc """
+  Checks a chat user's link before it is confirmed (`Comma.Ports.CftBridge`):
+  when the organization knows the chat user as a member, the Comma account
+  must be their own (`BridgeForTeams.ChatIdentity.check_link/4`). A refusal
+  is audited. An identity that cannot be read is
+  `{:error, :identity_unavailable}`.
+  """
+  @spec verify_provider_link(map()) ::
+          {:ok, %{org_id: String.t(), member_user_id: String.t() | nil}}
+          | {:error, :identity_conflict | :not_cft_org | term()}
+  def verify_provider_link(
+        %{
+          org_salix_tenant_id: tenant_id,
+          group_id: group_id,
+          connect_id: connect_id,
+          comma_user_id: comma_user_id
+        } = params
+      )
+      when is_binary(tenant_id) and tenant_id != "" and is_binary(group_id) and group_id != "" and
+             is_binary(connect_id) and is_binary(comma_user_id) and comma_user_id != "" do
+    with {:ok, org} <- get_org_by_salix_tenant(tenant_id),
+         {:ok, _project} <- get_active_org_project_by_group(org.id, group_id),
+         {:ok, provider, params} <-
+           live_identity(params, fetch_live_connect(group_id, connect_id)) do
+      case ChatIdentity.member(org.id, provider, params) do
+        {:ok, member_id} ->
+          binding = ChatIdentity.active_binding(org.id, member_id)
+
+          case ChatIdentity.check_link(org.id, member_id, binding, comma_user_id) do
+            :ok ->
+              {:ok, %{org_id: org.id, member_user_id: member_id}}
+
+            {:error, :identity_conflict} = conflict ->
+              audit_provider_link(org.id, member_id, params, "denied", "identity_conflict")
+              conflict
+          end
+
+        :none ->
+          {:ok, %{org_id: org.id, member_user_id: nil}}
+
+        {:error, :member_inactive} = inactive ->
+          _ = audit_provider_link(org.id, nil, params, "denied", "member_inactive")
+          inactive
+
+        {:error, :identity_unavailable} = unavailable ->
+          unavailable
+      end
+    end
+  end
+
+  def verify_provider_link(_), do: {:error, :invalid_provider_link_params}
+
+  @doc "Audits a chat link confirmed in an organization (after `verify_provider_link/1`)."
+  @spec record_provider_link_confirmed(map()) :: :ok | {:error, term()}
+  def record_provider_link_confirmed(%{org_id: org_id} = params) when is_binary(org_id) do
+    case audit_provider_link(org_id, Map.get(params, :member_user_id), params, "ok", nil) do
+      {:ok, _audit} -> :ok
+      {:error, _reason} = error -> error
+    end
+  end
+
+  def record_provider_link_confirmed(_), do: {:error, :invalid_provider_link_params}
+
+  defp audit_provider_link(org_id, member_id, params, result, reason) do
+    BridgeForTeams.Observability.record_audit(%{
+      org_id: org_id,
+      actor_type: if(member_id, do: "user", else: "system"),
+      actor_user_id: member_id,
+      action: "cft.chat_link.confirm",
+      resource_type: "chat_link",
+      resource_id: Map.get(params, :link_id),
+      result: result,
+      reason_class: reason,
+      metadata: %{
+        "provider" => Map.get(params, :provider),
+        "delivery_mode" => Map.get(params, :delivery_mode),
+        "replaced_user_id" => Map.get(params, :replaced_user_id)
+      }
+    })
+  end
 
   @doc """
   Two-step receipt verification before delivering a `task_request.report` back
@@ -732,7 +931,7 @@ defmodule BridgeForTeams.TeamWorkspaceBridge do
   @spec get_org_icon(term()) :: {:ok, String.t() | nil} | {:error, :not_found}
   def get_org_icon(org_id) when is_binary(org_id) do
     with {:ok, uuid} <- Ecto.UUID.cast(org_id),
-         {icon} <- Repo.one(from o in Organization, where: o.id == ^uuid, select: {o.icon}) do
+         {icon} <- Repo.one(from(o in Organization, where: o.id == ^uuid, select: {o.icon})) do
       {:ok, icon}
     else
       _ -> {:error, :not_found}
@@ -1312,6 +1511,12 @@ defmodule BridgeForTeams.TeamWorkspaceBridge do
 
   defp claim_one(%OrgMemberCommaBinding{} = binding, comma_user_id, normalized_email) do
     Repo.transaction(fn ->
+      # The org row lock first, then the binding (`OrgCommaAccounts`).
+      with {:error, reason} <-
+             OrgCommaAccounts.claim(binding.org_id, binding.user_id, comma_user_id) do
+        Repo.rollback(reason)
+      end
+
       locked =
         from(b in OrgMemberCommaBinding, where: b.id == ^binding.id, lock: "FOR UPDATE")
         |> Repo.one()
@@ -1345,8 +1550,25 @@ defmodule BridgeForTeams.TeamWorkspaceBridge do
     end)
   end
 
+  # The org row lock before the binding's, the order every account write
+  # takes (`OrgCommaAccounts`). A binding's org never changes, so it is read
+  # unlocked first.
+  defp lock_binding_org(binding_id) do
+    case Repo.one(from(b in OrgMemberCommaBinding, where: b.id == ^binding_id, select: b.org_id)) do
+      nil ->
+        Repo.rollback(:not_found)
+
+      org_id ->
+        with {:error, reason} <- OrgCommaAccounts.lock_org(org_id) do
+          Repo.rollback(reason)
+        end
+    end
+  end
+
   defp mark_provisioning(binding_id, binding_version, comma_user_id, now) do
     Repo.transaction(fn ->
+      lock_binding_org(binding_id)
+
       binding =
         from(b in OrgMemberCommaBinding, where: b.id == ^binding_id, lock: "FOR UPDATE")
         |> Repo.one()
@@ -1372,6 +1594,7 @@ defmodule BridgeForTeams.TeamWorkspaceBridge do
 
         true ->
           with {:ok, _role} <- ensure_org_member(binding.org_id, binding.user_id),
+               :ok <- OrgCommaAccounts.claim(binding.org_id, binding.user_id, comma_user_id),
                %Organization{} = org <- Repo.get(Organization, binding.org_id),
                {:ok, updated} <-
                  binding
@@ -1391,6 +1614,8 @@ defmodule BridgeForTeams.TeamWorkspaceBridge do
 
   defp finalize_active_binding(binding_id, expected_version, workspace_id, billing_account_id) do
     Repo.transaction(fn ->
+      lock_binding_org(binding_id)
+
       binding =
         from(b in OrgMemberCommaBinding, where: b.id == ^binding_id, lock: "FOR UPDATE")
         |> Repo.one()
@@ -1469,82 +1694,75 @@ defmodule BridgeForTeams.TeamWorkspaceBridge do
     end
   end
 
-  defp find_active_binding_for_sender(org_id, %{comma_user_id: comma_user_id}, _connect_info)
-       when is_binary(comma_user_id) and comma_user_id != "" do
-    case Repo.one(
-           from(b in OrgMemberCommaBinding,
-             where:
-               b.org_id == ^org_id and b.comma_user_id == ^comma_user_id and b.status == "active" and
-                 not is_nil(b.team_workspace_id)
-           )
-         ) do
-      nil -> {:error, :not_bound}
-      %OrgMemberCommaBinding{} = binding -> {:ok, binding}
+  # The organization's identity of the chat user decides (`ChatIdentity`); a
+  # link must agree with it, and stands alone only for a chat user the
+  # organization does not know, once confirmed privately.
+  defp resolve_sender_binding(org_id, params, connect_info) do
+    with {:ok, provider, params} <- live_identity(params, connect_info) do
+      sender_binding(org_id, provider, params)
     end
   end
 
-  defp find_active_binding_for_sender(
-         org_id,
-         %{subject: subject} = params,
-         connect_info
-       )
-       when is_binary(subject) and subject != "" do
-    provider = resolve_verified_provider(connect_info, Map.get(params, :origin_message_ref))
-    raw_subject_type = Map.get(params, :provider_subject_type)
+  defp sender_binding(org_id, provider, params) do
+    link_user = Map.get(params, :comma_user_id)
 
-    with true <- is_binary(provider) and provider in OrgSsoIdentity.providers(),
-         {:ok, subject_type} <-
-           resolve_controlled_subject_type(provider, raw_subject_type, subject) do
-      matches =
-        from(i in OrgSsoIdentity,
-          join: b in OrgMemberCommaBinding,
-          on: b.org_id == i.org_id and b.user_id == i.user_id,
-          where:
-            i.org_id == ^org_id and i.provider == ^provider and
-              i.provider_subject_type == ^subject_type and i.provider_subject == ^subject and
-              b.status == "active" and not is_nil(b.comma_user_id) and
-              not is_nil(b.team_workspace_id),
-          select: b,
-          limit: 2
-        )
-        |> Repo.all()
+    case ChatIdentity.member(org_id, provider, params) do
+      {:ok, member_id} ->
+        binding = ChatIdentity.active_binding(org_id, member_id)
 
-      case matches do
-        [%OrgMemberCommaBinding{} = binding] -> {:ok, binding}
-        _ -> {:error, :not_bound}
-      end
-    else
-      _ -> {:error, :not_bound}
+        with :ok <- ChatIdentity.check_link(org_id, member_id, binding, link_user) do
+          if binding, do: {:ok, binding}, else: {:error, :not_bound}
+        end
+
+      :none ->
+        cond do
+          not (is_binary(link_user) and link_user != "") ->
+            {:error, :link_required}
+
+          Map.get(params, :link_confirmed) != true ->
+            {:error, :link_required}
+
+          binding = ChatIdentity.linked_binding(org_id, link_user) ->
+            {:ok, binding}
+
+          true ->
+            {:error, :not_bound}
+        end
+
+      {:error, reason} = refused when reason in [:identity_unavailable, :member_inactive] ->
+        refused
     end
   end
 
-  defp find_active_binding_for_sender(_org_id, _params, _connect_info), do: {:error, :not_bound}
+  # The chat user's identity facts as the live connect gives them: its
+  # provider, and a Slack email only from a connect whose people are the
+  # organization's. Fail closed when the connect, or what Comma read of the
+  # person (`identity_unavailable`), cannot be read: an unread identity is
+  # never taken for "not a member".
+  defp live_identity(params, {:ok, %{} = connect}) do
+    provider = fetch_any(connect, ["provider"])
 
-  defp resolve_controlled_subject_type(_provider, raw_type, _subject)
-       when is_binary(raw_type) do
-    if raw_type in OrgSsoIdentity.subject_types(), do: {:ok, raw_type}, else: :error
-  end
-
-  defp resolve_controlled_subject_type(provider, nil, subject)
-       when provider in ["feishu", "lark"] and is_binary(subject) do
     cond do
-      String.starts_with?(subject, "ou_") -> {:ok, "open_id"}
-      String.starts_with?(subject, "on_") -> {:ok, "union_id"}
-      true -> :error
+      Map.get(params, :identity_unavailable) == true ->
+        {:error, :identity_unavailable}
+
+      # A disabled or deleted connect speaks for nobody.
+      not is_nil(fetch_any(connect, ["disabled_at"])) or
+          not is_nil(fetch_any(connect, ["deleted_at"])) ->
+        {:error, :identity_unavailable}
+
+      not is_binary(provider) or provider == "" ->
+        {:error, :identity_unavailable}
+
+      provider == "slack" and fetch_any(connect, ["member_scope"]) == "external" ->
+        {:ok, provider, Map.put(params, :verified_email, nil)}
+
+      true ->
+        {:ok, provider, params}
     end
   end
 
-  defp resolve_controlled_subject_type(_provider, _raw_type, _subject), do: :error
-
-  defp resolve_verified_provider({:ok, %{} = connect}, _origin_ref) do
-    fetch_any(connect, ["provider"])
-  end
-
-  defp resolve_verified_provider(_connect_info, %{} = origin_ref) do
-    fetch_any(origin_ref, ["provider"])
-  end
-
-  defp resolve_verified_provider(_, _), do: nil
+  defp live_identity(_params, _unreadable), do: {:error, :identity_unavailable}
 
   defp ensure_org_member(org_id, user_id) do
     case Memberships.org_role(org_id, user_id) do

@@ -66,7 +66,7 @@ defmodule CommaWeb.Stations do
   end
 
   defp stillfail?(group_id),
-    do: match?({:ok, [_ | _], _more?}, SalixEnv.StillfailDevices.first_page(group_id))
+    do: match?({:ok, true}, SalixEnv.StillfailDevices.exists?(group_id))
 
   @impl true
   def member(ctx) do
@@ -82,16 +82,28 @@ defmodule CommaWeb.Stations do
     end
   end
 
-  # One bounded read of the Group's devices for whoever asked: anyone who can
-  # talk to the Group's agents may read and write in its still.fail
-  # workspaces. still.fail stations need no station gateway.
+  # Bounded Postgres directory lookup plus exact-key Device reads for whoever
+  # asked: anyone who can talk to the Group's agents may read and write in its
+  # still.fail workspaces. still.fail stations need no station gateway.
   @impl true
   def stillfail_stations(ctx) do
     with {:ok, ctx} <- SalixAgent.AgentRuntimeConfig.complete_context(ctx),
          {:ok, {_tenant_id, group_id}} <- group(ctx),
-         {:ok, stations, _more?} <- SalixEnv.StillfailDevices.first_page(group_id),
-         do: {:ok, stations}
+         do: SalixEnv.StillfailDevices.list(group_id)
   end
+
+  @impl true
+  def stillfail_station?(ctx, device_id) when is_binary(device_id) do
+    with {:ok, ctx} <- SalixAgent.AgentRuntimeConfig.complete_context(ctx),
+         {:ok, {_tenant_id, group_id}} <- group(ctx),
+         {:ok, _station} <- SalixEnv.StillfailDevices.get(group_id, device_id) do
+      true
+    else
+      _ -> false
+    end
+  end
+
+  def stillfail_station?(_ctx, _device_id), do: false
 
   @impl true
   def call(ctx, station_id, op, args) when is_binary(station_id) and is_binary(op),

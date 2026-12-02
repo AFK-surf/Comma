@@ -45,7 +45,7 @@ test("an accepted callback returns to Comma and closes its browser tab after 1.5
   // The callback pages' timers run on the context's clock, held still so only
   // the test moves it.
   await page.clock.install({ time: callbackTime });
-  await page.clock.pauseAt(callbackTime);
+  await page.clock.pauseAt(callbackTime + 60_000);
   const flow = startTokenDance("comma-dev://authorization/return");
   try {
     const authorization = new URL(await flow.opened);
@@ -61,7 +61,7 @@ test("an accepted callback returns to Comma and closes its browser tab after 1.5
     wrongState.searchParams.set("state", "unrelated");
     await popup.goto(wrongState.href);
     await expect(
-      popup.getByRole("heading", { name: "Start again from Comma" })
+      popup.getByRole("heading", { name: "This link is no longer valid" })
     ).toBeVisible();
     await page.clock.runFor(1700);
     expect(popup.isClosed()).toBe(false);

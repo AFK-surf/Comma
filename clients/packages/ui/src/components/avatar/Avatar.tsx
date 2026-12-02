@@ -23,6 +23,10 @@ export interface AvatarProps extends ImgHTMLAttributes<HTMLImageElement> {
   /** Shown instead of the name's initials where there is no image. */
   emoji?: string | null;
   online?: boolean;
+  /** `square` is a workspace or organization (initials on a rounded tile); people stay `circle`. */
+  shape?: "circle" | "square";
+  /** A colour of the tile's own behind the initials, which turn white (a team workspace without an icon). */
+  tint?: string;
   /** Overrides host OS detection for emoji glyph metrics (primarily for tests). */
   platform?: AppKeybindingPlatform;
 }
@@ -51,6 +55,8 @@ export const Avatar = ({
   name,
   emoji,
   online,
+  shape = "circle",
+  tint,
   platform = detectAppKeybindingPlatform(),
   src,
   alt,
@@ -60,6 +66,12 @@ export const Avatar = ({
   // The image that failed to load: a new one is shown again.
   const [failedSrc, setFailedSrc] = useState<string>();
   const showImage = Boolean(src) && src !== failedSrc;
+  const radius =
+    shape === "circle"
+      ? "rounded-full"
+      : size === "xs" || size === "sm"
+        ? "rounded-sm"
+        : "rounded-md";
 
   return (
     <span className={cx("relative inline-flex shrink-0", className)}>
@@ -68,7 +80,8 @@ export const Avatar = ({
           src={src}
           alt={alt ?? name ?? "Avatar"}
           className={cx(
-            "rounded-full object-cover ring-1 ring-avatar-profile-photo-border",
+            radius,
+            "object-cover ring-1 ring-avatar-profile-photo-border",
             sizeClasses[size]
           )}
           onError={() => setFailedSrc(src)}
@@ -77,9 +90,14 @@ export const Avatar = ({
       ) : (
         <span
           className={cx(
-            "inline-flex items-center justify-center whitespace-nowrap rounded-full bg-avatar-bg font-semibold text-tertiary ring-1 ring-avatar-profile-photo-border",
+            radius,
+            "inline-flex items-center justify-center whitespace-nowrap font-semibold",
+            tint
+              ? "text-white"
+              : "bg-avatar-bg text-tertiary ring-1 ring-avatar-profile-photo-border",
             sizeClasses[size]
           )}
+          {...(tint ? { style: { backgroundColor: tint } } : {})}
           aria-label={name}
         >
           {emoji ? (

@@ -88,7 +88,7 @@ export const ChatPanelMediaPreview = ({
     <ModalOverlay
       className={(state) =>
         cx(
-          "chat-panel-media-preview-overlay",
+          "chat-panel-media-preview-overlay comma-native-surface-overlay",
           state.isEntering &&
             !instantMotion &&
             !sharedElementTransition &&
@@ -105,7 +105,7 @@ export const ChatPanelMediaPreview = ({
       <Modal
         className={(state) =>
           cx(
-            "chat-panel-media-preview-modal",
+            "chat-panel-media-preview-modal comma-native-surface-modal",
             state.isEntering &&
               !instantMotion &&
               !sharedElementTransition &&

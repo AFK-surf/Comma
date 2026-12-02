@@ -55,7 +55,7 @@ defmodule SalixAgent.SubscriptionWorker do
       fields,
       fn ->
         if byte_size(payload) > @frame_limit do
-          {:error, 413, "request_too_large", acc}
+          {:error, 413, "request_too_large", acc, nil}
         else
           monitor = SystemsRuntime.Proc.monitor(server)
           reply_to = SystemsRuntime.Proc.alias()
@@ -63,10 +63,10 @@ defmodule SalixAgent.SubscriptionWorker do
           try do
             case SystemsClock.call(server, {:start, id, payload, reply_to}, 5_000) do
               :ok -> receive_data(server, monitor, id, observed_consume, acc, timeout)
-              {:error, code} -> {:error, 503, code, acc}
+              {:error, code} -> {:error, 503, code, acc, nil}
             end
           catch
-            :exit, _ -> {:error, 503, "worker_unavailable", acc}
+            :exit, _ -> {:error, 503, "worker_unavailable", acc, nil}
           after
             SystemsRuntime.Proc.unalias(reply_to)
             SystemsRuntime.Server.cast(server, {:cancel, id, SystemsRuntime.Proc.self()})
@@ -108,13 +108,13 @@ defmodule SalixAgent.SubscriptionWorker do
       {:subscription, ^id, %{"type" => "done"}} ->
         {:ok, acc}
 
-      {:subscription, ^id, %{"type" => "error", "status" => status, "code" => code}} ->
-        {:error, status, code, acc}
+      {:subscription, ^id, %{"type" => "error", "status" => status, "code" => code} = event} ->
+        {:error, status, code, acc, Log.failure_class(event["failure_class"])}
 
       {:DOWN, ^monitor, :process, _, _} ->
-        {:error, 503, "worker_down", acc}
+        {:error, 503, "worker_down", acc, nil}
     after
-      timeout_ms -> {:error, 504, timeout_code, acc}
+      timeout_ms -> {:error, 504, timeout_code, acc, nil}
     end
   end
 
@@ -166,14 +166,20 @@ defmodule SalixAgent.SubscriptionWorker do
       {:ok, {resp, _}} ->
         {:ok, resp}
 
-      {:error, status, code, {resp, seen}} ->
+      {:error, status, code, {resp, seen}, failure_class} ->
         if not seen and rejected_before_execution?(status, code), do: on_rejected.()
         if local_failure?(code), do: on_local_failure.()
 
         if seen and into do
           {:error, %RuntimeError{message: code}, resp}
         else
-          error_body = Jason.encode!(%{error: %{message: code, code: code}})
+          # failure_class is a closed class from the worker, never provider text.
+          error =
+            if failure_class,
+              do: %{message: code, code: code, failure_class: failure_class},
+              else: %{message: code, code: code}
+
+          error_body = Jason.encode!(%{error: error})
           resp = %{resp | status: status, body: error_body}
 
           if into do

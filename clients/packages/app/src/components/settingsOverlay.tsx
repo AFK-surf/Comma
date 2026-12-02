@@ -19,7 +19,10 @@ import { isSettingsPath } from "./productShellPaths";
 export type CommaSettingsOverlayValue = {
   /** The settings modal is showing over the current surface. */
   open: boolean;
-  openSettings: () => void;
+  /** The category the modal was asked to open on (`openSettings(category)`), while it shows. */
+  category?: string | undefined;
+  /** Raises the modal, on `category` when given (a team's Members from the account menu). */
+  openSettings: (category?: string) => void;
   closeSettings: () => void;
 };
 
@@ -41,8 +44,12 @@ export function CommaSettingsOverlayProvider({ children }: { children: ReactNode
   const navigate = useNavigate();
   const router = useRouter();
   const [requested, setRequested] = useState(false);
+  const [category, setCategory] = useState<string | undefined>(undefined);
   const routed = isSettingsPath(pathname);
-  const openSettings = useCallback(() => setRequested(true), []);
+  const openSettings = useCallback((next?: string) => {
+    setCategory(next);
+    setRequested(true);
+  }, []);
   // A modal raised over one route does not follow the user to the next: a
   // navigation from inside it (the command palette opening a Task) lands on
   // that Task with Settings gone, as leaving the routed form of Settings does.
@@ -61,8 +68,13 @@ export function CommaSettingsOverlayProvider({ children }: { children: ReactNode
     void navigate({ to: "/" });
   }, [canGoBack, navigate, routed, router.history]);
   const value = useMemo<CommaSettingsOverlayValue>(
-    () => ({ closeSettings, open: requested || routed, openSettings }),
-    [closeSettings, openSettings, requested, routed]
+    () => ({
+      ...(requested && category ? { category } : {}),
+      closeSettings,
+      open: requested || routed,
+      openSettings,
+    }),
+    [category, closeSettings, openSettings, requested, routed]
   );
 
   return (

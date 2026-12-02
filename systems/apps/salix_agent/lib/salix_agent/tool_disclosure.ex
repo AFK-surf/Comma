@@ -458,6 +458,10 @@ defmodule SalixAgent.ToolDisclosure do
 
   defp runtime_kind(_ctx), do: :internal
 
+  defp runtime_call_instruction(:external) do
+    "Call each listed tool by its canonical name through the CFT MCP server (dots become `__` in MCP tool names, for example `im_api__internal__send_message`); tools not in your MCP tool list are reached with `cft_tool_search`, `cft_tool_help` and `cft_tool_call`."
+  end
+
   defp runtime_call_instruction(_runtime_kind) do
     "Call the session controls `wait_for` and `end_turn` directly. Call other business tools through the single outer LLM tool named `call`. In that outer call's arguments, set `tool` to the target canonical tool, for example `fs.read_file` or `help`, and set `params` to that target tool's JSON object parameters. If the target tool and valid parameters are already known, call it directly. To inspect a tool, call target tool `help` with params like {\"tool\":\"fs.read_file\"}."
   end

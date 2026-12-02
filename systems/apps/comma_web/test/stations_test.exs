@@ -513,6 +513,29 @@ defmodule CommaWeb.StationsTest do
     assert {:ok, []} = Stations.stillfail_stations(outsider)
     refute Stations.offered?(outsider)
 
+    # Even when >100 coding sandbox records precede it in S3 (`dev-sbx-*` < `dev_*`),
+    # the still.fail station is still offered and listed through the PG directory.
+    for idx <- 1..105 do
+      dev_id =
+        SalixStore.CodingSandboxes.device_id(
+          "cnv1_#{String.pad_leading(Integer.to_string(idx), 4, "0")}"
+        )
+
+      key = SalixStore.Keys.ctl_group_device(tenant["tenant_id"], group["group_id"], dev_id)
+
+      {:ok, _} =
+        SalixStore.S3.put(
+          key,
+          Jason.encode!(%{
+            "device_id" => dev_id,
+            "tenant_id" => tenant["tenant_id"],
+            "group_id" => group["group_id"],
+            "status" => "disconnected",
+            "meta" => %{"kind" => "coding_sandbox"}
+          })
+        )
+    end
+
     assert {:ok, _line} =
              SalixEnv.StillfailDevices.connect_line(group["group_id"], tenant["tenant_id"])
 
@@ -550,8 +573,11 @@ defmodule CommaWeb.StationsTest do
     assert Stations.call(slack, @station, "fs.list", %{"path" => "/"}) ==
              {:error, :requester_required}
 
-    {:ok, pending} = Comma.ProviderUserLinks.start("slack", "con_slack", "U123", "Sam")
-    {:ok, _link} = Comma.ProviderUserLinks.accept(f.owner, %{}, pending["token"])
+    {:ok, pending} =
+      sent_link("slack", "con_slack", "U123", "Sam", %{}, private_link())
+
+    {:ok, _link, _facts} =
+      Comma.ProviderUserLinks.accept(f.owner, %{}, pending["token"], fn _facts, _user -> :ok end)
 
     assert {:ok, %{"entries" => []}} =
              Stations.call(slack, @station, "fs.list", %{"path" => "/"})
@@ -560,8 +586,11 @@ defmodule CommaWeb.StationsTest do
     assert owner_id == f.owner["id"]
 
     # The linked member's role still holds: a viewer may only read.
-    {:ok, pending} = Comma.ProviderUserLinks.start("slack", "con_slack", "U123", "Sam")
-    {:ok, _link} = Comma.ProviderUserLinks.accept(f.viewer, %{}, pending["token"])
+    {:ok, pending} =
+      sent_link("slack", "con_slack", "U123", "Sam", %{}, private_link())
+
+    {:ok, _link, _facts} =
+      Comma.ProviderUserLinks.accept(f.viewer, %{}, pending["token"], fn _facts, _user -> :ok end)
 
     assert Stations.call(slack, @station, "exec", %{"command" => "id"}) == {:error, :forbidden}
   end
@@ -918,5 +947,17 @@ defmodule CommaWeb.StationsTest do
 
     assert {:error, :imessage_not_linked} =
              CommaWeb.ProactiveDelivery.principal_owner(group, connect_id, "+15559999")
+  end
+
+  # A chat link as a Router makes it: asked from a Group, then sent privately.
+  defp private_link,
+    do: [group_id: SalixStore.Ids.new_group_id(SalixStore.Ids.new_tenant_id())]
+
+  defp sent_link(provider, connect, subject, name, about, opts) do
+    with {:ok, pending} <-
+           Comma.ProviderUserLinks.start(provider, connect, subject, name, about, opts) do
+      :ok = Comma.ProviderUserLinks.delivered(pending["id"], "direct_message")
+      {:ok, pending}
+    end
   end
 end

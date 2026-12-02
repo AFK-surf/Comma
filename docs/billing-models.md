@@ -2,43 +2,38 @@
 
 ## Financial authority
 
-PostgreSQL owns grants, sources, payments and redemptions. Active `credit_grants` own balances.
-ClickHouse cannot gate resources, compensation or issuance.
-`BillingCore.FeeControl.authorize/1` owns current-fact admission, cache and pending replies within the request timeout.
-Failed queries keep cache entries. Stale refreshes cannot replace newer results. See the [paid-work contract](architecture/DOMAIN_CONCEPTS.md#paid-work-admission).
+PostgreSQL owns grants, sources, payments and redemptions. Active grants own balances.
+`BillingCore.FeeControl.authorize/1` owns admission, cache and pending replies within the request timeout.
+Failed queries keep cache entries. A stale refresh cannot replace newer data. See [paid-work admission](architecture/DOMAIN_CONCEPTS.md#paid-work-admission).
+ClickHouse supplies analytics. Admission, issuance and compensation read PostgreSQL.
 
 Plan, package and provider lookup keys are stable. Stripe IDs are mappings.
-Migrations seed catalogs. Release tasks synchronize providers with dry-run, retry, and drift failure. Requests and migrations never synchronize providers.
-Redelivery locks every event except `processed`. Domain writes and that marker commit together.
-Failed provider GETs roll back. Correct the cause and request redelivery. No sweep or delivery-progress guarantee exists.
-Reconciliation reads Stripe under Account and Subscription locks.
+Migrations seed catalogs. Release tasks synchronize providers with dry-run, retry and drift checks.
+Webhook writes and the processed marker commit together. Provider read failures leave events retryable.
+Subscription reconciliation reads Stripe under Account and Subscription locks. CFT top-ups prepare Stripe reads before the journal transaction.
 
 Comma uses stable `comma_*` keys and provider sale metadata. Historical mappings resolve events.
-Monthly and yearly Prices share one Product per package. One nondefault Comma portal manages only payment methods, invoices, and cancellation.
-Changes keep the paid cadence. One downgrade target applies at renewal. Selecting the current tier clears it.
-Upgrades require Stripe invoice-preview confirmation, which clears the downgrade before payment.
-Failed payment keeps the current tier and does not restore the downgrade.
-`pending_if_incomplete` applies paid upgrades. Existing cancellation stays independent.
-A Subscription keeps one change request, key, and invoice mapping.
-Unknown results block different changes. Expired retries require exact evidence or actionable errors.
-Schedules contain the current phase and one target. Comma handles cancellation where the portal cannot cancel scheduled subscriptions.
+Monthly and yearly Prices share a Product per package. The Comma portal manages payment methods, invoices and cancellation.
+Changes keep cadence. One downgrade applies at renewal. Selecting the current tier clears it.
+A confirmed Stripe invoice preview clears the downgrade before an upgrade payment.
+Failed payments keep the current tier. `pending_if_incomplete` applies paid upgrades. Cancellation stays independent.
+One change request, key and invoice map to the Subscription. An unknown result blocks another change.
+Expired retries need exact evidence or an actionable error. Schedules keep the current phase and one target. Comma handles cancellation when the portal cannot.
 
-Only confirmed provider cash grants credits.
-Invoices select the positive subscription line, not line order or the latest display plan.
-Cycles keep invoice and PaymentIntent allocations. Each allocation issues one idempotent Grant.
-Upgrades grant the positive tier difference times the remaining cycle seconds, rounded down.
-Missing predecessor payments retry without granting a full base allocation.
-Partial refunds record money and preserve credits. Full refunds and lost disputes revoke only the unspent and future rights of that payment.
-Spent amounts stay recorded. Refunds preserve issued Cycles. Cancellation preserves paid-period credits.
-Open disputes suspend rights. Wins restore valid remaining rights without undoing refunds.
-Recharge expires at the end of Stripe's confirmed payment month in UTC.
+Only confirmed cash grants credits. Invoices select the positive subscription line.
+Each invoice and PaymentIntent allocation issues one Grant. An upgrade grants the positive tier difference prorated over remaining Cycle seconds, rounded down.
+Missing predecessor payments retry. Partial refunds preserve credits. Full refunds and lost disputes revoke the payment's unspent and future rights.
+Open disputes suspend rights. Wins restore valid remaining rights. Refunds preserve issued Cycles and recorded spending. Cancellation preserves paid periods.
 
-Redeem codes bind an immutable Package Version. Their expiry limits when a code can be redeemed, not the redeemed entitlement's duration.
-Internal subscription redemption starts in the current UTC calendar month. Monthly packages create one monthly Cycle. Annual packages create twelve consecutive monthly Cycles.
-Each Cycle issues the package's monthly credits through the existing scheduler. Credits expire at that Cycle's end. The subscription does not renew beyond the redeemed term.
-Existing redemptions keep their recorded Cycles. Repair missing annual Cycles through the subscription command with the original redemption identity and month, after checking existing Cycles.
+Comma Recharge expires at month end in UTC. CFT [organization top-ups](architecture/DOMAIN_CONCEPTS.md#team-workspace-credit-pool) add non-expiring credits.
 
-A Grant with `usage_credits.resource_kinds` pays only for those kinds. Monthly free credits pay only for Cloud VM and storage ([rule](architecture/DOMAIN_CONCEPTS.md)).
+Redeem codes bind a Package Version. The code expiry limits redemption time.
+Internal subscriptions start in the current UTC month. A monthly package has one Cycle. An annual package has twelve.
+Each Cycle grants credits through the scheduler. Credits expire at Cycle end. The subscription ends with the redeemed term.
+Existing redemptions keep their recorded Cycles. Repair missing annual Cycles through the subscription command after checking existing Cycles. Use the original redemption identity and month.
+Grants with `usage_credits.resource_kinds` pay only for those kinds. Monthly free credits pay for Cloud VM and storage.
+
+See the [CFT credit pool cutover runbook](../systems/apps/bridge_for_teams_core/lib/mix/tasks/cue.org_pool_cutover.ex).
 
 ## Comma BYOK
 
@@ -101,9 +96,22 @@ Cycle use compares the remaining credits of the subscription cycle grants with t
 
 ## Sandbox starts
 
-A [sandbox Task](compute-devices.md#coding-sandboxes) starts a VM the Workspace pays for, so its start is authorized first, as a Group Cloud VM's is: a typed `resource_kind = vm` fee-control decision for provider `l4es` and SKU `sandbox-<size>` (`SalixWeb.CodingSandboxes.authorize/4`, through `vm_authorization_mod`).
-Placement asks when a Task is placed on a sandbox (`entrypoint` `sandbox_place`, the user's action): a refusal makes no Task, and the Router is told why (`insufficient_credits`, `account_inactive`, `sandbox_restricted`, or a temporary outage). The product asks again when a Message wakes a stopped sandbox (`sandbox_wake`, the system's, for the sandbox's own size): a refusal leaves the sandbox stopped and posts one notice into the Task per reason and generation; a reply once credits are there wakes it. A fee control that does not answer is a temporary outage: the Task is not made, or the sandbox stays stopped with a notice, and a later reply asks again.
-A Workspace with no billing account is neither authorized nor charged. Sandbox time from `ready` to stop is metered on the same SKU. By owner decision (2026-10-27) the SKU has no catalog price yet: sandbox time is recorded, not charged, and its meter rows stay `pending_pricing`. A price seeded later charges the pending rows of the past month (`replay_pending_charges`), so seed it with that in mind.
+The Workspace pays for the VM a [sandbox Task](compute-devices.md#coding-sandboxes) starts.
+Fee control authorizes `resource_kind = vm`, provider `l4es`, and SKU `sandbox-<size>` through `vm_authorization_mod` in `SalixWeb.CodingSandboxes.authorize/4`.
+Placement (`sandbox_place`) and wake (`sandbox_wake`) both require authorization for the sandbox's size.
+A refusal creates no Task at placement and reports the reason to the Router.
+Reasons include `insufficient_credits`, `account_inactive`, `sandbox_restricted`, and a temporary outage.
+At wake, a refusal leaves the sandbox stopped and posts one Task notice per reason and generation.
+A fee-control timeout counts as a temporary refusal. A later reply requests authorization again.
+
+A Workspace with no billing account is neither authorized nor charged. The meter records time from `ready` to stop on the same SKU.
+The SKU starts without a catalog price (owner decision, 2026-10-27). Usage stays `pending_pricing` until a price exists.
+After 31 days, the sweep marks unpriced usage `expired_unpriced`.
+Set the first price's `effective_at` to the charging start.
+For `l4es`, a component's earliest price sets its charging start.
+An interval that ends by the charging start is `waived_pre_pricing`.
+If it crosses the charging start, billing charges only the time after that point.
+Live retries and sweeps use the original pending usage facts.
 
 ## Runtime agent pages
 

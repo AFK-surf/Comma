@@ -60,6 +60,78 @@ defmodule SalixIM.Provider.Slack.WorkspaceMember do
 
   def member(_connect, _user_id), do: {:error, :not_available}
 
+  @doc """
+  What Slack says of `user_id` for an organization's identity check, telling
+  a settled answer from one it could not give: `{:member, email}` for a full
+  member of the connect's workspace with an email; `:not_member` only when
+  Slack says so outright (a guest, a stranger, a bot or app) or names a
+  workspace or enterprise that is not the connect's; and `{:error, reason}`
+  when it cannot be told: `users.info` refused, not visible or failed, a
+  missing scope, no workspace or enterprise to compare, a deactivated or
+  still invited account, or a full member's email that cannot be read.
+  """
+  @spec identity(map(), String.t()) :: {:member, String.t()} | :not_member | {:error, term()}
+  def identity(connect, user_id)
+      when is_map(connect) and is_binary(user_id) and user_id != "" do
+    with {:ok, user} <- user(connect, user_id) do
+      profile = if is_map(user["profile"]), do: user["profile"], else: %{}
+
+      cond do
+        user["id"] != user_id ->
+          {:error, :not_available}
+
+        excluded?(user) ->
+          :not_member
+
+        user["deleted"] == true or user["is_invited_user"] == true ->
+          {:error, :identity_unavailable}
+
+        true ->
+          placement(connect, user, profile)
+      end
+    end
+  end
+
+  def identity(_connect, _user_id), do: {:error, :not_available}
+
+  defp excluded?(user) do
+    user["id"] == "USLACKBOT" or
+      Enum.any?(
+        ~w(is_bot is_app_user is_restricted is_ultra_restricted is_stranger),
+        &(user[&1] == true)
+      )
+  end
+
+  # The connect's workspace and enterprise (those it names) against the
+  # user's: one match is a member; a mismatch on every one the user names
+  # too is not; anything the user leaves unnamed (an Enterprise Grid person
+  # of another workspace without their enterprise) says nothing.
+  defp placement(connect, user, profile) do
+    enterprise_user = if is_map(user["enterprise_user"]), do: user["enterprise_user"], else: %{}
+
+    applicable =
+      [
+        {present(connect["workspace_id"]), present(user["team_id"])},
+        {present(connect["enterprise_id"]), present(enterprise_user["enterprise_id"])}
+      ]
+      |> Enum.reject(fn {own, _theirs} -> is_nil(own) end)
+
+    cond do
+      Enum.any?(applicable, fn {own, theirs} -> not is_nil(theirs) and own == theirs end) ->
+        case present(profile["email"]) do
+          nil -> {:error, no_email(connect)}
+          email -> {:member, email}
+        end
+
+      applicable != [] and
+          Enum.all?(applicable, fn {own, theirs} -> not is_nil(theirs) and own != theirs end) ->
+        :not_member
+
+      true ->
+        {:error, :identity_unavailable}
+    end
+  end
+
   defp user(connect, user_id) do
     case API.request_form(API.installation(connect), "users.info", user: user_id) do
       %{"user" => %{} = user} -> {:ok, user}

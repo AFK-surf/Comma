@@ -1531,6 +1531,68 @@ final class TaskSearchPresentationTests: XCTestCase {
         XCTAssertEqual(bar.view.frame.width, 852, accuracy: 1)
     }
 
+    func testWideShellKeepsRoutinesAndSplitInsetWhileKeyboardIsUp() async throws {
+        let harness = try StoreHarness()
+        harness.core.serve("recommendations") { _ in
+            ["envelope": ["state": "fresh", "settings": ["sources": []],
+                          "snapshot": ["generation": 1,
+                                       "summary": [["kind": "markdown", "text": String(repeating: "Your daily briefing.\n\n", count: 80)]],
+                                       "cards": []]]]
+        }
+        await harness.start()
+        harness.store.tasksLoaded = true
+        harness.store.profileRead = true
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let original = scene.windows.first(where: \.isKeyWindow)
+        let window = UIWindow(windowScene: scene)
+        let container = UIViewController()
+        let navigation = AppNavigation(tab: .home)
+        let controller = UIHostingController(rootView: ShellCard(store: harness.store,
+            activity: TaskActivityCoordinator(), navigation: navigation, query: HomeTaskQuery()))
+        let field = UITextField(frame: CGRect(x: 0, y: 0, width: 100, height: 32))
+        // A custom inputView always raises to its full height even when a hardware keyboard is connected.
+        field.inputView = UIView(frame: CGRect(x: 0, y: 0, width: 916, height: 320))
+        window.rootViewController = container
+        container.addChild(controller)
+        container.view.addSubview(controller.view)
+        controller.didMove(toParent: container)
+        container.view.addSubview(field)
+        window.makeKeyAndVisible()
+        defer {
+            field.resignFirstResponder()
+            window.isHidden = true
+            window.rootViewController = nil
+            original?.makeKeyAndVisible()
+        }
+
+        // Unfolded Duo size: height 650 >= minimumHeight (500), but 650 - 320 (keyboard) < 500.
+        controller.view.frame = CGRect(x: 0, y: 0, width: 916, height: 650)
+        try await Task.sleep(for: .milliseconds(1200))
+        controller.view.layoutIfNeeded()
+
+        let bar = try XCTUnwrap(controllers(controller).compactMap { $0 as? any ShellBar }.first)
+        let tabs = try XCTUnwrap(bar.parent)
+        let homePage = try XCTUnwrap(tabs.children.first { $0 !== bar && !$0.view.isHidden })
+        let initialInset = homePage.additionalSafeAreaInsets.left
+        XCTAssertGreaterThan(initialInset, ShellColumnLayout.minimumColumnWidth,
+                             "Wide shell starts with a leading Routines column inset")
+        let sidebar = try XCTUnwrap(descendants(controller.view).compactMap { $0 as? UIScrollView }.first {
+            let frame = $0.convert($0.bounds, to: controller.view)
+            return frame.minX < 1 && frame.width > 100 && frame.width < 600
+        }, "Routines column is mounted before the keyboard rises")
+
+        XCTAssertTrue(field.becomeFirstResponder())
+        try await Task.sleep(for: .milliseconds(800))
+        controller.view.layoutIfNeeded()
+
+        XCTAssertGreaterThanOrEqual(controller.view.keyboardLayoutGuide.layoutFrame.height, 200,
+                                    "Test fixture must actually raise the keyboard over the hosting controller")
+        XCTAssertEqual(homePage.additionalSafeAreaInsets.left, initialInset, accuracy: 1,
+                       "Raising the keyboard must not collapse the split content leading inset")
+        XCTAssertTrue(sidebar.isDescendant(of: controller.view) && isVisible(sidebar),
+                      "Raising the keyboard must keep the Routines column mounted and visible")
+    }
+
     func testHomeFoldLayoutKeepsItsModeAcrossSmallAngleChanges() {
         var folded = false
         for angle in [180.0, 177, 175] {

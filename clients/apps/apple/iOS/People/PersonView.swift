@@ -152,7 +152,7 @@ struct PersonView: View {
         for task in model.hostedTasks(with: person.id) {
             let faces = task.together.compactMap { id in model.person(id).map { ($0.name, $0.avatar) } }
             rows.append(Row(id: "host:" + task.id, at: task.updatedAt, view: AnyView(
-                Button { Task { await store.openTask(id: task.id) } } label: {
+                Button { Task { await store.openTask(id: task.id, group: task.groupID) } } label: {
                     TaskRowLabel(task: task, pinned: false) {
                         PersonAvatarStack(store: store, people: [(store.memberName ?? "", nil)] + faces, size: 20, max: 3,
                                           ring: GroupedSurface.surface)

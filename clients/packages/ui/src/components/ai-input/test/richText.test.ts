@@ -49,8 +49,45 @@ describe("AI input rich-text helpers", () => {
       registration: { id: "plugins" },
     });
     expect(findAiInputMenuMatch("https://comma.ai", registrations)).toBeNull();
+    expect(findAiInputMenuMatch("https://medium.com/@user", registrations)).toBeNull();
     expect(findAiInputMenuMatch("email@comma.ai", registrations)).toBeNull();
+    expect(findAiInputMenuMatch("user.@comma.ai", registrations)).toBeNull();
+    expect(findAiInputMenuMatch("@@", registrations)).toBeNull();
     expect(findAiInputMenuMatch("/code review", registrations)).toBeNull();
+    expect(findAiInputMenuMatch("是/否", registrations)).toBeNull();
+  });
+
+  it("opens @ directly after CJK text and non-email punctuation", () => {
+    expect(findAiInputMenuMatch("帮我问问@cod", registrations)).toMatchObject({
+      query: "cod",
+      start: 4,
+      registration: { id: "plugins" },
+    });
+    expect(findAiInputMenuMatch("你好，@cod", registrations)).toMatchObject({
+      query: "cod",
+      start: 3,
+      registration: { id: "plugins" },
+    });
+    expect(findAiInputMenuMatch("（@cod", registrations)).toMatchObject({
+      query: "cod",
+      start: 1,
+      registration: { id: "plugins" },
+    });
+    expect(findAiInputMenuMatch("こんにちは@cod", registrations)).toMatchObject({
+      query: "cod",
+      start: 5,
+      registration: { id: "plugins" },
+    });
+    expect(findAiInputMenuMatch("𠀀@cod", registrations)).toMatchObject({
+      query: "cod",
+      start: 2,
+      registration: { id: "plugins" },
+    });
+    expect(findAiInputMenuMatch("(@cod", registrations)).toMatchObject({
+      query: "cod",
+      start: 1,
+      registration: { id: "plugins" },
+    });
   });
 
   it("falls back to fullwidth ＠ and ／ committed by a CJK input method", () => {
@@ -62,8 +99,14 @@ describe("AI input rich-text helpers", () => {
       query: "cod",
       registration: { id: "plugins" },
     });
-    // The boundary rule still applies to the fullwidth forms.
-    expect(findAiInputMenuMatch("邮箱＠comma.ai", registrations)).toBeNull();
+    expect(findAiInputMenuMatch("问＠cod", registrations)).toMatchObject({
+      query: "cod",
+      start: 1,
+      registration: { id: "plugins" },
+    });
+    // Email-like ASCII prefixes and non-whitespace / still do not trigger.
+    expect(findAiInputMenuMatch("email＠comma.ai", registrations)).toBeNull();
+    expect(findAiInputMenuMatch("是／否", registrations)).toBeNull();
     // The context reports the canonical trigger, not the typed alias.
     let seenTrigger: string | undefined;
     findAiInputMenuMatch("＠", [

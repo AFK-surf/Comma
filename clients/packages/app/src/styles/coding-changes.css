@@ -1,0 +1,625 @@
+/* ---- Coding changes tab -----------------------------------------------
+   The session branch's diff as a sidebar tab: a bar that names the base and
+   the branch and holds the actions, then how much changed and each file under
+   a header that stays while it scrolls. Beside the diffs, a rail lists the
+   files and the branch's commits. */
+.comma-coding-changes {
+  display: flex;
+  min-width: 0;
+  min-height: 0;
+  flex: 1 1 auto;
+  flex-direction: column;
+}
+
+/* The diffs with the files and commits: beside them in a wide tab, above them in a
+   narrow one. Each part scrolls on its own; until dragged, the files and the
+   commits take a share of the tab's height (`cqh`, of this box). */
+.comma-coding-changes-main {
+  display: flex;
+  min-height: 0;
+  flex: 1 1 auto;
+  flex-direction: column;
+  container: comma-coding-changes-main / size;
+}
+
+.comma-coding-changes-main[data-wide="true"] {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) min(36%, var(--container-xxs));
+  grid-template-rows: minmax(0, 1fr);
+}
+
+.comma-coding-changes-diffs {
+  min-width: 0;
+  min-height: 0;
+  flex: 1 1 auto;
+}
+
+.comma-coding-changes-rail {
+  display: flex;
+  min-width: 0;
+  min-height: 0;
+  flex: 0 0 auto;
+  flex-direction: column;
+}
+
+.comma-coding-changes-rail[data-wide="true"] {
+  border-left: var(--border-width-default) solid var(--color-border-secondary);
+}
+
+.comma-coding-changes-rail-files {
+  display: flex;
+  min-height: 0;
+  flex: 0 0 auto;
+  flex-direction: column;
+  max-height: 30cqh;
+}
+
+.comma-coding-changes-rail[data-wide="true"] .comma-coding-changes-rail-files {
+  max-height: none;
+  flex: 1 1 auto;
+}
+
+.comma-coding-changes-rail-files .comma-coding-changes-index {
+  padding: var(--spacing-sm);
+}
+
+.comma-coding-changes-commits {
+  display: flex;
+  min-height: 0;
+  flex: 0 0 auto;
+  flex-direction: column;
+}
+
+.comma-coding-changes-commits[data-open="true"] {
+  max-height: 30cqh;
+}
+
+.comma-coding-changes-rail[data-wide="true"]
+  .comma-coding-changes-commits[data-open="true"] {
+  max-height: 50cqh;
+}
+
+/* A handle between two parts: a hairline that thickens while held or hovered,
+   with a taller hit area than it shows. */
+.comma-coding-changes-splitter {
+  position: relative;
+  z-index: 2;
+  height: var(--border-width-default);
+  flex-shrink: 0;
+  padding: 0;
+  border: 0;
+  background: var(--color-border-secondary);
+  cursor: row-resize;
+  outline: none;
+  touch-action: none;
+}
+
+.comma-coding-changes-splitter::after {
+  position: absolute;
+  z-index: 1;
+  inset: calc(-1 * var(--spacing-xs)) 0;
+  content: "";
+}
+
+.comma-coding-changes-splitter:hover,
+.comma-coding-changes-splitter:active {
+  box-shadow: 0 0 0 var(--border-width-default) var(--color-border-primary);
+  background: var(--color-border-primary);
+}
+
+.comma-coding-changes-splitter:focus-visible {
+  box-shadow: var(--shadow-focus-gray);
+}
+
+/* The heading: a chevron that folds the commits, their name, and their count, which ends where the rows' text does. */
+.comma-coding-changes-commits-head {
+  display: flex;
+  width: 100%;
+  flex-shrink: 0;
+  align-items: center;
+  gap: var(--spacing-xs);
+  padding: var(--spacing-sm) calc(var(--spacing-sm) + var(--spacing-md))
+    var(--spacing-sm) var(--spacing-md);
+  border: 0;
+  background: none;
+  color: var(--color-text-secondary);
+  font-family: inherit;
+  font-size: var(--text-xs);
+  line-height: var(--text-xs--line-height);
+  cursor: pointer;
+  outline: none;
+}
+
+.comma-coding-changes-commits-head:hover {
+  color: var(--color-text-primary);
+}
+
+.comma-coding-changes-commits-head:focus-visible {
+  box-shadow: var(--shadow-focus-gray);
+}
+
+.comma-coding-changes-commits-chevron {
+  width: var(--spacing-xl);
+  height: var(--spacing-xl);
+  flex-shrink: 0;
+  color: var(--color-fg-quaternary);
+}
+
+.comma-coding-changes-commits[data-open="false"] .comma-coding-changes-commits-chevron {
+  rotate: -90deg;
+}
+
+.comma-coding-changes-commits-label {
+  flex: 1 1 auto;
+  font-weight: var(--font-weight-medium);
+  text-align: start;
+}
+
+.comma-coding-changes-commits-count {
+  color: var(--color-text-tertiary);
+  font-variant-numeric: tabular-nums;
+}
+
+.comma-coding-changes-commits-scroll {
+  min-height: 0;
+  flex: 0 1 auto;
+}
+
+.comma-coding-changes-commits-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacing-xxs);
+  margin: 0;
+  padding: 0 var(--spacing-sm) var(--spacing-sm);
+  list-style: none;
+}
+
+/* A commit: its first line, then its short sha, author and age; the one shown is filled. */
+.comma-coding-changes-commit {
+  display: flex;
+  width: 100%;
+  min-width: 0;
+  flex-direction: column;
+  gap: var(--spacing-xxs);
+  padding: var(--spacing-xs) var(--spacing-md);
+  border: 0;
+  border-radius: var(--radius-md);
+  background: none;
+  font-family: inherit;
+  text-align: start;
+  cursor: pointer;
+  outline: none;
+}
+
+.comma-coding-changes-commit:hover {
+  background: var(--color-bg-secondary-hover);
+}
+
+.comma-coding-changes-commit[aria-current="true"] {
+  background: var(--color-bg-quaternary);
+}
+
+.comma-coding-changes-commit:focus-visible {
+  box-shadow: var(--shadow-focus-gray);
+}
+
+.comma-coding-changes-commit-title,
+.comma-coding-changes-commit-meta {
+  min-width: 0;
+  overflow: hidden;
+  font-size: var(--text-xs);
+  line-height: var(--text-xs--line-height);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.comma-coding-changes-commit-title {
+  color: var(--color-text-secondary);
+}
+
+.comma-coding-changes-commit[aria-current="true"] .comma-coding-changes-commit-title {
+  color: var(--color-text-primary);
+  font-weight: var(--font-weight-medium);
+}
+
+.comma-coding-changes-commit-meta {
+  color: var(--color-text-tertiary);
+  font-variant-numeric: tabular-nums;
+}
+
+/* The rail switch reads as held down while the rail shows. */
+.comma-coding-changes-rail-toggle[aria-pressed="true"] {
+  background: var(--color-bg-quaternary-hover);
+  color: var(--color-text-secondary);
+}
+
+/* The summary names the commit, or what is not committed, when the diffs show only that. */
+.comma-coding-changes-scope {
+  color: var(--color-text-secondary);
+  font-weight: var(--font-weight-medium);
+}
+
+.comma-coding-changes-bar {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: var(--spacing-md);
+  padding: var(--spacing-sm) var(--spacing-lg) var(--spacing-sm) var(--spacing-xl);
+  border-bottom: var(--border-width-default) solid var(--color-border-secondary);
+}
+
+/* What is compared: the base, dim, then the branch; the branch gives way first. */
+.comma-coding-changes-ref {
+  display: flex;
+  min-width: 0;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: var(--spacing-xs);
+  color: var(--color-text-primary);
+  font-size: var(--text-sm);
+  font-weight: var(--font-weight-medium);
+  line-height: var(--text-sm--line-height);
+}
+
+.comma-coding-changes-ref-icon {
+  width: var(--spacing-xl);
+  height: var(--spacing-xl);
+  flex-shrink: 0;
+  color: var(--color-fg-quaternary);
+}
+
+.comma-coding-changes-base {
+  flex-shrink: 0;
+  color: var(--color-text-tertiary);
+  font-weight: var(--font-weight-regular);
+}
+
+.comma-coding-changes-arrow {
+  width: var(--spacing-xl);
+  height: var(--spacing-xl);
+  flex-shrink: 0;
+  color: var(--color-fg-quaternary);
+}
+
+.comma-coding-changes-branch {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.comma-coding-changes-bar-end {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: var(--spacing-sm);
+}
+
+.comma-coding-changes-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacing-md);
+  padding: var(--spacing-md) var(--spacing-lg) var(--spacing-3xl) var(--spacing-xl);
+}
+
+.comma-coding-changes-summary {
+  display: flex;
+  align-items: baseline;
+  gap: var(--spacing-sm);
+  margin: 0;
+  padding-inline: var(--spacing-xs);
+  color: var(--color-text-tertiary);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+  line-height: var(--text-xs--line-height);
+}
+
+.comma-coding-changes-note {
+  color: var(--color-text-tertiary);
+}
+
+.comma-coding-changes-index {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+/* An index row is an Activity row's shape at full width: pressed, its file's diff comes into view. */
+.comma-coding-changes-index-row {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: var(--spacing-md);
+  padding: var(--spacing-xs) var(--spacing-md);
+  border: 0;
+  border-radius: var(--radius-md);
+  background: none;
+  color: var(--color-text-secondary);
+  font-family: inherit;
+  font-size: var(--text-xs);
+  line-height: var(--text-xs--line-height);
+  text-align: start;
+  cursor: pointer;
+  outline: none;
+}
+
+.comma-coding-changes-index-row:hover,
+.comma-coding-changes-index-row:active {
+  background: var(--color-bg-quaternary-hover);
+}
+
+.comma-coding-changes-index-row:focus-visible {
+  box-shadow: var(--shadow-focus-gray);
+}
+
+/* A file: its header on the section's surface, its diff below, in one
+   outlined frame whose radius the header inherits by clipping. */
+.comma-coding-changes-file {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border: var(--border-width-default) solid var(--color-border-secondary);
+  border-radius: var(--radius-md);
+}
+
+.comma-coding-changes-file-head {
+  position: sticky;
+  z-index: 1;
+  top: 0;
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-sm);
+  padding: var(--spacing-xs) var(--spacing-sm) var(--spacing-xs) var(--spacing-xs);
+  background: var(--color-bg-secondary);
+  color: var(--color-text-secondary);
+  font-size: var(--text-xs);
+  font-weight: var(--font-weight-medium);
+  line-height: var(--text-xs--line-height);
+}
+
+.comma-coding-changes-file[data-open="true"] .comma-coding-changes-file-head {
+  border-bottom: var(--border-width-default) solid var(--color-border-secondary);
+}
+
+.comma-coding-changes-file .comma-task-coding-file {
+  flex: 1 1 auto;
+}
+
+/* The fold and the GitHub link are 24px frames around 16px glyphs, with
+   32px targets, rounded concentric with the file's frame (its 8px less the
+   header's 4px); the chevron turns to point the way the diff folds. The link
+   shows once the pointer is on the header. */
+.comma-coding-changes-fold,
+.comma-coding-changes-file-open {
+  position: relative;
+  display: inline-flex;
+  width: var(--spacing-3xl);
+  height: var(--spacing-3xl);
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--color-fg-quaternary);
+  cursor: pointer;
+  outline: none;
+}
+
+.comma-coding-changes-fold::after,
+.comma-coding-changes-file-open::after {
+  position: absolute;
+  inset: calc(-1 * var(--spacing-xs));
+  content: "";
+}
+
+.comma-coding-changes-fold svg,
+.comma-coding-changes-file-open svg {
+  width: var(--spacing-xl);
+  height: var(--spacing-xl);
+}
+
+.comma-coding-changes-fold svg {
+  rotate: 0deg;
+  transition: rotate var(--motion-duration-disclosure-turn)
+    var(--motion-easing-smooth-out);
+}
+
+.comma-coding-changes-fold[aria-expanded="false"] svg {
+  rotate: -90deg;
+}
+
+.comma-coding-changes-fold:hover,
+.comma-coding-changes-file-open:hover {
+  background: var(--color-bg-quaternary-hover);
+  color: var(--color-text-secondary);
+}
+
+.comma-coding-changes-fold:focus-visible,
+.comma-coding-changes-file-open:focus-visible {
+  box-shadow: var(--shadow-focus-gray);
+}
+
+.comma-coding-changes-file-open {
+  opacity: 0;
+  transition: opacity var(--motion-duration-state-change) var(--motion-easing-calm-out);
+}
+
+.comma-coding-changes-file-head:hover .comma-coding-changes-file-open,
+.comma-coding-changes-file-open:focus-visible {
+  opacity: 1;
+}
+
+.comma-coding-changes-omitted {
+  margin: 0;
+  padding: var(--spacing-md) var(--spacing-lg);
+  color: var(--color-text-tertiary);
+  font-size: var(--text-xs);
+  line-height: var(--text-xs--line-height);
+}
+
+.comma-coding-changes-loading {
+  display: flex;
+  justify-content: center;
+  padding: var(--spacing-3xl) 0;
+}
+
+/* ---- Diff ---------------------------------------------------------------
+   A unified diff as the Changes tab and a step's edit show it: each line a
+   row that keeps its colour across the width, a gutter with its number
+   where the hunks give one, wrapped to the width or scrolled; never folded. */
+.comma-diff {
+  display: flex;
+  flex-direction: column;
+  padding: var(--spacing-sm) 0;
+  overflow-x: auto;
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  font-variant-ligatures: none;
+  line-height: var(--text-xs--line-height);
+  tab-size: 4;
+}
+
+.comma-diff[data-wrap="true"] {
+  overflow-x: hidden;
+}
+
+.comma-diff-line {
+  display: flex;
+  box-sizing: border-box;
+  width: max-content;
+  min-width: 100%;
+  color: var(--color-text-secondary);
+}
+
+.comma-diff[data-wrap="true"] .comma-diff-line {
+  width: auto;
+}
+
+.comma-diff-gutter {
+  width: calc(var(--spacing-4xl) + var(--spacing-md));
+  flex-shrink: 0;
+  padding-inline: var(--spacing-sm) var(--spacing-xs);
+  color: var(--color-text-quaternary);
+  font-variant-numeric: tabular-nums;
+  text-align: end;
+  user-select: none;
+}
+
+.comma-diff-code {
+  min-width: 0;
+  flex: 1 1 auto;
+  padding-inline: var(--spacing-lg);
+  white-space: pre;
+}
+
+.comma-diff[data-numbered="true"] .comma-diff-code {
+  padding-inline-start: var(--spacing-sm);
+}
+
+.comma-diff[data-wrap="true"] .comma-diff-code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.comma-diff-line[data-kind="add"] {
+  background: var(--color-utility-success-50);
+  color: var(--color-utility-success-700);
+}
+
+.comma-diff-line[data-kind="del"] {
+  background: var(--color-utility-error-50);
+  color: var(--color-utility-error-700);
+}
+
+.comma-diff-line[data-kind="hunk"] {
+  background: var(--color-utility-blue-50);
+  color: var(--color-utility-blue-700);
+}
+
+.comma-diff-line[data-kind="meta"] {
+  color: var(--color-text-tertiary);
+}
+
+/* Label chip: a 1px pill with balanced horizontal padding so the leading mark
+   and trailing text sit comfortably inside the rounded edge. */
+.comma-task-label-chip {
+  display: inline-flex;
+  max-width: min(100%, 220px);
+  align-items: center;
+  gap: var(--spacing-xs);
+  overflow: hidden;
+  padding: var(--spacing-xxs) var(--spacing-md);
+  border: var(--border-width-default) solid var(--color-border-primary);
+  border-radius: var(--radius-full);
+  color: var(--color-text-primary);
+  font-size: var(--text-sm);
+  font-weight: var(--font-weight-medium);
+  line-height: var(--text-sm--line-height);
+  white-space: nowrap;
+}
+
+.comma-task-label-chip .comma-label-dot {
+  width: var(--spacing-md);
+  height: var(--spacing-md);
+  flex-shrink: 0;
+}
+
+.comma-task-label-chip-icon {
+  flex-shrink: 0;
+}
+
+/* Inside a line of text (the chat's confirmation card) the chip keeps its
+   horizontal inset but no vertical padding, so it rides the line at 22px. */
+.comma-task-label-chip[data-size="sm"] {
+  padding-block: 0;
+}
+
+/* The chip's text never wraps, except for the trigger rule in Properties;
+   long labels truncate in the middle so both the leading place and trailing detail stay visible. */
+.comma-task-label-chip-text {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.comma-task-label-chip-text-middle {
+  display: inline-flex;
+  align-items: baseline;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: clip;
+}
+
+.comma-task-label-chip-text-start {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: pre;
+}
+
+.comma-task-label-chip-text-end {
+  flex: 0 0 auto;
+  max-width: 45%;
+  overflow: hidden;
+  white-space: pre;
+}
+
+/* "+N labels": present after the label chips everywhere, shown only where
+   a squeezed list row folds labels away. */
+.comma-task-chip-more {
+  display: none;
+  color: var(--color-text-secondary);
+}
+
+/* The platform chip's mark is the channel's own artwork. Central draws WeChat
+   as a fill-only glyph in currentColor, so its brand colour is set here; the
+   Slack and Telegram artwork carries its own. */
+.comma-task-origin-wechat {
+  color: #07c160;
+}

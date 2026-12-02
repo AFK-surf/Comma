@@ -15,7 +15,9 @@ defmodule SalixIM.SourceRefProtection do
 
   def validate_update(current_refs, requested_refs)
       when is_map(current_refs) and is_map(requested_refs) do
-    with {:ok, keys} <- protected_keys() do
+    with :ok <-
+           SalixIM.TaskRequesterRefs.validate_swarm_request_update(current_refs, requested_refs),
+         {:ok, keys} <- protected_keys() do
       case Enum.find(keys, &(not unchanged?(current_refs, requested_refs, &1))) do
         nil -> :ok
         key -> {:error, {:bad_request, "#{key} are product-owned"}}

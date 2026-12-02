@@ -10,9 +10,14 @@ extension TaskNotificationControllerTests {
         #expect(!h.controller.allowsForegroundAlert(sessionID: "s2", workspaceID: "w1", groupID: "g1"))
         #expect(!h.controller.allowsForegroundAlert(sessionID: "s1", workspaceID: "w2", groupID: "g1"))
         #expect(!h.controller.allowsForegroundAlert(sessionID: "s1", workspaceID: "w1", groupID: "other-group"))
+        #expect(h.controller.allowsForegroundAlert(sessionID: "s1", workspaceID: "w1", groupID: "g-collab-iso", requireMatchingGroup: false))
+        #expect(!h.controller.allowsForegroundAlert(sessionID: "s1", workspaceID: "w2", groupID: "g-collab-iso", requireMatchingGroup: false))
+        #expect(!h.controller.allowsForegroundAlert(sessionID: "s1", workspaceID: "w1", groupID: "", requireMatchingGroup: false))
+        #expect(!h.controller.allowsForegroundAlert(sessionID: "s1", workspaceID: "w1", groupID: nil, requireMatchingGroup: false))
         h.system.current = .init(authorization: .denied)
         h.controller.refresh(); await h.controller.settle()
         #expect(!h.controller.allowsForegroundAlert(sessionID: "s1", workspaceID: "w1", groupID: "g1"))
+        #expect(!h.controller.allowsForegroundAlert(sessionID: "s1", workspaceID: "w1", groupID: "g-collab-iso", requireMatchingGroup: false))
     }
 
     @Test func foregroundMissingOrUnauthorizedTaskNeverPresents() async {

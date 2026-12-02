@@ -1463,8 +1463,8 @@ describe("PluginsRoute", () => {
       await flush();
 
       expect(screen.getByText("Needs sign-in")).toBeInTheDocument();
-      expect(screen.getByText("Connected · 12 tools")).toBeInTheDocument();
-      expect(screen.getByText("Can't connect")).toBeInTheDocument();
+      expect(screen.getByText("Connected with 12 tools")).toBeInTheDocument();
+      expect(screen.getByText("Couldn't connect")).toBeInTheDocument();
 
       await press(screen.getByRole("button", { name: "Sign in" }));
       await flush();
@@ -1472,7 +1472,7 @@ describe("PluginsRoute", () => {
         { workspace: WS, server: "b1" },
       ]);
 
-      await press(screen.getByRole("button", { name: "Remove Old" }));
+      await press(screen.getByRole("button", { name: "Disconnect Old" }));
       await flush();
       expect(core.sentTo("mcpServer.remove")).toEqual([
         { workspace: WS, server: "b3" },

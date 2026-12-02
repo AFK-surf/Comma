@@ -1135,8 +1135,10 @@ defmodule SalixWeb.ConversationMessagingTest do
   test "a product Task without a Router round selects a model with its prepared Participant identity",
        %{
          group_id: group_id,
-         agent_id: router_id
+         agent_id: router_id,
+         tenant_id: tenant_id
        } do
+    SalixAgent.TestSupport.subscription!(tenant_id, "codex")
     alias SalixAgent.DecideFixture
     DecideFixture.start_provider()
     DecideFixture.put_env(:llm_metering_mod, DecideFixture.Meter)
@@ -1266,8 +1268,11 @@ defmodule SalixWeb.ConversationMessagingTest do
 
   test "explicit Task selection rejects inherited choices and commits the requested effort", %{
     group_id: group_id,
-    agent_id: router_id
+    agent_id: router_id,
+    tenant_id: tenant_id
   } do
+    SalixAgent.TestSupport.subscription!(tenant_id, "codex")
+
     policy = %{
       "mode" => "explicit",
       "actions" => [
@@ -1344,8 +1349,11 @@ defmodule SalixWeb.ConversationMessagingTest do
 
   test "product Task creation enforces explicit choices before committing", %{
     group_id: group_id,
-    agent_id: router_id
+    agent_id: router_id,
+    tenant_id: tenant_id
   } do
+    SalixAgent.TestSupport.subscription!(tenant_id, "codex")
+
     policy = %{
       "mode" => "explicit",
       "actions" => [
@@ -1401,8 +1409,10 @@ defmodule SalixWeb.ConversationMessagingTest do
   test "routing errors explain recovery and leave no Task, while direct routes keep metadata small",
        %{
          group_id: group_id,
-         agent_id: router_id
+         agent_id: router_id,
+         tenant_id: tenant_id
        } do
+    SalixAgent.TestSupport.subscription!(tenant_id, "codex")
     alias SalixAgent.DecideFixture
     DecideFixture.start_provider()
     DecideFixture.put_env(:llm_metering_mod, DecideFixture.Meter)
@@ -1489,8 +1499,10 @@ defmodule SalixWeb.ConversationMessagingTest do
 
   test "Task tool selects a model with code-built Jev input and preserves it on retry", %{
     group_id: group_id,
-    agent_id: router_id
+    agent_id: router_id,
+    tenant_id: tenant_id
   } do
+    SalixAgent.TestSupport.subscription!(tenant_id, "codex")
     alias SalixAgent.DecideFixture
 
     state =
@@ -2265,8 +2277,10 @@ defmodule SalixWeb.ConversationMessagingTest do
 
   test "failed automatic selection creates no Task and can retry the same command", %{
     group_id: group_id,
-    agent_id: router_id
+    agent_id: router_id,
+    tenant_id: tenant_id
   } do
+    SalixAgent.TestSupport.subscription!(tenant_id, "codex")
     alias SalixAgent.DecideFixture
 
     state =

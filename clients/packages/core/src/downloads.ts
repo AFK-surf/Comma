@@ -340,7 +340,8 @@ function parse(p: unknown): {
     parsed.data.source.source === "grant-avatar" ||
     parsed.data.source.source === "collaboration-avatar" ||
     parsed.data.source.source === "link-preview-avatar" ||
-    parsed.data.source.source === "team-icon"
+    parsed.data.source.source === "team-icon" ||
+    parsed.data.source.source === "org-icon"
   )
     throw CoreError.invalid("not a file to download");
   return {
@@ -366,7 +367,8 @@ function readTopicSource(topic: Topic): FileSource | null {
       parsed.data.source !== "grant-avatar" &&
       parsed.data.source !== "collaboration-avatar" &&
       parsed.data.source !== "link-preview-avatar" &&
-      parsed.data.source !== "team-icon"
+      parsed.data.source !== "team-icon" &&
+      parsed.data.source !== "org-icon"
       ? parsed.data
       : null;
   } catch {
@@ -399,6 +401,8 @@ export function fileKey(source: FileSource): string {
       return `l${hash(source.ref)}`;
     case "team-icon":
       return `o${hash(`${source.workspace}\n${source.revision}`)}`;
+    case "org-icon":
+      return `i${hash(`${source.workspace}\n${source.revision}`)}`;
   }
 }
 

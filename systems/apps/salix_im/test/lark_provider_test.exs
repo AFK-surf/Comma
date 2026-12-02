@@ -2897,6 +2897,25 @@ defmodule SalixIM.LarkProviderTest do
                call(ctx, "lark.get_thread_replies", %{"thread_id" => "omt_other"})
     end
 
+    test "a compact page from the record claims no edits or deletions", ctx do
+      event =
+        message_event("om_external", @group, "group", "the launch moved")
+        |> put_in(["event", "message", "thread_id"], "omt_ext")
+
+      assert {:ok, _ack} = deliver(ctx, event)
+      drain_outbox()
+
+      assert {:ok, %{"source" => "local_index", "messages" => [message]} = page} =
+               call(ctx, "lark.get_thread_replies", %{"thread_id" => "omt_ext", "compact" => true})
+
+      refute Map.has_key?(page, "note")
+      assert message["message_id"] == "om_external"
+      assert message["has_attachments"] == false
+
+      for key <- ~w(update_time updated deleted text),
+          do: refute(Map.has_key?(message, key), "#{key} must be left out")
+    end
+
     test "a member's read that Lark refuses stays a refusal", ctx do
       previous = SystemsRuntime.get_env(:salix_im, :lark_user_accounts_mod)
       SystemsRuntime.put_env(:salix_im, :lark_user_accounts_mod, SignedInMember)
@@ -3142,6 +3161,69 @@ defmodule SalixIM.LarkProviderTest do
       end
 
       refute_received {:lark_api, "GET", ["im", "v1", "messages" | _rest], _body, _params}
+    end
+  end
+
+  describe "a compact read" do
+    # One message as Lark lists it, edited once, with a file.
+    defp listed_message(id, opts \\ []) do
+      %{
+        "message_id" => id,
+        "chat_id" => @group,
+        "thread_id" => "omt_watch",
+        "msg_type" => "file",
+        "create_time" => "1700000000000",
+        "update_time" => "1700000060000",
+        "updated" => Keyword.get(opts, :updated, false),
+        "deleted" => false,
+        "sender" => %{"id" => @user, "id_type" => "open_id", "sender_type" => "user"},
+        "body" => %{
+          "content" => Jason.encode!(%{"file_key" => "file_v2_#{id}", "file_name" => "plan.pdf"})
+        }
+      }
+    end
+
+    test "gives message metadata only, at most 30 a page, the same on every read", ctx do
+      messages = for n <- 1..40, do: listed_message("om_#{n}", updated: n == 1)
+      SystemsRuntime.put_env(:salix_im, :lark_test_history, %{"omt_watch" => messages})
+
+      params = %{"thread_id" => "omt_watch", "compact" => true, "page_size" => 50}
+      assert {:ok, page} = call(ctx, "lark.get_thread_replies", params)
+      assert {:ok, ^page} = call(ctx, "lark.get_thread_replies", params)
+
+      assert_received {:lark_api, "GET", ["im", "v1", "messages"], _body, %{"page_size" => "30"}}
+
+      assert Map.keys(page) |> Enum.sort() == ~w(has_more messages next_page_token)
+      assert [first | _] = page["messages"]
+
+      assert first == %{
+               "message_id" => "om_1",
+               "thread_id" => "omt_watch",
+               "chat_id" => @group,
+               "create_time" => "1700000000000",
+               "update_time" => "1700000060000",
+               "updated" => true,
+               "deleted" => false,
+               "message_type" => "file",
+               "sender" => %{"id" => @user, "sender_type" => "user"},
+               "has_attachments" => true
+             }
+
+      # The fake lists all 40; a page of 30 IDs as long as Lark's stays
+      # under 12 KiB, so a Loop gets every page whole.
+      assert byte_size(Jason.encode!(%{page | "messages" => Enum.take(page["messages"], 30)})) <
+               12 * 1024
+
+      assert {:ok, %{"message" => message}} =
+               call(ctx, "lark.get_message", %{"message_id" => "om_2", "compact" => true})
+
+      assert message["updated"] == false and not Map.has_key?(message, "text")
+
+      assert {:ok, %{"message" => %{"text" => _}}} =
+               call(ctx, "lark.get_message", %{"message_id" => "om_2", "compact" => false})
+
+      assert {:error, "compact must be a boolean"} =
+               call(ctx, "lark.get_chat_history", %{"chat_id" => @group, "compact" => "yes"})
     end
   end
 

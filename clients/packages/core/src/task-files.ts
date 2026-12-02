@@ -10,7 +10,8 @@ import { route } from "./api.ts";
 import { taskFilesPageSchema } from "./comma/schemas.ts";
 import type { TaskFilesValue } from "./contract.ts";
 import type { Ctx } from "./ctx.ts";
-import { isTaskTogether } from "./collaborations.ts";
+import type { TaskRef } from "./task-ref.ts";
+import { collaborationTaskPath, isTaskTogether } from "./collaborations.ts";
 import { z } from "zod";
 
 const PAGE = 200;
@@ -65,25 +66,19 @@ const IMAGE = /\.(png|jpe?g|gif|webp)$/i;
  * A Task together's files: what its people and its Worker put in its own folder, newest upload first, read by its host
  * or a member through the Task's own route. At most 400.
  */
-export function listTaskFolder(
+function listTaskFolder(
   ctx: Ctx,
   account: Account,
-  group: string,
-  conversation: string
+  task: TaskRef
 ): Effect.Effect<TaskFilesValue, CoreError> {
   return ctx.api
-    .request(
-      account,
-      "GET",
-      route`/v1/comma/collaborations/${group}/${conversation}/files`,
-      taskFolderSchema
-    )
+    .request(account, "GET", `${collaborationTaskPath(task)}/files`, taskFolderSchema)
     .pipe(
       Effect.map(
         ({ files }): TaskFilesValue => ({
           status: "ready",
           files: files.map((file) => ({
-            conversation_id: conversation,
+            conversation_id: task.conversationId,
             task_title: "",
             message_id: "",
             seq: 0,
@@ -130,10 +125,13 @@ export function registerTaskFiles(
             files: [],
             nextCursor: null,
           });
+        const task = conversation
+          ? { groupId: group, conversationId: conversation }
+          : undefined;
         return ctx.session.account().pipe(
           Effect.flatMap((account) =>
-            conversation && isTaskTogether(ctx, conversation)
-              ? listTaskFolder(ctx, account, group, conversation)
+            task && isTaskTogether(ctx, task)
+              ? listTaskFolder(ctx, account, task)
               : listTaskFiles(ctx, account, group, {
                   ...(conversation ? { conversation } : {}),
                   ...(cursor ? { cursor } : {}),

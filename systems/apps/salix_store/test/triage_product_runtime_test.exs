@@ -730,6 +730,203 @@ defmodule SalixStore.TriageProductRuntimeTest do
     assert %{rows: [[2]]} = Repo.query!("SELECT count(*) FROM triage_product_effect_attempts")
   end
 
+  test "group triage aligns project subject_key with Slack, auto-activates explicit new entries, preserves provenance, and filters SQL reads before LIMIT" do
+    # 1. Seed a real Slack project-scoped decision via the Slack obligation path.
+    slack_project_decision =
+      context("decision", "发布日期", "每周一上午发布", "explicit", ["slack://T1/C1/1/2"])
+      |> Map.merge(%{
+        "knowledge_scope" => "project",
+        "scope_owner" => %{"kind" => "project", "id" => "project-1"},
+        "source_attribution" => [
+          %{"source_ref" => "slack://T1/C1/1/2", "actor_id" => "U_LEAD", "message_ts" => "2"}
+        ]
+      })
+
+    slack_personal_decision =
+      context("decision", "发布日期", "我个人倾向周五", "explicit", ["slack://T1/C1/1/3"])
+      |> Map.merge(%{
+        "knowledge_scope" => "person",
+        "scope_owner" => %{"kind" => "person", "id" => "slack-user://T1/U_ALICE"},
+        "source_attribution" => [
+          %{"source_ref" => "slack://T1/C1/1/3", "actor_id" => "U_ALICE", "message_ts" => "3"}
+        ]
+      })
+
+    seed_obligation!("slack-project-and-person", [slack_project_decision, slack_personal_decision])
+
+    assert {:ok, [claim]} = TriageProductRuntime.claim_obligations("slack-worker")
+
+    assert {:ok, %{state: :applied}} =
+             TriageProductRuntime.settle_claim(claim, audit_effect(:applied))
+
+    # 2. A conflicting Telegram candidate for the same topic hashes to the exact
+    # same project subject_key and lands as proposed, leaving only 1 active project row.
+    tg_conflict = %{
+      "kind" => "decision",
+      "subject" => "发布日期",
+      "value" => "每周五下午发布",
+      "confidence" => "explicit",
+      "source_refs" => ["telegram://con_tg/-1001/42"],
+      "source_attribution" => [
+        %{
+          "source_ref" => "telegram://con_tg/-1001/42",
+          "actor_id" => "telegram:u42",
+          "message_ts" => "42"
+        }
+      ]
+    }
+
+    assert {:ok,
+            %{
+              "active_count" => 0,
+              "proposed_count" => 1,
+              "entries" => [%{"state" => "proposed", "disposition" => "created"}]
+            }} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "gtb_conflict",
+               [tg_conflict]
+             )
+
+    %{rows: active_project_rows} =
+      Repo.query!("""
+      SELECT subject_key, payload->>'value'
+      FROM triage_context_entries
+      WHERE project_id = 'project-1' AND kind = 'decision'
+        AND state = 'active' AND payload->>'knowledge_scope' = 'project'
+      """)
+
+    assert [[slack_subject_key, "每周一上午发布"]] = active_project_rows
+
+    %{rows: [[proposed_subject_key, "每周五下午发布"]]} =
+      Repo.query!("""
+      SELECT subject_key, payload->>'value'
+      FROM triage_context_entries
+      WHERE project_id = 'project-1' AND kind = 'decision' AND state = 'proposed'
+      """)
+
+    assert proposed_subject_key == slack_subject_key
+
+    # 3. Twenty matching Feishu reinforcements keep the entry active and NEVER
+    # evict the original establishing Slack source_ref or its author attribution,
+    # even though "feishu://..." sorts lexicographically before "slack://...".
+    for i <- 1..20 do
+      feishu_match = %{
+        "kind" => "decision",
+        "subject" => "发布日期",
+        "value" => "每周一上午发布",
+        "confidence" => "explicit",
+        "source_refs" => ["feishu://con_fs/oc_rd/om_#{i}"],
+        "source_attribution" => [
+          %{
+            "source_ref" => "feishu://con_fs/oc_rd/om_#{i}",
+            "actor_id" => "feishu:ou_#{i}",
+            "message_ts" =>
+              "2026-12-02T10:00:#{String.pad_leading(Integer.to_string(i), 2, "0")}Z"
+          }
+        ]
+      }
+
+      assert {:ok, %{"active_count" => 1, "entries" => [%{"disposition" => "reinforced"}]}} =
+               TriageProductRuntime.record_group_triage_context(
+                 "project-1",
+                 "agent-1",
+                 "gtb_reinforce_#{i}",
+                 [feishu_match]
+               )
+    end
+
+    # 4. A brand-new explicit group-triage fact activates automatically (same as Slack),
+    # while an inferred new fact stays proposed.
+    brand_new = %{
+      "kind" => "project_fact",
+      "subject" => "中转站充值渠道",
+      "value" => "统一走工单",
+      "confidence" => "explicit",
+      "source_refs" => ["telegram://con_tg/-1001/43"]
+    }
+
+    inferred_new = %{
+      "kind" => "project_fact",
+      "subject" => "灰度放量节奏",
+      "value" => "可能下周三全量",
+      "confidence" => "inferred",
+      "source_refs" => ["telegram://con_tg/-1001/44"]
+    }
+
+    assert {:ok,
+            %{
+              "active_count" => 1,
+              "proposed_count" => 1,
+              "entries" => [
+                %{"state" => "active", "disposition" => "created"},
+                %{"state" => "proposed", "disposition" => "created"}
+              ]
+            }} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "gtb_new",
+               [brand_new, inferred_new]
+             )
+
+    # 5. SQL-level kinds + knowledge_scopes filter runs BEFORE LIMIT so active
+    # follow_ups cannot starve project decisions and person scope is excluded.
+    for i <- 1..9 do
+      fu =
+        context(
+          "follow_up",
+          "发布日期跟进 #{i}",
+          "检查发布日期进度 #{i}",
+          "explicit",
+          [
+            "slack://T1/C1/1/#{10 + i}"
+          ],
+          4
+        )
+        |> Map.merge(%{
+          "knowledge_scope" => "project",
+          "scope_owner" => %{"kind" => "project", "id" => "project-1"}
+        })
+
+      seed_obligation!("fu-#{i}", [fu])
+      assert {:ok, [fu_claim]} = TriageProductRuntime.claim_obligations("fu-worker")
+      assert {:ok, _} = TriageProductRuntime.settle_claim(fu_claim, audit_effect(:applied))
+    end
+
+    assert {:ok, [only_project]} =
+             TriageProductRuntime.list_active_context("project-1",
+               query: "发布日期",
+               limit: 8,
+               kinds: ["project_fact", "decision"],
+               knowledge_scopes: ["project"]
+             )
+
+    assert only_project.kind == "decision"
+    assert only_project.payload["knowledge_scope"] == "project"
+    assert only_project.payload["value"] == "每周一上午发布"
+    assert length(only_project.payload["source_refs"]) == 20
+    assert hd(only_project.payload["source_refs"]) == "slack://T1/C1/1/2"
+    assert "feishu://con_fs/oc_rd/om_9" in only_project.payload["source_refs"]
+
+    assert Enum.any?(
+             only_project.payload["source_attribution"] || [],
+             &(&1["source_ref"] == "slack://T1/C1/1/2")
+           )
+
+    # Follow-ups and sourceless candidates are rejected.
+    assert {:error, :invalid} =
+             TriageProductRuntime.record_group_triage_context("project-1", "agent-1", "gtb_4", [
+               Map.put(brand_new, "kind", "follow_up")
+             ])
+
+    assert {:error, :invalid} =
+             TriageProductRuntime.record_group_triage_context("project-1", "agent-1", "gtb_5", [
+               Map.put(brand_new, "source_refs", [])
+             ])
+  end
+
   defp insert_active_context!(entry_id, subject, value) do
     Repo.query!(
       """

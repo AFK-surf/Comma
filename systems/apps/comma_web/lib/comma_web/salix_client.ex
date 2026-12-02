@@ -477,7 +477,8 @@ defmodule CommaWeb.SalixClient do
            tenant_id = scope["salix_tenant_id"],
            {:ok, agent} <- model_target(scope, target),
            :ok <- agent_model_writable(agent),
-           {:ok, choice} <- ModelChoice.choose(selection, tenant_id),
+           {:ok, choice} <-
+             ModelChoice.choose(selection, tenant_id, served: own_profiles?(workspace)),
            {:ok, updated} <- assign_agent_choice(agent, choice, tenant_id) do
         workspace_worker_model(updated)
       end
@@ -518,7 +519,9 @@ defmodule CommaWeb.SalixClient do
       with :ok <- Comma.TeamModelPolicy.check(workspace, choice),
            {:ok, scope} <- resolve_workspace_scope(workspace),
            {:ok, stored} <-
-             TaskModel.put(scope["salix_tenant_id"], scope["default_group_id"], choice),
+             TaskModel.put(scope["salix_tenant_id"], scope["default_group_id"], choice,
+               served: own_profiles?(workspace)
+             ),
            do: {:ok, %{"selection" => task_selection(stored)}}
     end)
   end
@@ -621,7 +624,7 @@ defmodule CommaWeb.SalixClient do
            tenant_id = scope["salix_tenant_id"],
            {:ok, agent} <- model_target(scope, target),
            :ok <- agent_model_writable(agent),
-           {:ok, model} <- checked_choice(model, tenant_id),
+           {:ok, model} <- checked_choice(model, tenant_id, workspace),
            {:ok, updated} <- assign_agent_choice(agent, model, tenant_id) do
         workspace_worker_model(updated)
       end
@@ -630,8 +633,15 @@ defmodule CommaWeb.SalixClient do
 
   def update_workspace_agent_model(_, _, _), do: {:error, :invalid_workspace_agent_model}
 
-  defp checked_choice(nil, _tenant_id), do: {:ok, nil}
-  defp checked_choice(model, tenant_id), do: ModelChoice.choose(model, tenant_id)
+  defp checked_choice(nil, _tenant_id, _workspace), do: {:ok, nil}
+
+  defp checked_choice(model, tenant_id, workspace),
+    do: ModelChoice.choose(model, tenant_id, served: own_profiles?(workspace))
+
+  # A standard Workspace's catalog choices run on its own Profiles, so a
+  # setting no enabled Profile serves is refused when it is saved. A Team
+  # Workspace's run on platform keys (`CommaWeb.AgentManagement`).
+  defp own_profiles?(workspace), do: not Comma.TeamModelPolicy.team?(workspace)
 
   defp model_target(workspace, role) when role in ["router", "worker"],
     do: workspace_agent(workspace, role)
@@ -1348,7 +1358,8 @@ defmodule CommaWeb.SalixClient do
       with {:ok, workspace} <- resolve_workspace_scope(workspace) do
         SalixIM.RouterConversationInput.append_user_message(
           workspace["default_group_id"],
-          attrs
+          attrs,
+          comma_owner_interaction: attrs[:comma_owner_interaction] == true
         )
       end
     end)

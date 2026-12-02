@@ -51,9 +51,153 @@ defmodule BillingCore.TeamWorkspacePools do
   def team_managed_account?(account_id),
     do: team_workspace_account?(account_id) or team_pool_account?(account_id)
 
+  @spec org_account?(term()) :: boolean()
+  def org_account?(account_id) when is_binary(account_id) do
+    String.starts_with?(account_id, "ba_teams_") or String.starts_with?(account_id, "bridge-ba-")
+  end
+
+  def org_account?(_), do: false
+
   @spec org_id_from_teams_account(term()) :: {:ok, String.t()} | :error
   def org_id_from_teams_account("ba_teams_" <> org_id) when org_id != "", do: {:ok, org_id}
   def org_id_from_teams_account(_), do: :error
+
+  @doc """
+  Resolves the shared team workspace pool for a CFT organization billing account
+  (`ba_teams_<org_id>` or legacy `bridge-ba-*`) with a provisioned
+  `team_workspace_pools` row.
+
+  Callers check whether the org account carries an active `unlimited_metered`
+  entitlement (e.g. legacy `bridge_platform_unlimited`) before routing to the
+  shared pool so existing orgs stay untouched until manually switched.
+  """
+  @spec find_shared_org_pool(Ecto.Repo.t(), module(), term()) ::
+          {:ok, %{org_id: String.t(), pool_billing_account_id: String.t()}} | :not_shared
+  def find_shared_org_pool(repo, sql, account_id) when is_binary(account_id) do
+    case org_id_from_teams_account(account_id) do
+      {:ok, org_id} ->
+        case sql.query!(
+               repo,
+               """
+               SELECT p.org_id, p.pool_billing_account_id
+               FROM team_workspace_pools p
+               JOIN billing_accounts a ON a.id = $1
+               WHERE p.org_id = $2
+                 AND a.surface = 'bridge'
+               LIMIT 1
+               """,
+               [account_id, org_id]
+             ).rows do
+          [[found_org_id, pool_id]] ->
+            {:ok, %{org_id: found_org_id, pool_billing_account_id: pool_id}}
+
+          _ ->
+            :not_shared
+        end
+
+      :error ->
+        if String.starts_with?(account_id, "bridge-ba-") do
+          case sql.query!(
+                 repo,
+                 """
+                 SELECT p.org_id, p.pool_billing_account_id
+                 FROM team_workspace_pools p
+                 JOIN billing_accounts a ON a.id = $1
+                 WHERE p.org_billing_account_id = $1
+                   AND a.surface = 'bridge'
+                 LIMIT 1
+                 """,
+                 [account_id]
+               ).rows do
+            [[found_org_id, pool_id]] ->
+              {:ok, %{org_id: found_org_id, pool_billing_account_id: pool_id}}
+
+            _ ->
+              :not_shared
+          end
+        else
+          :not_shared
+        end
+    end
+  end
+
+  def find_shared_org_pool(_repo, _sql, _account_id), do: :not_shared
+
+  @doc "Return the current UTC day and month charge totals for an organization."
+  def org_period_spend(repo, org_id, %DateTime{} = at, sql \\ Ecto.Adapters.SQL) do
+    %{daily: {day_start, day_end}, monthly: {month_start, month_end}} = org_spend_periods(at)
+
+    [[daily, monthly]] =
+      sql.query!(
+        repo,
+        """
+        WITH accounts AS (
+          SELECT org_billing_account_id AS id FROM team_workspace_pools WHERE org_id = $1
+          UNION
+          SELECT $6::text
+          UNION
+          SELECT member_billing_account_id FROM team_workspace_member_caps WHERE org_id = $1
+        ), totals AS (
+          SELECT SUM(charged_credits) FILTER (WHERE inserted_at >= $2 AND inserted_at < $3) AS daily,
+                 SUM(charged_credits) AS monthly
+          FROM credit_ledger
+          WHERE org_id = $1 AND inserted_at >= $4 AND inserted_at < $5
+          UNION ALL
+          SELECT historical.*
+          FROM accounts a
+          CROSS JOIN LATERAL (
+            SELECT SUM(charged_credits) FILTER (WHERE inserted_at >= $2 AND inserted_at < $3),
+                   SUM(charged_credits)
+            FROM credit_ledger
+            WHERE org_id IS NULL AND billing_account_id = a.id
+              AND inserted_at >= $4 AND inserted_at < $5
+          ) historical
+        )
+        SELECT COALESCE(SUM(daily), 0), COALESCE(SUM(monthly), 0) FROM totals
+        """,
+        [org_id, day_start, day_end, month_start, month_end, org_billing_account_id(org_id)]
+      ).rows
+
+    %{daily_used_credits: to_int(daily), monthly_used_credits: to_int(monthly)}
+  end
+
+  @doc false
+  def org_spend_periods(%DateTime{} = at) do
+    day = at |> DateTime.shift_zone!("Etc/UTC") |> DateTime.to_date()
+    month = Date.beginning_of_month(day)
+
+    %{
+      daily: {utc_midnight(day), utc_midnight(Date.add(day, 1))},
+      monthly: {utc_midnight(month), utc_midnight(Date.add(Date.end_of_month(month), 1))}
+    }
+  end
+
+  defp utc_midnight(date), do: DateTime.new!(date, ~T[00:00:00], "Etc/UTC")
+
+  @doc false
+  def org_spend_caps(repo, sql, org_id, at) do
+    case sql.query!(
+           repo,
+           """
+           SELECT daily_spend_cap_credits, monthly_spend_cap_credits
+           FROM team_workspace_pools WHERE org_id = $1
+           """,
+           [org_id]
+         ).rows do
+      [[daily, monthly]] when not is_nil(daily) or not is_nil(monthly) ->
+        spend = org_period_spend(repo, org_id, at, sql)
+
+        for {period, cap, used} <- [
+              {:daily, daily, spend.daily_used_credits},
+              {:monthly, monthly, spend.monthly_used_credits}
+            ],
+            not is_nil(cap),
+            do: {period, max(cap - used, 0)}
+
+      _ ->
+        []
+    end
+  end
 
   @spec ensure_pool(String.t(), String.t(), keyword()) :: {:ok, map()} | {:error, term()}
   def ensure_pool(org_id, org_billing_account_id, opts \\ [])
@@ -120,6 +264,43 @@ defmodule BillingCore.TeamWorkspacePools do
   end
 
   def ensure_pool(_, _, _), do: {:error, :invalid_pool_identity}
+
+  @doc false
+  def recompute_pool_balance!(repo, pool_id, at, sql \\ Ecto.Adapters.SQL) do
+    balance = pool_balance_at(repo, sql, pool_id, at)
+
+    sql.query!(
+      repo,
+      """
+      INSERT INTO credit_balances (billing_account_id, balance_credits, updated_at)
+      VALUES ($1, $2, now())
+      ON CONFLICT (billing_account_id)
+      DO UPDATE SET balance_credits = EXCLUDED.balance_credits, updated_at = now()
+      """,
+      [pool_id, balance]
+    )
+
+    balance
+  end
+
+  @doc false
+  def pool_balance_at(repo, sql, pool_id, at) do
+    [[balance]] =
+      sql.query!(
+        repo,
+        """
+        SELECT COALESCE(SUM(GREATEST(remaining_credits, 0)), 0)::bigint
+        FROM credit_grants
+        WHERE billing_account_id = $1
+          AND status = 'active'
+          AND valid_from <= $2
+          AND (expires_at IS NULL OR expires_at > $2)
+        """,
+        [pool_id, at]
+      ).rows
+
+    to_int(balance)
+  end
 
   @spec upsert_member_cap(map()) :: {:ok, map()} | {:error, :stale_binding_version | term()}
   def upsert_member_cap(attrs) when is_map(attrs) do
@@ -495,6 +676,30 @@ defmodule BillingCore.TeamWorkspacePools do
 
   def suspend_member_cap(_), do: {:error, :invalid_suspend_request}
 
+  @doc false
+  def calendar_month_usage_sql(org_id, at, member_filter) do
+    {month_start, next_month} = utc_month_sql(at)
+
+    """
+    SELECT caps.bft_user_id,
+           COALESCE(SUM(l.charged_credits), 0)::bigint AS used_credits,
+           COALESCE(SUM(l.charged_credits - l.grace_credits), 0)::bigint AS pool_debited_credits
+    FROM team_workspace_member_caps caps
+    LEFT JOIN credit_ledger l ON l.billing_account_id = caps.member_billing_account_id
+      AND l.inserted_at >= #{month_start}
+      AND l.inserted_at < #{next_month}
+    WHERE caps.org_id = #{org_id} AND (#{member_filter})
+    GROUP BY caps.bft_user_id
+    """
+  end
+
+  defp utc_month_sql(at) do
+    month_start = "date_trunc('month', #{at}::timestamptz AT TIME ZONE 'UTC')"
+
+    {"(#{month_start} AT TIME ZONE 'UTC')",
+     "((#{month_start} + interval '1 month') AT TIME ZONE 'UTC')"}
+  end
+
   @spec get_member_summary(String.t(), DateTime.t(), keyword()) ::
           {:ok, map()} | :not_team_member
   def get_member_summary(member_billing_account_id, at \\ SystemsClock.utc_now(), opts \\ [])
@@ -532,6 +737,22 @@ defmodule BillingCore.TeamWorkspacePools do
           WHERE g.status = 'active'
             AND g.valid_from <= $2
             AND (g.expires_at IS NULL OR g.expires_at > $2)
+        ),
+        org_account AS (
+          SELECT
+            a.surface,
+            EXISTS (
+              SELECT 1
+              FROM credit_grants g
+              WHERE g.billing_account_id = a.id
+                AND g.status = 'active'
+                AND g.valid_from <= $2
+                AND (g.expires_at IS NULL OR g.expires_at > $2)
+                AND g.policy_snapshot->'usage_credits'->>'mode' = 'unlimited_metered'
+            ) AS has_unlimited
+          FROM cap_row c
+          JOIN team_workspace_pools p ON p.org_id = c.org_id
+          JOIN billing_accounts a ON a.id = p.org_billing_account_id
         )
         SELECT
           c.member_billing_account_id, c.pool_billing_account_id, c.org_id,
@@ -539,16 +760,20 @@ defmodule BillingCore.TeamWorkspacePools do
           c.binding_id, c.binding_version, c.cap_credits, c.cap_is_custom,
           c.status, c.suspended_at, c.updated_by_user_id,
           w.id, w.period_start, w.period_end,
-          COALESCE(u.used_credits, 0)::bigint,
-          COALESCE(u.pool_debited_credits, 0)::bigint,
+          COALESCE(u.used_credits, calendar_usage.used_credits, 0)::bigint,
+          COALESCE(u.pool_debited_credits, calendar_usage.pool_debited_credits, 0)::bigint,
           (SELECT remaining_credits FROM pool_balance),
-          (SELECT granted_credits FROM pool_balance)
+          (SELECT granted_credits FROM pool_balance),
+          COALESCE((SELECT (surface = 'bridge' AND NOT has_unlimited) FROM org_account), false)
         FROM cap_row c
         LEFT JOIN active_window w ON TRUE
         LEFT JOIN team_workspace_member_usage_windows u
           ON u.org_id = c.org_id
          AND u.bft_user_id = c.bft_user_id
          AND u.window_id = w.id
+        LEFT JOIN LATERAL (
+          #{calendar_month_usage_sql("c.org_id", "$2", "caps.bft_user_id = c.bft_user_id AND w.id IS NULL")}
+        ) calendar_usage ON TRUE
         """,
         [member_billing_account_id, at]
       )
@@ -575,14 +800,15 @@ defmodule BillingCore.TeamWorkspacePools do
           used_credits,
           pool_debited_credits,
           pool_remaining,
-          pool_granted
+          pool_granted,
+          cft_shares_pool
         ]
       ] ->
         cap_i = to_int(cap_credits)
         used_i = to_int(used_credits)
         pool_debited_i = to_int(pool_debited_credits)
-        pool_rem_i = if is_nil(window_id), do: 0, else: to_int(pool_remaining)
-        pool_granted_i = if is_nil(window_id), do: 0, else: to_int(pool_granted)
+        pool_rem_i = to_int(pool_remaining)
+        pool_granted_i = to_int(pool_granted)
         member_rem_i = max(cap_i - used_i, 0)
         effective_rem_i = min(pool_rem_i, member_rem_i)
 
@@ -610,6 +836,7 @@ defmodule BillingCore.TeamWorkspacePools do
            pool_remaining_credits: pool_rem_i,
            pool_granted_credits: pool_granted_i,
            effective_remaining_credits: effective_rem_i,
+           cft_shares_pool: cft_shares_pool == true,
            managed_by_org: true
          }}
 
@@ -640,13 +867,23 @@ defmodule BillingCore.TeamWorkspacePools do
         _all -> nil
       end
 
+    {month_start, next_month} = utc_month_sql("$2")
+
+    member_filter_sql = "$3::text[] IS NULL OR caps.bft_user_id = ANY($3::text[])"
+
     [
       [
         pool_json,
         window_json,
         remaining_credits,
         granted_credits,
+        debited_credits,
+        expiring_credits,
+        prepaid_credits,
+        active_grants,
         window_used_credits,
+        cft_credits,
+        cft_shares_pool,
         members_json
       ]
     ] =
@@ -659,6 +896,21 @@ defmodule BillingCore.TeamWorkspacePools do
           FROM team_workspace_pools
           WHERE org_id = $1
         ),
+        org_account AS (
+          SELECT
+            a.surface,
+            EXISTS (
+              SELECT 1
+              FROM credit_grants g
+              WHERE g.billing_account_id = a.id
+                AND g.status = 'active'
+                AND g.valid_from <= $2
+                AND (g.expires_at IS NULL OR g.expires_at > $2)
+                AND g.policy_snapshot->'usage_credits'->>'mode' = 'unlimited_metered'
+            ) AS has_unlimited
+          FROM billing_accounts a
+          JOIN pool_row p ON p.org_billing_account_id = a.id
+        ),
         active_window AS (
           SELECT id, period_start, period_end, cycle_id, window_index
           FROM team_workspace_pool_windows
@@ -670,12 +922,23 @@ defmodule BillingCore.TeamWorkspacePools do
         ),
         pool_balance AS (
           SELECT COALESCE(SUM(GREATEST(g.remaining_credits, 0)), 0)::bigint AS remaining_credits,
-                 COALESCE(SUM(g.original_credits), 0)::bigint AS granted_credits
+                 COALESCE(SUM(g.original_credits), 0)::bigint AS granted_credits,
+                 COALESCE(SUM(GREATEST(g.original_credits - GREATEST(g.remaining_credits, 0), 0)), 0)::bigint AS debited_credits,
+                 COALESCE(SUM(g.remaining_credits) FILTER (WHERE g.remaining_credits > 0 AND g.expires_at IS NOT NULL), 0)::bigint AS expiring_credits,
+                 COALESCE(SUM(g.remaining_credits) FILTER (WHERE g.remaining_credits > 0 AND g.expires_at IS NULL), 0)::bigint AS prepaid_credits,
+                 COALESCE(jsonb_agg(jsonb_build_object(
+                   'id', g.id, 'remaining_credits', g.remaining_credits, 'expires_at', g.expires_at,
+                   'valid_from', g.valid_from, 'source_type', g.source_type
+                 ) ORDER BY g.expires_at ASC NULLS LAST, g.priority ASC, g.id ASC)
+                   FILTER (WHERE g.remaining_credits > 0), '[]'::jsonb) AS active_grants
           FROM credit_grants g
           JOIN pool_row p ON p.pool_billing_account_id = g.billing_account_id
           WHERE g.status = 'active'
             AND g.valid_from <= $2
             AND (g.expires_at IS NULL OR g.expires_at > $2)
+        ),
+        calendar_usage AS (
+          #{calendar_month_usage_sql("$1", "$2", "NOT EXISTS (SELECT 1 FROM active_window) AND (#{member_filter_sql})")}
         ),
         window_usage AS (
           SELECT COALESCE(SUM(u.used_credits), 0)::bigint AS used_credits
@@ -698,14 +961,15 @@ defmodule BillingCore.TeamWorkspacePools do
             c.status,
             c.suspended_at,
             c.updated_by_user_id,
-            COALESCE(u.used_credits, 0)::bigint AS used_credits,
-            COALESCE(u.pool_debited_credits, 0)::bigint AS pool_debited_credits
+            COALESCE(u.used_credits, calendar_usage.used_credits, 0)::bigint AS used_credits,
+            COALESCE(u.pool_debited_credits, calendar_usage.pool_debited_credits, 0)::bigint AS pool_debited_credits
           FROM team_workspace_member_caps c
           LEFT JOIN active_window w ON TRUE
           LEFT JOIN team_workspace_member_usage_windows u
             ON u.org_id = c.org_id
            AND u.bft_user_id = c.bft_user_id
            AND u.window_id = w.id
+          LEFT JOIN calendar_usage ON calendar_usage.bft_user_id = c.bft_user_id
           WHERE c.org_id = $1
             AND ($3::text[] IS NULL OR c.bft_user_id = ANY($3::text[]))
         )
@@ -714,7 +978,23 @@ defmodule BillingCore.TeamWorkspacePools do
           (SELECT row_to_json(w) FROM active_window w) AS window_json,
           COALESCE((SELECT remaining_credits FROM pool_balance), 0)::bigint AS remaining_credits,
           COALESCE((SELECT granted_credits FROM pool_balance), 0)::bigint AS granted_credits,
+          COALESCE((SELECT debited_credits FROM pool_balance), 0)::bigint AS debited_credits,
+          COALESCE((SELECT expiring_credits FROM pool_balance), 0)::bigint AS expiring_credits,
+          COALESCE((SELECT prepaid_credits FROM pool_balance), 0)::bigint AS prepaid_credits,
+          COALESCE((SELECT active_grants FROM pool_balance), '[]'::jsonb) AS active_grants,
           COALESCE((SELECT used_credits FROM window_usage), 0)::bigint AS window_used_credits,
+          COALESCE((
+            SELECT SUM(l.charged_credits - l.grace_credits)::bigint
+            FROM pool_row p
+            JOIN credit_ledger l ON l.billing_account_id = p.org_billing_account_id
+            WHERE (CASE WHEN jsonb_typeof(l.balance_after_snapshot) = 'string'
+                         THEN (l.balance_after_snapshot #>> '{}')::jsonb
+                         ELSE l.balance_after_snapshot
+                   END)->>'pool_billing_account_id' = p.pool_billing_account_id
+              AND l.inserted_at >= COALESCE((SELECT period_start FROM active_window), #{month_start})
+              AND l.inserted_at < COALESCE((SELECT period_end FROM active_window), #{next_month})
+          ), 0) AS cft_credits,
+          COALESCE((SELECT (surface = 'bridge' AND NOT has_unlimited) FROM org_account), false) AS cft_shares_pool,
           COALESCE(
             (SELECT jsonb_agg(row_to_json(m) ORDER BY m.status ASC, m.binding_version DESC, m.member_billing_account_id ASC)
              FROM member_rows m),
@@ -726,9 +1006,14 @@ defmodule BillingCore.TeamWorkspacePools do
 
     pool_map = decode_json(pool_json)
     window_map = decode_json(window_json)
-    pool_remaining = if is_map(window_map), do: to_int(remaining_credits), else: 0
-    pool_granted = if is_map(window_map), do: to_int(granted_credits), else: 0
-    pool_used = if is_map(window_map), do: to_int(window_used_credits), else: 0
+    pool_remaining = to_int(remaining_credits)
+    pool_granted = to_int(granted_credits)
+    cft_used = to_int(cft_credits)
+
+    pool_used =
+      if is_map(window_map),
+        do: to_int(window_used_credits) + cft_used,
+        else: to_int(debited_credits)
 
     members_list =
       members_json
@@ -794,7 +1079,12 @@ defmodule BillingCore.TeamWorkspacePools do
       period_end: window_map && parse_dt(window_map["period_end"]),
       granted_credits: pool_granted,
       remaining_credits: pool_remaining,
-      used_credits: pool_used
+      expiring_credits: to_int(expiring_credits),
+      prepaid_credits: to_int(prepaid_credits),
+      active_grants: decode_json(active_grants),
+      used_credits: pool_used,
+      cft_used_credits: cft_used,
+      cft_shares_pool: is_map(pool_map) and cft_shares_pool == true
     }
 
     {:ok, %{pool: pool, members_by_bft_user_id: members_by_bft_user_id}}

@@ -2,6 +2,8 @@ import type { TaskStatusBucket } from "@comma/i18n";
 import {
   asksRouter,
   conversationMessageTurnKey,
+  resolveTaskRef,
+  type TaskRef,
   type ChatMessage,
   type ChatParticipantStatus,
 } from "@comma/core/chat";
@@ -54,10 +56,11 @@ export type ActivityFocusWorker = {
   vendor?: string | undefined;
 };
 
-export type ActivityFocusTask = ActivityFocusTaskRef & {
-  /** `null`: the Task's feed answered and has no Worker. Absent: not known yet. */
-  worker?: ActivityFocusWorker | null | undefined;
-};
+export type ActivityFocusTask = ActivityFocusTaskRef &
+  TaskRef & {
+    /** `null`: the Task's feed answered and has no Worker. Absent: not known yet. */
+    worker?: ActivityFocusWorker | null | undefined;
+  };
 
 export type ActivityFocus = {
   groupId: string;
@@ -170,10 +173,12 @@ export function resolveActivityFocus(
   const tasks = target.tasks
     .map((task): ActivityFocusTask => {
       const known = facts.titles.get(task.conversationId);
-      const resolvedGroupId = task.groupId ?? known?.groupId;
       return {
         ...task,
-        ...(resolvedGroupId === undefined ? {} : { groupId: resolvedGroupId }),
+        ...resolveTaskRef(
+          { ...task, groupId: task.groupId ?? known?.groupId },
+          facts.groupId
+        ),
         statusBucket: task.statusBucket ?? known?.statusBucket,
         title: task.title || known?.title || undefined,
         updatedAt: task.updatedAt ?? known?.updatedAt,

@@ -610,6 +610,7 @@ defmodule SalixAgent.Round do
       stream_opts =
         llm_opts
         |> stream_llm_opts(on_tool_delta, on_reasoning_delta)
+        |> put_thinking_replay_after(opts[:thinking_replay_after])
         |> put_platform_admit(meter_ctx)
 
       # What `stream_opts` cannot say. Provider config is resolved per template
@@ -702,6 +703,18 @@ defmodule SalixAgent.Round do
     agent_id = context.agent_id
     gate = persistence_gate(context)
     phase_opts = Keyword.take(opts, [:round_started_ms, :activation_started_ms])
+    id_snapshot = session_next_message_id(session)
+
+    on_thinking_replay_invalidated = fn boundary, retry_body ->
+      effective =
+        case boundary do
+          n when is_integer(n) and n > 0 -> n
+          :all -> max(id_snapshot - 1, 0)
+          _ -> nil
+        end
+
+      record_thinking_replay_after(effective, retry_body)
+    end
 
     try do
       provider_request = fn ->
@@ -713,8 +726,28 @@ defmodule SalixAgent.Round do
         try do
           case SalixAgent.OwnershipCell.check(agent_id) do
             :ok ->
+              attempt_stream_opts =
+                stream_opts
+                |> put_opt(:on_thinking_replay_invalidated, on_thinking_replay_invalidated)
+                |> put_thinking_replay_after(current_thinking_replay_after())
+
+              attempt_request_input =
+                case {request_input, current_repaired_encoded_body()} do
+                  {{:encoded_provider_request, "anthropic", _}, body} when is_binary(body) ->
+                    {:encoded_provider_request, "anthropic", body}
+
+                  _ ->
+                    request_input
+                end
+
               response =
-                LLM.complete_stream(request_input, specs, on_delta, stream_opts, archive_identity)
+                LLM.complete_stream(
+                  attempt_request_input,
+                  specs,
+                  on_delta,
+                  attempt_stream_opts,
+                  archive_identity
+                )
 
               # Record provider completion before waiting on speculative persistence.
               case Process.get(@llm_meter_tracker_key) do
@@ -751,12 +784,6 @@ defmodule SalixAgent.Round do
         protocol: llm_opt(llm_opts, :protocol),
         base_url: llm_opt(llm_opts, :base_url)
       })
-
-      # Defensive stale-response guard. Normal inbound input is queued and
-      # materialized by activation before Round starts; if a committed user
-      # message appears past this snapshot, some exceptional path wrote stable
-      # input during the provider call and the response did not see it.
-      id_snapshot = session_next_message_id(session)
 
       # The runtime's own identity for the input this round answers, shared
       # by every round of the activation chain; phase facts carry it so a
@@ -1367,7 +1394,7 @@ defmodule SalixAgent.Round do
 
   # A commit that meets a newer session asks the driver to rebuild the loop
   # step against it.
-  defp loop_commit(host, _state, driver, events, opts, mode) do
+  defp loop_commit(host, state, driver, events, opts, mode) do
     host = Map.put(host, :commit_started_ms, SalixAgent.PhaseTelemetry.now_ms())
     %{agent_id: agent_id} = host.context
 
@@ -1379,7 +1406,7 @@ defmodule SalixAgent.Round do
            {events, opts, mode}
          ) do
       {:ok, revision, driver} ->
-        observe_no_reply(host, events)
+        observe_no_reply(host, state, events)
         {:ok, %{host | context: Map.put(host.context, :revision, revision)}, driver}
 
       {:rerouted, revision, driver, effect} ->
@@ -1394,27 +1421,68 @@ defmodule SalixAgent.Round do
   # A durable `end_turn` with no_reply closes this activation's mentions, which
   # would otherwise wait out `SalixIM.MentionReplyLatency`'s retained hour. An
   # `end_turn` the runtime refused (a reply repair still owed) settles nothing:
-  # the activation goes on and may still answer.
-  defp observe_no_reply(host, events) do
-    no_reply? =
-      Enum.any?(events, fn
+  # the activation goes on and may still answer. A `done` settlement of an
+  # activation that held only wakes of one Task's Loop goes to that Task's
+  # owner (`SalixAgent.Loops.TaskOwner.quiet/4`), which records the quiet run
+  # for `SalixIM.TaskWorkerWatch`. The commit is durable already: the owner's
+  # answer changes nothing here.
+  defp observe_no_reply(host, state, events) do
+    settled =
+      Enum.find_value(events, fn
         %{
           "provider_meta" => %{
-            "settled_call" => %{"call" => %{"args" => %{"no_reply" => true}}} = settled
+            "settled_call" => %{"call" => %{"args" => %{"no_reply" => true} = args}} = settled
           }
         } ->
-          accepted_settlement?(settled["result"])
+          if accepted_settlement?(settled["result"]), do: args
 
         _event ->
-          false
+          nil
       end)
 
-    if no_reply? do
+    if settled do
       SystemsRuntime.Telemetry.execute([:salix, :turn, :no_reply], %{count: 1}, %{
         source_ids: host.source_message_ids
       })
+
+      with "done" <- settled["outcome"],
+           %{} = task_loop <-
+             task_loop(current_turn_trusted_origins(state, host.source_message_ids)) do
+        _ =
+          SalixAgent.Loops.TaskOwner.quiet(
+            task_loop,
+            host.context.agent_id,
+            host.session_id,
+            host.source_message_ids
+          )
+      end
+    end
+
+    :ok
+  end
+
+  defp task_loop([_ | _] = origins) do
+    case Enum.uniq_by(
+           origins,
+           &{&1["provider"], &1["conversation_kind"], &1["conversation_id"], &1["agent_group_id"]}
+         ) do
+      [
+        %{
+          "provider" => "loop",
+          "conversation_kind" => "agent_task",
+          "conversation_id" => conversation_id,
+          "agent_group_id" => group_id
+        }
+      ]
+      when is_binary(conversation_id) and is_binary(group_id) ->
+        %{"group_id" => group_id, "conversation_id" => conversation_id}
+
+      _ ->
+        nil
     end
   end
+
+  defp task_loop(_origins), do: nil
 
   defp accepted_settlement?(result) when is_binary(result) do
     case Jason.decode(result) do
@@ -2413,6 +2481,11 @@ defmodule SalixAgent.Round do
     |> put_opt(:on_reasoning_delta, on_reasoning_delta)
   end
 
+  defp put_thinking_replay_after(opts, boundary) when is_integer(boundary) and boundary > 0,
+    do: put_opt(opts, :thinking_replay_after, boundary)
+
+  defp put_thinking_replay_after(opts, _boundary), do: opts
+
   # A platform Router's route (`SalixAgent.PlatformRouter`) in `deduct`
   # billing asks the fee check again, platform-funded, before a platform key
   # serves it (`SalixAgent.AccountPool`).
@@ -2484,6 +2557,8 @@ defmodule SalixAgent.Round do
       attempts: 0,
       request_first_token_at: nil,
       first_token_ms: nil,
+      thinking_replay_after: nil,
+      repaired_encoded_body: nil,
       history_context: meter_ctx,
       execution_started: execution_started
     })
@@ -2675,10 +2750,57 @@ defmodule SalixAgent.Round do
 
   defp record_llm_first_delta(_text), do: :ok
 
+  defp record_thinking_replay_after(boundary, retry_body) do
+    case Process.get(@llm_meter_tracker_key) do
+      %{} = tracker ->
+        tracker =
+          if is_integer(boundary) and boundary > 0,
+            do:
+              Map.put(
+                tracker,
+                :thinking_replay_after,
+                max(tracker[:thinking_replay_after] || 0, boundary)
+              ),
+            else: tracker
+
+        tracker =
+          if is_binary(retry_body),
+            do: Map.put(tracker, :repaired_encoded_body, retry_body),
+            else: tracker
+
+        Process.put(@llm_meter_tracker_key, tracker)
+
+      _ ->
+        :ok
+    end
+  end
+
+  defp current_thinking_replay_after do
+    case Process.get(@llm_meter_tracker_key) do
+      %{thinking_replay_after: boundary} when is_integer(boundary) and boundary > 0 -> boundary
+      _ -> nil
+    end
+  end
+
+  defp current_repaired_encoded_body do
+    case Process.get(@llm_meter_tracker_key) do
+      %{repaired_encoded_body: body} when is_binary(body) -> body
+      _ -> nil
+    end
+  end
+
   defp llm_meter_tracker_meta do
     case Process.get(@llm_meter_tracker_key) do
-      %{attempts: attempts, first_token_ms: first_token_ms} when attempts > 0 ->
-        %{attempts: attempts, first_token_ms: first_token_ms}
+      %{attempts: attempts, first_token_ms: first_token_ms} = tracker when attempts > 0 ->
+        base = %{attempts: attempts, first_token_ms: first_token_ms}
+
+        case tracker[:thinking_replay_after] do
+          boundary when is_integer(boundary) and boundary > 0 ->
+            Map.put(base, :thinking_replay_after, boundary)
+
+          _ ->
+            base
+        end
 
       _ ->
         %{attempts: 1, first_token_ms: nil}

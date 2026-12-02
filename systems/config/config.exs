@@ -204,7 +204,13 @@ config :comma_core,
   pubsub_server: CommaWeb.PubSub,
   recommendation_runtime_mod: CommaWeb.RecommendationRuntime,
   ecto_repos: [Comma.Repo],
-  start_repo: true
+  start_repo: true,
+  # Comma for Teams requests to a member's own personal Comma
+  # (`Comma.CftPersonalHandoff`): off unless runtime.exs turns it on (every
+  # node outside prod; in prod `comma.cft_to_personal_handoff_enabled`,
+  # once every Comma node runs the release that keeps their replies apart
+  # from `task_reply`). test.exs turns it on.
+  cft_to_personal_handoff_enabled: false
 
 config :comma_core, Comma.Repo,
   username: "postgres",
@@ -218,7 +224,8 @@ config :comma_core, Comma.Repo,
 operation_claim_timeout_ms = 300_000
 
 # Queue concurrency is per Comma node: 4 core external operations, 2 Drive jobs, 8 Routine
-# generations, and 2 Routine control jobs. Model waits do not hold DB leases
+# generations, 2 Routine control jobs, and 4 CMFT dispatch retries
+# (`CommaWeb.CmftDispatchWorker`, one short socket round trip each). Model waits do not hold DB leases
 # or consume control slots. Oban shares Comma.Repo's pool rather than owning another
 # connection pool. The Postgres peer elects plugin leadership only; durable
 # correctness is owned by operation generation fences, never by Oban uniqueness.
@@ -235,7 +242,8 @@ config :comma_core, Oban,
     comma_analytics: 1,
     comma_recommendations: 8,
     comma_recommendation_control: 2,
-    comma_notifications: 4
+    comma_notifications: 4,
+    cmft_dispatch: 4
   ],
   plugins: [
     {Comma.ObanPlugins.OperationLifeline, rescue_after: operation_claim_timeout_ms, limit: 1_000},
@@ -248,11 +256,13 @@ config :comma_core, Oban,
        {"53 * * * *", Comma.Workers.AccountDeletionSweep},
        {"29 * * * *", Comma.Workers.FreeMonthlyCredits},
        {"37 3 * * *", CommaWeb.MemberGlossarySweep},
-       {"* * * * *", Comma.Analytics.ProfileSweep}
+       {"* * * * *", Comma.Analytics.ProfileSweep},
+       {"* * * * *", CommaWeb.SwarmTaskRequestReceipts, args: %{"reconcile_due" => true}}
      ]}
   ],
   shutdown_grace_period: 30_000
 
+config :comma_core, :comma_to_cft_swarm_requests_enabled, false
 config :comma_core, :start_oban, true
 config :comma_core, :chat_suggestions, true
 config :comma_core, :operation_claim_timeout_ms, operation_claim_timeout_ms
@@ -264,6 +274,7 @@ config :bridge_for_teams_core,
   comma_team_workspace_adapter: BridgeForTeams.Comma.TeamWorkspaceAdapter
 
 config :billing_stripe, bridge_event_handler: BridgeForTeams.PaidSignup
+config :billing_core, org_auto_topup_callback: BridgeForTeams.OrgAutoTopupWorker
 config :salix_im, teams_access_mod: BillingCore.TeamsAccess
 
 config :salix_web,
@@ -405,11 +416,23 @@ config :bridge_for_teams_core, BridgeForTeams.SlackHistoryOnboarding.Reconciler,
   interval_ms: 5_000,
   derivation_evidence: nil
 
+# Seals personal link requests and grants (`BridgeForTeams.PersonalBridge`).
+# Only dev has a built-in value; runtime.exs supplies the dashboard secret, and
+# without one making a link fails closed (`:unavailable`).
+if config_env() == :dev do
+  config :bridge_for_teams_core,
+    personal_link_secret: "dev_only_personal_link_secret_change_me_00000000000000000000000000000"
+end
+
 # Operations/observability keeps redacted product-delivery facts inside BFT. The
 # scheduled pruning worker consumes these explicit windows and the operator task
 # can call the same boundary manually when needed.
 config :bridge_for_teams_core,
   quote_signing_secret: "dev_only_quote_signing_secret_change_me_0000000000000000000000000000",
+  # Making personal links (not ending them). runtime.exs keeps it off in prod
+  # until `bridge_for_teams.personal_link_writes_enabled` turns it on, after
+  # every BridgeForTeams node runs the release with the locked Team writes.
+  personal_link_writes_enabled: true,
   observability_payload_max_bytes: 16_384,
   observability_freshness: [
     event_history_seconds: 86_400,
@@ -574,8 +597,19 @@ config :salix_agent, composio_store_mod: Salix.Bindings.AgentComposioStore
 config :salix_agent, plugin_store_mod: Salix.Bindings.AgentPluginStore
 # Durable Task primitives used by the internal IM owner.
 config :salix_im, task_create_mod: Salix.Bindings.AgentConversations
-# Feishu and Lark group triage's model call (SalixIM.LarkSuiteTriage).
-config :salix_im, lark_suite_triage_evaluator: SalixWeb.LarkSuiteTriageEvaluator
+# Group chat triage's model call (SalixIM.GroupTriage).
+config :salix_im, group_triage_evaluator: SalixWeb.GroupTriageEvaluator
+# Dynamic Task title refinement once conversation content crosses the threshold
+# (SalixIM.TaskTitleRefinement), using the Task agent's analyze model.
+config :salix_im,
+  task_title_refiner: SalixWeb.TaskTitleRefiner,
+  dynamic_task_titles: true
+
+# Collaborative Task lightweight pre-wake gate (`SalixIM.CollaborationWakeGate`).
+config :salix_im,
+  collaboration_wake_gate_mod: SalixWeb.CollaborationWakeGate,
+  collaboration_wake_gate_enabled: true
+
 config :salix_im, task_execution_owner_mod: CommaWeb.TaskExecutionOwner
 config :salix_im, task_schedule_mod: Salix.Bindings.AgentConversations
 # Signal product integration (docs/messaging-voice.md): the Signal provider

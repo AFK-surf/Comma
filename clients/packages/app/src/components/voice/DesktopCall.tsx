@@ -68,14 +68,10 @@ export function HomeCallControl({ workspaceId }: { workspaceId: string | undefin
   // The call goes over the voice API, not a phone line: an older server without its own readiness has only the line's.
   const integration = voice?.integration;
   const ready = (integration?.call_readiness ?? integration?.readiness)?.ready === true;
-  // With several workspaces the button says where the call goes and who pays, before it starts.
-  const where = useCallWorkspaceLabel(workspaceId);
   if (!enabled || !voiceCall?.available) return null;
   if (voiceCall.phase !== "idle") return <CallCardAt />;
   if (!workspaceId || !callable || !ready) return null;
-  const label = where
-    ? m.workspace_labeled({ text: m.voice_call_start(), workspace: where })
-    : m.voice_call_start();
+  const label = m.voice_call_start();
   const button = (
     <Button
       aria-label={label}
@@ -94,13 +90,9 @@ export function HomeCallControl({ workspaceId }: { workspaceId: string | undefin
   return (
     <div className="comma-call-anchor">
       {/* The header row's own action size, beside the browser's: room above and below in the row. */}
-      {where ? (
-        <Tooltip content={label} placement="bottom">
-          {button}
-        </Tooltip>
-      ) : (
-        button
-      )}
+      <Tooltip content={label} placement="bottom">
+        {button}
+      </Tooltip>
     </div>
   );
 }

@@ -126,6 +126,37 @@ defmodule BridgeForTeams.DashboardProjectionTest do
     assert tenant_id == org.salix_tenant_id
   end
 
+  test "turns a CMFT machine ran count in the project's token usage" do
+    %{project: project} = fixture()
+    assert {:ok, before} = DashboardProjection.refresh_project(project)
+    [agent | _] = Agents.list_agents(project.id)
+
+    assert {:ok, :inserted} =
+             BridgeForTeams.Cmft.record_turn_usage(project.id, "station:test", %{
+               "id" => "turn_1",
+               "agent_id" => agent.salix_agent_id,
+               "role" => "router",
+               "input_tokens" => 100,
+               "output_tokens" => 50,
+               "cache_read_tokens" => 25,
+               "cache_write_tokens" => 5
+             })
+
+    assert {:ok, :duplicate} =
+             BridgeForTeams.Cmft.record_turn_usage(project.id, "station:test", %{
+               "id" => "turn_1",
+               "agent_id" => agent.salix_agent_id,
+               "role" => "router",
+               "input_tokens" => 100
+             })
+
+    assert {:ok, snapshot} = DashboardProjection.refresh_project(project)
+    assert snapshot.token_input == before.token_input + 100
+    assert snapshot.token_output == before.token_output + 50
+    assert snapshot.token_cache_read == before.token_cache_read + 25
+    assert snapshot.token_total == before.token_total + 180
+  end
+
   defp fixture do
     n = SystemsRuntime.Proc.unique_integer([:positive])
     {:ok, user} = Accounts.create_user(%{"email" => "projection-#{n}@example.com"})

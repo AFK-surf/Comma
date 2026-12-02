@@ -51,6 +51,10 @@ defmodule Comma.Data.TaskRequest do
     field(:sender_hidden_at, :utc_datetime_usec)
     field(:expires_at, :utc_datetime_usec)
     field(:decided_at, :utc_datetime_usec)
+    field(:cft_reply_draft, :string)
+    field(:cft_reply_status, :string)
+    field(:cft_reply_published_content, :string)
+    field(:cft_reply_published_at, :utc_datetime_usec)
 
     timestamps(
       type: :utc_datetime_usec,
@@ -78,6 +82,11 @@ defmodule Comma.Data.ProviderUserLink do
     field(:link_expires_at, :utc_datetime_usec)
     field(:waiting_requests, {:array, :map}, default: [])
     field(:linked_at, :utc_datetime_usec)
+    field(:subject_group_id, :string)
+    field(:subject_type, :string)
+    field(:delivery_mode, :string)
+    field(:delivered_at, :utc_datetime_usec)
+    field(:confirmed_privately_at, :utc_datetime_usec)
 
     timestamps(
       type: :utc_datetime_usec,

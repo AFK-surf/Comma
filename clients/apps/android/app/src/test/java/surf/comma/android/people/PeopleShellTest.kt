@@ -134,6 +134,10 @@ class PeopleShellTest {
         activity.findViewById<View>(R.id.tab_inbox).performClick()
         settle(40)
         shoot(shell, "people-04-inbox")
+        val shownTexts = shell.descendants.filterIsInstance<TextView>().filter { it.isShown }.map { it.text.toString() }
+        assertTrue("Inbox lists incoming task request", "Review the venue contract" in shownTexts)
+        assertTrue("Inbox lists sent task request", "Book the Kyoto train tickets" in shownTexts)
+        assertTrue("Inbox lists collaboration invitation", "Pick the dinner place for Friday" in shownTexts)
         activity.findViewById<View>(R.id.people_invitation).performClick()
         settle(60)
         shoot(activity.window.decorView, "people-05-invitation")
@@ -398,6 +402,69 @@ class PeopleShellTest {
         val hideCall = core.calls.lastOrNull { it.first == "taskRequests.hide" }
         assertTrue("taskRequests.hide called after confirmation", hideCall != null)
         assertEquals("sent-1", hideCall!!.second.getString("request"))
+    }
+
+
+    @Test fun `Inbox opens RequestDetailPage when tapping an incoming task request`() = shell { activity, shell, _, _ ->
+        activity.findViewById<View>(R.id.tab_inbox).performClick()
+        settle(40)
+        val row = shell.descendants.filterIsInstance<TextView>()
+            .first { it.isShown && it.text == "Review the venue contract" }.parent.parent as View
+        row.performClick()
+        settle(60)
+        val accept = shell.descendants.filterIsInstance<TextView>().firstOrNull {
+            it.isShown && it.text == activity.getString(R.string.ds_requests_accept)
+        }
+        assertTrue("Tapping incoming request in Inbox opens RequestDetailPage", accept != null)
+        activity.onBackPressedDispatcher.onBackPressed()
+        settle(40)
+    }
+
+    @Test fun `InboxProjection merges requests invitations and joined notices with tasks`() {
+        val people = surf.comma.android.inbox.InboxPeopleData(
+            incoming = listOf(surf.comma.android.inbox.InboxIncomingRequest(
+                id = "req-1", title = "Review venue", senderId = "maya", senderName = "Maya Chen",
+                createdAtMillis = (now - 7_200) * 1000L,
+            )),
+            invitations = listOf(surf.comma.android.inbox.InboxCollaborationInvite(
+                id = "invite-1", title = "Pick dinner", hostId = "maya", hostName = "Maya Chen",
+                invitedAtMillis = (now - 600) * 1000L,
+            )),
+            sent = listOf(
+                surf.comma.android.inbox.InboxSentRequest(
+                    id = "sent-1", title = "Book train", recipientName = "Maya Chen",
+                    status = "accepted", taskStatus = "completed", updatedAtMillis = (now - 1_800) * 1000L,
+                ),
+                surf.comma.android.inbox.InboxSentRequest(
+                    id = "sent-withdrawn", title = "Withdrawn", recipientName = "Maya Chen",
+                    status = "withdrawn", taskStatus = null, updatedAtMillis = (now - 300) * 1000L,
+                ),
+            ),
+            joined = listOf(surf.comma.android.inbox.InboxPeopleJoined(
+                id = "grant-1", granteeId = "sam", granteeName = "Sam Rivera",
+                acceptedAtMillis = (now - 5_400) * 1000L,
+            )),
+        )
+        var marks = surf.comma.android.inbox.InboxMarks()
+        val merged = surf.comma.android.inbox.InboxProjection.entries(emptyList(), people, marks, surf.comma.android.inbox.InboxProjection.DEFAULT_FILTER)
+        assertEquals(
+            listOf("collaboration:invite-1", "task-request-sent:sent-1", "people-joined:grant-1", "task-request:req-1"),
+            merged.map { it.entryId },
+        )
+        assertTrue(surf.comma.android.inbox.InboxProjection.hasUnread(emptyList(), people, marks))
+
+        val unreadOnly = surf.comma.android.inbox.InboxProjection.entries(emptyList(), people, marks, surf.comma.android.inbox.InboxProjection.DEFAULT_FILTER, unreadOnly = true)
+        assertEquals(listOf("collaboration:invite-1", "task-request:req-1"), unreadOnly.map { it.entryId })
+
+        val filtered = surf.comma.android.inbox.InboxProjection.entries(
+            emptyList(), people, marks,
+            surf.comma.android.tasks.list.TaskListFilter(statuses = setOf(surf.comma.android.tasks.TaskStatusBucket.DONE)),
+        )
+        assertTrue("Non-default filters hide People/Request entries", filtered.isEmpty())
+
+        marks = marks.clearEntries(listOf("task-request-sent:sent-1" to (now - 1_800) * 1000L, "people-joined:grant-1" to (now - 5_400) * 1000L))
+        val afterClear = surf.comma.android.inbox.InboxProjection.entries(emptyList(), people, marks, surf.comma.android.inbox.InboxProjection.DEFAULT_FILTER)
+        assertEquals(listOf("collaboration:invite-1", "task-request:req-1"), afterClear.map { it.entryId })
     }
 
     private fun shell(check: (ComponentActivity, AppShell, TestSessionCore, WorkspaceStore) -> Unit) =

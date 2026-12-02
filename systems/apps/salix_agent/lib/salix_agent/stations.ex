@@ -45,7 +45,8 @@ defmodule SalixAgent.Stations do
   @callback offered?(ctx()) :: boolean()
   @callback member(ctx()) :: {:ok, %{email: String.t(), role: String.t()}} | {:error, term()}
   @callback stillfail_stations(ctx()) :: {:ok, [map()]} | {:error, term()}
-  @optional_callbacks offered?: 1, member: 1, stillfail_stations: 1
+  @callback stillfail_station?(ctx(), device_id :: String.t()) :: boolean()
+  @optional_callbacks offered?: 1, member: 1, stillfail_stations: 1, stillfail_station?: 2
   @callback list(ctx()) :: {:ok, [station()]} | {:error, error()}
   @callback call(ctx(), station_id :: String.t(), op :: String.t(), args :: map()) ::
               {:ok, map()} | {:error, error()}
@@ -117,6 +118,29 @@ defmodule SalixAgent.Stations do
       do: impl.stillfail_stations(ctx),
       else: {:ok, []}
   end
+
+  @doc "Whether `device_id` is a still.fail station of the agent's Group."
+  @spec stillfail_station?(ctx(), String.t()) :: boolean()
+  def stillfail_station?(ctx, device_id) when is_binary(device_id) do
+    impl = impl()
+    SystemsRuntime.Proc.ensure_loaded?(impl)
+
+    cond do
+      function_exported?(impl, :stillfail_station?, 2) ->
+        impl.stillfail_station?(ctx, device_id)
+
+      function_exported?(impl, :stillfail_stations, 1) ->
+        case impl.stillfail_stations(ctx) do
+          {:ok, stations} -> Enum.any?(stations, &(&1["id"] == device_id))
+          _ -> false
+        end
+
+      true ->
+        false
+    end
+  end
+
+  def stillfail_station?(_ctx, _device_id), do: false
 
   @doc """
   A tool-facing message for an error from `list/1` or `call/4`. It says

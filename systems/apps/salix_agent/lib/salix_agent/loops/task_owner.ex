@@ -11,6 +11,11 @@ defmodule SalixAgent.Loops.TaskOwner do
   the end implies, at most once. The Reconciler retries a bounded page of
   them each sweep.
 
+  A Worker that settles an activation of only its Task's Loop run wakes
+  with `end_turn(outcome: "done", no_reply: true)` reports it through
+  `quiet/4`: the Task owner records the quiet run, so
+  `SalixIM.TaskWorkerWatch` does not remind the Worker of it.
+
   No caller holds a Loop row lock while it calls this port.
   """
   require Logger
@@ -21,6 +26,9 @@ defmodule SalixAgent.Loops.TaskOwner do
               {:ok, :created | :duplicate} | {:error, term()}
   @callback loop_ended(loop(), map()) :: :ok | {:error, term()}
   @callback loop_worker(loop()) :: {:ok, String.t()} | {:error, term()}
+  @callback loop_quiet(loop(), String.t(), String.t(), [String.t()]) ::
+              {:ok, integer()} | {:error, term()}
+  @optional_callbacks loop_quiet: 4
 
   @doc "Deliver a wake of a Task Loop into its Task, or `:default` for any other Loop."
   def wake(record, payload, source_id) do
@@ -31,6 +39,54 @@ defmodule SalixAgent.Loops.TaskOwner do
 
   @doc "The Session of the Task Loop's Worker in its Task now, or why there is none."
   def worker_session(record), do: invoke(record, :loop_worker, [])
+
+  @doc """
+  Tell the Task (`loop` with its `group_id` and `conversation_id`) that its
+  Worker `agent_id` in `session_id` settled the Loop run wakes `source_ids`
+  without a reply. The caller's commit is durable already: this never
+  raises, and a failure only leaves the stop to the Task's reminder.
+  """
+  def quiet(
+        %{"group_id" => group_id, "conversation_id" => conversation_id} = loop,
+        agent_id,
+        session_id,
+        [_ | _] = source_ids
+      )
+      when is_binary(group_id) and is_binary(conversation_id) and is_binary(agent_id) and
+             is_binary(session_id) do
+    with module when is_atom(module) and not is_nil(module) <-
+           SystemsRuntime.get_env(:salix_agent, :loop_task_owner_mod),
+         true <- Code.ensure_loaded?(module) and function_exported?(module, :loop_quiet, 4) do
+      case module.loop_quiet(loop, agent_id, session_id, source_ids) do
+        {:ok, _seq} = ok ->
+          ok
+
+        {:error, reason} when reason in [:not_quiet, :not_found] ->
+          {:error, reason}
+
+        other ->
+          Logger.warning("Task Loop quiet record failed: #{inspect(failure(other))}")
+          {:error, :task_owner_unavailable}
+      end
+    else
+      _ -> {:error, :task_owner_unavailable}
+    end
+  rescue
+    error ->
+      Logger.warning("Task Loop quiet record failed: #{inspect(error.__struct__)}")
+      {:error, :task_owner_unavailable}
+  catch
+    kind, _reason ->
+      Logger.warning("Task Loop quiet record failed: #{inspect(kind)}")
+      {:error, :task_owner_unavailable}
+  end
+
+  def quiet(_loop, _agent_id, _session_id, _source_ids), do: {:error, :not_quiet}
+
+  # Only the reason's tag: an error term may carry identifiers.
+  defp failure({:error, {tag, _detail}}) when is_atom(tag), do: tag
+  defp failure({:error, reason}) when is_atom(reason), do: reason
+  defp failure(_other), do: :unexpected_reply
 
   @doc "Tell the Task of an ended Loop now; the Reconciler retries a failure."
   def settle_soon(%{"task_settle_pending" => true} = record) do

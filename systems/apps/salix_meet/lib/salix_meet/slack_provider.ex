@@ -61,6 +61,7 @@ defmodule SalixMeet.SlackProvider do
   @slack_autolink_pattern ~r/<((?:https?:\/\/)[^>|]+)(?:\|[^>]+)?>/
   @slack_protected_token_pattern ~r/(<[^>\n]+>|https?:\/\/[^\s<>]+)/u
   @google_meet_url_pattern ~r/https:\/\/meet\.google\.com\/[a-z]{3}-[a-z]{4}-[a-z]{3}(?:\?[^\s<>]*)?/
+  @trailing_url_punct ~r/[.,;:!?\]\)\}>]+$/
   @slack_permalink_pattern ~r/https:\/\/[^\/\s]+\.slack\.com\/archives\/([A-Z0-9]+)\/p(\d{10})(\d{6})(?:\?[^\s<>]*)?/
   @chinese_hint_pattern ~r/\b(chinese|mandarin)\b|中文|汉语|普通话/iu
   @english_hint_pattern ~r/\benglish\b|英文/iu
@@ -5850,7 +5851,7 @@ defmodule SalixMeet.SlackProvider do
   defp meet_urls(raw, ignored) do
     @google_meet_url_pattern
     |> Regex.scan(normalize_trigger_text(raw, ignored), capture: :first)
-    |> Enum.map(fn [url] -> String.trim_trailing(url, ".,;:!?])}>") end)
+    |> Enum.map(fn [url] -> Regex.replace(@trailing_url_punct, url, "") end)
     |> Enum.uniq()
   end
 

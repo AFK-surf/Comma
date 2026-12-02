@@ -14,7 +14,7 @@ defmodule BillingStripe.Ownership do
       surfaces == ["comma"] ->
         {:ok, :comma}
 
-      surfaces == ["bridge"] ->
+      surfaces != [] and Enum.all?(surfaces, &(&1 in ["bridge", "comma_team_pool"])) ->
         {:ok, :bridge}
 
       surfaces != [] ->
@@ -27,8 +27,14 @@ defmodule BillingStripe.Ownership do
 
   defp local_surfaces(object, type) do
     repo = SystemsRuntime.fetch_env!(:billing_stripe, :repo)
-    customer = id(object["customer"])
-    pi = id(object["payment_intent"])
+
+    customer =
+      if type == "customer.updated", do: object["id"], else: id(object["customer"])
+
+    pi =
+      if match?("payment_intent." <> _, type),
+        do: object["id"],
+        else: id(object["payment_intent"])
 
     subscription =
       id(object["subscription"]) ||

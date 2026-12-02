@@ -272,6 +272,8 @@ defmodule BridgeForTeams.TeamWorkspaceAdminRead do
         "granted_credits" => pool.granted_credits,
         "used_credits" => pool.used_credits,
         "remaining_credits" => pool.remaining_credits,
+        "expiring_credits" => pool.expiring_credits,
+        "prepaid_credits" => pool.prepaid_credits,
         "default_member_cap_credits" => pool.default_member_cap_credits
       })
     else
@@ -280,8 +282,8 @@ defmodule BridgeForTeams.TeamWorkspaceAdminRead do
   end
 
   defp pool_status(%{exists: false}), do: "not_provisioned"
-  defp pool_status(%{window_id: nil}), do: "no_active_window"
   defp pool_status(%{remaining_credits: remaining}) when remaining > 0, do: "active"
+  defp pool_status(%{window_id: nil, granted_credits: 0}), do: "no_active_window"
   defp pool_status(_pool), do: "exhausted"
 
   # Same precedence as `BillingCore.FeeControl`: an empty pool refuses every

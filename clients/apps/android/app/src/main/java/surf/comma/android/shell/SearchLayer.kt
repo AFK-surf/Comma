@@ -185,7 +185,7 @@ class SearchLayer(private val shell: Shell, private val onClosed: () -> Unit) : 
             }) { view ->
                 val row = (view as SwipeRow).row as TaskRowView
                 row.bind(task, pinned)
-                row.setOnClickListener { hideKeyboard(); store.openTask(task.id) }
+                row.setOnClickListener { hideKeyboard(); store.openTask(task.id, task.groupId) }
                 row.setOnLongClickListener { shell.actions.menu(task).show(it, haptic = true); true }
             }
         })

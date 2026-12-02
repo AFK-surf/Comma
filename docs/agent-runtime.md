@@ -118,7 +118,8 @@ Only kernel-built messages change role; text and external tags cannot.
 Handovers, prompt changes, acknowledged attachments, archive advances, and extended tool-result groups can prevent cache reuse.
 Tests prove request structure, not live cache hits, cost, or rule-following.
 Claude thinking off Vertex AI sets `block_binding` to `drop_block`; `llm_input_transformations` lists drops.
-Vertex AI replays thinking only above the acknowledgement watermark.
+Vertex AI replays thinking only above the acknowledgement watermark and any invalidated thinking-signature boundary held on the live session actor for the current turn.
+If Vertex AI rejects a replayed thinking signature with HTTP 400, the transport strips replayed thinking up to that boundary and retries once on the same account; later rounds on the same actor keep that boundary while replaying newer thinking, and a new owner rediscovers it at most once if ownership moves mid-turn.
 
 ### Working state and durable fences
 

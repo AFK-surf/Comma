@@ -15,23 +15,28 @@ struct ShellCard: View {
     @State private var folded = false
 
     var body: some View {
-        GeometryReader { geometry in
-            let columns = ShellColumnLayout(size: geometry.size, folded: folded, division: geometry.shellFoldDivision)
-            ZStack(alignment: .leading) {
-                ShellTabs(store: store, activity: activity, query: query, showsRoutines: false)
-                    .accessibilityHidden(navigation.routerOpen || navigation.searchOpen)
-                if navigation.searchOpen {
-                    // It goes at once, its field with it (`TaskSearchLayer`).
-                    TaskSearchLayer(store: store) { navigation.closeSearch() }
-                        .transition(.asymmetric(insertion: .opacity, removal: .identity))
+        ZStack(alignment: .leading) {
+            GeometryReader { geometry in
+                let columns = ShellColumnLayout(size: geometry.size, folded: folded, division: geometry.shellFoldDivision)
+                ZStack(alignment: .leading) {
+                    ShellTabs(store: store, activity: activity, query: query, showsRoutines: false)
+                        .accessibilityHidden(navigation.routerOpen || navigation.searchOpen)
+                    if routerMounted || navigation.routerOpen {
+                        RouterChatLayer(store: store, open: navigation.routerOpen, sharesRoutineColumn: columns.isWide)
+                            .ignoresSafeArea()
+                    }
+                    if columns.isWide {
+                        ShellRoutineColumn(store: store, width: columns.leadingWidth, stride: columns.contentLeadingInset)
+                    }
                 }
-                if routerMounted || navigation.routerOpen {
-                    RouterChatLayer(store: store, open: navigation.routerOpen, sharesRoutineColumn: columns.isWide)
-                        .ignoresSafeArea()
-                }
-                if columns.isWide {
-                    ShellRoutineColumn(store: store, width: columns.leadingWidth, stride: columns.contentLeadingInset)
-                }
+            }
+            // The keyboard never changes whether the shell has two columns; keep TaskSearchLayer outside so its
+            // field and placeholder still clear the keyboard.
+            .ignoresSafeArea(.keyboard)
+            if navigation.searchOpen {
+                // It goes at once, its field with it (`TaskSearchLayer`).
+                TaskSearchLayer(store: store) { navigation.closeSearch() }
+                    .transition(.asymmetric(insertion: .opacity, removal: .identity))
             }
         }
         .modifier(HomeHingeObserver(folded: $folded))

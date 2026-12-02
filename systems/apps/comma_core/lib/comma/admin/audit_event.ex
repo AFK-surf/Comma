@@ -39,6 +39,25 @@ defmodule Comma.Admin.AuditEvent do
     update_workspace_sandbox_limit
     update_workspace_signal_number
     change_user_email
+    cmft_set_project_mode
+    cmft_create_sandbox
+    cmft_start_sandbox
+    cmft_stop_sandbox
+    cmft_restart_sandbox
+    cmft_sync_sandbox
+    cmft_delete_sandbox
+    cmft_create_subscription_pool
+    cmft_update_subscription_pool
+    cmft_delete_subscription_pool
+    cmft_add_subscription_account
+    cmft_update_subscription_account
+    cmft_delete_subscription_account
+    cmft_assign_subscription_account
+    cmft_refresh_subscription_account
+    cmft_bind_workspace
+    cmft_unbind_workspace
+    cmft_set_workspace_mode
+    cmft_create_workspace_connect_line
   )
 
   @primary_key {:id, :binary_id, autogenerate: true}

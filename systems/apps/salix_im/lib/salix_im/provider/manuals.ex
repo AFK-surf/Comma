@@ -257,12 +257,13 @@ defmodule SalixIM.Provider.Manuals do
           "safety" => "write",
           "roles" => ["router", "worker"],
           "description" =>
-            "Create one distinct durable Task. Put its objective and context in content. Omit agent_id and model for the configured defaults. Always give runs_on: {kind: sandbox} with repo for code changes to a GitHub repository; its terminal_url, also in internal.task.list, opens the sandbox's terminal for a Workspace member signed in to it with Comma, so give it to a user who asks to work in the sandbox. Give {kind: default} for the configured place, or another place for an explicit machine choice. Continue, clarify or correct existing work in its exact Task instead of creating another. A new Task has no other Conversation history, so content must be self-contained. A plain one-shot Task may be completed by its Router after verified delivery, with no remaining work or human decision. For work that repeats, pass loop once. Do not use schedule for new work or create a separate Schedule or Loop for the Router. The server binds source provenance and request identity. A pending or uncertain result does not authorize a replacement Task. Reports arrive as Messages in the returned Task. For a Slack source, use the task_reply_source supplied with Task messages when returning results. Do not invent or overwrite it. Select existing label_ids from the supplied catalog. A human Slack, Feishu, Lark or QQ source receives a Task card automatically, except for a Task marked own_work. Read task_card.status and do not publish again when it is queued. If publication failed, call the source provider's post_task_card for the returned conversation_id. Propose missing labels together through internal.label.propose after creation. Label approval does not block the work. Routers may optionally pass sessions (1 to 6 worker sessions sharing the Task environment) and initial_wake for ordinary multi-session Tasks. A Worker creates child Tasks from within its own Task: content, title, runs_on {kind: sandbox} (with repo for a repository) or {kind: salix} (omitted: sandbox with repo, salix without), model, files, dedup_key and report_to only; one Task per piece of work, a sandbox Task taking one of the Group's few sandboxes and costing credits. The new Task's parent is the conversation the Worker's Task came from. With report_to router (the default) the Group's Router takes its result and tells the requester there, and the Worker says in its report which Task it created; with report_to parent_task the Router is not told and a child_task_report Message comes back into the Worker's Task when the child Task is in review or ends. A Task that a Worker created creates no Task.",
+            "Create one distinct durable Task. Give it a short, descriptive title in the user's language, and put its objective and context in content. Omit agent_id and model for the configured defaults. Always give runs_on: {kind: sandbox} with repo for code changes to a GitHub repository; its terminal_url, also in internal.task.list, opens the sandbox's terminal for a Workspace member signed in to it with Comma, so give it to a user who asks to work in the sandbox. Give {kind: default} for the configured place, or another place for an explicit machine choice. Continue, clarify or correct existing work in its exact Task instead of creating another. A new Task has no other Conversation history, so content must be self-contained. A plain one-shot Task may be completed by its Router after verified delivery, with no remaining work or human decision. For work that repeats, pass loop once. Do not use schedule for new work or create a separate Schedule or Loop for the Router. The server binds source provenance and request identity. A pending or uncertain result does not authorize a replacement Task. Reports arrive as Messages in the returned Task. For a Slack source, use the task_reply_source supplied with Task messages when returning results. Do not invent or overwrite it. Select existing label_ids from the supplied catalog. A human Slack, Feishu, Lark or QQ source receives a Task card automatically, except for a Task marked own_work. Read task_card.status and do not publish again when it is queued. If publication failed, call the source provider's post_task_card for the returned conversation_id. Propose missing labels together through internal.label.propose after creation. Label approval does not block the work. Routers may optionally pass sessions (1 to 6 worker sessions sharing the Task environment) and initial_wake for ordinary multi-session Tasks. A Worker creates child Tasks from within its own Task: content, title, runs_on {kind: sandbox} (with repo for a repository) or {kind: salix} (omitted: sandbox with repo, salix without), model, files, dedup_key and report_to only; one Task per piece of work, a sandbox Task taking one of the Group's few sandboxes and costing credits. The new Task's parent is the conversation the Worker's Task came from. With report_to router (the default) the Group's Router takes its result and tells the requester there, and the Worker says in its report which Task it created; with report_to parent_task the Router is not told and a child_task_report Message comes back into the Worker's Task when the child Task is in review or ends. A Task that a Worker created creates no Task.",
           # runs_on is required of a Router (`SalixIM.Provider.Internal` refuses
           # its create without one); a Worker may leave it out.
           "required_params" => ["content"],
           "example_params" => %{
             "connect_id" => "internal",
+            "title" => "Short descriptive Task title",
             "content" => "required content",
             "runs_on" => %{"kind" => "default"}
           },
@@ -392,7 +393,7 @@ defmodule SalixIM.Provider.Manuals do
               "title" => %{
                 "type" => "string",
                 "description" =>
-                  "Optional title stored on the task conversation. Write this natural-language value in the dominant language of the current user request unless the user explicitly requested a different target language."
+                  "Short descriptive title stored on the task conversation (shown on the Task card and Task list). Always provide a concise title derived from the request; write this natural-language value in the dominant language of the current user request unless the user explicitly requested a different target language."
               },
               "files" => %{
                 "type" => "array",
@@ -992,22 +993,46 @@ defmodule SalixIM.Provider.Manuals do
           "name" => "internal.read_conversation",
           "safety" => "read",
           "description" =>
-            "Read an internal Comma group conversation visible to the current agent. For an agent_task, task_lifecycle reports its plain mode and current status for status reporting and formal lifecycle decisions; it is not Message-delivery targeting authority. Agent-authored VFS attachments in the returned window are shared zero-copy into this Agent's VFS and returned with reader-local paths.",
+            "Read an internal Comma group conversation visible to the current Agent. " <>
+              "By default, task_lifecycle reports its plain mode and current status for lifecycle decisions. " <>
+              "The default read shares Agent attachments into the reader's VFS and returns local paths. " <>
+              "A compact read returns visible messages and a continuous sequence range. " <>
+              "Attachments in compact pages contain display metadata only.",
           "required_params" => ["conversation_id", "query"],
           "parameters" => %{
             "conversation_id" => "Internal Comma group conversation ID.",
             "query" => "Required query describing what to extract.",
+            "compact" => %{
+              "type" => "boolean",
+              "description" =>
+                "Default false. When true, use tail or after_seq. Station-hosted Tasks return compact_unsupported."
+            },
             "message_id" =>
               "Optional exact Conversation Message ID. Use this to read a known result instead of scanning a message window.",
-            "limit" => "Optional message limit.",
+            "limit" => "Optional message limit. In compact mode, use it with after_seq.",
             "tail" =>
-              "Optional bounded count of the latest messages, instead of the oldest window. Use for fresh conversation context.",
-            "after_seq" => "Optional non-negative message sequence; return only later messages.",
+              "Optional count of the latest messages. For a compact read, use an integer from 1 to 200 and omit after_seq, limit, and message_id. " <>
+                "If the page fills, keep the newest sequences and set has_older. Return messages in ascending order.",
+            "after_seq" =>
+              "Optional non-negative sequence for a forward read. In a compact read, zero starts at the first retained message. Omit tail and message_id.",
             "include_granted_context" => "Optional boolean, default true."
           },
           "returns" => %{
             "task_lifecycle" =>
-              "Present only for agent_task. mode is plain and status is the current Conversation status. This read is a current execution snapshot and does not control ordinary Message delivery or authorize a lifecycle transition."
+              "In the default read, present only for agent_task. mode is plain and status is the current Conversation status. This snapshot does not control Message delivery or authorize a lifecycle transition.",
+            "bounds" =>
+              "Compact mode. The retained head_seq and tail_seq, or null for an empty conversation.",
+            "covered" =>
+              "Compact mode. The scanned first_seq and last_seq, or null if no sequence was covered. " <>
+                "The span includes deleted and hidden messages. For after_seq reads, advance to last_seq even when messages is empty.",
+            "has_older" => "Compact mode. True when older messages exist before the page.",
+            "has_newer" => "Compact mode. True when a later sequence remains unread.",
+            "messages" =>
+              "An oversized message returns detail_required and a message_id. The locator appears at the end of an after_seq page or the start of a tail page. " <>
+                "A tail page keeps newer messages and uses null covered if the newest sequence needs detail. " <>
+                "Read the locator by message_id with compact disabled before advancing past its sequence.",
+            "error" =>
+              "Compact mode. invalid_arguments, compact_unsupported, or range_gap. A range_gap reports bounds when a cursor is out of range or a sequence is missing."
           }
         },
         %{

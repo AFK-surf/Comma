@@ -81,9 +81,14 @@ defmodule CommaWeb.AgentManagement do
             do: ["runtime"],
             else: ["catalog", "platform"]
 
+        # A Team Workspace's catalog choice runs on platform keys
+        # (`execution_choice/2`); a standard Workspace's on its own Profiles.
         with true <- choice["kind"] in kinds || {:error, :invalid_model_configuration},
              {:ok, choice} <- task_choice(workspace, choice),
-             do: SalixAgent.ModelChoice.choose(choice, scope.tenant_id)
+             do:
+               SalixAgent.ModelChoice.choose(choice, scope.tenant_id,
+                 served: not TeamModelPolicy.team?(workspace)
+               )
 
       :other_product ->
         Salix.Bindings.AgentManagement.session_model(scope, choice)

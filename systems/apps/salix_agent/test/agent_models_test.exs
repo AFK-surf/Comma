@@ -125,7 +125,7 @@ defmodule SalixAgent.AgentModelsTest do
              "requires_allow_paid" => false,
              "family" => family,
              "efforts" => efforts
-           } = by_id["gpt-5.5"]
+           } = by_id["gpt-5.6-sol"]
 
     assert is_binary(family) and "high" in efforts
 
@@ -159,7 +159,7 @@ defmodule SalixAgent.AgentModelsTest do
   defmodule OneModelPorts do
     @moduledoc false
     def model_filter(_scope),
-      do: {:ok, &Enum.filter(&1, fn model -> model["id"] == "gpt-5.5" end)}
+      do: {:ok, &Enum.filter(&1, fn model -> model["id"] == "gpt-5.6-sol" end)}
 
     def user_context(_scope), do: {:ok, %{"locale" => nil, "timezone" => nil}}
   end
@@ -168,7 +168,7 @@ defmodule SalixAgent.AgentModelsTest do
     subscription(tenant, "codex", "ok")
     SystemsRuntime.put_env(:salix_agent, :agent_management_ports, OneModelPorts)
 
-    assert {:ok, %{"models" => [%{"id" => "gpt-5.5"}], "truncated" => false}} =
+    assert {:ok, %{"models" => [%{"id" => "gpt-5.6-sol"}], "truncated" => false}} =
              AgentManagement.run(:models, %{"limit" => 1}, c.ctx)
   end
 

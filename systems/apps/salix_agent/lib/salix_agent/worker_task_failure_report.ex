@@ -157,6 +157,31 @@ defmodule SalixAgent.WorkerTaskFailureReport do
 
   @replace_loop_warning "If you create a replacement Loop Task, end this old Task so two Loops do not run. "
 
+  # Only the workspace's API keys serve the model, and the choice does not
+  # let them (`SalixAgent.AccountPool`). Paying with a member's own key needs
+  # their consent, so the Router asks before it allows pay-per-use.
+  defp remedy("model_unavailable", %{"pay_per_use_required" => true}, loop_state) do
+    replace_warning = if loop_state, do: @replace_loop_warning, else: ""
+
+    tail =
+      if loop_state,
+        do:
+          "Otherwise tell the requester that an admin can turn on Allow pay-per-use (API keys) for this model in Settings > Model & API. " <>
+            loop_tail(loop_state),
+        else:
+          "Otherwise mark this Task failed and tell the requester that an admin can turn on " <>
+            "Allow pay-per-use (API keys) for this model in Settings > Model & API." <> @idle
+
+    "Only this workspace's own pay-per-use API keys serve this model, and this Task's model choice " <>
+      "does not allow pay-per-use, so every retry with it fails. " <>
+      @verify_goal <>
+      "Ask the requester whether their API key may pay for this Task. Only after they agree, create a " <>
+      "replacement Task with the same model and allow_paid true, or create one with a model agent.models " <>
+      "lists as served by a subscription. " <>
+      replace_warning <>
+      tail
+  end
+
   # Leaving out the model does not avoid the stop: the swarm's or org's
   # default Task model may be the same model no account serves.
   defp remedy("model_unavailable", _detail, loop_state) do

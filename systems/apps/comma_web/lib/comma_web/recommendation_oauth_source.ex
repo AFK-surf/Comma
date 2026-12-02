@@ -308,6 +308,51 @@ defmodule CommaWeb.RecommendationOAuthSource do
   end
 
   @doc """
+  The member's own Feishu or Lark messages of the last 30 days through the
+  source's managed grant, as `CommaWeb.RecommendationLarkMemberSource.own_messages/4`
+  reads them.
+  """
+  def own_lark_messages(
+        workspace,
+        user_id,
+        source,
+        deadline \\ RecommendationMemberRead.deadline()
+      )
+
+  def own_lark_messages(
+        workspace,
+        user_id,
+        %{"appId" => provider} = source,
+        deadline
+      )
+      when provider in ~w(feishu lark) do
+    with {:ok, identity} <-
+           CommaWeb.RecommendationMemberIdentity.resolve(workspace, user_id, source),
+         {:ok, token} <- member_token(workspace, identity, provider),
+         {:ok, own, subject} <-
+           CommaWeb.RecommendationLarkMemberSource.own_messages(
+             provider,
+             fn method, path, options ->
+               RecommendationMemberRead.request(deadline, fn ->
+                 request(provider, token, {method, lark_url(provider, path), options})
+               end)
+             end,
+             SystemsClock.utc_now(),
+             identity
+           ),
+         {:ok, ^identity} <-
+           CommaWeb.RecommendationMemberIdentity.resolve(workspace, user_id, source) do
+      {:ok, own, subject}
+    else
+      {:error, _} = error -> error
+      _ -> {:error, :member_source_changed}
+    end
+  end
+
+  def own_lark_messages(_workspace, _user_id, _source, _deadline),
+    do: {:error, :member_source_unsupported}
+
+  @doc """
   The new messages of tracked Slack threads through the source's managed
   grant, as `CommaWeb.RecommendationSlackMemberSource.thread_news/2` reads
   them.

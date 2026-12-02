@@ -47,9 +47,13 @@ fi
 cp "$launcher" "$out/mesh/target/release/comma-station$x"
 cp "$mesh" "$runner" "$out/station/"
 # Windows' main display as a screen, beside main.js where src/screens/win-desktop.ts finds it.
-if [ "$platform" = win32-x64 ]; then cp "$(native desktop-screen)" "$out/station/"; fi
+if [ "$platform" = win32-x64 ]; then
+  desktop_screen="$(native desktop-screen)"
+  cp "$desktop_screen" "$out/station/"
+fi
 # Beside main.js, where src/screens/android.ts finds it, with its license (docs/android-screen.md).
-cp "$(native scrcpy-server)" "$out/station/scrcpy-server"
+scrcpy_server="$(native scrcpy-server)"
+cp "$scrcpy_server" "$out/station/scrcpy-server"
 cp "$station/vendor/scrcpy/LICENSE" "$out/station/scrcpy-server.LICENSE"
 cp "$station/dist/main.js" "$out/station/"
 cp "$station/dist/read/worker.js" "$out/station/read/"

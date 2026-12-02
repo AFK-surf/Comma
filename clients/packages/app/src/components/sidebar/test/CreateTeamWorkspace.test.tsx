@@ -15,6 +15,10 @@ import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { createTestCommaAuthValue } from "../../../test/productInboxProjectionHarness";
 import { CommaAuthContext } from "../../auth-context";
 import { CommaWebClientSettingsProvider } from "../../commaClientSettings";
+import {
+  CommaSettingsOverlayProvider,
+  useCommaSettingsOverlay,
+} from "../../settingsOverlay";
 import { CommaAppShortcutsProvider } from "../../shortcuts/commaAppShortcuts";
 import { CommaCenterStatusProvider } from "../CommaCenterStatusContext";
 import { SidebarChrome } from "../SidebarChrome";
@@ -33,6 +37,16 @@ const globex = {
   orgId: "org_g",
   orgName: "Globex",
 };
+/** The Settings modal as the rail left it: closed, or open and on which category. */
+function SettingsProbe() {
+  const { open, category } = useCommaSettingsOverlay();
+  return (
+    <output data-testid="settings-overlay">
+      {open ? (category ?? "open") : "closed"}
+    </output>
+  );
+}
+
 const acme = {
   id: "ws_acme",
   groupId: "grp_acme",
@@ -44,11 +58,15 @@ const acme = {
 
 function renderRail({
   workspaces = [personal],
+  active = personal,
+  invitations = [],
   isGuest = false,
   initialEntry = "/",
   calls = () => null,
 }: {
   workspaces?: object[];
+  active?: object;
+  invitations?: object[];
   isGuest?: boolean;
   initialEntry?: string;
   calls?: (name: string, params: unknown) => unknown;
@@ -56,11 +74,15 @@ function renderRail({
   const core = createScriptedCore({
     values: (topic) =>
       topic.topic === "workspaces"
-        ? { status: "ready", activeWorkspaceId: "ws_personal", workspaces }
+        ? {
+            status: "ready",
+            activeWorkspaceId: (active as { id: string }).id,
+            workspaces,
+          }
         : topic.topic === "workspace"
-          ? { status: "ready", workspace: personal, selected: true }
+          ? { status: "ready", workspace: active, selected: true }
           : topic.topic === "teamWorkspaceInvitations"
-            ? { status: "ready", degraded: false, invitations: [] }
+            ? { status: "ready", degraded: false, invitations }
             : undefined,
     calls,
   });
@@ -71,8 +93,11 @@ function renderRail({
         <CommaAuthContext.Provider value={auth}>
           <CommaAppShortcutsProvider>
             <CommaCenterStatusProvider>
-              <SidebarChrome />
-              <Outlet />
+              <CommaSettingsOverlayProvider>
+                <SidebarChrome />
+                <SettingsProbe />
+                <Outlet />
+              </CommaSettingsOverlayProvider>
             </CommaCenterStatusProvider>
           </CommaAppShortcutsProvider>
         </CommaAuthContext.Provider>
@@ -104,13 +129,92 @@ function slugChecks(taken: string[] = [], reserved: string[] = []) {
   };
 }
 
-async function openFromAccountMenu() {
+/** The URL's availability check has answered: the field no longer shows it checking. */
+async function slugSettled(dialog: HTMLElement) {
+  await vi.waitFor(() =>
+    expect(within(dialog).queryByLabelText("Checking availability…")).toBeNull()
+  );
+}
+
+/** The account menu's `Switch workspace` list, open. */
+async function openWorkspaces() {
   await userEvent.click(await screen.findByRole("button", { name: "Account" }));
+  await userEvent.click(screen.getByRole("menuitem", { name: "Switch workspace" }));
+  return screen.findByTestId("sidebar-workspace-switcher");
+}
+
+async function openFromAccountMenu() {
+  const list = await openWorkspaces();
   await userEvent.click(
-    screen.getByRole("menuitem", { name: "Create team workspace…" })
+    within(list).getByRole("menuitem", { name: "Create team workspace…" })
   );
   return screen.findByRole("dialog", { name: "Create team workspace" });
 }
+
+describe("workspaces in the account menu", () => {
+  beforeAll(() => {
+    initializeCommaI18n(["en"]);
+  });
+  afterEach(() => vi.restoreAllMocks());
+
+  it("lists the account's workspaces under its email and switches from a Task to Home", async () => {
+    const { core, router } = renderRail({
+      workspaces: [personal, globex],
+      initialEntry: "/tasks/t1",
+    });
+    // One menu: there is no second switcher on the rail.
+    expect(screen.queryByRole("button", { name: "Switch workspace" })).toBeNull();
+    const list = await openWorkspaces();
+    const mine = within(list).getByRole("group", { name: "test@example.com" });
+    const rows = within(mine).getAllByRole("menuitem");
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toHaveTextContent(/Personal$/);
+    expect(rows[1]).toHaveTextContent(/Globex$/);
+    expect(within(list).getByRole("group", { name: "Account" })).toHaveTextContent(
+      "Create team workspace…"
+    );
+
+    await userEvent.click(within(mine).getByRole("menuitem", { name: "Globex" }));
+    expect(core.sentTo("workspace.select")).toEqual([{ workspace: "ws_globex" }]);
+    await vi.waitFor(() => expect(router.state.location.pathname).toBe("/"));
+  });
+
+  it("opens Settings on the team's Members over the page, from a team workspace", async () => {
+    const { router } = renderRail({
+      workspaces: [personal, globex],
+      active: globex,
+      initialEntry: "/tasks/t1",
+    });
+    await userEvent.click(await screen.findByRole("button", { name: "Account" }));
+    await userEvent.click(
+      screen.getByRole("menuitem", { name: "Invite and manage members" })
+    );
+    expect(screen.getByTestId("settings-overlay")).toHaveTextContent("team-members");
+    // A modal, not a place: the Task the person was on stays.
+    expect(router.state.location.pathname).toBe("/tasks/t1");
+  });
+
+  it("does not offer a team member to invite and manage members", async () => {
+    renderRail({
+      workspaces: [personal, { ...globex, orgRole: "member" }],
+      active: { ...globex, orgRole: "member" },
+    });
+    await userEvent.click(await screen.findByRole("button", { name: "Account" }));
+    expect(screen.getByRole("menuitem", { name: "Settings" })).toBeVisible();
+    expect(
+      screen.queryByRole("menuitem", { name: "Invite and manage members" })
+    ).toBeNull();
+  });
+
+  it("does not offer members in the personal workspace", async () => {
+    renderRail({ workspaces: [personal, globex] });
+    await userEvent.click(await screen.findByRole("button", { name: "Account" }));
+    expect(screen.getByRole("menuitem", { name: "Settings" })).toBeVisible();
+    expect(
+      screen.queryByRole("menuitem", { name: "Invite and manage members" })
+    ).toBeNull();
+  });
+});
 
 describe("creating a team workspace", () => {
   beforeAll(() => {
@@ -118,37 +222,18 @@ describe("creating a team workspace", () => {
   });
   afterEach(() => vi.restoreAllMocks());
 
-  it("is offered in the account menu while there is one workspace and no switcher", async () => {
+  it("is offered under Switch workspace in the account menu, with one workspace too", async () => {
     renderRail();
-    expect(screen.queryByTestId("sidebar-workspace-switcher")).toBeNull();
     const dialog = await openFromAccountMenu();
     await userEvent.click(within(dialog).getByRole("button", { name: /Cancel/ }));
     expect(screen.queryByRole("dialog")).toBeNull();
-  });
-
-  it("is in the workspace switcher, not the account menu, once there are two workspaces", async () => {
-    renderRail({ workspaces: [personal, globex] });
-    await userEvent.click(
-      await screen.findByRole("button", { name: "Switch workspace" })
-    );
-    await userEvent.click(
-      screen.getByRole("menuitem", { name: "Create team workspace…" })
-    );
-    expect(
-      await screen.findByRole("dialog", { name: "Create team workspace" })
-    ).toBeVisible();
-    await userEvent.click(screen.getByRole("button", { name: /Cancel/ }));
-
-    await userEvent.click(screen.getByRole("button", { name: "Account" }));
-    expect(
-      screen.queryByRole("menuitem", { name: "Create team workspace…" })
-    ).toBeNull();
   });
 
   it("is not offered to a guest", async () => {
     renderRail({ isGuest: true });
     await userEvent.click(await screen.findByRole("button", { name: "Account" }));
     expect(screen.getByRole("menuitem", { name: "Sign out" })).toBeVisible();
+    expect(screen.queryByRole("menuitem", { name: "Switch workspace" })).toBeNull();
     expect(
       screen.queryByRole("menuitem", { name: "Create team workspace…" })
     ).toBeNull();
@@ -157,13 +242,15 @@ describe("creating a team workspace", () => {
   it("suggests the URL from the name until the URL is edited, and shows whether it is free", async () => {
     const { core } = renderRail({ calls: slugChecks(["acme-labs"], ["admin"]) });
     const dialog = await openFromAccountMenu();
-    const name = within(dialog).getByRole("textbox", { name: "Name" });
-    const url = within(dialog).getByRole("textbox", { name: "URL" });
+    const name = within(dialog).getByRole("textbox", { name: "Workspace name" });
+    const url = within(dialog).getByRole("textbox", { name: "Workspace URL" });
 
     await userEvent.type(name, "Acme Labs");
     expect(url).toHaveValue("acme-labs");
     expect(await within(dialog).findByText("This URL is already taken.")).toBeVisible();
-    expect(within(dialog).getByRole("button", { name: /^Create/ })).toBeDisabled();
+    expect(
+      within(dialog).getByRole("button", { name: /^Create workspace/ })
+    ).toBeDisabled();
 
     await userEvent.clear(url);
     await userEvent.type(url, "Admin");
@@ -175,11 +262,16 @@ describe("creating a team workspace", () => {
     await userEvent.clear(url);
     await userEvent.type(url, "acme hq");
     expect(url).toHaveValue("acme-hq");
-    expect(await within(dialog).findByText("Available")).toBeVisible();
+    await slugSettled(dialog);
+    expect(
+      within(dialog).getByText("Lowercase letters, numbers and hyphens.")
+    ).toBeVisible();
     // Edited, the URL no longer follows the name.
     await userEvent.type(name, " Inc");
     expect(url).toHaveValue("acme-hq");
-    expect(within(dialog).getByRole("button", { name: /^Create/ })).toBeEnabled();
+    expect(
+      within(dialog).getByRole("button", { name: /^Create workspace/ })
+    ).toBeEnabled();
 
     await userEvent.clear(url);
     await userEvent.type(url, "a-");
@@ -205,16 +297,21 @@ describe("creating a team workspace", () => {
           : slugChecks()(name, params),
     });
     const dialog = await openFromAccountMenu();
-    await userEvent.type(within(dialog).getByRole("textbox", { name: "Name" }), "Acme");
-    await within(dialog).findByText("Available");
-    await userEvent.click(within(dialog).getByRole("button", { name: /^Create/ }));
+    await userEvent.type(
+      within(dialog).getByRole("textbox", { name: "Workspace name" }),
+      "Acme"
+    );
+    await slugSettled(dialog);
+    await userEvent.click(
+      within(dialog).getByRole("button", { name: /^Create workspace/ })
+    );
 
     await vi.waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(core.sentTo("teamWorkspaces.create")).toEqual([
       { name: "Acme", slug: "acme" },
     ]);
     expect(router.state.location.pathname).toBe("/");
-    expect(success).toHaveBeenCalledWith("Switched to Acme.");
+    expect(success).toHaveBeenCalledWith("Created Acme.");
   });
 
   it("shows a taken URL on the URL field and other refusals under the form", async () => {
@@ -227,22 +324,105 @@ describe("creating a team workspace", () => {
       },
     });
     const dialog = await openFromAccountMenu();
-    await userEvent.type(within(dialog).getByRole("textbox", { name: "Name" }), "Acme");
-    await within(dialog).findByText("Available");
-    await userEvent.click(within(dialog).getByRole("button", { name: /^Create/ }));
+    await userEvent.type(
+      within(dialog).getByRole("textbox", { name: "Workspace name" }),
+      "Acme"
+    );
+    await slugSettled(dialog);
+    await userEvent.click(
+      within(dialog).getByRole("button", { name: /^Create workspace/ })
+    );
     expect(await within(dialog).findByText("This URL is already taken.")).toBeVisible();
-    expect(within(dialog).getByRole("button", { name: /^Create/ })).toBeDisabled();
+    expect(
+      within(dialog).getByRole("button", { name: /^Create workspace/ })
+    ).toBeDisabled();
 
     answer = "self_serve_org_limit_reached";
-    const url = within(dialog).getByRole("textbox", { name: "URL" });
+    const url = within(dialog).getByRole("textbox", { name: "Workspace URL" });
     await userEvent.clear(url);
     await userEvent.type(url, "acme-hq");
-    await within(dialog).findByText("Available");
-    await userEvent.click(within(dialog).getByRole("button", { name: /^Create/ }));
+    await slugSettled(dialog);
+    await userEvent.click(
+      within(dialog).getByRole("button", { name: /^Create workspace/ })
+    );
     expect(await within(dialog).findByRole("alert")).toHaveTextContent(
       "You have reached the number of team workspaces you can create."
     );
     expect(screen.getByRole("dialog")).toBeVisible();
     expect(core.sentTo("teamWorkspaces.create")).toHaveLength(2);
+  });
+});
+
+async function openInvitation() {
+  await userEvent.click(await screen.findByRole("button", { name: "Account" }));
+  // The rail's dot leads to the row that holds the invitations.
+  const row = screen.getByRole("menuitem", { name: "Switch workspace" });
+  expect(within(row).getByTestId("switch-workspace-invitations")).toBeVisible();
+  await userEvent.click(row);
+  const list = await screen.findByTestId("sidebar-workspace-switcher");
+  const item = within(list).getByRole("menuitem", { name: /Join Globex/ });
+  expect(item).toHaveTextContent("Invited by Ada Park");
+  await userEvent.click(item);
+  return screen.findByRole("dialog", { name: "Join workspace" });
+}
+
+describe("team workspace invitations in the account menu", () => {
+  beforeAll(() => {
+    initializeCommaI18n(["en"]);
+  });
+  afterEach(() => vi.restoreAllMocks());
+
+  const invitation = {
+    bindingId: "bnd_1",
+    bindingVersion: 3,
+    orgId: "org_g",
+    orgName: "Globex",
+    commaEmail: "lin@example.com",
+    invitedAt: null,
+    invitedByName: "Ada Park",
+    invitedByEmail: "ada@example.com",
+  };
+
+  it("lists an invitation as a menu row whose details accept it", async () => {
+    const { core } = renderRail({
+      invitations: [invitation],
+      calls: (name) =>
+        name === "teamWorkspaceInvitations.accept" ? { workspace: null } : null,
+    });
+    const dialog = await openInvitation();
+    expect(dialog).toHaveTextContent("You'll join Globex as lin@example.com.");
+    expect(dialog).toHaveTextContent("Invited by Ada Park (ada@example.com)");
+    await userEvent.click(within(dialog).getByRole("button", { name: /Accept/ }));
+    await vi.waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(core.sentTo("teamWorkspaceInvitations.accept")).toEqual([
+      { bindingId: "bnd_1", bindingVersion: 3 },
+    ]);
+  });
+
+  it("declines from the details, and keeps them open when the answer fails", async () => {
+    let fail = true;
+    const { core } = renderRail({
+      invitations: [invitation],
+      calls: (name) => {
+        if (name === "teamWorkspaceInvitations.decline" && fail) {
+          fail = false;
+          throw new Error("offline");
+        }
+        return null;
+      },
+    });
+    const dialog = await openInvitation();
+    await userEvent.click(within(dialog).getByRole("button", { name: /Decline/ }));
+    await vi.waitFor(() =>
+      expect(core.sentTo("teamWorkspaceInvitations.decline")).toHaveLength(1)
+    );
+    expect(screen.getByRole("dialog", { name: "Join workspace" })).toBeVisible();
+
+    await userEvent.click(within(dialog).getByRole("button", { name: /Decline/ }));
+    await vi.waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(core.sentTo("teamWorkspaceInvitations.decline")).toEqual([
+      { bindingId: "bnd_1", bindingVersion: 3 },
+      { bindingId: "bnd_1", bindingVersion: 3 },
+    ]);
   });
 });

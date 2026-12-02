@@ -410,6 +410,16 @@ defmodule Comma.AccountDeletion do
         suspend_team_workspace_on_account_deletion!(team_ws, user_id, now)
       end)
 
+    # Personal links to Comma for Teams organizations end with the account,
+    # with or without a Team Workspace. A deployment without Comma for Teams
+    # has no organization to hold one.
+    if CftBridge.impl() do
+      Oban.insert!(
+        Comma.Oban,
+        Comma.Workers.EraseCftPersonalLinks.new(%{"comma_user_id" => user_id})
+      )
+    end
+
     avatar_ids =
       Repo.all(
         from(a in UserAvatar,
@@ -646,6 +656,9 @@ defmodule Comma.AccountDeletion do
   end
 
   defp delete_personal_domain_rows!(user_id) do
+    from(r in Comma.SwarmTaskRequests.Request, where: r.requester_user_id == ^user_id)
+    |> Repo.delete_all()
+
     from(r in TaskRequest, where: r.sender_user_id == ^user_id and is_nil(r.org_id))
     |> Repo.delete_all()
 

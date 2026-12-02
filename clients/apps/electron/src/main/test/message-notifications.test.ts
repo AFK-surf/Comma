@@ -2,11 +2,16 @@
 // switches allow, their sound and badge, and a banner's click and reply. Which messages get a banner and its words
 // are the core's (packages/core/test/chat/notices.test.ts).
 import type { ChatTarget } from "@comma/chat-contract";
-import type { ChatAppendedValue } from "@comma/core/contract";
+import type {
+  ChatAppendedValue,
+  TaskRequestIncoming,
+  TaskRequestsValue,
+} from "@comma/core/contract";
 import { describe, expect, it, vi } from "vitest";
 
 import {
   MessageNotificationsService,
+  createTaskRequestNotificationTracker,
   type MessageNotificationEmission,
   type MessageNotificationShowInput,
 } from "../modules/message-notifications";
@@ -45,6 +50,7 @@ function createHarness({
   notificationSound = true,
   notifyRouterMessages = true,
   replyError,
+  requestSound = true,
   systemNotifications = true,
 }: {
   /** Per-banner OS outcome; a single value answers every banner. */
@@ -54,6 +60,7 @@ function createHarness({
   notificationSound?: boolean;
   notifyRouterMessages?: boolean;
   replyError?: Error;
+  requestSound?: boolean;
   systemNotifications?: boolean;
 } = {}) {
   const shown: MessageNotificationShowInput[] = [];
@@ -90,6 +97,7 @@ function createHarness({
     preferences: () => ({
       notificationSound,
       notifyRouterMessages,
+      requestSound,
       systemNotifications,
     }),
     sendReply,
@@ -261,7 +269,7 @@ describe("MessageNotificationsService", () => {
     const { sendReply, service, shown } = createHarness();
     await service.show(arrival());
 
-    shown[0]?.onReply("On it");
+    shown[0]?.onReply?.("On it");
 
     expect(sendReply).toHaveBeenCalledWith(target, "On it");
   });
@@ -274,8 +282,157 @@ describe("MessageNotificationsService", () => {
 
     const warned = Promise.withResolvers<void>();
     warn.mockImplementation(() => warned.resolve());
-    shown[0]?.onReply("On it");
+    shown[0]?.onReply?.("On it");
     await warned.promise;
     expect(warn).toHaveBeenCalledOnce();
+  });
+
+  it("shows system notifications for incoming task requests even when Router message notifications are off", async () => {
+    const { emitted, service, setBadgeCount, shown } = createHarness({
+      notifyRouterMessages: false,
+    });
+
+    await service.showTaskRequests([
+      {
+        body: "Please check staging logs.",
+        requestId: "trq_1",
+        title: "New request from Alex",
+      },
+      {
+        body: "Follow up on release.",
+        requestId: "trq_2",
+        title: "New request from Sam",
+      },
+    ]);
+
+    expect(shown).toMatchObject([
+      {
+        body: "Please check staging logs.",
+        playSound: true,
+        sound: "request.wav",
+        title: "New request from Alex",
+      },
+      {
+        body: "Follow up on release.",
+        playSound: false,
+        sound: "request.wav",
+        title: "New request from Sam",
+      },
+    ]);
+    expect(shown[0]?.onReply).toBeUndefined();
+    expect(setBadgeCount).toHaveBeenLastCalledWith(2);
+
+    shown[0]?.onClick();
+    expect(emitted).toEqual([{ requestId: "trq_1", type: "task-request-clicked" }]);
+  });
+
+  it.each([
+    ["the window holds focus", { isAppFocused: true }],
+    ["the platform cannot notify", { isSupported: false }],
+    ["system notifications are switched off", { systemNotifications: false }],
+  ])("raises no task request banner while %s", async (_label, options) => {
+    const { onDeliveryRefused, service, setBadgeCount, shown } = createHarness(options);
+
+    await service.showTaskRequests([
+      { body: "Please review.", requestId: "trq_1", title: "New request from Alex" },
+    ]);
+
+    expect(shown).toEqual([]);
+    expect(setBadgeCount).not.toHaveBeenCalled();
+    expect(onDeliveryRefused).not.toHaveBeenCalled();
+  });
+
+  it("mutes task request banners when requestSound is off", async () => {
+    const { service, shown } = createHarness({ requestSound: false });
+
+    await service.showTaskRequests([
+      { body: "Please review.", requestId: "trq_1", title: "New request from Alex" },
+    ]);
+
+    expect(shown[0]).toMatchObject({ playSound: false, sound: "request.wav" });
+  });
+});
+
+function taskRequest(
+  id: string,
+  overrides: Partial<TaskRequestIncoming> = {}
+): TaskRequestIncoming {
+  return {
+    content: "Please review the staging deploy.",
+    created_at: 1,
+    decline_reason: null,
+    expires_at: null,
+    id,
+    sender: {
+      avatar_id: null,
+      email: "alex@example.com",
+      id: "usr_1",
+      name: "Alex",
+    },
+    status: "pending",
+    task: null,
+    title: "Staging deploy",
+    ...overrides,
+  };
+}
+
+function taskRequestsSnapshot(
+  workspace: string | null,
+  incoming: TaskRequestIncoming[] | null
+): TaskRequestsValue {
+  return {
+    error: false,
+    grants: null,
+    incoming,
+    links: null,
+    own: null,
+    people: null,
+    received: null,
+    sent: null,
+    targets: null,
+    workspace,
+  };
+}
+
+describe("createTaskRequestNotificationTracker", () => {
+  it("ignores already-waiting requests on first read and reports newly arrived ones", () => {
+    const track = createTaskRequestNotificationTracker(() => "en");
+
+    expect(track(taskRequestsSnapshot("ws_1", [taskRequest("trq_1")]))).toEqual([]);
+    expect(
+      track(
+        taskRequestsSnapshot("ws_1", [
+          taskRequest("trq_2", { content: "x".repeat(200) }),
+          taskRequest("trq_1"),
+        ])
+      )
+    ).toEqual([
+      {
+        body: `${"x".repeat(160)}…`,
+        requestId: "trq_2",
+        title: "New request from Alex",
+      },
+    ]);
+  });
+
+  it("resets without notifying when switching workspaces", () => {
+    const track = createTaskRequestNotificationTracker(() => "zh-CN");
+
+    expect(track(taskRequestsSnapshot("ws_1", [taskRequest("trq_1")]))).toEqual([]);
+    expect(track(taskRequestsSnapshot("ws_2", [taskRequest("trq_9")]))).toEqual([]);
+    expect(
+      track(
+        taskRequestsSnapshot("ws_2", [
+          taskRequest("trq_10", { sender: null }),
+          taskRequest("trq_9"),
+        ])
+      )
+    ).toEqual([
+      {
+        body: "Please review the staging deploy.",
+        requestId: "trq_10",
+        title: "未知用户 发来新请求",
+      },
+    ]);
   });
 });

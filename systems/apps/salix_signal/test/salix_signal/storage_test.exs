@@ -5,9 +5,10 @@ defmodule SalixSignal.StorageTest do
   use SystemsClock.Case, async: false
 
   alias SalixSignal.Messaging.Inbound
-  alias SalixSignal.Storage
+  alias SalixSignal.{IMPort, Storage}
   alias SalixSignal.Storage.Cipher
-  alias SalixSignalProto.{Address, Keys, PreKeys}
+  alias SalixSignalProto.{Address, Keys, PreKeys, ServiceId}
+  alias SalixSignalProto.Group.State
   alias SalixSignalProto.Session.Record
   alias SalixStore.Repo
 
@@ -72,6 +73,41 @@ defmodule SalixSignal.StorageTest do
                identities: %{aci: Keys.ec_keypair(), pni: nil},
                registration_ids: %{aci: 1, pni: 0}
              })
+  end
+
+  test "coverage reads a bound group outside the latest 500 rows", %{id: id, keys: keys} do
+    {:ok, %{epoch: epoch}} = Storage.claim(id, node())
+    {:ok, own_aci} = ServiceId.aci_from_string(@aci)
+    bound_id = <<1::256>>
+    nonmember_id = <<2::256>>
+    absent_id = <<0::256>>
+    group = %{state: %State{title: "Bound", members: [%{service_id: {:aci, own_aci}}]}}
+    other = %{state: %State{}}
+
+    assert :ok =
+             Storage.commit(id, epoch, [
+               {:put_group, bound_id, group}
+               | Enum.map(2..502, &{:put_group, <<&1::256>>, other})
+             ])
+
+    index = Cipher.index(keys, :signal_groups, id, bound_id)
+
+    Repo.query!(
+      "UPDATE signal_groups SET updated_at = updated_at - interval '1 day' WHERE account_id = $1 AND group_index = $2",
+      [Ecto.UUID.dump!(id), index]
+    )
+
+    refute group in Storage.groups(id)
+    bound_peer = IMPort.group_peer(bound_id)
+
+    assert {:ok, [%{"peer" => ^bound_peer, "title" => "Bound"}]} =
+             IMPort.group_memberships(
+               id,
+               Enum.map([absent_id, nonmember_id, bound_id], &IMPort.group_peer/1)
+             )
+
+    assert :ok = Storage.commit(id, epoch, [{:put_group, bound_id, %{state: nil}}])
+    assert {:error, :group_state_unavailable} = IMPort.group_memberships(id, [bound_peer])
   end
 
   test "a newer claim fences every write of the earlier owner", %{id: id} do

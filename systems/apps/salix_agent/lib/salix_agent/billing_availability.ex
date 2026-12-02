@@ -16,14 +16,19 @@ defmodule SalixAgent.BillingAvailability do
         Map.get(decision, :exhaustion_scope) || Map.get(decision, "exhaustion_scope")
       )
 
+    billing_account_id = billing_account_id_from_decision(decision)
+    settlement = settlement_condition(decision)
+
     workspace_id =
       Map.get(decision, :workspace_id) || Map.get(decision, "workspace_id") ||
-        workspace_id_from_billing_account(decision)
+        workspace_id_from_billing_account(billing_account_id)
 
     funding =
       %{}
       |> put_optional("exhaustion_scope", exhaustion_scope)
       |> put_optional("workspace_id", workspace_id)
+      |> put_optional("billing_account_id", billing_account_id)
+      |> put_optional("settlement", settlement)
 
     %{
       "error_class" => "billing_unavailable",
@@ -52,18 +57,36 @@ defmodule SalixAgent.BillingAvailability do
   defp normalize_scope(scope) when is_binary(scope) and scope != "", do: scope
   defp normalize_scope(_), do: nil
 
-  defp workspace_id_from_billing_account(decision) do
+  defp billing_account_id_from_decision(decision) do
     row_ctx = Map.get(decision, :row_context) || Map.get(decision, "row_context")
 
-    ba_id =
-      Map.get(decision, :billing_account_id) || Map.get(decision, "billing_account_id") ||
-        (is_map(row_ctx) && Map.get(row_ctx, "billing_account_id"))
-
-    case ba_id do
-      "ba_team_ws_" <> ws_id when ws_id != "" -> ws_id
+    case Map.get(decision, :billing_account_id) || Map.get(decision, "billing_account_id") ||
+           (is_map(row_ctx) && Map.get(row_ctx, "billing_account_id")) do
+      ba_id when is_binary(ba_id) and ba_id != "" -> ba_id
       _ -> nil
     end
   end
+
+  defp workspace_id_from_billing_account("ba_team_ws_" <> ws_id) when ws_id != "", do: ws_id
+  defp workspace_id_from_billing_account(_ba_id), do: nil
+
+  defp settlement_condition(decision) do
+    case Map.fetch(decision, :settlement) do
+      {:ok, value} ->
+        normalize_settlement(value)
+
+      :error ->
+        case Map.fetch(decision, "settlement") do
+          {:ok, value} -> normalize_settlement(value)
+          :error -> nil
+        end
+    end
+  end
+
+  defp normalize_settlement(value) when value in ["deduct", "record"], do: value
+  defp normalize_settlement(value) when value in [:deduct, :record], do: Atom.to_string(value)
+  defp normalize_settlement(value) when value in [nil, "default", :default], do: "default"
+  defp normalize_settlement(_value), do: nil
 
   defp put_optional(map, _key, nil), do: map
   defp put_optional(map, _key, ""), do: map
@@ -71,6 +94,9 @@ defmodule SalixAgent.BillingAvailability do
 
   defp message("insufficient_credits", true, _scope),
     do: "You've reached the preview limit — create a free Comma account to keep chatting."
+
+  defp message("insufficient_credits", _guest?, "org_spend_cap_exceeded"),
+    do: "Organization spend limit reached. Contact your organization admin."
 
   defp message("insufficient_credits", _guest?, "team_member_cap"),
     do:

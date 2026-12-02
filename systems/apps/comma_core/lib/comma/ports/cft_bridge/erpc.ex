@@ -14,6 +14,9 @@ defmodule Comma.Ports.CftBridge.Erpc do
   @behaviour Comma.Ports.CftBridge
 
   @target_mod :"Elixir.BridgeForTeams.TeamWorkspaceBridge"
+  # The personal link and handoff reads (`BridgeForTeams.PersonalBridge`). A
+  # BridgeForTeams without it answers `{:error, :bft_subsystem_unavailable}`.
+  @personal_mod :"Elixir.BridgeForTeams.PersonalBridge"
   @bft_repo :"Elixir.BridgeForTeams.Repo"
   @default_timeout 15_000
   @probe_timeout 1_500
@@ -43,12 +46,20 @@ defmodule Comma.Ports.CftBridge.Erpc do
     do: rpc(:notify_member_account_deleted, [params])
 
   @impl true
-  def resolve_member_binding(params),
-    do: rpc(:resolve_member_binding, [params])
+  def resolve_verified_member_binding(params),
+    do: rpc(:resolve_verified_member_binding, [params])
 
   @impl true
   def verify_receipt_delivery(params),
     do: rpc(:verify_receipt_delivery, [params])
+
+  @impl true
+  def verify_provider_link(params),
+    do: rpc(:verify_provider_link, [params])
+
+  @impl true
+  def record_provider_link_confirmed(params),
+    do: rpc(:record_provider_link_confirmed, [params])
 
   @impl true
   def list_active_org_bindings(org_id),
@@ -130,31 +141,86 @@ defmodule Comma.Ports.CftBridge.Erpc do
   def get_org_icon(org_id),
     do: rpc(:get_org_icon, [org_id])
 
-  defp rpc(fun, args) do
+  @impl true
+  def start_personal_link(params), do: rpc(@personal_mod, :start_personal_link, [params])
+
+  @impl true
+  def complete_personal_link(params), do: rpc(@personal_mod, :complete_personal_link, [params])
+
+  @impl true
+  def unlink_personal_link(params), do: rpc(@personal_mod, :unlink_personal_link, [params])
+
+  @impl true
+  def list_personal_links(comma_user_id),
+    do: rpc(@personal_mod, :list_personal_links, [comma_user_id])
+
+  @impl true
+  def erase_personal_links(comma_user_id),
+    do: rpc(@personal_mod, :erase_personal_links, [comma_user_id])
+
+  @impl true
+  def resolve_personal_sender(params),
+    do: rpc(@personal_mod, :resolve_personal_sender, [params])
+
+  @impl true
+  def personal_member_context(org_id, bft_user_id),
+    do: rpc(@personal_mod, :personal_member_context, [org_id, bft_user_id])
+
+  @impl true
+  def verify_personal_recipient(params),
+    do: rpc(@personal_mod, :verify_personal_recipient, [params])
+
+  @impl true
+  def personal_project_role(org_id, project_id, bft_user_id),
+    do: rpc(@personal_mod, :personal_project_role, [org_id, project_id, bft_user_id])
+
+  @impl true
+  def personal_conversation_audience(org_id, params),
+    do: rpc(@personal_mod, :personal_conversation_audience, [org_id, params])
+
+  @impl true
+  def list_personal_dispatch_targets(comma_user_id),
+    do: rpc(@personal_mod, :list_personal_dispatch_targets, [comma_user_id])
+
+  @impl true
+  def verify_swarm_task_request(request, purpose),
+    do: rpc(BridgeForTeams.SwarmTaskRequests, :verify, [request, purpose])
+
+  @impl true
+  def dispatch_swarm_task_request(request),
+    do: rpc(BridgeForTeams.SwarmTaskRequests, :dispatch, [request])
+
+  @impl true
+  def lookup_swarm_task_request(request),
+    do: rpc(BridgeForTeams.SwarmTaskRequests, :lookup, [request])
+
+  defp rpc(fun, args), do: rpc(@target_mod, fun, args)
+
+  defp rpc(mod, fun, args) do
     total_timeout =
       SystemsRuntime.get_env(:comma_core, :cft_bridge_rpc_timeout_ms, @default_timeout)
 
     deadline_ms = SystemsClock.monotonic_time(:millisecond) + max(total_timeout, 1)
 
     cond do
-      local_bft_available?(fun, length(args)) ->
-        call_local(fun, args, deadline_ms)
+      local_bft_available?(mod, fun, length(args)) ->
+        call_local(mod, fun, args, deadline_ms)
 
       peer = pick_bft_node(deadline_ms) ->
-        call_peer(peer, fun, args, deadline_ms)
+        call_peer(peer, mod, fun, args, deadline_ms)
 
       true ->
         {:error, :bft_subsystem_unavailable}
     end
   end
 
-  defp local_bft_available?(fun, arity) do
+  defp local_bft_available?(mod, fun, arity) do
     SystemsRuntime.Proc.whereis(@bft_repo) != nil and
-      Code.ensure_loaded?(@target_mod) and
-      function_exported?(@target_mod, fun, arity)
+      Code.ensure_loaded?(mod) and
+      function_exported?(mod, fun, arity)
   end
 
-  defp call_local(fun, args, deadline_ms) do
+  defp call_local(mod, fun, args, deadline_ms) do
     remaining = deadline_ms - SystemsClock.monotonic_time(:millisecond)
 
     if remaining <= 0 do
@@ -164,7 +230,7 @@ defmodule Comma.Ports.CftBridge.Erpc do
         pid when is_pid(pid) ->
           task =
             SystemsRuntime.TaskSupervisor.async_nolink(Comma.TaskSupervisor, fn ->
-              apply(@target_mod, fun, args)
+              apply(mod, fun, args)
             end)
 
           case SystemsClock.yield(task, remaining) || Task.shutdown(task, :brutal_kill) do
@@ -206,14 +272,14 @@ defmodule Comma.Ports.CftBridge.Erpc do
     end)
   end
 
-  defp call_peer(node, fun, args, deadline_ms) do
+  defp call_peer(node, mod, fun, args, deadline_ms) do
     remaining = deadline_ms - SystemsClock.monotonic_time(:millisecond)
 
     if remaining <= 0 do
       {:error, :bft_subsystem_unavailable}
     else
       try do
-        :erpc.call(node, @target_mod, fun, args, remaining)
+        :erpc.call(node, mod, fun, args, remaining)
       rescue
         _ -> {:error, :bft_subsystem_unavailable}
       catch

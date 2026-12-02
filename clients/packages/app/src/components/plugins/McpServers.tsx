@@ -52,9 +52,9 @@ export function McpServers({ workspace }: { workspace: string }) {
       case "connected":
         return messages.plugins_mcp_status_connected({ count: server.tools });
       case "needs_authorization":
-        return messages.plugins_mcp_status_needs_authorization();
+        return messages.team_settings_mcp_needs_authorization();
       case "failed":
-        return messages.plugins_mcp_status_failed();
+        return messages.team_settings_mcp_failed();
     }
   };
 
@@ -104,7 +104,7 @@ export function McpServers({ workspace }: { workspace: string }) {
                       </Button>
                     )}
                     <Button
-                      aria-label={messages.plugins_mcp_remove_named({
+                      aria-label={messages.plugins_mcp_disconnect_named({
                         name: server.name,
                       })}
                       className="h-7 px-lg py-xs"
@@ -113,7 +113,7 @@ export function McpServers({ workspace }: { workspace: string }) {
                       onPress={() => remove(server)}
                       size="sm"
                     >
-                      {messages.plugins_mcp_remove()}
+                      {messages.team_settings_mcp_disconnect()}
                     </Button>
                   </span>
                 }
@@ -139,6 +139,7 @@ export function AddMcpServerDialog({
   organization?: {
     title: string;
     description: string;
+    submitLabel: string;
     errorMessage(reason: unknown): string | undefined;
   };
 }) {
@@ -165,7 +166,7 @@ export function AddMcpServerDialog({
     <McpServerFormDialog
       title={organization?.title ?? messages.plugins_mcp_add()}
       description={organization?.description ?? messages.plugins_mcp_add_description()}
-      submitLabel={organization?.title ?? messages.plugins_mcp_connect()}
+      submitLabel={organization?.submitLabel ?? messages.plugins_mcp_connect()}
       pendingLabel={messages.plugins_mcp_connecting()}
       onClose={onClose}
       onSave={async ({ name, url }) => {

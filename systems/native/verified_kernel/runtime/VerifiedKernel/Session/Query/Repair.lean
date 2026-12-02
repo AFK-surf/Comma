@@ -129,13 +129,25 @@ def presentString (value : Term) : Term :=
 @[inline] def stringValue (value : Term) (key : String) : KernelM Term :=
   stringChars (policyValue value key)
 
-private def scheduledPrefix : ByteArray := "scheduled-task-safe-failure:".toUTF8
+/-- The prefix of the request id of a scheduled-Task failure call. An earlier runtime gave the
+call its request id as its id, and stored transcripts keep those ids. -/
+private def scheduledRequestPrefix : ByteArray := "scheduled-task-safe-failure:".toUTF8
+
+private def scheduledCallPrefix : ByteArray := "sched_fail_".toUTF8
+
+/-- The id of the scheduled-Task failure call with this request id: 33 characters of
+`[A-Za-z0-9_-]`. The request id has 66 characters and a `:`. OpenAI Responses refuses a call
+id over 64 characters. Public error reports give a limit of 40 for OpenAI Chat Completions and
+only these characters for an Anthropic `tool_use` id. -/
+def scheduledCallIdFor (requestId : ByteArray) : Term :=
+  .binary (scheduledCallPrefix ++
+    ((ByteDigest.base64Url (ByteDigest.sha256Bytes requestId).toList).take 22).toByteArray)
 
 /-- `VisibleReplyPolicy.scheduled_task_failure_call_id?/1`. -/
 def scheduledCallId (value : Term) : Bool :=
   match value with
-  | .binary raw =>
-    raw.size ≥ scheduledPrefix.size && raw.extract 0 scheduledPrefix.size == scheduledPrefix
+  | .binary raw => [scheduledCallPrefix, scheduledRequestPrefix].any fun known =>
+    raw.size ≥ known.size && raw.extract 0 known.size == known
   | _ => false
 
 /-- `VisibleReplyPolicy.pending_result?/1`. -/

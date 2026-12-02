@@ -14,6 +14,7 @@ import {
   locationUsageDescription,
   microphoneUsageDescription,
   notificationSoundPath,
+  requestSoundPath,
   prepareDevElectronBundle,
 } from "./scripts/dev-electron-bundle";
 import { appLocalizationsHook } from "./scripts/app-localizations";
@@ -199,6 +200,7 @@ const config: ForgeConfig = {
       "dist/native",
       channelIconPngPath,
       notificationSoundPath,
+      requestSoundPath,
       ...statusTrayIconPaths,
     ],
     afterCopyExtraResources: [

@@ -322,6 +322,19 @@ defmodule BridgeForTeams.Memberships do
     |> Repo.aggregate(:count, :id)
   end
 
+  @doc "List the email addresses of active organization owners and admins."
+  def org_admin_emails(org_id) do
+    from(m in OrgMembership,
+      join: u in assoc(m, :user),
+      where:
+        m.org_id == ^org_id and m.role in ["owner", "admin"] and u.status == "active" and
+          not is_nil(u.email) and u.email != "",
+      distinct: true,
+      select: u.email
+    )
+    |> Repo.all()
+  end
+
   @doc "Return the email of an active org owner in one indexed query, or nil."
   @spec first_owner_email(Ecto.UUID.t()) :: String.t() | nil
   def first_owner_email(org_id) do

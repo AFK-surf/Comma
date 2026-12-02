@@ -131,6 +131,7 @@ defmodule Salix.Bindings.DailyBriefJevRecallTest do
     messages = [
       %{
         channel_id: "C_ENG",
+        channel_name: "engineering",
         ts: "100.1",
         text: "Release freeze starts at 18:00",
         actor_label: "Alice"
@@ -162,6 +163,7 @@ defmodule Salix.Bindings.DailyBriefJevRecallTest do
     assert byte_size(raw2) < 12 * 1024
     assert map_size(body1["questions"]) == 8
     assert map_size(body2["questions"]) == 2
+    assert hd(body1["state"]["messages"])["channel"] == "engineering"
 
     assert scores[{"C_ENG", "100.1"}] == 6200
     assert scores[{"C_OPS", "200.1"}] == 4100

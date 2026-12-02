@@ -584,6 +584,69 @@ defmodule CommaWeb.CollaborationGuestTest do
     assert bob_after.body["error"] == "guest_session_revoked"
   end
 
+  test "cancelling a collaborative task expires unanswered guest invite while keeping active guest access" do
+    host = person("cancel-guest-host", workspace: true)
+    start = "/v1/comma/workspaces/#{host.workspace["id"]}/collaborations"
+
+    %{"task" => %{"id" => task_id, "group_id" => group_id}} =
+      req(host, :post, start,
+        json: %{
+          "people" => [],
+          "emails" => ["pending-guest@example.com", "active-guest@example.com"],
+          "content" => "Review launch notes",
+          "client_request_id" => "req-cancel-guest"
+        }
+      )
+      |> expect_status(201)
+
+    pending_row =
+      Repo.get_by!(TaskCollaborator,
+        conversation_id: task_id,
+        invited_email: "pending-guest@example.com"
+      )
+
+    active_row =
+      Repo.get_by!(TaskCollaborator,
+        conversation_id: task_id,
+        invited_email: "active-guest@example.com"
+      )
+
+    # Active guest joins before host cancels.
+    %{"challenge_id" => challenge_id, "debug_code" => code} =
+      public_req(
+        :post,
+        "/v1/comma/public/collaborations/invites/#{active_row.invite_token}/otp/request",
+        json: %{"email" => "active-guest@example.com"}
+      )
+      |> expect_status(200)
+
+    %{"token" => guest_token} =
+      public_req(
+        :post,
+        "/v1/comma/public/collaborations/invites/#{active_row.invite_token}/otp/verify",
+        json: %{"challenge_id" => challenge_id, "code" => code, "name" => "Active Guest"}
+      )
+      |> expect_status(200)
+
+    # Host cancels the task.
+    host_task = "/v1/comma/groups/#{group_id}/conversations/#{task_id}"
+    %{"updated_at" => cancel_version} = req(host, :get, host_task) |> expect_status(200)
+
+    req(host, :post, "#{host_task}/status",
+      json: %{"status" => "cancelled", "expected_updated_at" => cancel_version}
+    )
+    |> expect_status(200)
+
+    # Unanswered guest invite now returns 410 invite_expired.
+    gone = public_req(:get, "/v1/comma/public/collaborations/invites/#{pending_row.invite_token}")
+    assert gone.status == 410
+    assert gone.body["error"] == "invite_expired"
+
+    # Already-active guest can still read the cancelled task.
+    guest_req(guest_token, :get, "/v1/comma/public/collaborations/task")
+    |> expect_status(200)
+  end
+
   test "expired invite returns 410, manual resend rotates token and counts toward 20/24h cap" do
     host = person("resend-host", workspace: true)
     start = "/v1/comma/workspaces/#{host.workspace["id"]}/collaborations"

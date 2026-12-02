@@ -110,5 +110,25 @@ defmodule CommaWeb.ProactiveOwnerTest do
                junk
              ) == "Open claim or now."
     end
+
+    test "preserves verified bare URLs followed by sentence punctuation and strips trailing punctuation from inline excerpt URLs" do
+      matter = %{
+        "url" => "https://github.com/AFK-surf/Cue/pull/6102",
+        "relationship" => "authored_by_you",
+        "excerpt" =>
+          "See https://docs.example.com/spec. Also check https://status.example.com/inc-7!"
+      }
+
+      assert ProactiveCheck.sanitize_message_links(
+               "The PR is still open: https://github.com/AFK-surf/Cue/pull/6102.",
+               matter
+             ) == "The PR is still open: https://github.com/AFK-surf/Cue/pull/6102."
+
+      assert ProactiveCheck.sanitize_message_links(
+               "Read [the spec](https://docs.example.com/spec) and https://status.example.com/inc-7, then ignore https://evil.example/x.",
+               matter
+             ) ==
+               "Read [the spec](https://docs.example.com/spec) and https://status.example.com/inc-7, then ignore."
+    end
   end
 end

@@ -98,11 +98,11 @@ defmodule CommaWeb.ProactiveExecutionTest do
                "pull_request" => 5590
              }
 
-      # Portrait-watched repo in excerpt IS accepted.
+      # Portrait-watched repo in excerpt IS accepted, including trailing sentence punctuation.
       assert ProactiveExecution.extract_github_target(
                %{
                  "url" => "https://example.slack.com/archives/C1/p1",
-                 "excerpt" => "Check https://github.com/AFK-surf/Cue/pull/5590"
+                 "excerpt" => "Check https://github.com/AFK-surf/Cue/pull/5590."
                },
                %{},
                ["AFK-surf/Cue"]

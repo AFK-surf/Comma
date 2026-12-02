@@ -76,7 +76,7 @@ defmodule SalixIM.TaskConversationInput do
                task_conversation(
                  group_id,
                  conversation_id,
-                 attrs["title"],
+                 resolve_task_title(attrs["title"], content),
                  worker,
                  schedule,
                  now,
@@ -1408,6 +1408,66 @@ defmodule SalixIM.TaskConversationInput do
           {:error, :not_found} -> error
           read_error -> read_error
         end
+    end
+  end
+
+  @fallback_title_max_chars 60
+
+  @doc false
+  def resolve_task_title(title, content) do
+    case trim(title) do
+      "" -> derive_title_from_content(content)
+      explicit -> explicit
+    end
+  end
+
+  defp derive_title_from_content(content) do
+    lines =
+      content
+      |> trim()
+      |> String.split(~r/\R/u)
+      |> Enum.map(&clean_title_line/1)
+      |> Enum.reject(&(&1 == ""))
+
+    chosen =
+      Enum.find(lines, fn line -> not Regex.match?(~r/^https?:\/\/\S+$/i, line) end) ||
+        List.first(lines) || ""
+
+    truncate_title(chosen, @fallback_title_max_chars)
+  end
+
+  defp clean_title_line(line) do
+    line
+    |> String.replace(~r/^\s*(?:(?:#+|[>*\-•]+)\s+|\d+[.)]\s+)+/u, "")
+    |> String.replace(~r/\s+/u, " ")
+    |> String.trim()
+  end
+
+  defp truncate_title(text, max_chars) do
+    if String.length(text) <= max_chars do
+      text
+    else
+      slice = String.slice(text, 0, max_chars)
+
+      trimmed =
+        if String.match?(slice, ~r/[A-Za-z0-9]$/u) and
+             String.match?(String.slice(text, max_chars, 1), ~r/[A-Za-z0-9]/u) do
+          case Regex.run(~r/^(.*\s)\S+$/u, slice) do
+            [_, prefix] when byte_size(prefix) > 0 ->
+              candidate = String.trim_trailing(prefix)
+
+              if String.length(candidate) >= div(max_chars, 2),
+                do: candidate,
+                else: String.trim_trailing(slice)
+
+            _ ->
+              String.trim_trailing(slice)
+          end
+        else
+          String.trim_trailing(slice)
+        end
+
+      trimmed <> "…"
     end
   end
 

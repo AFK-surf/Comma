@@ -1,7 +1,9 @@
 import { Header, MenuSection } from "react-aria-components";
 import { LoadingIndicator } from "../LoadingIndicator";
 import {
+  createContext,
   memo,
+  useContext,
   useEffect,
   useId,
   useMemo,
@@ -77,6 +79,8 @@ export type SettingsControl =
         label: string;
         tone?: "default" | "destructive";
         disabled?: boolean;
+        /** Items of one group share it; a separator falls where the group changes. */
+        group?: string;
         onPress: () => void;
       }[];
     }
@@ -248,6 +252,8 @@ export interface SettingsPanelProps {
   titleAction?: ReactNode;
   emptyTitle?: string;
   emptyDescription?: string;
+  /** Compact buttons (Drive's Transfer size) and statuses as coloured text. */
+  compact?: boolean;
 }
 
 const defaultSections: SettingsPanelSection[] = [
@@ -297,6 +303,22 @@ const defaultSections: SettingsPanelSection[] = [
  */
 const settingsButtonClassName = selectRowHeightClassName.sm;
 
+/**
+ * The compact button Drive's Transfer and the Devices pages use (`size="sm"`): 28px tall with 12px text. A
+ * `compact` panel gives every labelled button of its rows this size.
+ */
+export const settingsCompactButtonClassName = "h-auto px-lg py-xs text-xs";
+
+/**
+ * A compact panel: its buttons take the compact size and a row's status reads as coloured text, without a dot.
+ */
+const SettingsCompactContext = createContext(false);
+
+const useSettingsButtonClassName = () =>
+  useContext(SettingsCompactContext)
+    ? settingsCompactButtonClassName
+    : settingsButtonClassName;
+
 /** A settings row's control, for a surface that lays its own rows out (Devices). */
 export const SettingsControlView = ({
   control,
@@ -309,6 +331,7 @@ export const SettingsControlView = ({
   fullWidth?: boolean;
 }) => {
   const controlId = useId();
+  const buttonClassName = useSettingsButtonClassName();
   if (!control) return null;
 
   if (control.type === "menu") {
@@ -325,7 +348,7 @@ export const SettingsControlView = ({
           />
         ) : (
           <Button
-            className={settingsButtonClassName}
+            className={buttonClassName}
             hierarchy="secondary-gray"
             size="sm"
             {...definedProps({ disabled: control.disabled })}
@@ -335,16 +358,22 @@ export const SettingsControlView = ({
         )}
         <MenuPopover placement="bottom end">
           <Menu aria-label={`${label} ${control.label}`}>
-            {control.items.map((item) => (
-              <MenuItem
-                key={item.id}
-                id={item.id}
-                onAction={item.onPress}
-                {...definedProps({ tone: item.tone, isDisabled: item.disabled })}
-              >
-                {item.label}
-              </MenuItem>
-            ))}
+            {control.items.flatMap((item, index) => {
+              const previous = control.items[index - 1];
+              const entry = (
+                <MenuItem
+                  key={item.id}
+                  id={item.id}
+                  onAction={item.onPress}
+                  {...definedProps({ tone: item.tone, isDisabled: item.disabled })}
+                >
+                  {item.label}
+                </MenuItem>
+              );
+              return previous && previous.group !== item.group
+                ? [<MenuSeparator key={`${item.id}.separator`} />, entry]
+                : [entry];
+            })}
           </Menu>
         </MenuPopover>
       </MenuTrigger>
@@ -542,7 +571,9 @@ export const SettingsControlView = ({
           <Button
             aria-pressed={item.id === selected}
             className={cx(
-              "min-h-9 px-lg",
+              buttonClassName === settingsCompactButtonClassName
+                ? settingsCompactButtonClassName
+                : "min-h-9 px-lg",
               item.id === selected && "bg-sidebar-bg-item"
             )}
             hierarchy="tertiary-gray"
@@ -562,7 +593,7 @@ export const SettingsControlView = ({
     return (
       <Button
         // A quiet button is a link, with no box to line up.
-        {...(control.tone === "quiet" ? {} : { className: settingsButtonClassName })}
+        {...(control.tone === "quiet" ? {} : { className: buttonClassName })}
         hierarchy={
           control.tone === "danger"
             ? "destructive"
@@ -677,6 +708,7 @@ const SettingsRowView = ({
   active: boolean;
   item: SettingsPanelItem;
 }) => {
+  const compact = useContext(SettingsCompactContext);
   const field = item.layout === "field";
   const stacked = item.layout === "stack" || field;
   const hasContent = item.content !== undefined;
@@ -914,24 +946,40 @@ const SettingsRowView = ({
           data-slot="settings-control"
         >
           {item.status ? (
-            <Badge
-              className="border-0 bg-transparent p-0 font-normal text-tertiary"
-              color={item.status.color}
-              data-slot="settings-status"
-              dot
-              size="sm"
-            >
-              {item.status.loading ? (
-                <LoadingIndicator label={item.status.label} />
-              ) : (
-                item.status.label
-              )}
-            </Badge>
+            compact ? (
+              <Badge
+                className="gap-xs text-xs"
+                color={item.status.color}
+                data-slot="settings-status"
+                type="status"
+              >
+                {item.status.loading ? (
+                  <LoadingIndicator label={item.status.label} />
+                ) : null}
+                {item.status.label}
+              </Badge>
+            ) : (
+              <Badge
+                className="border-0 bg-transparent p-0 font-normal text-tertiary"
+                color={item.status.color}
+                data-slot="settings-status"
+                dot
+                size="sm"
+              >
+                {item.status.loading ? (
+                  <LoadingIndicator label={item.status.label} />
+                ) : (
+                  item.status.label
+                )}
+              </Badge>
+            )
           ) : null}
           {item.controlLeading}
           {item.action ? (
             <Button
-              className={settingsButtonClassName}
+              className={
+                compact ? settingsCompactButtonClassName : settingsButtonClassName
+              }
               hierarchy="secondary-gray"
               onPress={item.action.onPress}
               size="sm"
@@ -1036,6 +1084,7 @@ export const SettingsPanel = ({
   titleAction,
   emptyTitle = "No settings available",
   emptyDescription,
+  compact = false,
 }: SettingsPanelProps) => {
   const panelRef = useRef<HTMLDivElement>(null);
 
@@ -1065,53 +1114,55 @@ export const SettingsPanel = ({
       data-surface={surface}
       ref={panelRef}
     >
-      <ScrollArea
-        className="size-full"
-        edgeEffect="mask"
-        edgeMask={{ endSize: 96, startSize: 48 }}
-        orientation="vertical"
-        scrollbarVisibility="hover"
-        viewportClassName="size-full"
-      >
-        <div
-          // The column keeps a gutter of its own, so a card too narrow to hold
-          // its full width never runs the rows into the card's edge.
-          className="mx-auto grid w-[640px] max-w-full grid-cols-[minmax(0,1fr)_auto] items-center gap-3xl gap-x-0 px-xl py-3xl"
-          data-slot="settings-panel-content"
+      <SettingsCompactContext.Provider value={compact}>
+        <ScrollArea
+          className="size-full"
+          edgeEffect="mask"
+          edgeMask={{ endSize: 96, startSize: 48 }}
+          orientation="vertical"
+          scrollbarVisibility="hover"
+          viewportClassName="size-full"
         >
-          <h1 className="m-0 min-w-0 px-xl text-balance text-xl font-medium text-primary">
-            {title}
-          </h1>
-          {titleAction ? (
-            <div className="shrink-0 pr-xl" data-slot="settings-panel-title-action">
-              {titleAction}
-            </div>
-          ) : null}
-          {sections.length > 0 ? (
-            <div className="col-span-2 flex w-full flex-col gap-3xl">
-              {sections.map((section) => (
-                <SettingsSectionView
-                  key={section.id}
-                  section={section}
-                  {...definedProps({ activeItemId })}
-                />
-              ))}
-            </div>
-          ) : (
-            <div
-              className="col-span-2 flex min-h-48 w-full flex-col items-center justify-center gap-xs rounded-2xl border-[0.5px] border-primary bg-main-panel-item-bg px-3xl py-7xl text-center"
-              data-slot="settings-empty-state"
-            >
-              <p className="m-0 text-sm font-medium text-primary">{emptyTitle}</p>
-              {emptyDescription ? (
-                <p className="m-0 max-w-md text-sm text-quaternary">
-                  {emptyDescription}
-                </p>
-              ) : null}
-            </div>
-          )}
-        </div>
-      </ScrollArea>
+          <div
+            // The column keeps a gutter of its own, so a card too narrow to hold
+            // its full width never runs the rows into the card's edge.
+            className="mx-auto grid w-[640px] max-w-full grid-cols-[minmax(0,1fr)_auto] items-center gap-3xl gap-x-0 px-xl py-3xl"
+            data-slot="settings-panel-content"
+          >
+            <h1 className="m-0 min-w-0 px-xl text-balance text-xl font-medium text-primary">
+              {title}
+            </h1>
+            {titleAction ? (
+              <div className="shrink-0 pr-xl" data-slot="settings-panel-title-action">
+                {titleAction}
+              </div>
+            ) : null}
+            {sections.length > 0 ? (
+              <div className="col-span-2 flex w-full flex-col gap-3xl">
+                {sections.map((section) => (
+                  <SettingsSectionView
+                    key={section.id}
+                    section={section}
+                    {...definedProps({ activeItemId })}
+                  />
+                ))}
+              </div>
+            ) : (
+              <div
+                className="col-span-2 flex min-h-48 w-full flex-col items-center justify-center gap-xs rounded-2xl border-[0.5px] border-primary bg-main-panel-item-bg px-3xl py-7xl text-center"
+                data-slot="settings-empty-state"
+              >
+                <p className="m-0 text-sm font-medium text-primary">{emptyTitle}</p>
+                {emptyDescription ? (
+                  <p className="m-0 max-w-md text-sm text-quaternary">
+                    {emptyDescription}
+                  </p>
+                ) : null}
+              </div>
+            )}
+          </div>
+        </ScrollArea>
+      </SettingsCompactContext.Provider>
     </div>
   );
 };

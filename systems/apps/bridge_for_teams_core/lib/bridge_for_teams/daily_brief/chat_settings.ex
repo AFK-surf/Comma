@@ -2,12 +2,12 @@ defmodule BridgeForTeams.DailyBrief.ChatSettings do
   @moduledoc """
   Changes to the daily brief that a member asks the Swarm's bot for in Slack,
   Feishu, or Lark. Salix's Router tools `daily_brief.set_time`,
-  `daily_brief.set_channel`, `daily_brief.set_project`, and
-  `daily_brief.set_github` call this with the signed origin of the current
+  `daily_brief.set_channel`, `daily_brief.set_project`, `daily_brief.set_github`,
+  and `daily_brief.set_profile` call this with the signed origin of the current
   message, so the requester is the provider user who wrote it (a Slack user
   id, or a Feishu or Lark open id), never a name in its text. Only a bot
-  of a Swarm with daily brief settings takes the change. Channels and projects change only
-  the requester's own brief.
+  of a Swarm with daily brief settings takes the change. Channels, projects,
+  and profile settings change only the requester's own brief.
 
     * `"mine"` sets the requester's own brief time; any enabled brief member
       may. Today's brief, if sent, is not sent again.
@@ -27,6 +27,8 @@ defmodule BridgeForTeams.DailyBrief.ChatSettings do
 
   @channel_modes ~w(follow follow_with_bots ignore default)
   @project_modes ~w(add remove)
+  @profile_kinds ~w(role duty exclusion)
+  @max_profile_entries 10
 
   @spec set_time(String.t(), map(), String.t(), String.t()) :: {:ok, map()} | {:error, atom()}
   def set_time(group_id, origin, brief, time) when brief in ["mine", "team"] do
@@ -121,6 +123,93 @@ defmodule BridgeForTeams.DailyBrief.ChatSettings do
   end
 
   def set_github(_group_id, _origin, _login), do: {:error, :invalid_request}
+
+  @doc """
+  Sets, adds, or removes one entry of the requester's daily brief ownership
+  profile: `role` (one active role/title), `duty` (domains owned), or
+  `exclusion` (topics/domains not owned).
+  """
+  @spec set_profile(String.t(), map(), String.t(), String.t(), String.t()) ::
+          {:ok, map()} | {:error, atom()}
+  def set_profile(group_id, origin, kind, value, mode)
+      when kind in @profile_kinds and is_binary(value) and mode in @project_modes do
+    value = String.trim(value)
+
+    valid_value? =
+      if kind == "role" and mode == "remove",
+        do: String.length(value) <= 128,
+        else: value != "" and String.length(value) <= 128
+
+    with true <- valid_value? || {:error, :invalid_profile_entry},
+         {:ok, requester} <- requester(group_id, origin),
+         {:ok, settings} <- settings(group_id, requester),
+         {:ok, member} <- member(settings, requester),
+         :ok <- update_profile_entry(member, kind, value, mode) do
+      {:ok, current_profile(member)}
+    end
+  end
+
+  def set_profile(_group_id, _origin, _kind, _value, _mode), do: {:error, :invalid_request}
+
+  defp update_profile_entry(member, "role", value, mode) do
+    Repo.transaction(fn ->
+      Repo.delete_all(
+        from(a in DailyBriefAlias, where: a.member_id == ^member.id and a.kind == "role")
+      )
+
+      if mode == "add" do
+        case %DailyBriefAlias{}
+             |> DailyBriefAlias.changeset(%{member_id: member.id, term: value, kind: "role"})
+             |> Repo.insert() do
+          {:ok, _row} -> :ok
+          {:error, _changeset} -> Repo.rollback(:term_taken)
+        end
+      end
+    end)
+    |> case do
+      {:ok, _} -> :ok
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp update_profile_entry(member, kind, value, "add") do
+    existing_count =
+      Repo.aggregate(
+        from(a in DailyBriefAlias,
+          where:
+            a.member_id == ^member.id and a.kind == ^kind and
+              fragment("lower(?)", a.term) != ^String.downcase(value)
+        ),
+        :count,
+        :id
+      )
+
+    if existing_count >= @max_profile_entries do
+      {:error, :profile_limit_reached}
+    else
+      put_choice(member, value, [kind], kind)
+    end
+  end
+
+  defp update_profile_entry(member, kind, value, "remove"),
+    do: put_choice(member, value, [kind], nil)
+
+  defp current_profile(member) do
+    rows =
+      Repo.all(
+        from(a in DailyBriefAlias,
+          where: a.member_id == ^member.id and a.kind in ^@profile_kinds,
+          order_by: a.term,
+          select: {a.kind, a.term}
+        )
+      )
+
+    %{
+      "role" => Enum.find_value(rows, fn {k, t} -> if k == "role", do: t end),
+      "duties" => for({"duty", t} <- rows, do: t),
+      "exclusions" => for({"exclusion", t} <- rows, do: t)
+    }
+  end
 
   defp valid_login?(login) when login in [nil, ""], do: true
   defp valid_login?(login), do: login =~ ~r/\A[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\z/

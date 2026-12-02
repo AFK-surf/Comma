@@ -523,6 +523,50 @@ defmodule SalixAgent.Tools.AsyncOpsTest do
       assert Jason.decode!(page["content"])["content"] == "copied successfully"
       refute page["content"] =~ "C_OTHER"
     end
+
+    test "help tool notification keeps large tool manuals intact without 16k truncation" do
+      help_json =
+        Jason.encode!(%{
+          "name" => "im_api.internal.task.create",
+          "summary" => "Create one distinct durable Task.",
+          "manual" => "Full manual text that sorts after input_schema.",
+          "input_schema" => %{
+            "type" => "object",
+            "properties" => %{
+              "content" => %{"type" => "string", "description" => String.duplicate("a", 24_000)},
+              "title" => %{
+                "type" => "string",
+                "description" => "Short descriptive title stored on the task conversation."
+              }
+            },
+            "required" => ["content"]
+          },
+          "examples" => %{
+            "internal_llm" => %{
+              "arguments" => %{
+                "params" => %{"title" => "Short descriptive Task title", "content" => "work"}
+              }
+            }
+          }
+        })
+
+      stored = AsyncToolResults.stored_result(%{content: help_json})
+
+      # Ordinary tools still truncate >16k previews, while help delivers the full manual.
+      assert %{"result_page" => %{"truncated" => true}} =
+               AsyncToolResults.notification_result_payload(stored, "ordinary.tool")
+
+      assert %{"result" => %{"content" => delivered}} =
+               AsyncToolResults.notification_result_payload(stored, "help")
+
+      decoded = Jason.decode!(delivered)
+      assert decoded["name"] == "im_api.internal.task.create"
+      assert is_map(decoded["input_schema"]["properties"]["title"])
+      assert decoded["manual"] == "Full manual text that sorts after input_schema."
+
+      assert decoded["examples"]["internal_llm"]["arguments"]["params"]["title"] ==
+               "Short descriptive Task title"
+    end
   end
 
   describe "permission.request" do
@@ -1044,5 +1088,20 @@ defmodule SalixAgent.Tools.AsyncOpsTest do
   # the explicit wake/settle each test already performs awaits the outcome.
   defp deliver(agent, source_id, payload, opts \\ []) do
     SalixAgent.deliver(agent, payload, Keyword.put(opts, :source_message_id, source_id))
+  end
+
+  test "real internal.task.create manual fits within the help result byte cap without truncation" do
+    {:ok, %{"apis" => apis}} = SalixIM.Provider.Manuals.manual("internal")
+    op = Enum.find(apis, &(&1["name"] == "internal.task.create"))
+    assert is_map(op)
+
+    encoded = Jason.encode!(%{"ok" => true, "result" => op})
+    stored = AsyncToolResults.stored_result(%{content: encoded})
+
+    assert %{"result" => %{"content" => delivered}} =
+             AsyncToolResults.notification_result_payload(stored, "help")
+
+    assert delivered == encoded
+    assert String.contains?(delivered, "\"title\"")
   end
 end

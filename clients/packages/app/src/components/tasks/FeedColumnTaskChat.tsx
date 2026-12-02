@@ -1,5 +1,5 @@
 import { useCall } from "@comma/core-client";
-import type { ChatConversationRef } from "@comma/core/chat";
+import type { ResolvedConversationRef } from "@comma/core/chat";
 import { useCallback, useMemo } from "react";
 import { useOptionalChatSidebarActions } from "../chat-sidebar/ChatSidebarContext";
 import {
@@ -110,16 +110,16 @@ export function FeedColumnTaskChat({
   );
 
   const handleOpenConversationRef = useCallback(
-    (conversationRef: ChatConversationRef) => {
+    (conversationRef: ResolvedConversationRef) => {
       sidebarActions?.openChat(sidebarHost, {
         conversationId: conversationRef.conversationId,
-        groupId: conversationRef.groupId ?? groupId,
+        groupId: conversationRef.groupId,
         kind: "agent_task",
         title: conversationRef.title,
         workspaceId,
       });
     },
-    [groupId, sidebarActions, sidebarHost, workspaceId]
+    [sidebarActions, sidebarHost, workspaceId]
   );
 
   return (

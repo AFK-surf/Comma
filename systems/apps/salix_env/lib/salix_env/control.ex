@@ -36,7 +36,7 @@ defmodule SalixEnv.Control do
   @doc "List all stable devices visible to a tenant."
   @spec list_environments(String.t()) :: [map()]
   def list_environments(tenant_id) do
-    case Registry.list_by_tenant(tenant_id) do
+    case Registry.list_by_tenant(tenant_id, coding_sandboxes: :connected) do
       {:ok, records} -> public_environments(records)
       {:error, _} -> []
     end
@@ -46,7 +46,7 @@ defmodule SalixEnv.Control do
   @spec list_group_environments(String.t(), String.t()) :: {:ok, [map()]} | {:error, term()}
   def list_group_environments(group_id, tenant_id) do
     if Ids.valid_group_id_for_tenant?(group_id, tenant_id) do
-      case Registry.list_by_group(group_id) do
+      case Registry.list_by_group(group_id, coding_sandboxes: :connected) do
         {:ok, records} -> {:ok, public_environments(records)}
         {:error, _} = error -> error
       end
@@ -60,7 +60,12 @@ defmodule SalixEnv.Control do
           {:ok, %{records: [map()], next_cursor: String.t() | nil}} | {:error, term()}
   def page_group_environments(group_id, tenant_id, opts) do
     if Ids.valid_group_id_for_tenant?(group_id, tenant_id) do
-      case Registry.page_by_group(group_id, Keyword.put(opts, :keep, &public_environment?/1)) do
+      case Registry.page_by_group(
+             group_id,
+             opts
+             |> Keyword.put(:coding_sandboxes, :connected)
+             |> Keyword.put(:keep, &public_environment?/1)
+           ) do
         {:ok, %{records: records, next_cursor: next_cursor}} ->
           {:ok, %{records: public_environments(records), next_cursor: next_cursor}}
 
@@ -1307,7 +1312,7 @@ defmodule SalixEnv.Control do
   defp find_current_device_runtime(_tenant_id, _group_id, ""), do: {:error, :not_found}
 
   defp find_current_device_runtime(tenant_id, group_id, device_runtime_id) do
-    with {:ok, records} <- Registry.list_by_group(group_id) do
+    with {:ok, records} <- Registry.list_by_group(group_id, coding_sandboxes: :connected) do
       find_device_runtime(records, tenant_id, group_id, device_runtime_id)
     end
   end

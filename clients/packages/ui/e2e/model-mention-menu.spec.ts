@@ -64,7 +64,7 @@ test("crossing another model into the effort panel keeps the original model", as
   const choices = page.getByRole("combobox", { name: "GPT-6 Sol · Reasoning effort" });
   await expect(choices).toBeVisible();
   await page.clock.install({ time: new Date("2026-01-01T00:00:00Z") });
-  await page.clock.pauseAt(new Date("2026-01-01T00:00:00Z"));
+  await page.clock.pauseAt(new Date("2026-01-01T00:01:00Z"));
   const row = (await astra.boundingBox())!;
   const target = (await page
     .getByRole("option", { name: "high", exact: true })

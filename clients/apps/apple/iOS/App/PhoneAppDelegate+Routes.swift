@@ -99,9 +99,22 @@ extension PhoneAppDelegate {
     }
 
     func foregroundPresentation(_ route: NativeNotificationRoute) async -> UNNotificationPresentationOptions {
+        let requireMatchingWorkspace: Bool
+        let requireMatchingGroup: Bool
+        switch route.destination {
+        case .task:
+            requireMatchingWorkspace = true; requireMatchingGroup = false
+        case .router:
+            requireMatchingWorkspace = true; requireMatchingGroup = true
+        case .taskRequest, .collaborationInvite:
+            requireMatchingWorkspace = false; requireMatchingGroup = false
+        }
         guard sceneActive, !authenticationSuspended, let store, let fence = NotificationNavigationFence(store: store),
               let notifications = store.taskNotifications,
-              notifications.allowsForegroundAlert(sessionID: route.sessionID, workspaceID: route.workspaceID, groupID: route.groupID) else { return [] }
+              notifications.allowsForegroundAlert(sessionID: route.sessionID, workspaceID: route.workspaceID,
+                                                  groupID: route.groupID,
+                                                  requireMatchingWorkspace: requireMatchingWorkspace,
+                                                  requireMatchingGroup: requireMatchingGroup) else { return [] }
         let allowed: Bool
         do {
             switch route.destination {
@@ -109,10 +122,17 @@ extension PhoneAppDelegate {
                 allowed = try await store.isTask(taskID, group: route.groupID)
             case .router(let conversationID, _):
                 allowed = try await store.routerUnread(group: route.groupID).conversationID == conversationID
+            case .taskRequest:
+                allowed = store.workspaces.contains(where: { $0.id == route.workspaceID })
+            case .collaborationInvite:
+                allowed = true
             }
         } catch { return [] }
         guard allowed, sceneActive, !authenticationSuspended, fence.matches(store: store),
-              notifications.allowsForegroundAlert(sessionID: route.sessionID, workspaceID: route.workspaceID, groupID: route.groupID) else { return [] }
+              notifications.allowsForegroundAlert(sessionID: route.sessionID, workspaceID: route.workspaceID,
+                                                  groupID: route.groupID,
+                                                  requireMatchingWorkspace: requireMatchingWorkspace,
+                                                  requireMatchingGroup: requireMatchingGroup) else { return [] }
         if case .router = route.destination {
             synchronizeBadge()
             if store.router.isVisible, store.router.pane?.conversationID == route.destination.conversationID {
@@ -144,18 +164,25 @@ extension PhoneAppDelegate {
     }
 
     private func open(_ route: NativeNotificationRoute, fence: NotificationNavigationFence) async {
-        guard !authenticationSuspended, let store, fence.matches(store: store), store.session?.id == route.sessionID,
-              let workspace = store.workspaces.first(where: { $0.id == route.workspaceID && $0.groupID == route.groupID }) else { return }
+        guard !authenticationSuspended, let store, fence.matches(store: store), store.session?.id == route.sessionID else { return }
+        let targetWorkspace: Workspace?
+        if case .collaborationInvite = route.destination {
+            targetWorkspace = store.workspaces.first(where: { $0.id == route.workspaceID }) ?? store.workspace
+        } else {
+            targetWorkspace = store.workspaces.first(where: { $0.id == route.workspaceID })
+        }
+        guard let workspace = targetWorkspace else { return }
         guard sceneActive else { deferRoute(route, fence: fence); store.suspend(); return }
         if store.workspace?.id != workspace.id { await store.chooseWorkspace(workspace) }
         guard !authenticationSuspended, fence.matches(store: store), store.workspace?.id == workspace.id else { return }
         guard sceneActive else { deferRoute(route, fence: fence); store.suspend(); return }
         switch route.destination {
         case .task(let id):
-            await store.openTask(id: id)
+            await store.openTask(id: id, group: route.groupID)
             guard sceneActive else { deferRoute(route, fence: fence); store.suspend(); return }
         case .router(let conversationID, _):
-            guard let snapshot = try? await store.routerUnread(group: workspace.groupID),
+            guard workspace.groupID == route.groupID,
+                  let snapshot = try? await store.routerUnread(group: workspace.groupID),
                   !authenticationSuspended, fence.matches(store: store), snapshot.conversationID == conversationID else { return }
             guard sceneActive else { deferRoute(route, fence: fence); store.suspend(); return }
             store.revealRouter()
@@ -164,6 +191,10 @@ extension PhoneAppDelegate {
             store.router.pane?.refresh()
             guard sceneActive else { deferRoute(route, fence: fence); store.suspend(); return }
             synchronizeBadge()
+        case .taskRequest(let requestID):
+            store.revealInbox(.taskRequest(id: requestID))
+        case .collaborationInvite(let collaborationID):
+            store.revealInbox(.collaborationInvite(id: collaborationID))
         }
     }
 
@@ -199,7 +230,15 @@ struct NativeNotificationRoute: Sendable, Equatable {
     enum Destination: Sendable, Equatable {
         case task(String)
         case router(conversationID: String, messageID: String)
-        var conversationID: String { switch self { case .task(let id): id; case .router(let id, _): id } }
+        case taskRequest(String)
+        case collaborationInvite(String)
+        var conversationID: String? {
+            switch self {
+            case .task(let id): id
+            case .router(let id, _): id
+            case .taskRequest, .collaborationInvite: nil
+            }
+        }
     }
     let sessionID: String
     let workspaceID: String
@@ -212,10 +251,17 @@ struct NativeNotificationRoute: Sendable, Equatable {
         }
         guard let sessionID = identifier("session_id"), let workspaceID = identifier("workspace_id"),
               let groupID = identifier("group_id") else { return nil }
-        if info["type"] as? String == "router_message" {
+        switch info["type"] as? String {
+        case "router_message":
             guard let conversationID = identifier("conversation_id"), let messageID = identifier("message_id") else { return nil }
             destination = .router(conversationID: conversationID, messageID: messageID)
-        } else {
+        case "task_request":
+            guard let requestID = identifier("request_id") else { return nil }
+            destination = .taskRequest(requestID)
+        case "collaboration_invite":
+            guard let collaborationID = identifier("collaboration_id") else { return nil }
+            destination = .collaborationInvite(collaborationID)
+        default:
             guard let taskID = identifier("task_id") else { return nil }
             destination = .task(taskID)
         }

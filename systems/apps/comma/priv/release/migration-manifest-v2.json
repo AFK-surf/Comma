@@ -7307,6 +7307,60 @@
       ]
     },
     {
+      "id": "billing-20261202094300",
+      "owner": "billing_core",
+      "store": "postgres",
+      "version": 20261202094300,
+      "phase": "expand",
+      "source": "systems/apps/billing_core/priv/repo/migrations/20261202094300_add_credit_ledger_usage_attribution.exs",
+      "checksum": "sha256:f9f3a0f8116cdad6fe85fc3bf2433660e1cf5a4c0e9ff9046d1abe9496b0e727",
+      "execution": {
+        "transactional": false,
+        "idempotent": true,
+        "timeoutSeconds": 900
+      },
+      "postconditions": [
+        "postgres.column/credit_ledger.org_id=nullable",
+        "postgres.column/credit_ledger.group_id=nullable",
+        "postgres.column/credit_ledger.bft_user_id=nullable",
+        "postgres.index/credit_ledger_org_inserted_idx=valid",
+        "postgres.index/credit_ledger_unattributed_account_time_idx=valid"
+      ],
+      "repair": "concurrent_index_retry"
+    },
+    {
+      "id": "billing-20261202104001",
+      "owner": "billing_core",
+      "store": "postgres",
+      "version": 20261202104001,
+      "phase": "expand",
+      "source": "systems/apps/billing_core/priv/repo/migrations/20261202104001_add_org_auto_topups.exs",
+      "checksum": "sha256:bef66268e22a11aed85e4036292431538b36a8af304fdaa110fc559a78c62dc2",
+      "postconditions": [
+        "billing_core.migration-ledger/20261202104001=organization-auto-topup-jobs-and-settings-ready"
+      ]
+    },
+    {
+      "id": "billing-20261202110000",
+      "owner": "billing_core",
+      "store": "postgres",
+      "version": 20261202110000,
+      "phase": "expand",
+      "source": "systems/apps/billing_core/priv/repo/migrations/20261202110000_add_org_billing_controls.exs",
+      "checksum": "sha256:c0fb89b2e4e1362cd9a452ea49a505704516bb0a937c010b9b1d2639bdd73e68",
+      "execution": {
+        "transactional": true,
+        "idempotent": true,
+        "timeoutSeconds": 60
+      },
+      "postconditions": [
+        "postgres.column/team_workspace_pools.daily_spend_cap_credits=nullable",
+        "postgres.column/team_workspace_pools.monthly_spend_cap_credits=nullable",
+        "postgres.index/org_billing_alert_deliveries_dedup_uidx=valid",
+        "postgres.index/org_billing_alert_deliveries_org_inserted_idx=valid"
+      ]
+    },
+    {
       "id": "comma-20261130040000",
       "owner": "comma_core",
       "store": "postgres",
@@ -7404,6 +7458,227 @@
         "postgres.table/organization_drive_files=present",
         "postgres.index/organization_drive_files_pkey=valid"
       ]
+    },
+    {
+      "id": "bridge-20261201140000",
+      "owner": "bridge_for_teams",
+      "store": "postgres",
+      "version": 20261201140000,
+      "phase": "expand",
+      "source": "systems/apps/bridge_for_teams_core/priv/repo/migrations/20261201140000_add_cmft_project_runtime_and_subscription_pools.exs",
+      "postconditions": [
+        "bridge_for_teams.migration-ledger/20261201140000=applied-and-schema-ready"
+      ],
+      "checksum": "sha256:3c518ac0d3c848f31b77c9d3b81d6a0580fa09c50d0afb91a7bcefa45e21830f"
+    },
+    {
+      "id": "bridge-20261202043000",
+      "owner": "bridge_for_teams",
+      "store": "postgres",
+      "version": 20261202043000,
+      "phase": "expand",
+      "source": "systems/apps/bridge_for_teams_core/priv/repo/migrations/20261202043000_add_daily_brief_member_retry_at.exs",
+      "postconditions": [
+        "bridge_for_teams.migration-ledger/20261202043000=applied-and-schema-ready"
+      ],
+      "checksum": "sha256:8666640a470bbf0d94c3b66b6977227601b08a2abc359bd15ba147930f2eb067"
+    },
+    {
+      "id": "comma-20261201140100",
+      "owner": "comma_core",
+      "store": "postgres",
+      "version": 20261201140100,
+      "phase": "expand",
+      "source": "systems/apps/comma_core/priv/repo/migrations/20261201140100_add_cmft_admin_audit_actions.exs",
+      "postconditions": [
+        "postgres.comma_admin_audit_events.action=allows-cmft-admin-actions"
+      ],
+      "checksum": "sha256:51ded64dd1ac19e516611e9fed5d9507e096c6254b453f4aabc8ee170f91400a",
+      "execution": {
+        "transactional": false,
+        "idempotent": true
+      },
+      "repair": "retry_exact_version_idempotently"
+    },
+    {
+      "id": "comma-20261202060100",
+      "owner": "comma_core",
+      "store": "postgres",
+      "version": 20261202060100,
+      "phase": "expand",
+      "source": "systems/apps/comma_core/priv/repo/migrations/20261202060100_add_cmft_workspace_admin_audit_actions.exs",
+      "postconditions": [
+        "postgres.comma_admin_audit_events.action=allows-cmft-workspace-admin-actions"
+      ],
+      "checksum": "sha256:e6c625b12390fe24bf3ddb9d5d740855c5039c5accf432a15c22f71e164c058f",
+      "execution": {
+        "transactional": false,
+        "idempotent": true
+      },
+      "repair": "retry_exact_version_idempotently"
+    },
+    {
+      "id": "bridge-20261202050000",
+      "owner": "bridge_for_teams",
+      "store": "postgres",
+      "version": 20261202050000,
+      "source": "systems/apps/bridge_for_teams_core/priv/repo/migrations/20261202050000_daily_brief_alias_profile.exs",
+      "checksum": "sha256:8488fe3682d58554210a5f3345ec966dae642fad098357ee00918f8448c3eb55",
+      "postconditions": [
+        "bridge_for_teams.migration-ledger/20261202050000=applied-and-schema-ready"
+      ]
+    },
+    {
+      "id": "bridge-20261202060000",
+      "owner": "bridge_for_teams",
+      "store": "postgres",
+      "version": 20261202060000,
+      "phase": "expand",
+      "source": "systems/apps/bridge_for_teams_core/priv/repo/migrations/20261202060000_add_cmft_workspace_binding_and_turn_usages.exs",
+      "postconditions": [
+        "bridge_for_teams.migration-ledger/20261202060000=applied-and-schema-ready"
+      ],
+      "checksum": "sha256:b1d60e278d5cba05a4e2d60d6e915929813ca2de12c887107202b4b520e8536d"
+    },
+    {
+      "id": "bridge-20261202150000",
+      "owner": "bridge_for_teams",
+      "store": "postgres",
+      "version": 20261202150000,
+      "phase": "expand",
+      "source": "systems/apps/bridge_for_teams_core/priv/repo/migrations/20261202150000_add_org_membership_personal_link.exs",
+      "checksum": "sha256:124f8254d2df513549b51cb2def9cc0618462631ed0642e9dd646a0cb5bfb7c0",
+      "execution": {
+        "transactional": false,
+        "idempotent": true,
+        "timeoutSeconds": 900
+      },
+      "postconditions": [
+        "postgres.column/org_memberships.personal_comma_user_id=nullable",
+        "postgres.column/org_memberships.personal_link_version=not-null-default-1",
+        "postgres.column/org_memberships.personal_linked_at=nullable",
+        "postgres.column/organizations.allow_cft_to_personal=not-null-default-false",
+        "postgres.column/organizations.allow_personal_to_cft=not-null-default-false",
+        "postgres.index/org_memberships_org_personal_comma_user_uidx=valid",
+        "postgres.index/org_memberships_personal_comma_user_idx=valid"
+      ],
+      "repair": "concurrent_index_retry"
+    },
+    {
+      "id": "salix-20261202030000",
+      "owner": "salix_store",
+      "store": "postgres",
+      "version": 20261202030000,
+      "phase": "expand",
+      "source": "systems/apps/salix_store/priv/repo/migrations/20261202030000_add_workspace_id_to_salix_stillfail_stations.exs",
+      "checksum": "sha256:de0601e1efe8aed2d16ef491d0c077257bf9458dbad01c6fd0bbd8a59b874539",
+      "postconditions": [
+        "postgres.column/salix_stillfail_stations.workspace_id=present-nullable",
+        "postgres.index/salix_stillfail_stations_tenant_group_device_idx=valid",
+        "postgres.index/salix_stillfail_stations_group_workspace_uidx=valid"
+      ]
+    },
+    {
+      "id": "salix-20261202080000",
+      "owner": "salix_store",
+      "store": "postgres",
+      "version": 20261202080000,
+      "phase": "expand",
+      "source": "systems/apps/salix_store/priv/repo/migrations/20261202080000_lark_suite_triage_telegram.exs",
+      "checksum": "sha256:6f03784c068e7b2f8633b3ba4f21a7ee549d035e90ada6430d381c0cf439e649",
+      "postconditions": [
+        "postgres.constraint/lark_suite_triage_sources_provider_valid=telegram-present",
+        "postgres.constraint/lark_suite_triage_chats_provider_valid=telegram-present",
+        "postgres.constraint/lark_suite_triage_batches_provider_valid=telegram-present"
+      ]
+    },
+    {
+      "id": "salix-20261202113000",
+      "owner": "salix_store",
+      "store": "postgres",
+      "version": 20261202113000,
+      "phase": "expand",
+      "source": "systems/apps/salix_store/priv/repo/migrations/20261202113000_create_im_chat_presence.exs",
+      "checksum": "sha256:18f576759967492e2783f7ed68aa02102d6cc18e576f2058d95e94fca4fcb97b",
+      "postconditions": [
+        "postgres.table/im_chat_presence=present",
+        "postgres.table/im_chat_presence_connects=present",
+        "postgres.column/im_chat_presence_connects.config_version=not-null-default-0",
+        "postgres.column/im_chat_presence_connects.org_boundary_trusted=nullable",
+        "postgres.index/im_chat_presence_pkey=valid",
+        "postgres.index/im_chat_presence_connects_pkey=valid",
+        "postgres.index/im_chat_presence_tenant_id_group_id_index=valid",
+        "postgres.index/im_chat_presence_tenant_id_dedupe_key_index=valid",
+        "postgres.index/im_chat_presence_active_verification_index=valid",
+        "postgres.index/im_chat_presence_connects_due_at_connect_id_index=valid"
+      ],
+      "repair": "transaction_rollback_then_exact_retry"
+    },
+    {
+      "id": "comma-20261202120000",
+      "owner": "comma_core",
+      "store": "postgres",
+      "version": 20261202120000,
+      "phase": "expand",
+      "source": "systems/apps/comma_core/priv/repo/migrations/20261202120000_harden_provider_user_links.exs",
+      "checksum": "sha256:eadffaf969a18d8fb6cd81ab750771553c3d7c4f0e2ad110b81cd44b2d9cb4c4",
+      "postconditions": [
+        "postgres.column/comma_provider_user_links.confirmed_privately_at=present-nullable",
+        "postgres.column/comma_provider_user_links.delivery_mode=present-nullable",
+        "postgres.column/comma_provider_user_links.delivered_at=present-nullable",
+        "postgres.column/comma_provider_user_links.subject_group_id=present-nullable",
+        "postgres.column/comma_provider_user_links.subject_type=present-nullable",
+        "postgres.constraint/comma_provider_user_links_status_check=allows-pending-private",
+        "postgres.comma_provider_user_links.pending=link-token-cleared"
+      ]
+    },
+    {
+      "id": "salix-20261202133000",
+      "owner": "salix_store",
+      "store": "postgres",
+      "version": 20261202133000,
+      "phase": "expand",
+      "source": "systems/apps/salix_store/priv/repo/migrations/20261202133000_order_im_presence_events.exs",
+      "checksum": "sha256:00fc4c2e45d98df9bc7f4f9364d25c813ae91815a33e1d0fc5a7b23e739b916d",
+      "postconditions": [
+        "postgres.column/im_chat_presence.last_event_sequence=nullable"
+      ],
+      "repair": "transaction_rollback_then_exact_retry"
+    },
+    {
+      "id": "comma-20261202160000",
+      "owner": "comma_core",
+      "store": "postgres",
+      "version": 20261202160000,
+      "phase": "expand",
+      "source": "systems/apps/comma_core/priv/repo/migrations/20261202160000_add_task_request_cft_reply.exs",
+      "checksum": "sha256:3f38f3b09aae17960d5662d47af83d4ea1ab916f0f02b881691feed693d2e872",
+      "postconditions": [
+        "postgres.column/comma_task_requests.cft_reply_draft=present-nullable",
+        "postgres.column/comma_task_requests.cft_reply_status=present-nullable",
+        "postgres.column/comma_task_requests.cft_reply_published_content=present-nullable",
+        "postgres.column/comma_task_requests.cft_reply_published_at=present-nullable"
+      ]
+    },
+    {
+      "id": "comma-20261202170000",
+      "owner": "comma_core",
+      "store": "postgres",
+      "version": 20261202170000,
+      "phase": "expand",
+      "source": "systems/apps/comma_core/priv/repo/migrations/20261202170000_create_swarm_task_requests.exs",
+      "checksum": "sha256:3017c4378ec95f2dfb3b3ac1c1e7c052d8d814a97f5986c90d143e4f85466331",
+      "postconditions": [
+        "postgres.table/comma_swarm_task_requests=present",
+        "postgres.index/comma_swarm_task_requests_workspace_id_client_request_id_index=valid",
+        "postgres.index/comma_swarm_task_requests_task_conversation_id_index=valid",
+        "postgres.index/comma_swarm_requests_due=valid",
+        "postgres.index/comma_swarm_requests_by_workspace=valid",
+        "postgres.index/comma_swarm_requests_by_org=valid",
+        "postgres.index/comma_swarm_requests_pending=valid",
+        "postgres.constraint/comma_swarm_requests_source_check=present"
+      ],
+      "repair": "transaction_rollback_then_exact_retry"
     }
   ],
   "orderingConstraints": [
@@ -7554,6 +7829,10 @@
     {
       "before": "comma-20261001000000",
       "after": "comma-20261130040000"
+    },
+    {
+      "before": "billing-20261127000101",
+      "after": "billing-20261202104001"
     }
   ]
 }

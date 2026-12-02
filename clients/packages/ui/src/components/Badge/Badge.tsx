@@ -22,9 +22,9 @@ export const Badge = ({
 }: BadgeProps) => (
   <span
     className={cx(
-      "inline-flex items-center gap-1 whitespace-nowrap font-medium",
+      "inline-flex items-center whitespace-nowrap",
+      type !== "status" && ["gap-1 font-medium", sizeClasses[size]].join(" "),
       typeClasses[type](color),
-      sizeClasses[size],
       className
     )}
     {...rest}

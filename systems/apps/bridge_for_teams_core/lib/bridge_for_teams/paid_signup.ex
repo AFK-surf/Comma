@@ -366,7 +366,42 @@ defmodule BridgeForTeams.PaidSignup do
     end
   end
 
-  def process(%{"id" => event_id, "type" => type, "data" => %{"object" => object}} = event) do
+  @doc false
+  def prepare(event) do
+    case BridgeForTeams.OrgTopup.prepare(event) do
+      :unhandled -> BillingStripe.Events.prepare_org_topup_rights(event)
+      result -> result
+    end
+  end
+
+  def process(event) do
+    case prepare(event) do
+      :unhandled ->
+        process_teams_payment(event)
+
+      {:ok, apply_event} ->
+        case apply_event.() do
+          {:ok, %{after_commit_dispatch: dispatch} = result} ->
+            if billing_repo().in_transaction?() do
+              {:ok, result}
+            else
+              after_commit(dispatch)
+              {:ok, Map.delete(result, :after_commit_dispatch)}
+            end
+
+          result ->
+            result
+        end
+
+      {:error, _} = error ->
+        error
+    end
+  end
+
+  @doc false
+  def process_teams_payment(
+        %{"id" => event_id, "type" => type, "data" => %{"object" => object}} = event
+      ) do
     cond do
       type in [
         "charge.refunded",
@@ -405,7 +440,7 @@ defmodule BridgeForTeams.PaidSignup do
       case Ecto.Adapters.SQL.query!(
              repo,
              """
-             SELECT a.teams_subscription_required FROM billing_provider_customers p
+             SELECT a.teams_subscription_required OR a.teams_self_serve FROM billing_provider_customers p
              JOIN billing_accounts a ON a.id = p.billing_account_id
              WHERE p.provider = 'stripe' AND p.provider_customer_id = $1 AND a.surface = 'bridge'
              LIMIT 1
@@ -451,11 +486,6 @@ defmodule BridgeForTeams.PaidSignup do
                  first_recording? =
                    not stripe_invoice_recorded?(billing_repo, account, invoice["id"]),
                  {:ok, org} <- provision(org_id, account, pending),
-                 {:ok, _} <-
-                   BillingCommerce.issue_bridge_platform_unlimited(%{
-                     billing_account_id: account,
-                     organization_id: org.id
-                   }),
                  {:ok, result} <- record(org, subscription, invoice, paid, pending, event_id) do
               eligible_paid? = eligible_paid_invoice?(paid)
 
@@ -633,6 +663,9 @@ defmodule BridgeForTeams.PaidSignup do
 
     :ok
   end
+
+  def after_commit(%{kind: :org_auto_topup_failed} = dispatch),
+    do: BridgeForTeams.OrgAutoTopupWorker.after_commit(dispatch)
 
   def after_commit(_dispatch), do: :ok
 
@@ -2131,11 +2164,6 @@ defmodule BridgeForTeams.PaidSignup do
 
   defp grant_m2square_seats!(repo, locked, settlement_meta, now) do
     with {:ok, org} <- resolve_m2square_org(locked),
-         {:ok, _} <-
-           BillingCommerce.issue_bridge_platform_unlimited(%{
-             billing_account_id: locked.billing_account_id,
-             organization_id: org.id
-           }),
          {:ok, package} <-
            BillingCommerce.PackageCatalog.get_package_version(%{
              package_code: TeamsPricing.package(),
@@ -2288,7 +2316,8 @@ defmodule BridgeForTeams.PaidSignup do
                             slug: slug,
                             billing_account_id: account
                           },
-                          id: org_id
+                          id: org_id,
+                          billing_tier: :paid_teams
                         ),
                       {:ok, _} <-
                         %OrgMembership{}

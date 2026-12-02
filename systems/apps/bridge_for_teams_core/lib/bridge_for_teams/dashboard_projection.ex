@@ -306,6 +306,9 @@ defmodule BridgeForTeams.DashboardProjection do
     |> Agents.list_agents()
     |> Enum.map(fn agent -> billing_history(agent.salix_agent_id, tenant_id) end)
     |> Enum.reduce(empty_usage(), &merge_usage(&2, &1))
+    # Turns a CMFT machine ran report their raw counts instead of Salix
+    # billing entries (`BridgeForTeams.Cmft.record_turn_usage/3`).
+    |> merge_usage(BridgeForTeams.Cmft.usage_totals(project.id))
   end
 
   defp fetch_token_usage(_org, _project), do: empty_usage()

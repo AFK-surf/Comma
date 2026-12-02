@@ -473,8 +473,6 @@
     "models_dev": "openai",
     "vendor": "openai",
     "models": [
-      "gpt-5.3-codex-spark",
-      "gpt-5.5",
       "gpt-5.6-luna",
       "gpt-5.6-sol",
       "gpt-5.6-terra",
@@ -486,24 +484,6 @@
     ],
     "protocol": "responses",
     "overrides": {
-      "gpt-5.3-codex-spark": {
-        "context_tokens": 128000,
-        "efforts": [
-          "low",
-          "medium",
-          "high",
-          "xhigh"
-        ]
-      },
-      "gpt-5.5": {
-        "context_tokens": 272000,
-        "efforts": [
-          "low",
-          "medium",
-          "high",
-          "xhigh"
-        ]
-      },
       "gpt-5.6-luna": {
         "efforts": [
           "low",

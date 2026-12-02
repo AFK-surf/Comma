@@ -43,6 +43,12 @@ defmodule SalixIM.Provider.Internal do
   @station_task_list_max 500
   @station_task_query_max 200
   @station_task_attentions ~w(need done failed)
+  @compact_guest_budget 16_384 - 256
+  @compact_detail_reserve 128
+  @compact_message_fields ~w(
+    seq message_id kind actor_type agent_id user_id participant_id sender_name
+    agent_name user_name created_at updated_at reply_to_message_id mentions content platform_message
+  )
   @router_label_apis ~w(internal.label.list internal.label.assign internal.label.propose)
   @label_propose_params ~w(op payload summary)
   @add_agent_participant_api "internal.add_agent_participant"
@@ -758,12 +764,25 @@ defmodule SalixIM.Provider.Internal do
   end
 
   defp call_api(scope, "internal.read_conversation", params) do
-    case {scope.agent["role"], StationHostedTasks.parse(str(params["conversation_id"]))} do
-      {role, {station_id, thread}} when role in @station_read_roles ->
+    compact = params["compact"]
+    station_task = StationHostedTasks.parse(str(params["conversation_id"]))
+
+    case {compact, scope.agent["role"], station_task} do
+      {true, role, {_station_id, _thread}} when role in @station_read_roles ->
+        {:ok, %{"error" => %{"code" => "compact_unsupported"}}}
+
+      {true, _role, _station_task} ->
+        read_compact_conversation(scope, params)
+
+      {default, role, {station_id, thread}}
+      when default in [nil, false] and role in @station_read_roles ->
         read_station_task(scope, station_id, thread, params)
 
-      _conversation ->
+      {default, _role, _station_task} when default in [nil, false] ->
         read_conversation(scope, params)
+
+      _ ->
+        compact_invalid_arguments("compact must be a boolean")
     end
   end
 
@@ -3165,28 +3184,7 @@ defmodule SalixIM.Provider.Internal do
           {:ok, Map.put(conversation, "multi_session", true)}
 
         participants_has_more? and scope.agent_id == worker_agent_id ->
-          case SalixIM.ConversationServer.get_group_conversation_task_worker_identities(
-                 scope.group_id,
-                 conversation["conversation_id"]
-               ) do
-            {:ok, %{"workers" => workers} = roster} when is_list(workers) ->
-              owner_has_secondary? =
-                roster["has_multi_session_history"] == true or
-                  length(workers) > 1 or
-                  Enum.any?(workers, fn w ->
-                    not is_nil(SalixIM.TaskSessionSlots.normalize_target_key(w["target_key"]))
-                  end)
-
-              if owner_has_secondary?,
-                do: {:ok, Map.put(conversation, "multi_session", true)},
-                else: {:ok, conversation}
-
-            {:ok, _} ->
-              {:ok, conversation}
-
-            {:error, reason} ->
-              {:error, reason}
-          end
+          mark_multi_session_from_roster(scope, conversation)
 
         true ->
           {:ok, conversation}
@@ -3196,6 +3194,31 @@ defmodule SalixIM.Provider.Internal do
 
   defp maybe_mark_effective_multi_session(_scope, conversation, _participants, _has_more?),
     do: {:ok, conversation}
+
+  defp mark_multi_session_from_roster(scope, conversation) do
+    case SalixIM.ConversationServer.get_group_conversation_task_worker_identities(
+           scope.group_id,
+           conversation["conversation_id"]
+         ) do
+      {:ok, %{"workers" => workers} = roster} when is_list(workers) ->
+        has_secondary? =
+          roster["has_multi_session_history"] == true or
+            length(workers) > 1 or
+            Enum.any?(workers, fn worker ->
+              not is_nil(SalixIM.TaskSessionSlots.normalize_target_key(worker["target_key"]))
+            end)
+
+        if has_secondary?,
+          do: {:ok, Map.put(conversation, "multi_session", true)},
+          else: {:ok, conversation}
+
+      {:ok, _} ->
+        {:ok, conversation}
+
+      {:error, _reason} = error ->
+        error
+    end
+  end
 
   defp resolve_read_conversation_participant(scope, conversation, participants) do
     multi_session_worker_caller? =
@@ -3252,6 +3275,58 @@ defmodule SalixIM.Provider.Internal do
   end
 
   defp filter_visible_messages(messages, _conversation, _current), do: messages
+
+  defp resolve_compact_read_participant(scope, %{"kind" => "agent_task"} = conversation) do
+    conversation_id = conversation["conversation_id"]
+
+    with {:ok, conversation} <-
+           maybe_refresh_task_conversation_for_worker_read(scope, conversation, conversation_id),
+         {:ok, participants} <- compact_read_participants(scope, conversation),
+         {:ok, conversation} <- mark_compact_multi_session(scope, conversation, participants),
+         {:ok, participant} <-
+           resolve_read_conversation_participant(scope, conversation, participants) do
+      {:ok, conversation, participant}
+    end
+  end
+
+  defp resolve_compact_read_participant(_scope, conversation), do: {:ok, conversation, nil}
+
+  defp mark_compact_multi_session(
+         _scope,
+         %{"multi_session" => true} = conversation,
+         _participants
+       ),
+       do: {:ok, conversation}
+
+  defp mark_compact_multi_session(scope, conversation, [%{"role_label" => "worker"}]),
+    do: mark_multi_session_from_roster(scope, conversation)
+
+  defp mark_compact_multi_session(scope, conversation, participants),
+    do: maybe_mark_effective_multi_session(scope, conversation, participants, true)
+
+  defp compact_read_participants(%{agent_id: agent_id}, %{"task_worker_agent_id" => agent_id}),
+    do: {:ok, []}
+
+  defp compact_read_participants(scope, conversation) do
+    conversation_id = conversation["conversation_id"]
+
+    case SalixIM.ConversationServer.get_group_conversation_agent_participant_identity(
+           scope.group_id,
+           conversation_id,
+           scope.agent_id
+         ) do
+      {:ok, %{"participant_id" => participant_id}} ->
+        with {:ok, participant} <-
+               get_conversation_participant(scope.group_id, conversation_id, participant_id),
+             do: {:ok, [participant]}
+
+      {:error, :not_found} ->
+        {:ok, []}
+
+      {:error, _reason} = error ->
+        error
+    end
+  end
 
   defp prevalidate_task_create_sessions(scope, params, loop, schedule, triage) do
     has_sessions? = Map.has_key?(params, "sessions") and not is_nil(params["sessions"])
@@ -4055,6 +4130,160 @@ defmodule SalixIM.Provider.Internal do
       {:ok, result}
     end
   end
+
+  defp read_compact_conversation(scope, params) do
+    conversation_id = str(params["conversation_id"])
+
+    with {:ok, opts} <- compact_read_options(params),
+         {:ok, conversation} <- get_conversation(scope.group_id, conversation_id),
+         page =
+           Conversations.list_group_conversation_message_page(
+             scope.group_id,
+             conversation_id,
+             [require_contiguous: true] ++ opts
+           ),
+         {:ok, conversation, current} <- resolve_compact_read_participant(scope, conversation) do
+      case page do
+        {:ok, page} ->
+          visible = filter_visible_messages(page["messages"], conversation, current)
+          page = Map.put(page, "conversation_id", conversation_id)
+          direction = if Keyword.has_key?(opts, :after_seq), do: :forward, else: :tail
+          {:ok, pack_compact_page(page, visible, direction)}
+
+        {:error, {:range_gap, bounds}} ->
+          {:ok, %{"error" => %{"code" => "range_gap", "bounds" => bounds}}}
+
+        {:error, :not_found} ->
+          {:error, "conversation not found"}
+
+        {:error, reason} ->
+          {:error, control_error(reason)}
+      end
+    else
+      {:error, :invalid_compact_arguments} ->
+        compact_invalid_arguments(
+          "Use a positive tail up to #{Conversations.message_page_max_limit()}, " <>
+            "or a non-negative after_seq with an optional positive limit. Omit message_id."
+        )
+
+      {:error, reason} ->
+        {:error, control_error(reason)}
+    end
+  end
+
+  defp compact_read_options(params) do
+    max_tail = Conversations.message_page_max_limit()
+
+    case Map.take(params, ~w(tail after_seq limit message_id)) do
+      %{"tail" => tail} = options
+      when map_size(options) == 1 and is_integer(tail) and tail >= 1 and tail <= max_tail ->
+        {:ok, [limit: tail]}
+
+      %{"after_seq" => seq, "limit" => limit} = options
+      when map_size(options) == 2 and is_integer(seq) and seq >= 0 and is_integer(limit) and
+             limit > 0 ->
+        {:ok, [after_seq: seq, limit: limit]}
+
+      %{"after_seq" => seq} = options
+      when map_size(options) == 1 and is_integer(seq) and seq >= 0 ->
+        {:ok, [after_seq: seq]}
+
+      _ ->
+        {:error, :invalid_compact_arguments}
+    end
+  end
+
+  defp compact_invalid_arguments(message),
+    do: {:ok, %{"error" => %{"code" => "invalid_arguments", "message" => message}}}
+
+  defp pack_compact_page(%{"covered" => nil} = page, [], _direction), do: page
+
+  defp pack_compact_page(%{"covered" => span} = page, visible, direction) do
+    %{"first_seq" => first, "last_seq" => last} = span
+    seqs = if direction == :forward, do: first..last//1, else: last..first//-1
+    visible_by_seq = Map.new(visible, &{&1["seq"], &1})
+
+    # The Loop encodes the provider JSON again as the content string. Charge each
+    # escaped message and its separator once. Use the longest sequence number
+    # for both ends of the span and the longer spelling for both flags.
+    envelope_page = %{
+      page
+      | "messages" => [],
+        "covered" => %{span | "first_seq" => last},
+        "has_newer" => false,
+        "has_older" => false
+    }
+
+    base =
+      Jason.encode!(%{
+        "tool" => "im_api.internal.read_conversation",
+        "error" => false,
+        "content" => Jason.encode!(envelope_page)
+      })
+
+    available = @compact_guest_budget - byte_size(base) - @compact_detail_reserve
+
+    {packed, through, _remaining} =
+      Enum.reduce_while(seqs, {[], nil, available}, fn seq, {packed, through, remaining} ->
+        case Map.fetch(visible_by_seq, seq) do
+          :error ->
+            {:cont, {packed, seq, remaining}}
+
+          {:ok, message} ->
+            projected = compact_public_message(message)
+            bytes = byte_size(Jason.encode!(Jason.encode!(projected))) - 1
+
+            cond do
+              bytes <= remaining ->
+                {:cont, {[projected | packed], seq, remaining - bytes}}
+
+              bytes > available ->
+                detail = Map.take(message, ~w(seq message_id)) |> Map.put("detail_required", true)
+                {:halt, {[detail | packed], through, remaining}}
+
+              true ->
+                {:halt, {packed, through, remaining}}
+            end
+        end
+      end)
+
+    case direction do
+      :forward ->
+        %{
+          page
+          | "messages" => Enum.reverse(packed),
+            "covered" => if(through, do: %{span | "last_seq" => through}),
+            "has_newer" => page["has_newer"] or through != last
+        }
+
+      :tail ->
+        %{
+          page
+          | "messages" => packed,
+            "covered" => if(through, do: %{span | "first_seq" => through}),
+            "has_older" => page["has_older"] or through != first
+        }
+    end
+  end
+
+  defp compact_public_message(message) do
+    message
+    |> Map.take(@compact_message_fields)
+    |> Map.update("content", [], fn blocks -> Enum.map(blocks, &compact_attachment/1) end)
+    |> Map.replace_lazy("platform_message", fn platform_message ->
+      Map.replace_lazy(platform_message, "content", fn blocks ->
+        Enum.map(blocks, &compact_attachment/1)
+      end)
+    end)
+  end
+
+  defp compact_attachment(%{"type" => type} = block) when type in ~w(file image dynamic_ui) do
+    block
+    |> Map.take(~w(type mime_type size))
+    |> Map.put("file_name", ConversationAttachments.file_name(block))
+  end
+
+  defp compact_attachment(block), do: Map.delete(block, "blob_ref")
 
   # One Task's files, a name search (in one Task with conversation_id), or the
   # Group's newest files.

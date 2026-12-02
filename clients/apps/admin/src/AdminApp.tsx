@@ -6,6 +6,7 @@ import {
   ChainLinkIcon,
   ChevronDownSmallIcon,
   CubeIcon,
+  DevicesIcon,
   HomeIcon,
   SearchIcon,
   GlobeIcon,
@@ -24,6 +25,7 @@ import { AdminSessionScreen } from "./AdminSignIn";
 import { AdminAuth } from "./auth";
 import { AuditLogView } from "./AuditLogView";
 import { BillingView } from "./BillingView";
+import { CmftView } from "./CmftView";
 import { GuestModeView } from "./GuestModeView";
 import { ComputeNodesView } from "./ComputeNodesView";
 import { FreeRouterModelsView } from "./FreeRouterModelsView";
@@ -37,6 +39,7 @@ import { AdminBrowser } from "./adminBrowser";
 const sectionLabels: Record<AdminSection, () => string> = {
   audit: messages.admin_section_audit,
   billing: messages.admin_section_billing,
+  cmft: messages.admin_section_cmft,
   compute: messages.admin_section_compute,
   "free-models": messages.admin_section_free_models,
   guest: messages.admin_section_guest,
@@ -48,6 +51,7 @@ const sectionLabels: Record<AdminSection, () => string> = {
 const sectionGroups: Record<AdminSection, (() => string) | undefined> = {
   audit: messages.admin_group_records,
   billing: messages.admin_group_billing,
+  cmft: messages.admin_group_platform,
   compute: messages.admin_group_platform,
   "free-models": messages.admin_group_billing,
   guest: messages.admin_group_platform,
@@ -81,6 +85,7 @@ const navigation: ReadonlyArray<{
     items: [
       { icon: <GlobeIcon />, section: "guest" },
       { icon: <CubeIcon />, section: "compute" },
+      { icon: <DevicesIcon />, section: "cmft" },
       { icon: <ApiConnectionIcon />, section: "oauth" },
     ],
   },
@@ -314,6 +319,8 @@ function AdminSectionView({ view }: { view: SectionView }) {
       return <OAuthClientsView model={view.model} />;
     case "compute":
       return <ComputeNodesView model={view.model} />;
+    case "cmft":
+      return <CmftView model={view.model} />;
     case "billing":
       return <BillingView model={view.model} />;
     case "free-models":

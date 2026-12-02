@@ -4,11 +4,14 @@ defmodule BillingCore.Metering.PricingBackfill do
 
   Expired pending charges are marked `:expired_unpriced`. Repriced charges use
   the regular charge path, preserving idempotency and grant/balance semantics.
+  A charge whose usage ended before its SKU's charging start
+  (`BillingCore.Pricing.billable/5`) is marked `:waived_pre_pricing`, with no
+  credits, and is not replayed again.
   """
 
   require Logger
 
-  alias BillingCore.{Charges, State, Time}
+  alias BillingCore.{Charges, Pricing, State, Time}
 
   # Exponential backoff (seconds) applied to a charge that stays unpriced or
   # errors on a sweep. Index n-1 is the delay after the n-th attempt; attempts
@@ -24,7 +27,7 @@ defmodule BillingCore.Metering.PricingBackfill do
       state.pending_meter_charges
       |> Enum.reduce({[], [], []}, fn {key, pending}, {expired, active, retained} ->
         cond do
-          Map.get(pending, :status) == :expired_unpriced ->
+          Map.get(pending, :status) in [:expired_unpriced, :waived_pre_pricing] ->
             {expired, active, [{key, pending} | retained]}
 
           Time.after?(now, Map.fetch!(pending, :expires_at)) ->
@@ -42,18 +45,32 @@ defmodule BillingCore.Metering.PricingBackfill do
 
     state = %{state | pending_meter_charges: Map.new(active ++ retained)}
 
-    {charged, still_pending, state} =
+    {charged, still_pending, waived, state} =
       active
-      |> Enum.map(fn {_key, pending} -> pending end)
-      |> Enum.reduce({[], [], state}, fn pending, {charged, still_pending, acc_state} ->
-        event = Map.put(pending, :state, acc_state)
+      |> Enum.reduce({[], [], [], state}, fn {key, pending},
+                                             {charged, still_pending, waived, acc_state} ->
+        event = pending_event(pending, %{state: acc_state})
 
         case Charges.charge_meter_event(event) do
+          {:ok, %{status: :waived_pre_pricing}, next_state} ->
+            waived_pending =
+              pending
+              |> Map.put(:status, :waived_pre_pricing)
+              |> Map.put(:pricing_status, :waived_pre_pricing)
+
+            next_state = %{
+              next_state
+              | pending_meter_charges:
+                  Map.put(next_state.pending_meter_charges, key, waived_pending)
+            }
+
+            {charged, still_pending, [waived_pending | waived], next_state}
+
           {:ok, charge, next_state} ->
-            {[charge | charged], still_pending, next_state}
+            {[charge | charged], still_pending, waived, next_state}
 
           {:pending, pending_charge, next_state} ->
-            {charged, [pending_charge | still_pending], next_state}
+            {charged, [pending_charge | still_pending], waived, next_state}
         end
       end)
 
@@ -61,9 +78,11 @@ defmodule BillingCore.Metering.PricingBackfill do
       charged_count: length(charged),
       pending_count: length(still_pending),
       expired_count: length(expired),
+      waived_count: length(waived),
       charged: Enum.reverse(charged),
       pending: Enum.reverse(still_pending),
-      expired: Enum.reverse(expired)
+      expired: Enum.reverse(expired),
+      waived: Enum.reverse(waived)
     }
 
     {:ok, summary, state}
@@ -87,6 +106,7 @@ defmodule BillingCore.Metering.PricingBackfill do
         still_pending: [],
         backed_off: 0,
         failed: 0,
+        waived: 0,
         ensured: %{},
         unpriced: %{},
         failed_reasons: %{}
@@ -101,6 +121,7 @@ defmodule BillingCore.Metering.PricingBackfill do
         charged_count: length(acc.charged),
         pending_count: length(acc.still_pending),
         expired_count: expired_count,
+        waived_count: acc.waived,
         selected_count: length(active),
         backed_off_count: acc.backed_off,
         failed_count: acc.failed,
@@ -121,18 +142,9 @@ defmodule BillingCore.Metering.PricingBackfill do
   # so it cannot hold back every row claimed after it.
   defp replay_one(repo, sql, attrs, now, pending, acc) do
     event =
-      pending.meter_snapshot
-      |> decode_snapshot()
-      |> atomize_known()
-      |> Map.merge(%{
+      pending_event(pending, %{
         repo: repo,
         sql_runner: sql,
-        billing_account_id: pending.billing_account_id,
-        source_key: pending.source_key,
-        resource_kind: pending.resource_kind,
-        provider: pending.provider,
-        sku: canonical_sku(pending),
-        metered_at: pending.metered_at,
         typed_sink: Map.get(attrs, :typed_sink, false),
         # Account is ensured once per (account, surface) below, hoisted out
         # of the per-charge transaction to avoid same-row contention.
@@ -145,6 +157,10 @@ defmodule BillingCore.Metering.PricingBackfill do
     case ensure_result do
       :ok ->
         case BillingCore.RepoCharges.charge_meter_event(event) do
+          # RepoCharges marked the row waived_pre_pricing, out of the sweep.
+          {:ok, %{status: "waived_pre_pricing"}} ->
+            %{acc | waived: acc.waived + 1}
+
           {:ok, charge} ->
             delete_pending(repo, sql, pending.id)
             %{acc | charged: [charge | acc.charged]}
@@ -362,14 +378,55 @@ defmodule BillingCore.Metering.PricingBackfill do
 
   defp transaction(repo, fun), do: repo.transaction(fun)
 
+  @runtime_keys [:state, :repo, :sql_runner, :typed_sink, :ensure_account]
+  @pending_columns [
+    :billing_account_id,
+    :source_key,
+    :resource_kind,
+    :provider,
+    :sku,
+    :metered_at
+  ]
+
+  @doc false
+  def pending_event(pending, runtime) do
+    pending
+    |> pending_facts()
+    |> without_runtime()
+    |> Map.merge(Map.take(runtime, @runtime_keys))
+  end
+
+  @doc false
+  def without_runtime(event), do: Map.drop(event, @runtime_keys)
+
+  @doc false
+  def meter_snapshot(event) do
+    facts = without_runtime(event)
+
+    # Preserve the snapshot shape used by other providers.
+    if Pricing.fenced?(facts), do: Map.drop(facts, @pending_columns), else: facts
+  end
+
+  defp pending_facts(%{meter_snapshot: snapshot} = pending) do
+    snapshot
+    |> decode_snapshot()
+    |> atomize_known()
+    |> Map.merge(Map.take(pending, @pending_columns))
+  end
+
+  defp pending_facts(pending), do: Map.drop(pending, [:status, :pricing_status, :expires_at])
+
   defp decode_snapshot(value) when is_binary(value), do: Jason.decode!(value)
   defp decode_snapshot(value) when is_map(value), do: value
 
   defp atomize_known(map) do
     Map.new(map, fn
       {"meter_components", value} -> {:meter_components, Enum.map(value, &atomize_known/1)}
-      {"component", value} -> {:component, String.to_atom(value)}
-      {"meter_unit", value} -> {:meter_unit, String.to_atom(value)}
+      {"component", value} when is_binary(value) -> {:component, String.to_atom(value)}
+      {"component", nil} -> {:component, nil}
+      {"component", _value} -> raise ArgumentError, "invalid component in meter snapshot"
+      {"meter_unit", value} when is_binary(value) -> {:meter_unit, String.to_atom(value)}
+      {"meter_unit", nil} -> {:meter_unit, nil}
       {"quantity", value} -> {:quantity, value}
       {"owner_snapshot", value} -> {:owner_snapshot, value}
       {key, value} -> {String.to_atom(key), value}

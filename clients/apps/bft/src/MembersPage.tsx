@@ -304,9 +304,7 @@ export function MembersPage({
           onClose={close}
           onConfirm={() => run(() => writes.resendCommaInvite!(pending.member.user_id))}
           title={t.resendInviteTitle}
-        >
-          <p className="bft-dialog-note">{t.inviteBoundaryNote}</p>
-        </ConfirmDialog>
+        />
       ) : null}
       {pending?.kind === "revokeInvite" && writes.revokeCommaInvite ? (
         <ConfirmDialog
@@ -412,7 +410,7 @@ function TeamPoolStrip({ pool }: { pool: BftTeamPoolSummary }) {
         </div>
       ) : null}
       <div className="bft-pool-strip-notes">
-        {pool.cft_billed_separately ? <span>{t.poolNote}</span> : <span />}
+        <span>{pool.cft_billed_separately ? t.poolNote : t.poolSharedNote}</span>
         {overSeats ? (
           <span>{t.poolOverSeatsNote(pool.member_count, pool.purchased_seats)}</span>
         ) : null}
@@ -653,13 +651,31 @@ function MemberRow({
                 ) : null}
                 {invitePending && inviter ? (
                   <span
-                    className="bft-member-ws-email bft-truncate"
+                    className="bft-member-ws-meta bft-truncate"
                     title={ws?.invited_by_email ?? undefined}
                   >
                     {t.invitedBy(inviter)}
                   </span>
                 ) : null}
-                {manage && canBind ? (
+                {manage && canBind && invitePending && onInvite ? (
+                  // A pending invitation is resent or withdrawn; binding again waits until it is answered.
+                  <span className="bft-member-inline-actions">
+                    <button
+                      className="bft-link"
+                      onClick={() => onInvite(member, "resendInvite")}
+                      type="button"
+                    >
+                      {t.resendInviteAction}
+                    </button>
+                    <button
+                      className="bft-link"
+                      onClick={() => onInvite(member, "revokeInvite")}
+                      type="button"
+                    >
+                      {t.revokeInviteAction}
+                    </button>
+                  </span>
+                ) : manage && canBind ? (
                   <span className="bft-member-inline-actions">
                     <button
                       className="bft-link"
@@ -669,42 +685,13 @@ function MemberRow({
                       {isBound ? t.rebindAction : t.bindAction}
                     </button>
                     {canShowUnbind ? (
-                      <>
-                        <span aria-hidden="true" className="bft-pool-strip-sep">
-                          ·
-                        </span>
-                        <button
-                          className="bft-link"
-                          onClick={() => onUnbind(member)}
-                          type="button"
-                        >
-                          {t.unbindAction}
-                        </button>
-                      </>
-                    ) : null}
-                    {invitePending && onInvite ? (
-                      <>
-                        <span aria-hidden="true" className="bft-pool-strip-sep">
-                          ·
-                        </span>
-                        <button
-                          className="bft-link"
-                          onClick={() => onInvite(member, "resendInvite")}
-                          type="button"
-                        >
-                          {t.resendInviteAction}
-                        </button>
-                        <span aria-hidden="true" className="bft-pool-strip-sep">
-                          ·
-                        </span>
-                        <button
-                          className="bft-link"
-                          onClick={() => onInvite(member, "revokeInvite")}
-                          type="button"
-                        >
-                          {t.revokeInviteAction}
-                        </button>
-                      </>
+                      <button
+                        className="bft-link"
+                        onClick={() => onUnbind(member)}
+                        type="button"
+                      >
+                        {t.unbindAction}
+                      </button>
                     ) : null}
                   </span>
                 ) : null}

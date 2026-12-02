@@ -63,7 +63,7 @@ defmodule CommaWeb.ProactiveResearchTest do
 
   test "ProactiveEvidence.external_urls/1 keeps content links and drops query, capability, provider, root, asset and tracking URLs" do
     text = """
-    Check <https://dexweekly.example/issues/373|DEX #373> and https://developer.apple.com/testflight/in-app-purchases).
+    Check <https://dexweekly.example/issues/373|DEX #373>, https://docs.example.com/spec. and https://developer.apple.com/testflight/in-app-purchases).
     Ignore https://api.bridge.example https://github.com/acme/repo/pull/1
     https://example.slack.com/archives/C1/p123 https://cdn.example.com/logo.png
     https://newsletter.example/unsubscribe?id=1 https://10.0.0.1/internal
@@ -77,6 +77,7 @@ defmodule CommaWeb.ProactiveResearchTest do
 
     assert ProactiveEvidence.external_urls(text) == [
              "https://dexweekly.example/issues/373",
+             "https://docs.example.com/spec",
              "https://developer.apple.com/testflight/in-app-purchases"
            ]
   end
@@ -1062,5 +1063,219 @@ defmodule CommaWeb.ProactiveResearchTest do
       )
 
     assert Enum.map(kept_entries, & &1["kind"]) == ["interest"]
+  end
+
+  test "MemberPortrait enriches from sentMail, pooled calendar meetings, and Feishu ownMessages while blocking Koma bot aliases" do
+    alias CommaWeb.MemberPortrait
+
+    # 1. Calendar signals extract Google/Outlook/Feishu meetings with zero extra API calls,
+    #    prioritize collaborative meetings over solo blocks, and deduplicate recurring titles.
+    pool_items = [
+      %Comma.Data.MemberSourceItem{
+        toolkit: "gmail",
+        app: "Gmail",
+        relationship: "awaiting_your_reply",
+        title: "Inbox newsletter",
+        url: "https://mail.google.com/mail/u/0/#inbox/1",
+        facts: %{},
+        first_seen_at: ~U[2026-12-01 08:00:00.000000Z]
+      },
+      %Comma.Data.MemberSourceItem{
+        toolkit: "googlecalendar",
+        app: "Google Calendar",
+        relationship: "your_upcoming_events",
+        title: "Deep focus block",
+        url: "https://calendar.google.com/event?eid=solo1",
+        facts: %{"start" => %{"dateTime" => "2026-12-03T09:00:00Z"}, "attendeeCount" => 0},
+        first_seen_at: ~U[2026-12-02 08:00:00.000000Z]
+      },
+      %Comma.Data.MemberSourceItem{
+        toolkit: "googlecalendar",
+        app: "Google Calendar",
+        relationship: "your_upcoming_events",
+        title: "Comma Proactive Weekly Review",
+        url: "https://calendar.google.com/event?eid=rev1",
+        facts: %{
+          "start" => %{"dateTime" => "2026-12-02T10:00:00Z"},
+          "attendeeCount" => 3,
+          "attendeesSummary" => "Peng <peng@cue.surf>, Heyang <heyang@cue.surf>"
+        },
+        first_seen_at: ~U[2026-12-01 08:00:00.000000Z]
+      },
+      %Comma.Data.MemberSourceItem{
+        toolkit: "googlecalendar",
+        app: "Google Calendar",
+        relationship: "your_upcoming_events",
+        title: "Comma Proactive Weekly Review",
+        url: "https://calendar.google.com/event?eid=rev2",
+        facts: %{
+          "start" => %{"dateTime" => "2026-12-09T10:00:00Z"},
+          "attendeeCount" => 3,
+          "attendeesSummary" => "Peng <peng@cue.surf>, Heyang <heyang@cue.surf>"
+        },
+        first_seen_at: ~U[2026-12-02 08:00:00.000000Z]
+      },
+      %Comma.Data.MemberSourceItem{
+        toolkit: "outlook",
+        app: "Outlook",
+        relationship: "your_recent_inbox_and_upcoming_events",
+        title: "Partner Security Sync",
+        url: "https://outlook.office.com/calendar/e1",
+        facts: %{
+          "start" => %{"dateTime" => "2026-12-04T15:00:00Z"},
+          "attendeeCount" => 2,
+          "attendeesSummary" => "security@partner.example"
+        },
+        first_seen_at: ~U[2026-12-02 09:00:00.000000Z]
+      }
+    ]
+
+    calendar = MemberPortrait.calendar_signals_from_items(pool_items)
+
+    assert Enum.map(calendar, & &1["title"]) == [
+             "Comma Proactive Weekly Review",
+             "Partner Security Sync",
+             "Deep focus block"
+           ]
+
+    # 2. Sent mail aggregates across Gmail + Outlook, degrades on error, and strips OTP/financial noise.
+    sent_mail =
+      MemberPortrait.resolve_sent_mail(
+        [
+          %{"toolkit" => "gmail", "connectionId" => "g1"},
+          %{"toolkit" => "outlook", "connectionId" => "o_broken"}
+        ],
+        fn
+          %{"connectionId" => "g1"} ->
+            {:ok,
+             [
+               %{
+                 "app" => "Gmail",
+                 "subject" => "Re: PinShot Windows Store submission",
+                 "to" => "store-review@microsoft.example",
+                 "snippet" => "Uploaded signed PinShot MSIX package.",
+                 "sentAt" => "2026-12-02T08:00:00Z",
+                 "url" => "https://mail.google.com/mail/?authuser=kai#sent/m1"
+               },
+               %{
+                 "app" => "Gmail",
+                 "subject" => "Fwd: Bank statement for November",
+                 "to" => "cpa@example.com",
+                 "snippet" => "Attached monthly credit card and bank statement.",
+                 "sentAt" => "2026-12-02T09:00:00Z",
+                 "url" => "https://mail.google.com/mail/?authuser=kai#sent/m2"
+               }
+             ], %{}}
+
+          %{"connectionId" => "o_broken"} ->
+            {:error, :member_identity_or_source_unavailable}
+        end
+      )
+
+    assert Enum.map(sent_mail, & &1["subject"]) == ["Re: PinShot Windows Store submission"]
+
+    # 3. Own messages aggregates Slack + Feishu newest-first while keeping Feishu channels out of Slack #channel watch grounding.
+    {:ok, own_msgs, handle} =
+      MemberPortrait.resolve_own_messages(
+        [
+          %{"appId" => "slack", "connectionId" => "s1"},
+          %{"appId" => "feishu", "connectionId" => "f1"}
+        ],
+        fn
+          %{"appId" => "slack"} ->
+            {:ok,
+             [
+               %{
+                 "text" => "Deployed Slack watcher",
+                 "ts" => "1796200000.000100",
+                 "permalink" => "https://acme.slack.com/archives/C1/p1",
+                 "channel" => "eng"
+               }
+             ], %{"handle" => "kai"}}
+
+          %{"appId" => "feishu"} ->
+            {:ok,
+             [
+               %{
+                 "source" => "feishu",
+                 "text" => "今晚我来跟进 ScreenReplay 发版",
+                 "ts" => "2026-12-02T12:00:00Z",
+                 "permalink" => "https://applink.feishu.cn/client/chat/open?openChatId=oc_ops",
+                 "channel" => "ops"
+               }
+             ], %{"handle" => "Kai Lin"}}
+        end
+      )
+
+    assert handle == "kai"
+    assert Enum.map(own_msgs, & &1["channel"]) == ["ops", "eng"]
+
+    # 4. Build accepts sentMail/calendar/Feishu evidence, grounds term: watches, does not turn Feishu "ops" into Slack "#ops",
+    #    and blocks Koma/Comma bot self-names from alias while keeping legitimate @comma.surf work addresses.
+    input =
+      MemberPortrait.input(own_msgs, [], [], handle, [], %{
+        "sentMail" => sent_mail,
+        "calendar" => calendar
+      })
+
+    {:ok, entries} =
+      MemberPortrait.build(
+        %{
+          "entries" => [
+            %{
+              "kind" => "alias",
+              "text" => "Also goes by the name Koma.",
+              "evidence" => ["sentMail"]
+            },
+            %{
+              "kind" => "alias",
+              "text" => "Comma assistant bot account",
+              "evidence" => ["sentMail"]
+            },
+            %{
+              "kind" => "alias",
+              "text" => "Work email rui@comma.surf",
+              "evidence" => ["calendar"]
+            },
+            %{
+              "kind" => "duty",
+              "text" => "Drives PinShot Windows Store submissions",
+              "evidence" => ["https://mail.google.com/mail/?authuser=kai#sent/m1"],
+              "watch" => ["term:PinShot", "term:mail.google.com"]
+            },
+            %{
+              "kind" => "duty",
+              "text" => "Runs Comma Proactive Weekly Review",
+              "evidence" => ["calendar"],
+              "watch" => ["term:Comma Proactive Weekly Review"]
+            },
+            %{
+              "kind" => "duty",
+              "text" => "Coordinates ScreenReplay releases on Feishu",
+              "evidence" => ["https://applink.feishu.cn/client/chat/open?openChatId=oc_ops"],
+              "watch" => ["term:ScreenReplay", "#ops", "#eng"]
+            }
+          ]
+        },
+        input,
+        ~D[2026-12-02]
+      )
+
+    refute Enum.any?(entries, &String.contains?(&1["text"], "Koma"))
+    refute Enum.any?(entries, &String.contains?(&1["text"], "Comma assistant"))
+
+    assert Enum.any?(
+             entries,
+             &(&1["kind"] == "alias" and &1["text"] == "Work email rui@comma.surf")
+           )
+
+    pinshot = Enum.find(entries, &String.contains?(&1["text"], "PinShot"))
+    assert pinshot["watch"] == ["term:PinShot"]
+
+    review = Enum.find(entries, &String.contains?(&1["text"], "Weekly Review"))
+    assert review["watch"] == ["term:Comma Proactive Weekly Review"]
+
+    feishu = Enum.find(entries, &String.contains?(&1["text"], "ScreenReplay"))
+    assert feishu["watch"] == ["term:ScreenReplay", "#eng"]
   end
 end

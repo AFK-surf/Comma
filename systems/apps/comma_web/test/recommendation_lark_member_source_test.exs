@@ -41,4 +41,78 @@ defmodule CommaWeb.RecommendationLarkMemberSourceTest do
       end
     end
   end
+
+  test "own_messages searches 30-day messages sent by the member and resolves chat names" do
+    RecommendationLarkMemberSource.clear_cache()
+    now = ~U[2026-12-02 12:00:00Z]
+
+    request = fn
+      :get, "/authen/v1/user_info", _opts ->
+        {:ok, %{"open_id" => "ou_me", "name" => "Ada Lin"}}
+
+      :post, "/im/v1/messages/search", opts ->
+        body = Keyword.fetch!(opts, :json)
+        assert get_in(body, ["filter", "from_ids"]) == ["ou_me"]
+        assert get_in(body, ["filter", "time_range", "start_time"]) == "2026-11-02T12:00:00+00:00"
+        assert get_in(body, ["filter", "time_range", "end_time"]) == "2026-12-02T12:00:00+00:00"
+
+        {:ok,
+         %{
+           "items" => [
+             %{"meta_data" => %{"message_id" => "om_1"}},
+             %{"meta_data" => %{"message_id" => "om_other"}},
+             %{"meta_data" => %{"message_id" => "om_del"}}
+           ]
+         }}
+
+      :get, "/im/v1/messages/mget", _opts ->
+        {:ok,
+         %{
+           "items" => [
+             %{
+               "message_id" => "om_1",
+               "chat_id" => "oc_release",
+               "msg_type" => "text",
+               "create_time" => "1796212000000",
+               "sender" => %{"id" => "ou_me"},
+               "body" => %{"content" => Jason.encode!(%{"text" => "今晚我来发 Desktop v2.1"})}
+             },
+             %{
+               "message_id" => "om_other",
+               "chat_id" => "oc_release",
+               "msg_type" => "text",
+               "create_time" => "1796213000000",
+               "sender" => %{"id" => "ou_someone_else"},
+               "body" => %{"content" => Jason.encode!(%{"text" => "Not mine"})}
+             },
+             %{
+               "message_id" => "om_del",
+               "chat_id" => "oc_release",
+               "msg_type" => "text",
+               "deleted" => true,
+               "create_time" => "1796214000000",
+               "sender" => %{"id" => "ou_me"},
+               "body" => %{"content" => Jason.encode!(%{"text" => "Deleted"})}
+             }
+           ]
+         }}
+
+      :post, "/im/v1/chats/batch_query", opts ->
+        assert Keyword.fetch!(opts, :json) == %{"chat_ids" => ["oc_release"]}
+        {:ok, %{"items" => [%{"chat_id" => "oc_release", "name" => "桌面端发版群"}]}}
+    end
+
+    assert {:ok, [msg], %{"provider_user_id" => "ou_me", "handle" => "Ada Lin"}} =
+             RecommendationLarkMemberSource.own_messages(
+               "feishu",
+               request,
+               now,
+               %{"provider_user_id" => "ou_me"}
+             )
+
+    assert msg["source"] == "feishu"
+    assert msg["text"] == "今晚我来发 Desktop v2.1"
+    assert msg["channel"] == "桌面端发版群"
+    assert msg["permalink"] == "https://applink.feishu.cn/client/chat/open?openChatId=oc_release"
+  end
 end

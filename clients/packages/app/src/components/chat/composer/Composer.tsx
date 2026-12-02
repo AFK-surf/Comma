@@ -3,11 +3,11 @@ import { modelMentionMenu } from "./modelMentionMenu";
 import { peopleMentionMenu } from "./peopleMentionMenu";
 import { slackMentionMenu as buildSlackMentionMenu } from "./slackMentionMenu";
 import { uiClock } from "@comma/ui/clock";
-import { useApplicationMenu } from "../../application-menu/useApplicationMenu";
 import {
   AiInput,
   AI_INPUT_SMALL_TEXTAREA_MIN_HEIGHT_PX,
   type AiInputAttachment,
+  type AiInputCaretHandle,
   type AiInputMenuGroup,
   type AiInputMenuItem,
   type AiInputMenuRegistration,
@@ -76,9 +76,11 @@ import type {
   DraftAttachment,
   LocalFilePreview,
 } from "@comma/core/chat";
-import { useRecordingFileActions } from "../../useRecordingFileActions";
-import { useAudioCapture } from "../../useAudioCapture";
-import { needsDesktopApp, requestDesktopApp } from "../../DesktopAppPrompt";
+import {
+  insertDictationText,
+  useComposerDictation,
+  type CaretRange,
+} from "./useComposerDictation";
 import {
   driveMentionSections,
   SLACK_PLUGIN_ID,
@@ -207,6 +209,7 @@ const imagePreviewRef = (attachment: DraftAttachment) =>
 // Memoized so stream-chunk emits (which change channel state but not the
 // draft or any composer input) skip the composer subtree entirely.
 export const Composer = memo(function Composer({
+  dictationScopeKey,
   disabled = false,
   draftSource,
   draftAttachments = [],
@@ -241,6 +244,8 @@ export const Composer = memo(function Composer({
   toolbarLeading,
   variant = "default",
 }: {
+  /** Changing this key (e.g. switching conversations) cancels any in-flight dictation. */
+  dictationScopeKey?: string | undefined;
   disabled?: boolean | undefined;
   /** The draft this composer edits. It subscribes alone, so a keystroke
    *  re-renders the composer and not the conversation around it. */
@@ -298,114 +303,36 @@ export const Composer = memo(function Composer({
   const messages = useCommaMessages();
   const draft = useComposerDraft(draftSource);
   const driveRetryLabel = messages.common_retry();
-  const audioCapture = useAudioCapture({ enabled: showVoiceButton });
-  const { showSaved: showRecordingSaved } = useRecordingFileActions();
-  const voiceCaptureToastId = `chat-voice-capture-${useId()}`;
-  const voiceCaptureActive = showVoiceButton && audioCapture.available;
-  // Main holds one tap for the whole app. `audioCapture.recording` reports it
-  // whoever started it, so track which recordings are this composer's own.
-  const [voiceOwned, setVoiceOwned] = useState(false);
-  // While the meeting recorder owns the tap, hide the button rather than
-  // offer a start Main would refuse.
-  const voiceButtonVisible = showVoiceButton && (voiceOwned || !audioCapture.recording);
-  const voiceCaptureError = audioCapture.error;
-  const voiceCaptureSuspectedDenied =
-    voiceOwned &&
-    audioCapture.recording &&
-    audioCapture.permission === "suspected_denied";
-  const openAudioCapturePermissionSettings = audioCapture.openPermissionSettings;
-
-  useEffect(() => {
-    if (!voiceCaptureError) return;
-    toast.error(messages.chat_voice_capture_failed({ reason: voiceCaptureError }), {
-      id: voiceCaptureToastId,
-      testId: "chat-voice-capture-error",
-    });
-  }, [messages, voiceCaptureError, voiceCaptureToastId]);
-
-  useEffect(() => {
-    if (!voiceCaptureSuspectedDenied) return;
-    toast.error(messages.chat_voice_capture_permission_title(), {
-      actions: [
-        {
-          label: messages.chat_voice_capture_open_settings(),
-          onPress: () => {
-            void openAudioCapturePermissionSettings();
-          },
-        },
-      ],
-      description: messages.chat_voice_capture_permission_detail(),
-      id: voiceCaptureToastId,
-      testId: "chat-voice-capture-permission",
-    });
-  }, [
-    messages,
-    openAudioCapturePermissionSettings,
-    voiceCaptureSuspectedDenied,
-    voiceCaptureToastId,
-  ]);
-
-  const startVoiceCapture = audioCapture.start;
-  const stopVoiceCapture = audioCapture.stop;
-  const cancelVoiceCapture = audioCapture.cancel;
-  const handleVoicePress = useCallback(async () => {
-    // Main can publish the live snapshot before the command resolves. Keep
-    // this pending start's control visible through that render, or AiInput
-    // would interpret a hidden voice button as cancellation.
-    setVoiceOwned(true);
-    const next = await startVoiceCapture(undefined, { microphone: true });
-    if (!next || next.status !== "recording") {
-      setVoiceOwned(false);
-      throw new Error(next?.reason ?? "Audio capture did not start.");
-    }
-  }, [startVoiceCapture]);
-  const handleVoiceCancel = useCallback(() => {
-    setVoiceOwned(false);
-    void cancelVoiceCapture();
-  }, [cancelVoiceCapture]);
-  const handleVoiceConfirm = useCallback(() => {
-    setVoiceOwned(false);
-    void stopVoiceCapture().then((result) => {
-      if (result?.status === "ready") {
-        showRecordingSaved(
-          result.recording,
-          voiceCaptureToastId,
-          "chat-voice-capture-saved"
-        );
-      } else {
-        toast.error(messages.meeting_recorder_save_failed(), {
-          ...(result?.reason ? { description: result.reason } : {}),
-          id: voiceCaptureToastId,
-          testId: "chat-voice-capture-error",
-        });
-      }
-    });
-  }, [messages, showRecordingSaved, stopVoiceCapture, voiceCaptureToastId]);
-  useApplicationMenu(
-    showVoiceButton
-      ? [
-          {
-            id: "record-stop",
-            enabled: voiceOwned && audioCapture.recording && !audioCapture.pending,
-            run: handleVoiceConfirm,
-          },
-          {
-            id: "record-pause",
-            enabled:
-              voiceOwned &&
-              audioCapture.recording &&
-              !audioCapture.paused &&
-              !audioCapture.pending,
-            run: audioCapture.pause,
-          },
-          {
-            id: "record-resume",
-            enabled: voiceOwned && audioCapture.paused && !audioCapture.pending,
-            run: audioCapture.resume,
-          },
-        ]
-      : []
+  const shellRef = useRef<HTMLDivElement | null>(null);
+  const caretHandleRef = useRef<AiInputCaretHandle | null>(null);
+  const [dictationFill, setDictationFill] = useState<
+    { draft: string; caretOffset: number } | undefined
+  >(undefined);
+  const handleDictationInsert = useCallback(
+    (text: string, caret?: CaretRange) => {
+      const current = draftSource.getSnapshot();
+      const { nextDraft, caretOffset } = insertDictationText(current, text, caret);
+      if (nextDraft === current) return;
+      onDraftChange(nextDraft);
+      setDictationFill({ draft: nextDraft, caretOffset });
+    },
+    [draftSource, onDraftChange]
   );
+  const dictation = useComposerDictation({
+    caretHandleRef,
+    enabled: showVoiceButton && !disabled,
+    onInsert: handleDictationInsert,
+  });
+  const cancelDictation = dictation.cancel;
+  // Switching conversations drops an in-flight dictation so words never land
+  // in another thread's draft.
+  const prevDictationScopeRef = useRef(dictationScopeKey);
+  useEffect(() => {
+    if (prevDictationScopeRef.current !== dictationScopeKey) {
+      prevDictationScopeRef.current = dictationScopeKey;
+      cancelDictation();
+    }
+  }, [cancelDictation, dictationScopeKey]);
   const uploadErrorToastId = `chat-upload-error-${useId()}`;
   const driveAttachErrorToastId = `chat-drive-attach-error-${useId()}`;
   const [compactTextareaHeight, setCompactTextareaHeight] = useState(
@@ -616,8 +543,25 @@ export const Composer = memo(function Composer({
     });
   };
 
-  const shellRef = useRef<HTMLDivElement | null>(null);
   const playedFillRef = useRef<ComposerDraftFill | undefined>(undefined);
+  const playedDictationFillRef = useRef<
+    { draft: string; caretOffset: number } | undefined
+  >(undefined);
+  useLayoutEffect(() => {
+    if (
+      !dictationFill ||
+      dictationFill === playedDictationFillRef.current ||
+      draft !== dictationFill.draft
+    ) {
+      return;
+    }
+    playedDictationFillRef.current = dictationFill;
+    const editor = shellRef.current?.querySelector<HTMLElement>('[role="textbox"]');
+    if (!editor) return;
+    editor.focus({ preventScroll: true });
+    caretHandleRef.current?.placeCaret(dictationFill.caretOffset);
+    editor.scrollTop = editor.scrollHeight;
+  }, [dictationFill, draft]);
   useLayoutEffect(() => {
     if (!fill || fill === playedFillRef.current || draft !== fill.draft) return;
     playedFillRef.current = fill;
@@ -1161,6 +1105,7 @@ export const Composer = memo(function Composer({
       <AiInput
         attachLabel={messages.chat_add_attachment()}
         attachments={aiAttachments}
+        caretHandleRef={caretHandleRef}
         className="comma-chat-composer"
         clipboard={nativePlatformClipboard}
         disabled={disabled}
@@ -1187,17 +1132,22 @@ export const Composer = memo(function Composer({
         richText
         sendLabel={sendLabel ?? messages.chat_send_message()}
         showAttachButton={handleAttachPress !== undefined}
-        showVoiceButton={voiceButtonVisible}
-        {...(voiceCaptureActive
+        showVoiceButton={showVoiceButton}
+        {...(showVoiceButton
           ? {
-              onVoiceCancel: handleVoiceCancel,
-              onVoiceConfirm: handleVoiceConfirm,
-              onVoicePress: handleVoicePress,
-              voiceLevel: audioCapture.level,
+              onVoiceCancel: dictation.cancel,
+              onVoiceConfirm: dictation.confirm,
+              onVoicePress: dictation.start,
+              voicePending: dictation.pending,
+              voicePhase: dictation.phase,
+              ...(dictation.voiceLevel !== undefined
+                ? { voiceLevel: dictation.voiceLevel }
+                : {}),
+              ...(dictation.liveTranscript !== undefined
+                ? { voiceTranscript: dictation.liveTranscript }
+                : {}),
             }
-          : showVoiceButton && needsDesktopApp()
-            ? { onVoicePress: requestDesktopVoice }
-            : {})}
+          : {})}
         {...(size ? { size } : {})}
         submitDisabled={effectiveSubmitDisabled}
         submitPending={submitPending}
@@ -1214,9 +1164,3 @@ export const Composer = memo(function Composer({
     </div>
   );
 });
-
-// Voice input records through the desktop app's audio tap; a browser has none.
-function requestDesktopVoice() {
-  requestDesktopApp("voice");
-  return false as const;
-}

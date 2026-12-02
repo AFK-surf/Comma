@@ -14,7 +14,7 @@ import { nativePlatformClipboard } from "../../../../../nativePlatformActions";
 import { useRouterDisplayName } from "../../../../router-identity/RouterIdentityProvider";
 import type {
   ChatAssistantDraft,
-  ChatConversationRef,
+  ResolvedConversationRef,
   ChatImagePreviewRef,
   ChatMessage,
   LocalFilePreview,
@@ -77,7 +77,9 @@ export const AssistantResponseRow = memo(function AssistantResponseRow({
   groupId: string;
   live?: boolean;
   message?: ChatMessage | undefined;
-  onOpenConversationRef?: ((conversationRef: ChatConversationRef) => void) | undefined;
+  onOpenConversationRef?:
+    | ((conversationRef: ResolvedConversationRef) => void)
+    | undefined;
   onPreviewLocalFile?:
     | ((previewRef: ChatImagePreviewRef) => Promise<LocalFilePreview | undefined>)
     | undefined;

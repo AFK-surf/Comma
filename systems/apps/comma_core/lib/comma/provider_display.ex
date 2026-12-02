@@ -91,6 +91,30 @@ defmodule Comma.ProviderDisplay do
   def humanize_text(text, _user_names, _channel_names), do: text
 
   @doc """
+  Extracts bounded resolved display-name maps (`channels`, `users`, `lark_chats`)
+  from `matter` and its `members` for downstream Home egress sanitization.
+  """
+  @spec display_names(map() | nil) :: map()
+  def display_names(matter) when is_map(matter) do
+    items = [matter | List.wrap(matter["members"])] |> Enum.filter(&is_map/1)
+
+    %{
+      "channels" => items |> collect_slack_channels() |> bound_name_map(16),
+      "users" => items |> collect_users() |> bound_name_map(16),
+      "lark_chats" => items |> collect_lark_chats() |> bound_name_map(16)
+    }
+    |> Map.reject(fn {_k, v} -> v == %{} end)
+  end
+
+  def display_names(_matter), do: %{}
+
+  defp bound_name_map(map, limit) do
+    map
+    |> Enum.take(limit)
+    |> Map.new()
+  end
+
+  @doc """
   Deterministically replaces raw Slack channel/user IDs and Feishu/Lark chat
   IDs in an outgoing proactive `message` using resolved names carried on
   `matter` (and its `members`), without altering `http(s)://` URLs.

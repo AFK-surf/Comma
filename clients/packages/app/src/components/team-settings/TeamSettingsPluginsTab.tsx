@@ -1,4 +1,10 @@
-import { useCall, useTopic, type PluginRow } from "@comma/core-client";
+import {
+  useCall,
+  useTopic,
+  type PluginActivity,
+  type PluginRow,
+} from "@comma/core-client";
+import { settingsCompactButtonClassName } from "@comma/ui/components/settings-panel";
 import { Button } from "@comma/ui/components/Button";
 import type { SettingsCategoryDefinition } from "@comma/ui/components/settings";
 import type {
@@ -8,21 +14,39 @@ import type {
 import { useEffect, useState } from "react";
 import { usePluginInstall } from "../plugins/pluginInstall";
 import { PluginColabUninstallDialog } from "../plugins/PluginColabUninstallDialog";
+import { PluginBrandArtwork } from "../plugins/PluginBrandArtwork";
 import { PluginScanDialog } from "../plugins/PluginScanDialog";
 import { TeamPluginConfiguration } from "./TeamPluginConfiguration";
 import {
-  factItem,
-  formatCount,
   teamCategoryIds,
   teamStateSections,
+  type Messages,
   type TeamSettingsContext,
 } from "./teamSettingsPrimitives";
+
+/** What an in-flight operation on a plugin row says; none while it is idle. */
+function activityLabel(m: Messages, activity: PluginActivity): string | undefined {
+  switch (activity) {
+    case "authorizing":
+      return m.team_settings_plugins_signing_in();
+    case "installing":
+    case "scanning":
+    case "verifying":
+      return m.team_settings_plugins_installing();
+    case "reauthorizing":
+      return m.team_settings_plugins_reconnecting();
+    case "uninstalling":
+      return m.team_settings_plugins_uninstalling();
+    case "idle":
+      return undefined;
+  }
+}
 
 export function useTeamSettingsPluginsTab(
   ctx: TeamSettingsContext,
   active: boolean
 ): SettingsCategoryDefinition {
-  const { m, locale, workspace } = ctx;
+  const { m, workspace } = ctx;
   const call = useCall();
   const install = usePluginInstall();
   const overview = ctx.value?.overview;
@@ -37,6 +61,7 @@ export function useTeamSettingsPluginsTab(
   }, [active, workspace]);
 
   const base = {
+    compact: true,
     id: teamCategoryIds.plugins,
     icon: "team-plugins" as const,
     label: m.team_settings_plugins(),
@@ -45,8 +70,9 @@ export function useTeamSettingsPluginsTab(
   const state = teamStateSections(ctx, "team.plugins");
   if (!active || state || !overview) return { ...base, sections: state ?? [] };
 
-  if (value?.status !== "ready" || value.workspace !== workspace) {
-    const failed = value?.status === "error" || value?.status === "empty";
+  const ready = value?.status === "ready" && value.workspace === workspace;
+  if (!ready && value?.status !== "empty") {
+    const failed = value?.status === "error" && value.workspace === workspace;
     return {
       ...base,
       sections: [
@@ -54,22 +80,25 @@ export function useTeamSettingsPluginsTab(
           id: "team.plugins.status",
           title: "",
           items: [
-            {
-              id: "team.plugins.catalog-status",
-              title: failed ? m.plugins_load_failed() : m.team_settings_loading(),
-              ...(failed
-                ? {
-                    control: {
-                      type: "button",
-                      label: m.common_retry(),
-                      onPress: () =>
-                        void call("plugins.refresh", { workspace }).catch(
-                          () => undefined
-                        ),
-                    },
-                  }
-                : {}),
-            },
+            failed
+              ? {
+                  id: "team.plugins.catalog-status",
+                  title: m.team_settings_plugins(),
+                  status: { label: m.plugins_load_failed(), color: "error" },
+                  control: {
+                    type: "button",
+                    label: m.common_retry(),
+                    onPress: () =>
+                      void call("plugins.refresh", { workspace }).catch(
+                        () => undefined
+                      ),
+                  },
+                }
+              : {
+                  id: "team.plugins.catalog-status",
+                  title: m.team_settings_plugins_loading(),
+                  status: { label: m.common_loading(), color: "gray", loading: true },
+                },
           ],
         },
       ],
@@ -77,15 +106,17 @@ export function useTeamSettingsPluginsTab(
   }
 
   // The topic's visible ids already apply its Team Workspace catalog policy.
-  const byId = new Map(value.plugins.map((plugin) => [plugin.id, plugin]));
+  const catalog = ready ? value : undefined;
+  const byId = new Map((catalog?.plugins ?? []).map((plugin) => [plugin.id, plugin]));
   const rows = (ids: string[]) => ids.flatMap((id) => byId.get(id) ?? []);
-  const installed = rows(value.installed);
-  const available = rows(value.categories.flatMap((category) => category.plugins));
+  const installed = rows(catalog?.installed ?? []);
+  const available = rows(
+    (catalog?.categories ?? []).flatMap((category) => category.plugins)
+  );
   const chosen = installed.find((plugin) => plugin.id === selected);
   const scanning = [...installed, ...available].find(
     (plugin) => plugin.activity === "scanning" && plugin.scan
   );
-  const count = (n: number) => formatCount(locale, n);
   const add = (plugin: PluginRow) =>
     void install.install({ workspaceId: workspace, pluginId: plugin.id });
   const uninstall = (plugin: PluginRow) =>
@@ -94,68 +125,47 @@ export function useTeamSettingsPluginsTab(
     );
 
   const items = (plugins: PluginRow[], inWorkspace: boolean): SettingsPanelItem[] =>
-    plugins.map((plugin) => ({
-      id: `team.plugins.${plugin.id}`,
-      title: plugin.name,
-      density: "dense",
-      ...(plugin.summary ? { description: plugin.summary } : {}),
-      ...(plugin.activity === "authorizing"
-        ? {
-            status: {
-              label: m.team_settings_mcp_needs_authorization(),
-              color: "warning",
-            },
-          }
-        : {}),
-      control: {
-        type: "button",
-        label: inWorkspace ? m.plugins_manage() : m.team_settings_plugins_install(),
-        disabled: plugin.activity !== "idle" && plugin.activity !== "authorizing",
-        onPress: () => (inWorkspace ? setSelected(plugin.id) : add(plugin)),
-      },
-    }));
+    plugins.map((plugin) => {
+      const progress = activityLabel(m, plugin.activity);
+      return {
+        id: `team.plugins.${plugin.id}`,
+        title: plugin.name,
+        icon: <PluginBrandArtwork brand={plugin.brand} name={plugin.name} />,
+        density: "dense",
+        ...(plugin.summary ? { description: plugin.summary } : {}),
+        ...(progress
+          ? { status: { label: progress, color: "gray", loading: true } }
+          : {}),
+        ...(inWorkspace ? { onPressTitle: () => setSelected(plugin.id) } : {}),
+        control: {
+          type: "button",
+          label: inWorkspace ? m.plugins_manage() : m.team_settings_plugins_install(),
+          ...(inWorkspace ? { tone: "quiet" as const } : {}),
+          disabled: plugin.activity !== "idle" && plugin.activity !== "authorizing",
+          onPress: () => (inWorkspace ? setSelected(plugin.id) : add(plugin)),
+        },
+      };
+    });
 
   const sections: SettingsPanelSection[] = [
     {
       id: "team.plugins.workspace",
       title: m.team_settings_plugins_workspace(),
-      items: [
-        {
-          ...factItem(
-            "team.plugins.count",
-            m.team_settings_plugins_count(),
-            m.team_settings_plugins_count_value({
-              installed: count(installed.length),
-              total: count(installed.length + available.length),
-            })
-          ),
-          density: "dense",
-        },
-        {
-          ...factItem(
-            "team.plugins.skills",
-            m.team_settings_skills_count(),
-            overview.skills.available
-              ? count(overview.skills.count ?? 0)
-              : m.team_settings_unavailable()
-          ),
-          density: "dense",
-        },
-        ...(installed.length
-          ? items(installed, true)
-          : [{ id: "team.plugins.none", title: m.team_settings_plugins_none() }]),
-      ],
+      items: installed.length
+        ? items(installed, true)
+        : [{ id: "team.plugins.none", title: m.team_settings_plugins_none() }],
     },
     {
       id: "team.plugins.catalog",
       title: m.team_settings_plugins_catalog(),
-      description: m.team_settings_plugins_catalog_description(),
       items: available.length
         ? items(available, false)
         : [
             {
               id: "team.plugins.catalog-empty",
-              title: m.team_settings_plugins_catalog_empty(),
+              title: installed.length
+                ? m.team_settings_plugins_catalog_empty()
+                : m.team_settings_plugins_catalog_none(),
             },
           ],
     },
@@ -172,6 +182,7 @@ export function useTeamSettingsPluginsTab(
           ? {
               actions: (
                 <Button
+                  className={settingsCompactButtonClassName}
                   hierarchy="secondary-gray"
                   size="sm"
                   isDisabled={

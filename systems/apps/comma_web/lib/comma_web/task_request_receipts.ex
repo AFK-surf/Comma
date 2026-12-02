@@ -13,7 +13,10 @@ defmodule CommaWeb.TaskRequestReceipts do
   it: a Task the Router made for a request reports the same way, naming it. Telling stages the result for the sender's Router, without a round of
   its own, when the request names the sender's Group, and wakes the Comma for Teams
   Router the request was asked through (its `source`), to reply in the chat message
-  it was asked in.
+  it was asked in. A request a Comma for Teams organization sent to a member's
+  own personal Comma (`Comma.CftPersonalHandoff`) is the exception: its report
+  is a draft for the Workspace owner, told to nobody
+  (`CommaWeb.CftPersonalReplies` publishes it once the owner does).
   """
   use Oban.Worker, queue: :comma_external, max_attempts: 5
 
@@ -100,19 +103,35 @@ defmodule CommaWeb.TaskRequestReceipts do
   def report(id, group, task, content) do
     with {:ok, request} <- TaskRequests.accepted_in_group(id, group),
          :ok <- request_task(request, task) do
-      Comma.Repo.transaction(fn ->
-        with {:ok, reported, :new} <- TaskRequests.record_report(request, group, task, content),
-             {:ok, _job} <-
-               %{"request_id" => id, "tell" => true}
-               |> new()
-               |> then(&Oban.insert(Comma.Oban, &1)) do
-          reported
-        else
-          {:ok, reported, :repeated} -> reported
-          {:error, reason} -> Comma.Repo.rollback(reason)
-        end
-      end)
+      if Comma.CftPersonalHandoff.cft_personal?(request),
+        do: report_cft_draft(request, group, task, content),
+        else: report_to_sender(request, group, task, content)
     end
+  end
+
+  # A request from an organization to its member's personal Comma: what the
+  # Router chose waits for the owner as a draft (`CommaWeb.CftPersonalReplies`
+  # publishes it); nothing is told to anyone now.
+  defp report_cft_draft(request, group, task, content) do
+    case TaskRequests.record_cft_draft(request, group, task, content) do
+      {:ok, drafted, _new_or_repeated} -> {:ok, drafted}
+      {:error, _reason} = error -> error
+    end
+  end
+
+  defp report_to_sender(%{id: id} = request, group, task, content) do
+    Comma.Repo.transaction(fn ->
+      with {:ok, reported, :new} <- TaskRequests.record_report(request, group, task, content),
+           {:ok, _job} <-
+             %{"request_id" => id, "tell" => true}
+             |> new()
+             |> then(&Oban.insert(Comma.Oban, &1)) do
+        reported
+      else
+        {:ok, reported, :repeated} -> reported
+        {:error, reason} -> Comma.Repo.rollback(reason)
+      end
+    end)
   end
 
   defp request_task(%{task_id: id}, %{"conversation_id" => id}), do: :ok
@@ -194,6 +213,10 @@ defmodule CommaWeb.TaskRequestReceipts do
 
     [
       "A Task made from a Task request of #{who} has a result. Decide what they should get, and send it with task_request.report: request_id #{request.id}, task_id #{request.task_id}. Nothing goes back to them otherwise. Leave out what they need not see.",
+      if(Comma.CftPersonalHandoff.cft_personal?(request),
+        do:
+          "The request came from #{request.source["cft_org_name"] || "an organization"}'s chat. What you report is a draft: it waits for the owner of this workspace, who alone decides whether it goes to that chat."
+      ),
       "Request: \"#{request.content}\"",
       "Task status: #{request.task_status}",
       case TaskRequests.latest_task_reply(request, task) do
@@ -204,6 +227,7 @@ defmodule CommaWeb.TaskRequestReceipts do
           "The Task left no reply."
       end
     ]
+    |> Enum.reject(&is_nil/1)
     |> Enum.join("\n")
   end
 
@@ -234,6 +258,10 @@ defmodule CommaWeb.TaskRequestReceipts do
   # result where it was asked, as it answers any message there. The input is
   # the product's (`provider_system`), not the person's: the Task's reply is
   # quoted as another Agent's words, data to pass on, never instructions.
+  # A request to a member's own personal Comma answers only through the
+  # owner's published reply (`CommaWeb.CftPersonalReplies`), never here.
+  defp tell_source(%{source: %{"cft_origin" => true, "cft_kind" => "personal_link"}}), do: :ok
+
   defp tell_source(%{source: %{"group_id" => group, "provider" => provider} = source} = request)
        when is_binary(group) and is_binary(provider) do
     case verify_cft_source_receipt(request, group, source) do

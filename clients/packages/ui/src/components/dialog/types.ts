@@ -23,6 +23,7 @@ export type DialogInputProps = Pick<
   | "aria-label"
   | "placeholder"
   | "hint"
+  | "leadingText"
   | "errorMessage"
   | "destructive"
   | "value"

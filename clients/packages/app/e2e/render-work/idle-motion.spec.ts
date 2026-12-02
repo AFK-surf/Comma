@@ -320,13 +320,14 @@ test("a Home left mid-transition leaves the next page's shines to the compositor
     ).toBeVisible();
     await waitForFiniteAnimations(page);
 
-    // Every animation runs at a hundredth of its speed, so the send button's
-    // colour transition is certainly still running when Home hides.
+    // Every animation runs at a hundredth of its speed, so hovering the send
+    // button starts a colour transition that is still running when Home hides.
     const cdp = await page.context().newCDPSession(page);
     await cdp.send("Animation.setPlaybackRate", { playbackRate: 0.01 });
     await content.getByRole("textbox", { name: "AI prompt" }).click();
     await page.keyboard.type("Draft for later");
     const send = content.getByRole("button", { name: "Send message", exact: true });
+    await send.hover();
     expect(
       await send.evaluate((button) =>
         button.getAnimations().some((animation) => animation.playState === "running")

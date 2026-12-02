@@ -150,6 +150,16 @@ defmodule Comma.ReleaseTest do
       end)
 
     [_, body] = Regex.run(~r/COMMA_AGENT_TRANSFER_RESULT:(\{[^\n]+\})/, output)
+    assert %{"processed" => 0, "next_cursor" => stillfail_cursor} = Jason.decode!(body)
+    assert %{"stage" => "stillfail_stations"} = decode_transfer_cursor(stillfail_cursor)
+
+    # The still.fail station directory backfill ran in the first pass: it runs no page.
+    output =
+      capture_io(fn ->
+        assert :ok = Comma.Release.transfer_agent_configuration_page(stillfail_cursor)
+      end)
+
+    [_, body] = Regex.run(~r/COMMA_AGENT_TRANSFER_RESULT:(\{[^\n]+\})/, output)
     assert %{"processed" => 0, "next_cursor" => workspace_cursor} = Jason.decode!(body)
     assert %{"stage" => "workspace_provisioning"} = decode_transfer_cursor(workspace_cursor)
 

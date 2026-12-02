@@ -33,6 +33,15 @@ type operationError struct {
 
 func (e *operationError) Error() string { return e.code }
 
+// subscriptionFailure is a provider refusal before any output. class is a
+// closed sdkFailureClass value. The provider's text never leaves the worker.
+type subscriptionFailure struct {
+	operationError
+	class string
+}
+
+func (e *subscriptionFailure) Unwrap() error { return &e.operationError }
+
 type emitter func([]byte) error
 
 func emitJSON(emit emitter, value any) error {

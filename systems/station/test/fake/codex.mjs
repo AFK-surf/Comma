@@ -3,6 +3,7 @@
 // notifications of a turn (turn/started, item/*, turn/completed), driven by what the input says:
 //   say:<text>    a reply                       fail:auth|rate|model   turn/completed failed with codexErrorInfo
 //   fail:login    turn/completed failed as a refused ChatGPT login (no codexErrorInfo)
+//   fail:key      turn/completed failed as a key its model endpoint refused with 401 (no codexErrorInfo)
 //   slow:<n>      n deltas, 50 ms apart          cmd                    a command with output, then a reply
 //   again         a reply, then a turn of its own                      ask   asks the client something first
 //   mcp           a reply of the thread's MCP status: failed when it was loaded with an MCP url on port 1 (closed), kept
@@ -92,6 +93,8 @@ async function runTurn(threadId, text) {
   if (text === "fail:auth") return completed(threadId, t, "failed", { message: "unauthorized: token expired", codexErrorInfo: "unauthorized" });
   // As Codex 0.163 says a ChatGPT login refused before its first request: no codexErrorInfo.
   if (text === "fail:login") return completed(threadId, t, "failed", { message: "workspace routing discovery unauthorized (401)" });
+  // As a sandbox's Codex said of a platform model key its endpoint refused (production, 2026-12).
+  if (text === "fail:key") return completed(threadId, t, "failed", { message: 'unexpected status 401 Unauthorized: {"error":"unauthorized"}, url: https://salix.example/v1/station-llm/responses, cf-ray: 0-SEA' });
   if (text === "fail:rate") return completed(threadId, t, "failed", { message: "usage limit reached", codexErrorInfo: { usageLimitExceeded: {} } });
   if (text === "fail:model") return completed(threadId, t, "failed", { message: "model not supported", codexErrorInfo: { badRequest: null } });
   if (text === "exit") {

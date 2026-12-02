@@ -96,7 +96,7 @@ private struct TaskSearchResults: View {
                 ForEach(results) { task in
                     TaskListRow(task: task, pinned: store.pinnedTaskIDs.contains(task.id)) {
                         dismissKeyboard()
-                        Task { await store.openTask(id: task.id) }
+                        Task { await store.openTask(id: task.id, group: task.groupID) }
                     }
                     .contextMenu {
                         TaskActionMenuItems(store: store, task: task, rename: { renaming = task }, share: { sharing = task })

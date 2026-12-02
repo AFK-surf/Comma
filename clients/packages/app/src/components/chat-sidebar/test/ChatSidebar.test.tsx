@@ -18,6 +18,7 @@ import {
 } from "@comma/ui/components/toast";
 import {
   claimNativeSurfaceSuppression,
+  isNativeSurfaceHiding,
   releaseNativeSurfaceSuppression,
 } from "@comma/ui/components/native-surface/nativeSurfaceSuppression";
 import {
@@ -156,6 +157,7 @@ vi.mock("../../chat/conversation/ConversationView", () => ({
   }: {
     onOpenConversationRef?: (conversationRef: {
       conversationId: string;
+      groupId: string;
       kind: "agent_task";
       title: string;
     }) => void;
@@ -174,6 +176,7 @@ vi.mock("../../chat/conversation/ConversationView", () => ({
           onClick={() =>
             onOpenConversationRef?.({
               conversationId: "task-b",
+              groupId: "grp_test",
               kind: "agent_task",
               title: "Task B",
             })
@@ -2360,6 +2363,8 @@ describe("ChatSidebar", () => {
       );
 
       act(() => claimNativeSurfaceSuppression(suppressionClaim));
+      expect(isNativeSurfaceHiding()).toBe(true);
+      expect(document.documentElement.dataset.nativeSurfaceHiding).toBe("true");
       await waitFor(() => expect(createObjectURL).toHaveBeenCalledOnce());
       expect(
         rendered.container.querySelector(".comma-chat-sidebar-browser-snapshot")
@@ -2367,12 +2372,15 @@ describe("ChatSidebar", () => {
 
       await waitFor(() => expect(decode).toHaveBeenCalledOnce());
       await advance(100);
+      expect(isNativeSurfaceHiding()).toBe(true);
       expect(
         nativeBridge.browserSidebar.update.mock.calls.filter(
           ([input]) => input.visible === false
         )
       ).toHaveLength(0);
       rendered.unmount();
+      expect(isNativeSurfaceHiding()).toBe(false);
+      expect(document.documentElement.dataset.nativeSurfaceHiding).toBeUndefined();
       await act(async () => undefined);
       const hideCallsAfterUnmount =
         nativeBridge.browserSidebar.update.mock.calls.filter(
@@ -2390,6 +2398,78 @@ describe("ChatSidebar", () => {
 
       expect(revokeObjectURL).toHaveBeenCalledTimes(1);
       expect(revokeObjectURL).toHaveBeenCalledWith("blob:browser-snapshot");
+    } finally {
+      releaseNativeSurfaceSuppression(suppressionClaim);
+      bounds.mockRestore();
+      createObjectURL.mockRestore();
+      revokeObjectURL.mockRestore();
+      resetBrowserSidebarMocks();
+    }
+  });
+
+  it("keeps overlays gated while the native browser captures and hides, then releases once hidden", async () => {
+    resetBrowserSidebarMocks();
+    nativeBridge.platform = "electron";
+    nativeBridge.browserSidebar.capture.mockResolvedValueOnce({
+      pngImage: new Uint8Array([137, 80, 78, 71]),
+      status: "ready",
+    });
+    const createObjectURL = vi
+      .spyOn(URL, "createObjectURL")
+      .mockReturnValue("blob:browser-snapshot-gate");
+    const revokeObjectURL = vi
+      .spyOn(URL, "revokeObjectURL")
+      .mockImplementation(() => {});
+    const bounds = mockBrowserSidebarBounds();
+    const suppressionClaim = "overlay-waits-for-hide";
+    const decoded = deferred<void>();
+    const hideUpdate = deferred<Awaited<ReturnType<BrowserSidebarBridge["update"]>>>();
+    const decode = vi.fn(() => decoded.promise);
+    stubProperty(HTMLImageElement.prototype, "decode", {
+      configurable: true,
+      value: decode,
+    });
+
+    try {
+      const rendered = renderSidebarRouter();
+      fireEvent.click(await screen.findByRole("button", { name: "Open browser" }));
+      await waitFor(() =>
+        expect(nativeBridge.browserSidebar.open).toHaveBeenCalledOnce()
+      );
+      let hiddenSessionId = "";
+      nativeBridge.browserSidebar.update.mockImplementation(async (input) => {
+        if (input.visible === false) {
+          hiddenSessionId = input.sessionId;
+          return hideUpdate.promise;
+        }
+        return browserSidebarState(input.sessionId, {
+          visible: input.visible ?? true,
+        });
+      });
+
+      act(() => claimNativeSurfaceSuppression(suppressionClaim));
+      expect(isNativeSurfaceHiding()).toBe(true);
+      expect(document.documentElement.dataset.nativeSurfaceHiding).toBe("true");
+
+      await waitFor(() => expect(decode).toHaveBeenCalledOnce());
+      await act(async () => {
+        decoded.resolve();
+        await decoded.promise;
+      });
+      await advance(50);
+
+      await waitFor(() => expect(hiddenSessionId).not.toBe(""));
+      // Still gated until Main confirms the native view is hidden.
+      expect(isNativeSurfaceHiding()).toBe(true);
+
+      await act(async () => {
+        hideUpdate.resolve(browserSidebarState(hiddenSessionId, { visible: false }));
+        await hideUpdate.promise;
+      });
+
+      expect(isNativeSurfaceHiding()).toBe(false);
+      expect(document.documentElement.dataset.nativeSurfaceHiding).toBeUndefined();
+      rendered.unmount();
     } finally {
       releaseNativeSurfaceSuppression(suppressionClaim);
       bounds.mockRestore();

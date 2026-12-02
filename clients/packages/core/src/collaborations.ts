@@ -16,6 +16,7 @@ import type {
   CollaborationsValue,
 } from "./contract.ts";
 import { type Ctx, Live } from "./ctx.ts";
+import type { TaskRef } from "./task-ref.ts";
 import type { Workspaces } from "./workspaces.ts";
 
 const personSchema = lazySchema(() =>
@@ -77,18 +78,22 @@ const memberGroups = new WeakMap<Ctx, ReadonlySet<string>>();
 /** The Tasks together the account hosts, as its Task lists name them (`together`). */
 const hostedTogether = new WeakMap<Ctx, Set<string>>();
 
-/** A Task list said Task `conversation` is a Task together the account hosts. */
-export function noteHostedTogether(ctx: Ctx, conversation: string) {
+const taskKey = ({ groupId, conversationId }: TaskRef) =>
+  JSON.stringify([groupId, conversationId]);
+
+/** The Task list says the account hosts this Task together. */
+export function noteHostedTogether(ctx: Ctx, task: TaskRef) {
   let hosted = hostedTogether.get(ctx);
   if (!hosted) hostedTogether.set(ctx, (hosted = new Set()));
-  hosted.add(conversation);
+  hosted.add(taskKey(task));
 }
 
-/** Whether Task `conversation` is a Task together the account hosts or joined: its files go in its own folder. */
-export function isTaskTogether(ctx: Ctx, conversation: string): boolean {
+/** A Task together that the account hosts or joined keeps its files in its own folder. */
+export function isTaskTogether(ctx: Ctx, task: TaskRef): boolean {
+  const key = taskKey(task);
   return (
-    memberTasks.get(ctx)?.has(conversation) === true ||
-    hostedTogether.get(ctx)?.has(conversation) === true
+    memberTasks.get(ctx)?.has(key) === true ||
+    hostedTogether.get(ctx)?.has(key) === true
   );
 }
 
@@ -108,20 +113,26 @@ export function membershipsKnown(ctx: Ctx): Effect.Effect<void> {
  * A member route of Task `conversation` answered that the Task is not there (404): the account left it or was taken
  * out, so its memberships are read again and the Task's view learns it at once. Any other Task is left alone.
  */
-export function memberRouteGone(ctx: Ctx, conversation: string): Effect.Effect<void> {
-  if (!memberTasks.get(ctx)?.has(conversation)) return Effect.void;
+export function memberRouteGone(ctx: Ctx, task: TaskRef): Effect.Effect<void> {
+  if (!memberTasks.get(ctx)?.has(taskKey(task))) return Effect.void;
   return readers.get(ctx)?.() ?? Effect.void;
 }
 
 /** The base path of a Task's transcript: a member's own route for a Task they joined, else the Group's. */
-export function conversationBasePath(
-  ctx: Ctx,
-  group: string,
-  conversation: string
-): string {
-  return memberTasks.get(ctx)?.has(conversation)
-    ? route`/v1/comma/collaborations/${group}/${conversation}`
-    : route`/v1/comma/groups/${group}/conversations/${conversation}`;
+export function conversationBasePath(ctx: Ctx, task: TaskRef): string {
+  return memberTasks.get(ctx)?.has(taskKey(task))
+    ? collaborationTaskPath(task)
+    : groupConversationPath(task);
+}
+
+/** The host's Group route, used for Task operations that only the host can perform. */
+export function groupConversationPath({ groupId, conversationId }: TaskRef): string {
+  return route`/v1/comma/groups/${groupId}/conversations/${conversationId}`;
+}
+
+/** A Task together's route, also used for its folder by hosts and members. */
+export function collaborationTaskPath({ groupId, conversationId }: TaskRef): string {
+  return route`/v1/comma/collaborations/${groupId}/${conversationId}`;
 }
 
 export class Collaborations {
@@ -316,9 +327,11 @@ export class Collaborations {
   }
 
   /** The Task of a membership the account holds, by its id: a member reads it through `/v1/comma/collaborations`. */
-  memberTask(conversationId: string): Collaboration | undefined {
+  memberTask(task: TaskRef): Collaboration | undefined {
     const known = (item: Collaboration) =>
-      item.status === "active" && item.task.id === conversationId;
+      item.status === "active" &&
+      item.task.group_id === task.groupId &&
+      item.task.id === task.conversationId;
     for (const shown of this.#shown.values()) {
       const found = shown.items?.find(known);
       if (found) return found;
@@ -449,6 +462,13 @@ export class Collaborations {
       ...[...this.#shown.values()].flatMap((shown) => shown.items ?? []),
     ].filter((item) => item.status === "active");
     memberGroups.set(this.#ctx, new Set(active.map((item) => item.task.group_id)));
-    memberTasks.set(this.#ctx, new Set(active.map((item) => item.task.id)));
+    memberTasks.set(
+      this.#ctx,
+      new Set(
+        active.map(({ task }) =>
+          taskKey({ groupId: task.group_id, conversationId: task.id })
+        )
+      )
+    );
   }
 }

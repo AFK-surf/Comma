@@ -95,13 +95,13 @@ export const ChatTaskDock = memo(function ChatTaskDock({
     (task: ChatCreatedTask) =>
       archive(
         {
-          group_id: task.groupId ?? groupId,
+          group_id: task.groupId,
           id: task.conversationId,
           updated_at: task.archiveVersion,
         },
         "archive"
       ),
-    [archive, groupId]
+    [archive]
   );
   const handleDismiss = useCallback(
     (task: ChatCreatedTask) => dismissPanelTask(task.conversationId, task.version),
@@ -115,12 +115,12 @@ export const ChatTaskDock = memo(function ChatTaskDock({
       open?.({
         ariaLabel: copy.tasks_open({ title }),
         conversationId: task.conversationId,
-        groupId: task.groupId ?? groupId,
+        groupId: task.groupId,
         title,
         workspaceId,
       });
     },
-    [copy, groupId, taskLinkAdapter, workspaceId]
+    [copy, taskLinkAdapter, workspaceId]
   );
   // Jumping to a settled Task's announcement is also its acknowledgement; a
   // running Task stays docked until it settles.

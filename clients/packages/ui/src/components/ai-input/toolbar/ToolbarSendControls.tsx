@@ -1,5 +1,6 @@
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useCommaMessages } from "@comma/i18n/react";
-import { Button as AriaButton } from "react-aria-components";
+import { Button as AriaButton, type PressEvent } from "react-aria-components";
 import { ArrowUpIcon, MicrophoneFilledIcon } from "../../icons";
 import { cx } from "../../utils";
 import {
@@ -10,7 +11,7 @@ import {
 import type { PromptValue } from "../prompt/usePromptValue";
 import type { ForwardedAiInputProps } from "../types";
 import type { VoiceRecording } from "../voice/useVoiceRecording";
-import { SendInputTooltip, VoiceInputTooltip } from "./toolbarTooltips";
+import { PrimaryActionTooltip, VoiceInputTooltip } from "./toolbarTooltips";
 
 export interface ToolbarSendControlsProps extends ForwardedAiInputProps<
   "sendLabel" | "toolbarTrailing" | "voiceLabel"
@@ -41,12 +42,79 @@ export const ToolbarSendControls = ({
   voiceLabel,
 }: ToolbarSendControlsProps) => {
   const messages = useCommaMessages();
-  const { canStartVoiceRecording, startVoiceRecording, voiceTriggerRef } = voice;
+  const {
+    canStartVoiceRecording,
+    handleVoicePointerDown,
+    handleVoicePress,
+    voiceTriggerRef,
+  } = voice;
   const resolvedVoiceLabel = voiceLabel ?? messages.ui_ai_voice_input();
   const resolvedSendLabel = sendLabel ?? messages.ui_ai_send_message();
   const showSendAsVoice = showVoiceButton && !filled && !submitPending;
   const voiceInputTooltipPrefix = messages.ui_ai_click_or_hold();
   const voiceInputTooltipSuffix = messages.ui_ai_to_dictate();
+  const [primaryTooltipSuppressed, setPrimaryTooltipSuppressed] = useState(false);
+  const primaryReleaseModeRef = useRef<"hover" | "focus">("hover");
+  const primaryButtonRef = useRef<HTMLButtonElement | null>(null);
+
+  const setPrimaryButtonRef = useCallback(
+    (node: HTMLButtonElement | null) => {
+      primaryButtonRef.current = node;
+      if (showSendAsVoice) {
+        voiceTriggerRef.current = node;
+      }
+    },
+    [showSendAsVoice, voiceTriggerRef]
+  );
+
+  // Clicking Send clears the prompt and turns the primary slot into Voice under
+  // the stationary pointer; keep its tooltip quiet until the pointer or focus
+  // moves on so the dictation bubble never pops up over the dock above it.
+  useEffect(() => {
+    if (!primaryTooltipSuppressed || primaryReleaseModeRef.current !== "hover") return;
+    const button = primaryButtonRef.current;
+    const release = () => setPrimaryTooltipSuppressed(false);
+    const handleDocumentPointerMove = (event: PointerEvent) => {
+      if (
+        !button ||
+        !(event.target instanceof Node) ||
+        !button.contains(event.target)
+      ) {
+        release();
+      }
+    };
+    button?.addEventListener("pointerleave", release);
+    button?.addEventListener("mouseleave", release);
+    document.addEventListener("pointermove", handleDocumentPointerMove, {
+      passive: true,
+    });
+    return () => {
+      button?.removeEventListener("pointerleave", release);
+      button?.removeEventListener("mouseleave", release);
+      document.removeEventListener("pointermove", handleDocumentPointerMove);
+    };
+  }, [primaryTooltipSuppressed]);
+
+  const handlePrimaryBlur = useCallback(() => {
+    if (primaryReleaseModeRef.current === "focus") {
+      setPrimaryTooltipSuppressed(false);
+    }
+  }, []);
+
+  const handlePrimaryPress = useCallback(
+    (event: PressEvent) => {
+      if (showSendAsVoice) {
+        handleVoicePress();
+        return;
+      }
+      primaryReleaseModeRef.current =
+        event.pointerType === "keyboard" ? "focus" : "hover";
+      setPrimaryTooltipSuppressed(true);
+      handleSubmit();
+    },
+    [handleSubmit, handleVoicePress, showSendAsVoice]
+  );
+
   const sendButton = (
     <AriaButton
       aria-label={
@@ -69,8 +137,10 @@ export const ToolbarSendControls = ({
         dropActive || (showSendAsVoice ? !canStartVoiceRecording : !canSubmit)
       }
       isPending={submitPending}
-      onPress={showSendAsVoice ? startVoiceRecording : handleSubmit}
-      ref={showSendAsVoice ? voiceTriggerRef : undefined}
+      onBlur={handlePrimaryBlur}
+      onPointerDown={showSendAsVoice ? handleVoicePointerDown : undefined}
+      onPress={handlePrimaryPress}
+      ref={setPrimaryButtonRef}
     >
       {submitPending ? (
         <span
@@ -103,28 +173,24 @@ export const ToolbarSendControls = ({
               "bg-transparent hover:bg-quaternary"
             )}
             isDisabled={dropActive || !canStartVoiceRecording}
-            onPress={startVoiceRecording}
+            onPointerDown={handleVoicePointerDown}
+            onPress={handleVoicePress}
             ref={voiceTriggerRef}
           >
             <MicrophoneFilledIcon className="size-4" />
           </AriaButton>
         </VoiceInputTooltip>
       ) : null}
-      {showSendAsVoice ? (
-        <VoiceInputTooltip
-          prefix={voiceInputTooltipPrefix}
-          suffix={voiceInputTooltipSuffix}
-        >
-          {sendButton}
-        </VoiceInputTooltip>
-      ) : (
-        <SendInputTooltip
-          newLineLabel={messages.ui_ai_new_line()}
-          sendLabel={messages.ui_ai_send()}
-        >
-          {sendButton}
-        </SendInputTooltip>
-      )}
+      <PrimaryActionTooltip
+        isDisabled={primaryTooltipSuppressed}
+        mode={showSendAsVoice ? "voice" : "send"}
+        newLineLabel={messages.ui_ai_new_line()}
+        sendLabel={messages.ui_ai_send()}
+        voicePrefix={voiceInputTooltipPrefix}
+        voiceSuffix={voiceInputTooltipSuffix}
+      >
+        {sendButton}
+      </PrimaryActionTooltip>
     </>
   );
 };

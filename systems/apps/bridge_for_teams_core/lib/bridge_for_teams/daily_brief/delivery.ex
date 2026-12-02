@@ -3,7 +3,7 @@ defmodule BridgeForTeams.DailyBrief.Delivery do
   Writes and sends the daily briefs.
 
   A member is due once a workday in the member's time zone, after
-  `deliver_at`, and once more for each admin request; a request does not move
+  `deliver_at`, however late the last brief went out, and once more for each admin request; a request does not move
   the next scheduled brief. Workdays are Monday to Friday, except the
   organization's days off, plus its make-up workdays (`workday?/2`). The
   first brief after days off covers them, up to 12 days back.
@@ -56,6 +56,9 @@ defmodule BridgeForTeams.DailyBrief.Delivery do
   @stale_days 7
   @max_closed 40
   @settle_seconds 10 * 60
+  # A brief that failed is tried again this long after; so is one whose Pod
+  # died, as a claim is held no longer than this without being renewed.
+  @retry_seconds 3600
   # A team brief that failed is tried again by a later brief after this long.
   @team_retry_seconds 3600
 
@@ -86,12 +89,18 @@ defmodule BridgeForTeams.DailyBrief.Delivery do
                           ))),
               where:
                 s.enabled and m.enabled and
-                  (is_nil(m.brief_claimed_at) or not is_nil(m.brief_requested_at) or
-                     m.brief_claimed_at < ^DateTime.add(now, -@shared_interval_seconds)),
+                  (not is_nil(m.brief_requested_at) or is_nil(m.brief_retry_at) or
+                     m.brief_retry_at <= ^now),
               # Requests first, so members not yet due cannot hold them back.
               order_by: [
                 asc_nulls_last: m.brief_requested_at,
-                asc_nulls_first: m.brief_claimed_at,
+                # A retry takes its place among the members due again today.
+                asc_nulls_first:
+                  fragment(
+                    "COALESCE(? - INTERVAL '1 day', ?)",
+                    m.brief_retry_at,
+                    m.brief_claimed_at
+                  ),
                 asc: m.id
               ],
               limit: ^(limit * 10),
@@ -111,7 +120,11 @@ defmodule BridgeForTeams.DailyBrief.Delivery do
         # Only a scheduled brief counts as today's; a request alone keeps the
         # member's time for the next one.
         Repo.update_all(from(m in DailyBriefMember, where: m.id in ^ids(scheduled)),
-          set: [brief_claimed_at: now, brief_requested_at: nil]
+          set: [
+            brief_claimed_at: now,
+            brief_retry_at: DateTime.add(now, @retry_seconds),
+            brief_requested_at: nil
+          ]
         )
 
         Repo.update_all(from(m in DailyBriefMember, where: m.id in ^ids(requested)),
@@ -148,12 +161,22 @@ defmodule BridgeForTeams.DailyBrief.Delivery do
          {:ok, today_at} <-
            DateTime.new(DateTime.to_date(local), member.deliver_at, member.timezone) do
       DateTime.compare(now, today_at) != :lt and
-        (is_nil(member.brief_claimed_at) or
-           DateTime.compare(member.brief_claimed_at, today_at) == :lt)
+        (not claimed_today?(member, now) or retry_due?(member, now))
     else
       _day_off_or_invalid_zone -> false
     end
   end
+
+  # A brief moved to a later time is not sent twice in one day.
+  defp claimed_today?(%DailyBriefMember{brief_claimed_at: nil}, _now), do: false
+
+  defp claimed_today?(%DailyBriefMember{brief_claimed_at: at, timezone: zone}, now),
+    do: local_day(at, zone) >= local_day(now, zone)
+
+  defp retry_due?(%DailyBriefMember{brief_retry_at: nil}, _now), do: false
+
+  defp retry_due?(%DailyBriefMember{brief_retry_at: at}, now),
+    do: DateTime.compare(at, now) != :gt
 
   @doc """
   Asks for one member's brief on the delivery worker's next tick, whether or
@@ -250,7 +273,11 @@ defmodule BridgeForTeams.DailyBrief.Delivery do
         {reason, usage} = reason_and_usage(failed)
         Logger.warning("bridge_for_teams.daily_brief.write.failed reason=#{inspect(reason)}")
         record_failed(settings, member, window, reason, usage)
-        if transient?(reason), do: release_claim(settings, claimed, now)
+
+        if transient?(reason),
+          do: release_claim(settings, claimed, now),
+          else: settle_claim(settings, claimed, now)
+
         {:error, reason}
     end
   end
@@ -494,7 +521,7 @@ defmodule BridgeForTeams.DailyBrief.Delivery do
 
   # A pending brief from an earlier day is stale: the next brief replaces it.
   defp pending_brief(member, now) do
-    cutoff = DateTime.add(now, -@shared_interval_seconds)
+    today = local_day(now, member.timezone)
 
     case Repo.one(
            from(r in DailyBriefRun,
@@ -506,8 +533,8 @@ defmodule BridgeForTeams.DailyBrief.Delivery do
       nil ->
         nil
 
-      %DailyBriefRun{window_before: before} = run ->
-        if DateTime.compare(before, cutoff) == :lt do
+      %DailyBriefRun{created_at: written_at} = run ->
+        if local_day(written_at, member.timezone) < today do
           finish(run, "failed", %{error: "stale"})
           nil
         else
@@ -523,14 +550,18 @@ defmodule BridgeForTeams.DailyBrief.Delivery do
            Salix.impl().daily_brief_post(
              Sources.personal_post(source, claimed, content, pending.notes["app_id"])
            ) do
+      settle_claim(settings, claimed, now)
       finish(pending, "completed", posted_at(source, posted))
     else
       {:error, reason} ->
         Logger.warning("bridge_for_teams.daily_brief.delivery.failed reason=#{inspect(reason)}")
 
-        if transient?(reason),
-          do: release_claim(settings, claimed, now),
-          else: finish(pending, "failed", %{error: String.slice(inspect(reason), 0, 200)})
+        if transient?(reason) do
+          release_claim(settings, claimed, now)
+        else
+          settle_claim(settings, claimed, now)
+          finish(pending, "failed", %{error: String.slice(inspect(reason), 0, 200)})
+        end
 
         {:error, reason}
     end
@@ -669,18 +700,50 @@ defmodule BridgeForTeams.DailyBrief.Delivery do
       do: retry_scheduled(member, now),
       else:
         Repo.update_all(from(m in DailyBriefMember, where: m.id == ^member.id),
-          set: [brief_requested_at: DateTime.add(now, 3600)]
+          set: [brief_requested_at: DateTime.add(now, @retry_seconds)]
         )
   end
 
   def release_claim(_settings, member, now), do: retry_scheduled(member, now)
 
   defp retry_scheduled(member, now) do
-    retry_at = DateTime.add(now, -(@shared_interval_seconds - 3600))
-
     Repo.update_all(from(m in DailyBriefMember, where: m.id == ^member.id),
-      set: [brief_claimed_at: retry_at]
+      set: [brief_retry_at: DateTime.add(now, @retry_seconds)]
     )
+  end
+
+  # The day's brief is finished, sent or not: nothing is left to retry.
+  # `member` is as it was claimed; a request leaves the scheduled one as it is.
+  defp settle_claim(settings, member, now) do
+    if scheduled?(settings, member, now) do
+      Repo.update_all(from(m in DailyBriefMember, where: m.id == ^member.id),
+        set: [brief_retry_at: nil]
+      )
+    end
+  end
+
+  @doc """
+  Holds a claim for as long again before its brief is written. False when
+  another Pod took it meanwhile. `member` is as `claim_due/2` gave it at
+  `claimed_at`; a request alone holds no claim.
+  """
+  @spec renew_claim(DailyBriefSetting.t(), DailyBriefMember.t(), DateTime.t()) :: boolean()
+  def renew_claim(settings, member, claimed_at) do
+    if scheduled?(settings, member, claimed_at) do
+      retry_at = DateTime.add(SystemsClock.utc_now(), @retry_seconds)
+
+      {renewed, _} =
+        Repo.update_all(
+          from(m in DailyBriefMember,
+            where: m.id == ^member.id and m.brief_claimed_at == ^claimed_at
+          ),
+          set: [brief_retry_at: retry_at]
+        )
+
+      renewed == 1
+    else
+      true
+    end
   end
 
   ## Team brief

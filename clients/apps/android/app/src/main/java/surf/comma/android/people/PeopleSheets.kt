@@ -224,9 +224,11 @@ internal class CollaborateSheet(private val tab: PeopleTab, private val model: P
         model.scope.work.launch {
             try {
                 val answer = model.scope.call("collaborations.start", params, workspaceParameter = false) as? JSONObject
-                val task = answer?.optJSONObject("task")?.string("id") ?: throw CoreError("bad_response", "")
+                val taskObj = answer?.optJSONObject("task")
+                val task = taskObj?.string("id") ?: throw CoreError("bad_response", "")
+                val group = taskObj.string("group_id")
                 dismiss()
-                tab.openTask(task)
+                tab.openTask(task, group)
             } catch (e: CancellationException) {
                 pending = false
             } catch (e: Exception) {

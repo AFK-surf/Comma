@@ -197,6 +197,8 @@ config :salix_im, :mention_reply_latency, false
 # Feishu and Lark directory syncs run in the background in production; tests
 # sync a connect explicitly (DirectorySnapshot.sync/2).
 config :salix_im, :directory_sync, false
+# Collaborative Task pre-wake gate timers run only when a test opts in.
+config :salix_im, :collaboration_wake_gate_enabled, false
 # The meeting projection's drift audit lists the shared S3 fake every 5 minutes
 # beside every test, and a SystemsSim world that hosts the fake fails on a call
 # from outside it. A test starts its own auditor (salix_meet_test.exs).
@@ -259,7 +261,8 @@ config :comma_core,
   ecto_repos: [Comma.Repo],
   start_repo: true,
   start_oban_backlog_sampler: false,
-  start_schema_readiness: false
+  start_schema_readiness: false,
+  cmft_cache_subscribe_retry: false
 
 config :comma_core, Comma.Repo,
   after_connect: {SystemsRuntime.DbClock, :after_connect, []},
@@ -289,6 +292,8 @@ config :comma_core, :mini_apps,
   viewer_key: "test-mini-app-viewer-key-0123456789abcdef",
   link_base_url: "http://127.0.0.1:5174/a/"
 
+config :comma_core, :comma_to_cft_swarm_requests_enabled, true
+
 config :comma_core, Oban,
   name: Comma.Oban,
   repo: Comma.Repo,
@@ -304,6 +309,8 @@ config :billing_core,
 config :billing_commerce,
   repo: BillingCore.Repo,
   cycle_scheduler_enabled: false
+
+config :billing_core, org_auto_topup_callback: nil
 
 config :billing_stripe,
   repo: BillingCore.Repo,
@@ -354,6 +361,7 @@ config :bridge_for_teams_core, BridgeForTeams.Repo,
 config :bridge_for_teams_core,
   salix_client: BridgeForTeams.Salix.Erpc,
   quote_signing_secret: "test_only_quote_signing_secret_00000000000000000000000000000000000",
+  personal_link_secret: "test_only_personal_link_secret_0000000000000000000000000000000000000",
   oidc_provider: BridgeForTeams.Auth.OIDC.Fake,
   feishu_provider: BridgeForTeams.Auth.Feishu.Fake,
   lark_provider: BridgeForTeams.Auth.Lark.Fake,
@@ -401,7 +409,7 @@ config :salix_web, native_triage: false
 # itself, or starts the worker under its own supervisor.
 config :salix_web,
   subscription_runtime_worker: false,
-  lark_suite_triage_worker: false,
+  group_triage_worker: false,
   cloud_vm_archive_gc: false,
   coding_sandboxes: false,
   l4es_recent: false
@@ -440,7 +448,6 @@ config :bridge_for_teams_core, BridgeForTeams.DailyBrief.Retention, enabled: fal
 # Context lifecycle tests drive ContextLifecycle.Worker.run_once/1 directly.
 config :bridge_for_teams_core, BridgeForTeams.ContextLifecycle.Worker, enabled: false
 config :bridge_for_teams_core, BridgeForTeams.DailyBrief.DeliveryWorker, enabled: false
-config :bridge_for_teams_core, BridgeForTeams.DailyBrief.StationTaskNotifier, enabled: false
 config :bridge_for_teams_core, BridgeForTeams.OwnerNotifications.Worker, enabled: false
 
 # Ephemeral HTTP port for the web suite.
@@ -475,6 +482,7 @@ end
 
 config :salix_im,
   provider_runtime: false,
+  chat_presence_worker: false,
   lark_socket_runtime: false,
   wecom_socket_runtime: false,
   slack_router_status: false,
@@ -494,6 +502,8 @@ config :salix_env,
 # not the periodic GenServer.
 config :salix_cluster,
   enabled: false
+
+config :salix_im, dynamic_task_titles: false
 
 # Auto session titles fire a background LLM call after settles, which would
 # steal scripted LLM.Mock turns in unrelated tests — titles tests enable this
@@ -595,3 +605,6 @@ config :salix_store, :oauth_endpoint_overrides, %{
     "api_url" => "http://127.0.0.1:1/graphql"
   }
 }
+
+# Comma for Teams requests to a member's own personal Comma (see config.exs).
+config :comma_core, cft_to_personal_handoff_enabled: true

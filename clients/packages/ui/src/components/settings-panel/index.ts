@@ -2,6 +2,7 @@ export {
   SettingsControlView,
   SettingsPanel,
   SettingsSectionView,
+  settingsCompactButtonClassName,
 } from "./SettingsPanel";
 export type {
   SettingsControl,

@@ -174,6 +174,21 @@ it("inserts a Task mention token that submits the comma:task link", () => {
   expect(submitted.tokens.map((token) => token.itemId)).toEqual(["task:cnv1_e2e"]);
 });
 
+it("opens the @ menu directly after Chinese text without a preceding space", () => {
+  const onRichSubmit = vi.fn();
+  render(<RichPrompt menus={[mentionMenu(vi.fn())]} onRichSubmit={onRichSubmit} />);
+  typeIntoRichEditor(editor(), "帮我看下@fix");
+  expect(
+    within(menu()).getByRole("option", { name: "Fix login flow" })
+  ).toHaveAttribute("aria-selected", "true");
+  fireEvent.keyDown(editor(), { key: "Enter" });
+  expect(screen.queryByRole("listbox", { name: "Mentions" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Submit rich prompt" }));
+  const submitted = onRichSubmit.mock.calls[0]![0] as AiInputRichValue;
+  expect(submitted.plainText).toBe("帮我看下[Fix login flow](comma:task/cnv1_e2e) ");
+  expect(submitted.tokens.map((token) => token.itemId)).toEqual(["task:cnv1_e2e"]);
+});
+
 it("keeps the focused editor and its caret when menus load", () => {
   const skills: AiInputMenuRegistration[] = [
     {

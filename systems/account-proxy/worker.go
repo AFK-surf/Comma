@@ -30,6 +30,8 @@ type event struct {
 	Data   []byte `json:"data,omitempty"`
 	Status int    `json:"status,omitempty"`
 	Code   string `json:"code,omitempty"`
+	// FailureClass names why the provider refused a call, in a closed set.
+	FailureClass string `json:"failure_class,omitempty"`
 }
 type callState struct {
 	cancel context.CancelFunc
@@ -149,11 +151,15 @@ func run(parent context.Context, input io.Reader, output io.Writer, invoke opera
 					if errors.As(err, &oe) {
 						result.Status, result.Code = oe.status, oe.code
 					}
+					var failure *subscriptionFailure
+					if errors.As(err, &failure) {
+						result.FailureClass = failure.class
+					}
 					if errors.Is(callCtx.Err(), context.DeadlineExceeded) {
-						result.Status, result.Code = 504, "worker_timeout"
+						result.Status, result.Code, result.FailureClass = 504, "worker_timeout", ""
 					}
 					if errors.Is(callCtx.Err(), context.Canceled) {
-						result.Status, result.Code = 499, "worker_cancelled"
+						result.Status, result.Code, result.FailureClass = 499, "worker_cancelled", ""
 					}
 				}
 				finishObservation(result)

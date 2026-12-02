@@ -101,6 +101,13 @@ defmodule SalixStore.Ids do
   all zeros, so no real Tenant can have it.
   """
   def platform_tenant_id, do: "ten1_0000000000000000000"
+
+  @doc """
+  The reserved tenant that owns CMFT-hosted subscription pool Profiles in
+  `SalixAgent.SubscriptionStore`. Isolated from `platform_tenant_id/0` so CMFT
+  pool accounts are never exposed to Comma personal-workspace PlatformModels.
+  """
+  def cmft_pool_tenant_id, do: "ten1_0000000000000000001"
   def new_group_id(tenant_id), do: new_with_parent(:group, :tenant, tenant_id)
   def new_agent_id(group_id), do: new_with_parent(:agent, :group, group_id)
   def new_session_id, do: new(:session)

@@ -98,8 +98,7 @@ private struct TaskDockHeader: View {
     let actions: TaskDockActions
 
     var body: some View {
-        let ownTask = pane.workspace.groupID == store.workspace?.groupID
-        let task = ownTask ? store.taskSummary(id: pane.taskID ?? "") : nil
+        let task = store.ownTaskSummary(for: pane)
         let pressed = state.titlePressed
         HStack(spacing: 12) {
             Button(action: actions.close) {
@@ -171,7 +170,7 @@ struct TaskDockRail: View {
     let actions: TaskDockActions
 
     var body: some View {
-        let task = store.taskSummary(id: pane.taskID ?? "")
+        let task = store.ownTaskSummary(for: pane)
         GeometryReader { geometry in
             let titleHeight = max(44, geometry.size.height - 2 * (44 + 8))
             VStack(spacing: 8) {

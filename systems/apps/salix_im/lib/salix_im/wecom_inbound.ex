@@ -32,6 +32,7 @@ defmodule SalixIM.WeComInbound do
 
   require Logger
 
+  alias SalixIM.ChatPresence.Observed
   alias SalixIM.{ProviderConnects, ProviderRecipientIdentity, WeComFiles, WeComSocket}
 
   @max_attachments 4
@@ -85,6 +86,8 @@ defmodule SalixIM.WeComInbound do
 
   defp route(connect, body, req_id, message_id, chat_id, chat_type, sender) do
     sent_at_ms = sent_at_ms(body["create_time"])
+    seen_at_ms = sent_at_ms || SystemsClock.system_time(:millisecond)
+    Observed.wecom(connect, chat_id, seen_at_ms * 1_000)
     typed = typed_text(body)
 
     metadata =

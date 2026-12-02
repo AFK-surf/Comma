@@ -24,6 +24,18 @@ export type AiInputAttachmentType =
 export type AiInputAttachmentState = "ready" | "loading" | "error";
 export type AiInputSize = "default" | "small";
 
+export type AiInputVoicePhase = "idle" | "recording" | "transcribing";
+
+export interface AiInputCaretRange {
+  start: number;
+  end: number;
+}
+
+export interface AiInputCaretHandle {
+  readSelection: () => AiInputCaretRange | null;
+  placeCaret: (plainOffset: number) => void;
+}
+
 export interface AiInputAttachment {
   id: string;
   type?: AiInputAttachmentType;
@@ -122,12 +134,24 @@ export type AiInputProps = AiInputNativeAttributes & {
    */
   onVoicePress?: () => void | false | Promise<unknown>;
   onVoiceCancel?: () => void;
-  onVoiceConfirm?: (durationSeconds: number) => void;
+  /**
+   * May return a promise; while it settles the toolbar shows a transcribing
+   * state (cancellable via Escape or the cancel button) before returning idle.
+   */
+  onVoiceConfirm?: (durationSeconds: number) => void | Promise<unknown>;
   accessLabel?: string;
   attachLabel?: string;
   voiceLabel?: string;
+  /** Optional imperative handle to read/restore plainText caret offsets safely across rich tokens. */
+  caretHandleRef?: import("react").RefObject<AiInputCaretHandle | null> | undefined;
   /** Measured 0..1 capture level; omitted where no capture backs the button. */
-  voiceLevel?: number;
+  voiceLevel?: number | undefined;
+  /** True while the microphone is still initializing: keeps the timer at 0:00 and waveform resting. */
+  voicePending?: boolean | undefined;
+  /** Optional controlled voice phase; when supplied, drives the recording UI directly. */
+  voicePhase?: AiInputVoicePhase | undefined;
+  /** Live recognized text streamed while dictating, shown cleanly above the waveform. */
+  voiceTranscript?: string | undefined;
   sendLabel?: string;
   showAccessButton?: boolean;
   showAttachButton?: boolean;

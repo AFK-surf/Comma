@@ -4,6 +4,18 @@ defmodule SalixIM.ProviderPrincipalRefTest do
   alias SalixIM.ProviderPrincipalRef
   alias SalixStore.Ids
 
+  test "a provider actor cannot seal a Comma user reference" do
+    source = %{
+      "source_actor_type" => "provider_user",
+      "provider" => "comma",
+      "group_id" => Ids.new_group_id(Ids.new_tenant_id()),
+      "subject_id" => "member",
+      "connect_id" => "conn1"
+    }
+
+    assert ProviderPrincipalRef.seal(source) == nil
+  end
+
   test "Slack member identity is identical for human and app-authored message transports" do
     group = Ids.new_group_id(Ids.new_tenant_id())
 

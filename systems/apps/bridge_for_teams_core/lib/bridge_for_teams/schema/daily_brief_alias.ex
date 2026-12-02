@@ -1,5 +1,5 @@
 defmodule BridgeForTeams.Schema.DailyBriefAlias do
-  @moduledoc "A name, handle, or project term that marks a message as being about a member."
+  @moduledoc "A name, handle, project, channel, GitHub login, role, duty, or exclusion term for a member's daily brief."
 
   use Ecto.Schema
   import Ecto.Changeset
@@ -26,7 +26,10 @@ defmodule BridgeForTeams.Schema.DailyBriefAlias do
     |> update_change(:term, &String.trim/1)
     |> validate_required([:member_id, :term, :kind])
     |> validate_length(:term, max: 128)
-    |> validate_inclusion(:kind, ~w(name handle project channel channel_bots channel_off github))
+    |> validate_inclusion(
+      :kind,
+      ~w(name handle project channel channel_bots channel_off github role duty exclusion)
+    )
     |> unique_constraint([:member_id, :term], name: :daily_brief_aliases_member_term)
   end
 

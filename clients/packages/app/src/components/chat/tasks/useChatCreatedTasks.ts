@@ -20,17 +20,19 @@ import {
 } from "../../tasks/taskReviewAttention";
 import { useDismissedPanelTasks } from "./chatTaskPanelDismissals";
 import type { ChatMessage } from "@comma/core/chat";
-import { asksRouter, conversationMessageTurnKey } from "@comma/core/chat";
+import {
+  asksRouter,
+  conversationMessageTurnKey,
+  resolveTaskRef,
+  type TaskRef,
+} from "@comma/core/chat";
 
-export type ChatCreatedTask = {
+export type ChatCreatedTask = TaskRef & {
   /**
    * The canonical version an archive request must name. Present only while
    * the server allows archiving, so it doubles as the row's "can archive".
    */
   archiveVersion: number | undefined;
-  conversationId: string;
-  /** Isolated Group id when the Task runs outside the chat's Group (e.g. a Collaborative Task). */
-  groupId?: string | undefined;
   /** Message that announced the task; the reveal highlights it. */
   messageId: string | undefined;
   /** Needs review and unseen since it last updated; drives the blue dot. */
@@ -207,9 +209,10 @@ export function useChatCreatedTasks({
         statusBucket === "needs_review" &&
         taskReviewNeedsAttention(seenReviewMarks, ref.conversationId, updatedAt);
       const title = known?.title ?? projected?.title ?? ref.title ?? "";
-      const resolvedGroupId = known?.group_id ?? projected?.groupId ?? ref.groupId;
-      const taskGroupId =
-        resolvedGroupId && resolvedGroupId !== groupId ? resolvedGroupId : undefined;
+      const taskRef = resolveTaskRef(
+        { ...ref, groupId: known?.group_id ?? projected?.groupId ?? ref.groupId },
+        groupId
+      );
       // A task whose facts held keeps its object. Tasks rarely move, so the
       // same slot is tried first and the index is only built when it misses.
       let before = previous[next.length];
@@ -220,7 +223,7 @@ export function useChatCreatedTasks({
       next.push(
         before &&
           before.archiveVersion === archiveVersion &&
-          before.groupId === taskGroupId &&
+          before.groupId === taskRef.groupId &&
           before.messageId === ref.messageId &&
           before.needsAttention === needsAttention &&
           before.loopStop?.text === loopStop?.text &&
@@ -238,8 +241,7 @@ export function useChatCreatedTasks({
           ? before
           : {
               archiveVersion,
-              conversationId: ref.conversationId,
-              ...(taskGroupId === undefined ? {} : { groupId: taskGroupId }),
+              ...taskRef,
               messageId: ref.messageId,
               needsAttention,
               loopStop,
@@ -290,7 +292,9 @@ function useProjectedTasks(
   return useTopicSelect({ topic: "tasks", workspace: "" }, (value) => {
     if (refs.length === 0) return NO_PROJECTED_TASKS;
     const expectedGroupById = new Map(
-      refs.map((ref) => [ref.conversationId, ref.groupId ?? groupId] as const)
+      refs.map(
+        (ref) => [ref.conversationId, resolveTaskRef(ref, groupId).groupId] as const
+      )
     );
     const rows = new Map<string, ProjectedTask>();
     for (const item of value?.items ?? []) {

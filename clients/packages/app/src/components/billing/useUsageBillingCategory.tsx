@@ -297,7 +297,13 @@ export function useUsageBillingCategory(enabled: boolean): SettingsCategoryDefin
     shownError && owns(shownError.key) ? shownError.message : undefined;
   // An annual payment also creates monthly grants. Their expiry is not a renewal date.
   const subscriptionCreditExpiry = summary?.active_grants
-    .filter((grant) => grant.source_type === "subscription_cycle" && grant.expires_at)
+    .filter(
+      (grant) =>
+        (grant.source_type === "subscription_cycle" ||
+          grant.source_type === "redeem_subscription_cycle") &&
+        grant.remaining_credits > 0 &&
+        grant.expires_at
+    )
     .map((grant) => new Date(grant.expires_at!))
     .filter((date) => Number.isFinite(date.getTime()))
     .toSorted((left, right) => left.getTime() - right.getTime())[0];
@@ -824,7 +830,9 @@ export function useUsageBillingCategory(enabled: boolean): SettingsCategoryDefin
                             />
                           </div>
                           <p className="m-0 text-xs text-tertiary">
-                            {m.billing_team_pool_note()}
+                            {teamPool.cft_billed_separately === false
+                              ? m.billing_team_pool_shared_note()
+                              : m.billing_team_pool_note()}
                           </p>
                         </div>
                       ),

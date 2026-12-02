@@ -39,7 +39,7 @@ import type { FileBytes, FileRange } from "./contract.ts";
 type FileRequest =
   | { method: "GET"; path: string }
   | { method: "POST"; path: string; body: unknown };
-import { conversationBasePath } from "./collaborations.ts";
+import { collaborationTaskPath, conversationBasePath } from "./collaborations.ts";
 import type { Ctx } from "./ctx.ts";
 import { header } from "./host.ts";
 import { ACTIVE_WORKSPACE_META } from "./workspaces.ts";
@@ -127,6 +127,7 @@ export const fileSourceSchema = lazySchema(() =>
       })
       .strict(),
     z.object({ source: z.literal("team-icon"), workspace: id, revision: id }).strict(),
+    z.object({ source: z.literal("org-icon"), workspace: id, revision: id }).strict(),
   ])
 );
 
@@ -495,6 +496,11 @@ export function fileRequest(
       method: "GET" as const,
       path: route`/v1/comma/workspaces/${source.workspace}/team-admin/icon`,
     };
+  if (source.source === "org-icon")
+    return {
+      method: "GET" as const,
+      path: route`/v1/comma/workspaces/${source.workspace}/org-icon`,
+    };
   if (source.source === "link-preview-avatar")
     return {
       method: "GET" as const,
@@ -518,7 +524,7 @@ export function fileRequest(
   if (source.source === "collaboration-avatar")
     return {
       method: "GET" as const,
-      path: route`/v1/comma/collaborations/${source.group}/${source.task}/members/${source.user}/avatar/${source.revision}`,
+      path: `${collaborationTaskPath({ groupId: source.group, conversationId: source.task })}${route`/members/${source.user}/avatar/${source.revision}`}`,
     };
   if (source.source === "recipient-avatar") {
     const ws =
@@ -540,7 +546,10 @@ export function fileRequest(
           // A Task together the account joined reads its attachments by the member's own route.
           path: `${
             ctx
-              ? conversationBasePath(ctx, source.group, source.conversation)
+              ? conversationBasePath(ctx, {
+                  groupId: source.group,
+                  conversationId: source.conversation,
+                })
               : `${groupPath}${route`/conversations/${source.conversation}`}`
           }${route`/messages/${source.message}/attachments/${String(source.index)}`}`,
         }
@@ -554,7 +563,7 @@ export function fileRequest(
           ? {
               // A Task together's file, read from its own folder by its host or a member.
               method: "GET" as const,
-              path: `${route`/v1/comma/collaborations/${source.group}/${(source.task ?? taskFileTask(source.path))!}/files`}?${new URLSearchParams({ path: source.path })}`,
+              path: `${collaborationTaskPath({ groupId: source.group, conversationId: (source.task ?? taskFileTask(source.path))! })}/files?${new URLSearchParams({ path: source.path })}`,
             }
           : isGroupImagePreviewPath(source.path)
             ? {

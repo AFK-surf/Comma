@@ -5,13 +5,15 @@ import CommaCore
 struct PeopleTabView: View {
     let store: CommaStore
     @Environment(AppNavigation.self) private var navigation
+    @Environment(InboxModel.self) private var inbox
     @Environment(\.shellColumnsFolded) private var columnsFolded
 
     var body: some View {
         let scope = "\(store.boundaryToken)/\(store.workspace?.id ?? "")"
         Group {
             if let workspace = store.workspace {
-                PeopleView(store: store, workspace: workspace).id(scope)
+                PeopleView(store: store, workspace: workspace,
+                           model: inbox.sharedPeople(store: store, workspace: workspace)).id(scope)
             } else {
                 // People owns the shell's columns, so it keeps clear of Routines itself.
                 GeometryReader { geometry in
@@ -23,7 +25,7 @@ struct PeopleTabView: View {
                             .background(CommaTheme.bgPrimary)
                             .pageTitle("People")
                     }
-                    .padding(.leading, columnsFolded != nil ? columns.contentLeadingInset : 0)
+                    .padding(.leading, columnsFolded != nil ? columns.leadingWidth + columns.gap : 0)
                 }
             }
         }
@@ -43,12 +45,19 @@ struct PeopleView: View {
     @Environment(\.shellColumnsFolded) private var columnsFolded
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var model: PeopleModel
+    private let ownsFollow: Bool
     @State private var entering = false
     @State private var query = ""
 
-    init(store: CommaStore, workspace: Workspace) {
+    init(store: CommaStore, workspace: Workspace, model: PeopleModel? = nil) {
         self.store = store
-        _model = State(initialValue: PeopleModel(store: store, workspace: workspace))
+        if let model {
+            _model = State(initialValue: model)
+            ownsFollow = false
+        } else {
+            _model = State(initialValue: PeopleModel(store: store, workspace: workspace))
+            ownsFollow = true
+        }
     }
 
     var body: some View {
@@ -133,7 +142,10 @@ struct PeopleView: View {
             .refreshable { await model.refresh() }
             .pageTitle("People")
             .toolbar { ToolbarItem(placement: .topBarTrailing) { addMenu } }
-            .task(whileShowing: .people) { await model.follow() }
+            .task(whileShowing: .people) {
+                if ownsFollow { await model.follow() }
+                else { await model.refresh() }
+            }
             .onChange(of: navigation.reselect[.people]) { _, _ in
                 if !navigation.peoplePath.isEmpty { navigation.peoplePath = []; return }
                 query = ""

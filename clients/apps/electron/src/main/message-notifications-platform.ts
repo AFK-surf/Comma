@@ -14,6 +14,7 @@ export const MAX_RETAINED_MESSAGE_NOTIFICATIONS = 64;
 // banner sound up by name. The OS plays it, so the "Play sound for
 // notification" switch in System Settings applies.
 export const MESSAGE_NOTIFICATION_SOUND = "notification.wav";
+export const REQUEST_NOTIFICATION_SOUND = "request.wav";
 
 export function createElectronMessageNotificationsPlatform({
   activateApp,
@@ -74,10 +75,14 @@ export function createElectronMessageNotificationsPlatform({
 
       const notification = new Notification({
         body: input.body,
-        hasReply: true,
-        replyPlaceholder: input.replyPlaceholder,
+        ...(input.onReply
+          ? {
+              hasReply: true,
+              replyPlaceholder: input.replyPlaceholder ?? "",
+            }
+          : {}),
         silent: !input.playSound,
-        sound: MESSAGE_NOTIFICATION_SOUND,
+        sound: input.sound ?? MESSAGE_NOTIFICATION_SOUND,
         title: input.title,
       });
       const release = () => {
@@ -103,11 +108,14 @@ export function createElectronMessageNotificationsPlatform({
           // receive it; a recreated window already boots on Home.
           void openMainWindow().then(input.onClick);
         });
-        notification.on("reply", (_event, reply) => {
-          // Answered from the banner: the OS would keep it listed otherwise.
-          notification.close();
-          input.onReply(reply);
-        });
+        if (input.onReply) {
+          const onReply = input.onReply;
+          notification.on("reply", (_event, reply) => {
+            // Answered from the banner: the OS would keep it listed otherwise.
+            notification.close();
+            onReply(reply);
+          });
+        }
         liveNotifications.add(notification);
         try {
           notification.show();

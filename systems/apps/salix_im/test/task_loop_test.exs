@@ -141,14 +141,14 @@ defmodule SalixIM.TaskLoopTest do
     end
   end
 
-  defp wake(ctx, id, source) do
+  defp wake(ctx, id, source, content) do
     loop = %{"agent_id" => ctx.worker, "session_id" => worker_session(ctx, id)}
 
     ConversationServer.task_loop_wake(
       ctx.group_id,
       id,
       loop,
-      %{content: "Run " <> source},
+      %{content: content},
       source
     )
   end
@@ -222,8 +222,29 @@ defmodule SalixIM.TaskLoopTest do
   test "a wake reaches the Worker's Session in its Task once, and not after the Worker left",
        ctx do
     id = create_task(ctx, "loop-wake", %{"cadence" => %{"events" => "new comments on PR #12"}})
-    assert {:ok, :created} = wake(ctx, id, "loop:lop:a")
-    assert {:ok, :duplicate} = wake(ctx, id, "loop:lop:a")
+
+    body =
+      Jason.encode!(%{
+        "action" => "Review new comments.",
+        "target" => "room-demo",
+        "source_ref" => "thread-demo",
+        "messages" => [%{"message_id" => "msg-demo", "update_time" => "42", "deleted" => false}],
+        "next_action" => "Summarize the named comment in room-demo."
+      })
+
+    assert {:ok, :created} = wake(ctx, id, "loop:lop:a", body)
+    assert {:ok, :duplicate} = wake(ctx, id, "loop:lop:a", "replacement content")
+
+    assert {:ok, messages} =
+             Conversations.list_group_conversation_messages(ctx.group_id, id, limit: 50)
+
+    assert [wake_message] =
+             Enum.filter(
+               messages,
+               &(get_in(&1, ["metadata", "message_type"]) == "task_loop_wake")
+             )
+
+    assert text(wake_message) == body
 
     {:ok, %{"participants" => participants}} =
       Conversations.list_group_conversation_participants(ctx.group_id, id)
@@ -237,7 +258,7 @@ defmodule SalixIM.TaskLoopTest do
                worker["participant_id"]
              )
 
-    assert {:error, :task_worker_missing} = wake(ctx, id, "loop:lop:b")
+    assert {:error, :task_worker_missing} = wake(ctx, id, "loop:lop:b", body)
     assert task(ctx, id)["status"] == "active"
   end
 

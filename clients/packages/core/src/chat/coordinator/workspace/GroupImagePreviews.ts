@@ -76,7 +76,10 @@ export class GroupImagePreviews {
             return yield* new ChatError("Workspace image response is unavailable.");
           }
           image = yield* taskId
-            ? boundary.api.fetchGroupFile(validated.groupId, validated.path, { taskId })
+            ? boundary.api.fetchGroupFile(
+                { groupId: validated.groupId, conversationId: taskId },
+                validated.path
+              )
             : boundary.api.fetchGroupFile(validated.groupId, validated.path);
         }
         mediaType =

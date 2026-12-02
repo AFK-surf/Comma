@@ -167,7 +167,8 @@ defmodule CommaWeb.ClientSurface do
           "/v1/comma/admin/billing",
           "/v1/comma/admin/guest-mode",
           "/v1/comma/admin/oauth-clients",
-          "/v1/comma/admin/compute/agent-vmm"
+          "/v1/comma/admin/compute/agent-vmm",
+          "/v1/comma/admin/cmft"
         ],
         &path_prefix?(path, &1)
       )

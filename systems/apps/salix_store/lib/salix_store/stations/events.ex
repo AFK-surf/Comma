@@ -21,6 +21,7 @@ defmodule SalixStore.Stations.Events do
   def group_topic(group_id), do: "comma_station_ws:" <> group_id
   def presence_topic(group_id), do: "comma_station_presence:" <> group_id
   def keys_topic, do: "comma_station_keys"
+  def cmft_mode_topic, do: "cmft:mode_changed"
 
   def subscribe(topic), do: Phoenix.PubSub.subscribe(pubsub(), topic)
   def unsubscribe(topic), do: Phoenix.PubSub.unsubscribe(pubsub(), topic)
@@ -53,6 +54,10 @@ defmodule SalixStore.Stations.Events do
   end
 
   def keys_changed, do: broadcast(keys_topic(), {:comma_station_keys, :changed})
+
+  @doc "Cluster-wide CMFT execution mode change for a Salix Group."
+  def cmft_mode_changed(group_id, mode) when is_binary(group_id) and mode in ["cloud", "cmft"],
+    do: broadcast(cmft_mode_topic(), {:cmft_mode_changed, group_id, mode})
 
   @doc "A device tool call for the station's presence socket (`CommaWeb.StationTools`)."
   def tool_request(station_id, message), do: broadcast(station_topic(station_id), message)

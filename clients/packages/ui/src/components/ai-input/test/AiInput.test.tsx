@@ -1,6 +1,8 @@
 import userEvent from "@testing-library/user-event";
 import { StrictMode, useState, type KeyboardEvent } from "react";
 import { afterEach, describe, expect, expectTypeOf, it, vi } from "vitest";
+import { installUiClock } from "../../../clock";
+import { createVirtualUiClock } from "../../../clock/virtual";
 import {
   act,
   fireEvent,
@@ -31,6 +33,13 @@ import { stubProperty } from "@comma/test-utils/stub-property";
 
 const imageSource = (hue: number) =>
   `data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='30' height='40'%3E%3Crect width='30' height='40' fill='hsl(${hue} 60%25 60%25)'/%3E%3C/svg%3E`;
+
+const ControlledDraftComposer = () => {
+  const [value, setValue] = useState("Draft");
+  return (
+    <AiInput onSubmit={() => setValue("")} onValueChange={setValue} value={value} />
+  );
+};
 
 function iconSvgMarkup(icon: React.ReactElement) {
   const { container, unmount } = render(icon);
@@ -495,6 +504,30 @@ describe("AiInput", () => {
     expect(newlineShortcut).toHaveTextContent("↩");
   });
 
+  it("keeps the voice tooltip hidden after clicking send until the pointer moves away", async () => {
+    const user = userEvent.setup({
+      advanceTimers: (ms) => vi.advanceTimersByTime(ms),
+    });
+    render(<ControlledDraftComposer />);
+
+    const sendButton = screen.getByRole("button", { name: "Send message" });
+    await user.click(sendButton);
+
+    const voiceButton = screen.getByRole("button", { name: "Voice input" });
+    expect(voiceButton).toBe(sendButton);
+
+    // Even if the stationary pointer re-fires hover on the morphed control, the
+    // dictate tooltip must stay suppressed until the pointer leaves first.
+    await user.hover(voiceButton);
+    await act(() => vi.advanceTimersByTime(500));
+    expect(screen.queryByRole("tooltip")).toBeNull();
+
+    await user.unhover(voiceButton);
+    await user.hover(voiceButton);
+    await act(() => vi.advanceTimersByTime(500));
+    expect(screen.getByRole("tooltip")).toHaveTextContent("to dictate");
+  });
+
   it("can hide inactive accessory buttons without affecting submit", () => {
     render(
       <AiInput
@@ -531,17 +564,11 @@ describe("AiInput", () => {
     );
 
     expect(screen.queryByRole("button", { name: "Send message" })).toBeNull();
-    const plus = screen.getByRole("button", { name: "Add attachment" });
+    expect(screen.getByRole("button", { name: "Add attachment" })).toBeVisible();
     await userEvent.click(screen.getByRole("button", { name: "Voice input" }));
     expect(onVoicePress).toHaveBeenCalledOnce();
     expect(onSubmit).not.toHaveBeenCalled();
-    expect(screen.getByRole("button", { name: "Add attachment" })).toBe(plus);
-    expect(plus).toHaveClass("bg-quaternary", "hover:bg-fg-senary");
-    expect(
-      document
-        .querySelector('[data-slot="ai-input-voice-recording"]')
-        ?.querySelector('[aria-label="Add attachment"]')
-    ).toBeNull();
+    expect(screen.queryByRole("button", { name: "Add attachment" })).toBeNull();
     const waveform = screen.getByRole("img", { name: "Voice recording" });
     expect(waveform.style.webkitMaskImage).toContain("linear-gradient(to right");
     expect(waveform.style.maskImage).toMatch(/rgba\(0,\s*0,\s*0,\s*0\)/);
@@ -552,18 +579,19 @@ describe("AiInput", () => {
       screen
         .getByRole("button", { name: "Cancel voice recording" })
         .querySelector("svg")
-    ).toHaveClass("size-6");
+    ).toHaveClass("size-4");
     expect(
       screen
         .getByRole("button", { name: "Confirm voice recording" })
         .querySelector("svg")
-    ).toHaveClass("size-6");
+    ).toHaveClass("size-4");
 
     await userEvent.click(
       screen.getByRole("button", { name: "Cancel voice recording" })
     );
     expect(onVoiceCancel).toHaveBeenCalledOnce();
     expect(screen.queryByRole("img", { name: "Voice recording" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Add attachment" })).toBeVisible();
     expect(screen.getByRole("button", { name: "Voice input" })).toBeEnabled();
   });
 
@@ -731,6 +759,229 @@ describe("AiInput", () => {
 
     expect(screen.queryByRole("button", { name: "Voice input" })).toBeNull();
     expect(screen.getByRole("textbox", { name: "AI prompt" })).toHaveFocus();
+  });
+
+  it("enters a cancellable transcribing state while an async voice confirm settles", async () => {
+    let finishConfirm!: () => void;
+    const onVoiceConfirm = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          finishConfirm = resolve;
+        })
+    );
+    const onVoiceCancel = vi.fn();
+    render(<AiInput onVoiceCancel={onVoiceCancel} onVoiceConfirm={onVoiceConfirm} />);
+
+    await userEvent.click(screen.getByRole("button", { name: "Voice input" }));
+    await userEvent.click(
+      screen.getByRole("button", { name: "Confirm voice recording" })
+    );
+
+    expect(onVoiceConfirm).toHaveBeenCalledOnce();
+    expect(screen.getByText("Transcribing…")).toBeVisible();
+    expect(screen.getByTestId("ai-input-voice-spinner")).toBeInTheDocument();
+    expect(screen.getByTestId("ai-input-shell")).toHaveAttribute(
+      "data-voice-state",
+      "transcribing"
+    );
+
+    finishConfirm();
+    await waitFor(() => {
+      expect(screen.queryByText("Transcribing…")).toBeNull();
+    });
+    expect(screen.getByTestId("ai-input-shell")).not.toHaveAttribute(
+      "data-voice-state"
+    );
+    expect(screen.getByRole("button", { name: "Voice input" })).toBeEnabled();
+    expect(onVoiceCancel).not.toHaveBeenCalled();
+  });
+
+  it("cancels an in-flight transcribing state with Escape", async () => {
+    const onVoiceConfirm = vi.fn(() => new Promise<void>(() => {}));
+    const onVoiceCancel = vi.fn();
+    render(<AiInput onVoiceCancel={onVoiceCancel} onVoiceConfirm={onVoiceConfirm} />);
+
+    await userEvent.click(screen.getByRole("button", { name: "Voice input" }));
+    await userEvent.click(
+      screen.getByRole("button", { name: "Confirm voice recording" })
+    );
+    expect(screen.getByText("Transcribing…")).toBeVisible();
+
+    fireEvent.keyDown(
+      document.querySelector('[data-slot="ai-input-voice-recording"]')!,
+      { key: "Escape" }
+    );
+
+    expect(onVoiceCancel).toHaveBeenCalledOnce();
+    expect(screen.queryByText("Transcribing…")).toBeNull();
+    expect(screen.getByRole("button", { name: "Voice input" })).toBeEnabled();
+  });
+
+  it("shows live voiceTranscript preview below an existing draft while keeping the draft visible", async () => {
+    render(<AiInput value="Existing draft" voiceTranscript="listening words" />);
+
+    await userEvent.click(screen.getByRole("button", { name: "Voice input" }));
+    const preview = document.querySelector('[data-slot="ai-input-voice-preview"]');
+    const content = document.querySelector('[data-slot="ai-input-content"]');
+    expect(preview).toHaveTextContent("listening words");
+    expect(content).not.toHaveAttribute("aria-hidden");
+    expect(content).toHaveAttribute("inert");
+    expect(screen.getByRole("textbox", { name: "AI prompt" })).toHaveValue(
+      "Existing draft"
+    );
+    expect(
+      content!.compareDocumentPosition(preview!) & Node.DOCUMENT_POSITION_FOLLOWING
+    ).toBeTruthy();
+  });
+
+  it("keeps a short single-line draft visible and dimmed while dictating in size=small", () => {
+    render(
+      <AiInput
+        onVoicePress={vi.fn()}
+        size="small"
+        value="short draft"
+        voiceTranscript="new words"
+      />
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Voice input" }));
+    const content = document.querySelector('[data-slot="ai-input-content"]')!;
+    const preview = document.querySelector('[data-slot="ai-input-voice-preview"]')!;
+    expect(content).not.toHaveAttribute("aria-hidden");
+    expect(content).toHaveAttribute("inert");
+    expect(
+      content.compareDocumentPosition(preview) & Node.DOCUMENT_POSITION_FOLLOWING
+    ).toBeTruthy();
+    expect(preview).toHaveTextContent("new words");
+  });
+
+  it("confirms on release when holding the microphone button for at least 350ms", () => {
+    const clock = createVirtualUiClock();
+    const restore = installUiClock(clock);
+    const onVoicePress = vi.fn();
+    const onVoiceConfirm = vi.fn();
+    try {
+      render(<AiInput onVoiceConfirm={onVoiceConfirm} onVoicePress={onVoicePress} />);
+      const mic = screen.getByRole("button", { name: "Voice input" });
+      fireEvent.pointerDown(mic, { button: 0, pointerId: 7 });
+      expect(onVoicePress).toHaveBeenCalledTimes(1);
+      expect(screen.getByRole("img", { name: "Voice recording" })).toBeInTheDocument();
+      act(() => clock.advance(400));
+      act(() => {
+        window.dispatchEvent(
+          new PointerEvent("pointerup", { pointerId: 7, bubbles: true })
+        );
+      });
+      expect(onVoiceConfirm).toHaveBeenCalledTimes(1);
+    } finally {
+      restore();
+    }
+  });
+
+  it("does not swallow the next keyboard activation after dragging a pointer press off the mic button", async () => {
+    const clock = createVirtualUiClock();
+    const restore = installUiClock(clock);
+    const onVoicePress = vi.fn();
+    try {
+      render(<AiInput onVoicePress={onVoicePress} />);
+      fireEvent.pointerDown(screen.getByRole("button", { name: "Voice input" }), {
+        button: 0,
+        pointerId: 9,
+      });
+      act(() => clock.advance(100));
+      await act(async () => {
+        window.dispatchEvent(
+          new PointerEvent("pointerup", { pointerId: 9, bubbles: true })
+        );
+        await Promise.resolve();
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Cancel voice recording" }));
+      expect(onVoicePress).toHaveBeenCalledTimes(1);
+      // Next press without pointerdown (keyboard / assistive activation) must fire immediately.
+      fireEvent.click(screen.getByRole("button", { name: "Voice input" }));
+      expect(onVoicePress).toHaveBeenCalledTimes(2);
+      expect(screen.getByRole("img", { name: "Voice recording" })).toBeInTheDocument();
+    } finally {
+      restore();
+    }
+  });
+
+  it("syncs recording UI with controlled voicePhase and prevents Ctrl+D repeat default", () => {
+    const onVoicePress = vi.fn();
+    const { rerender } = render(
+      <AiInput onVoicePress={onVoicePress} voicePhase="idle" />
+    );
+    expect(screen.queryByRole("img", { name: "Voice recording" })).toBeNull();
+    rerender(<AiInput onVoicePress={onVoicePress} voicePhase="recording" />);
+    const strip = screen.getByRole("group", { name: "Voice recording" });
+    const repeatCtrlD = new KeyboardEvent("keydown", {
+      bubbles: true,
+      cancelable: true,
+      ctrlKey: true,
+      key: "d",
+      repeat: true,
+    });
+    strip.dispatchEvent(repeatCtrlD);
+    expect(repeatCtrlD.defaultPrevented).toBe(true);
+    rerender(<AiInput onVoicePress={onVoicePress} voicePhase="idle" />);
+    expect(screen.queryByRole("img", { name: "Voice recording" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Voice input" })).toBeEnabled();
+  });
+
+  it("reserves bottom space for the absolute toolbar when appending voiceTranscript in size=small", async () => {
+    render(
+      <AiInput
+        size="small"
+        value="Existing draft"
+        voiceTranscript="appended spoken line"
+      />
+    );
+
+    await userEvent.click(screen.getByRole("button", { name: "Voice input" }));
+    const preview = document.querySelector('[data-slot="ai-input-voice-preview"]');
+    const content = document.querySelector('[data-slot="ai-input-content"]');
+    const layout = content?.parentElement;
+    expect(preview).toHaveTextContent("appended spoken line");
+    expect(
+      content!.compareDocumentPosition(preview!) & Node.DOCUMENT_POSITION_FOLLOWING
+    ).toBeTruthy();
+    expect(layout?.style.height).toBe("");
+    expect(layout?.style.paddingBottom).toContain("36px");
+  });
+
+  it("hides the empty prompt placeholder while recording so only the capsule or live preview shows", async () => {
+    render(<AiInput voiceTranscript="spoken line" />);
+
+    await userEvent.click(screen.getByRole("button", { name: "Voice input" }));
+    const content = document.querySelector('[data-slot="ai-input-content"]');
+    expect(content).toHaveAttribute("aria-hidden", "true");
+    expect(content).toHaveAttribute("inert");
+    expect(screen.getByText("spoken line")).toBeVisible();
+  });
+
+  it("keeps the recording timer paused at 0:00 while voicePending is true and starts ticking once ready", () => {
+    const clock = createVirtualUiClock();
+    const restore = installUiClock(clock);
+    try {
+      const { rerender } = render(
+        <AiInput onVoicePress={vi.fn()} voicePending voicePhase="recording" />
+      );
+      const strip = document.querySelector('[data-slot="ai-input-voice-recording"]')!;
+      const duration = document.querySelector('[data-slot="ai-input-voice-duration"]')!;
+      expect(strip).toHaveAttribute("data-voice-pending", "true");
+      expect(duration).toHaveTextContent("0:00");
+
+      act(() => clock.advance(3000));
+      expect(duration).toHaveTextContent("0:00");
+
+      rerender(
+        <AiInput onVoicePress={vi.fn()} voicePending={false} voicePhase="recording" />
+      );
+      expect(strip).not.toHaveAttribute("data-voice-pending");
+      act(() => clock.advance(2100));
+      expect(duration).toHaveTextContent("0:02");
+    } finally {
+      restore();
+    }
   });
 
   it("preserves focus moved by a voice cancel consumer", async () => {

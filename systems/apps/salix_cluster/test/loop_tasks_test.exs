@@ -516,6 +516,34 @@ defmodule SalixCluster.LoopTasksTest do
     end
   end
 
+  # The Worker's Round reports a run it settled with
+  # end_turn(outcome: "done", no_reply: true) through the Loop's port, with
+  # the source its wake was delivered with (`SalixIM.TaskWorkerWatch`).
+  test "a Worker's quiet run reaches its Task through the Loop's owner port", ctx do
+    assert {:ok, %{"conversation_id" => id}} =
+             task_create(ctx, %{"loop" => %{"cadence" => %{"events" => "new comments"}}})
+
+    ref = bind!(ctx, id)
+    assert {:ok, %{"status" => "queued"}} = notify(ref, "quiet")
+    worker = ctx.worker
+    session = worker_round(ctx, id).session_id
+
+    settle_receive(
+      {:loop_delivery, ^worker, %{session_id: ^session, trusted_origin: %{"provider" => "loop"}},
+       source}
+    )
+
+    seq = Enum.find(task_messages(ctx, id), &(&1["source_message_id"] == source))["seq"]
+    assert is_integer(seq)
+    loop = %{"group_id" => ctx.group_id, "conversation_id" => id}
+    assert {:ok, ^seq} = Loops.TaskOwner.quiet(loop, worker, session, [source])
+    assert seq in Map.values(task(ctx, id)["metadata"]["task_loop_quiet"])
+
+    # The same Agent in another Session settles nothing.
+    assert {:error, :not_quiet} =
+             Loops.TaskOwner.quiet(loop, worker, Ids.new_session_id(), [source])
+  end
+
   test "an end the Task could not take is retried until it lands", ctx do
     assert {:ok, %{"conversation_id" => id}} =
              task_create(ctx, %{

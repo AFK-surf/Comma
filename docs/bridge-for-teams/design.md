@@ -145,14 +145,14 @@ Do not scan every historical thread on an interactive status request.
 
 ## Daily brief
 
-`BridgeForTeams.DailyBrief` owns settings, members, aliases, and runs (`team_brief`/`personal_brief`: window, tokens, coverage, text).
-An org picks one Slack, Feishu, or Lark bot (`provider`, `connect_id`). Members link per provider by email; only its members get briefs.
-Briefs read public unshared Slack channels or internal public Feishu/Lark groups in the Salix mirror up to 10 minutes ago; no message text is stored.
-A Slack member can enable direct messages (`DailyBrief.DirectMessages`) via their brief link (`SlackScopes.daily_brief_user/0`); revocation disables it. Where briefs post, only replies are read; search adds shared-channel messages. Feishu and Lark read none.
-Daily per Swarm, the team brief covers since the last run. A member's brief reads, since their last brief, their mentions, aliases, own messages/threads, bot notes naming them, and human messages in their 6 most active 14-day channels (`DailyBrief.Focus`), grouped by topic with the team brief and prior run.
-Open items carry 7 days without news; done items stay closed 7 days. Named and member PRs come from GitHub.
-Member briefs send on workdays after `deliver_at` in their zone; manual sends keep the next schedule. Team briefs post at `team_post_at` once. Members adjust settings via the bot. Recent (30m) `still.fail` stops (`need`/`failed`/`done`) send one personal DM per stop (`DailyBrief.StationTaskNotifier`, `daily_brief_members.station_task_notified`).
-Pending briefs retry on transient errors; unwritable ones skip. Retention prunes runs (≤ 90 days); admin shows counts/states/errors only.
+`BridgeForTeams.DailyBrief` owns settings, members, aliases, and runs (`team_brief`/`personal_brief`).
+Each org picks one Slack, Feishu, or Lark bot (`provider`, `connect_id`); members link per provider by email.
+Briefs read public unshared Slack channels or internal public Feishu/Lark groups in the Salix mirror (up to 10 minutes ago), storing no message text.
+Slack members may enable DMs (`DailyBrief.DirectMessages`, `SlackScopes.daily_brief_user/0`; revocation disables it; brief DMs read replies only, search adds shared-channel messages; Feishu/Lark read none).
+Team briefs run daily per Swarm. Personal briefs read mentions, aliases (1-char non-ASCII aliases require non-letter boundaries), own messages/threads, bot notes naming the member, top-6 14-day channels (`DailyBrief.Focus`, ignoring short casual chatter in window auto-focus), and cross-team Jev recall scoped by `role`/`duty`/`exclusion` aliases (seeded from Slack `profile.title`, editable via `daily_brief.set_profile`).
+Open items carry 7 days; done items stay closed 7 days; named and member PRs come from GitHub.
+Personal briefs send workdays after `deliver_at` (manual sends keep schedule); team briefs post once at `team_post_at`. Connected `still.fail` stops appear in scheduled daily briefs and Swarm Monoid only, never real-time per-stop DMs.
+A transient error or a lost Pod is retried that day after an hour; unwritable briefs skip. Retention prunes runs (≤ 90 days); admin shows counts/states/errors only.
 
 ## Feishu
 

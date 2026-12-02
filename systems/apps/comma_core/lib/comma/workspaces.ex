@@ -336,6 +336,13 @@ defmodule Comma.Workspaces do
     end
   end
 
+  @doc false
+  def scope_collaboration_group(workspace, group_id) when is_binary(group_id) do
+    workspace
+    |> Map.put("default_group_id", group_id)
+    |> Map.put("home_group_id", workspace["default_group_id"])
+  end
+
   @doc "Authorize an exact Group without making the Workspace its resource owner."
   def authorize_group(user, session, group_id) when is_binary(group_id) do
     with true <- Ids.valid_group_id?(group_id),
@@ -347,9 +354,7 @@ defmodule Comma.Workspaces do
 
       result =
         if collaboration_group? do
-          base
-          |> Map.put("default_group_id", group_id)
-          |> Map.put("home_group_id", workspace.salix_group_id)
+          scope_collaboration_group(base, group_id)
         else
           base
         end
@@ -410,9 +415,7 @@ defmodule Comma.Workspaces do
 
       result =
         if collaboration_group? do
-          base
-          |> Map.put("default_group_id", group_id)
-          |> Map.put("home_group_id", workspace.salix_group_id)
+          scope_collaboration_group(base, group_id)
         else
           base
         end

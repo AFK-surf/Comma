@@ -113,12 +113,16 @@ test("large-file streaming transfer stays bounded without whole-file buffering",
       "remote_to_remote_cross_node_reverse",
     );
     const payloadBytes = PAYLOAD_MB * 1024 * 1024;
-    // The station's RSS also holds chunks already written and not yet
+    // Each Node station's RSS also holds chunks already written and not yet
     // collected: Node frees external buffers in batches, once about 64 MiB
     // of them accumulate, whatever the file size. Buffering the whole file
-    // would add the payload on top of that, so the bound is that allowance
-    // plus half the payload.
-    const connectorRssLimitKb = PAYLOAD_MB * 512 + NODE_GC_ALLOWANCE_KB;
+    // would add the payload on top of that, so each station is bounded by one
+    // allowance plus half the payload, and a leg streaming between two
+    // distinct stations (sender and receiver) gets one allowance per active
+    // station in the summed RSS check while still bounding every individual
+    // station to a single allowance.
+    const singleConnectorRssLimitKb = PAYLOAD_MB * 512 + NODE_GC_ALLOWANCE_KB;
+    const twoConnectorRssLimitKb = PAYLOAD_MB * 512 + 2 * NODE_GC_ALLOWANCE_KB;
     for (const line of output.combined.split("\n")) {
       if (line.includes("connector_rss_delta_kb=")) console.log(line);
     }
@@ -162,33 +166,63 @@ test("large-file streaming transfer stays bounded without whole-file buffering",
     );
     assertLessThan(
       vfsToConnector.connectorRssDeltaKb,
-      connectorRssLimitKb,
+      singleConnectorRssLimitKb,
       "VFS→connector RSS delta",
     );
     assertLessThan(
+      vfsToConnector.connectorRssMaxDeltaKb,
+      singleConnectorRssLimitKb,
+      "VFS→connector per-connector RSS delta",
+    );
+    assertLessThan(
       remoteToRemoteSame.connectorRssDeltaKb,
-      connectorRssLimitKb,
+      singleConnectorRssLimitKb,
       "remote→remote same-connector RSS delta",
     );
     assertLessThan(
+      remoteToRemoteSame.connectorRssMaxDeltaKb,
+      singleConnectorRssLimitKb,
+      "remote→remote same-connector per-connector RSS delta",
+    );
+    assertLessThan(
       remoteToRemoteDifferent.connectorRssDeltaKb,
-      connectorRssLimitKb,
+      twoConnectorRssLimitKb,
       "remote→remote different-connectors RSS delta",
     );
     assertLessThan(
+      remoteToRemoteDifferent.connectorRssMaxDeltaKb,
+      singleConnectorRssLimitKb,
+      "remote→remote different-connectors per-connector RSS delta",
+    );
+    assertLessThan(
       connectorToVfs.connectorRssDeltaKb,
-      connectorRssLimitKb,
+      singleConnectorRssLimitKb,
       "connector→VFS RSS delta",
     );
     assertLessThan(
+      connectorToVfs.connectorRssMaxDeltaKb,
+      singleConnectorRssLimitKb,
+      "connector→VFS per-connector RSS delta",
+    );
+    assertLessThan(
       remoteToRemoteCrossNode.connectorRssDeltaKb,
-      connectorRssLimitKb,
+      twoConnectorRssLimitKb,
       "remote→remote cross-node RSS delta",
     );
     assertLessThan(
+      remoteToRemoteCrossNode.connectorRssMaxDeltaKb,
+      singleConnectorRssLimitKb,
+      "remote→remote cross-node per-connector RSS delta",
+    );
+    assertLessThan(
       remoteToRemoteCrossNodeReverse.connectorRssDeltaKb,
-      connectorRssLimitKb,
+      twoConnectorRssLimitKb,
       "remote→remote cross-node reverse RSS delta",
+    );
+    assertLessThan(
+      remoteToRemoteCrossNodeReverse.connectorRssMaxDeltaKb,
+      singleConnectorRssLimitKb,
+      "remote→remote cross-node reverse per-connector RSS delta",
     );
 
     for (const label of [
@@ -308,13 +342,14 @@ async function createBucket(containerName: string, bucket: string) {
 function parseMetrics(output: string, label: string) {
   const escaped = label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const regex = new RegExp(
-    `${escaped}:.*?beam_delta=(\\d+).*?connector_rss_delta_kb=(\\d+)`,
+    `${escaped}:.*?beam_delta=(\\d+).*?connector_rss_delta_kb=(\\d+).*?connector_rss_max_delta_kb=(\\d+)`,
   );
   const match = output.match(regex);
   if (!match) throw new Error(`missing metrics line for ${label}\n${output}`);
   return {
     beamDelta: Number(match[1]),
     connectorRssDeltaKb: Number(match[2]),
+    connectorRssMaxDeltaKb: Number(match[3]),
   };
 }
 

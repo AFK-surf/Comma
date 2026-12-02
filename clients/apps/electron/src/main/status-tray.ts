@@ -1,5 +1,6 @@
 import {
   baseLocale,
+  formatDate,
   formatNumber,
   formatRelativeTime,
   messages,
@@ -535,9 +536,31 @@ function usageRows(
     label: string,
     used: number,
     resetAt: string | null | undefined,
-    ends = false
+    ends: boolean | null = false
   ) => {
     const until = resetAt ? Date.parse(resetAt) - now : Number.NaN;
+    if (ends === null) {
+      if (!Number.isFinite(until) || !resetAt)
+        return meter(
+          id,
+          label,
+          messages.electron_tray_usage_used({ percent: used }, language),
+          used
+        );
+      const date = formatDate(new Date(resetAt), locale, { dateStyle: "medium" });
+      if (until <= 0)
+        return meter(
+          id,
+          label,
+          messages.electron_tray_usage_expired_on({ date }, language)
+        );
+      return meter(
+        id,
+        label,
+        messages.electron_tray_usage_used_expires({ date, percent: used }, language),
+        used
+      );
+    }
     if (until <= 0)
       return meter(
         id,

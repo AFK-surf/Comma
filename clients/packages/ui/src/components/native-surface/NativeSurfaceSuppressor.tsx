@@ -1,8 +1,11 @@
-import { useEffect, useId } from "react";
+import { useEffect, useId, useLayoutEffect } from "react";
 import {
   claimNativeSurfaceSuppression,
   releaseNativeSurfaceSuppression,
 } from "./nativeSurfaceSuppression";
+
+const useIsomorphicLayoutEffect =
+  typeof window === "undefined" ? useEffect : useLayoutEffect;
 
 /**
  * Holds a native-surface suppression claim for as long as it is mounted.
@@ -13,12 +16,15 @@ import {
  * neither paints over a native `WebContentsView` nor blocks its input, so a
  * modal is only actually modal while the surface is hidden.
  *
+ * Claims run in a layout effect so suppression (and `:root`'s hiding gate)
+ * takes effect before the overlay's first paint.
+ *
  * `ModalOverlay` must not be used without one — a conformance test walks the
  * source tree and fails on any importer that lacks it.
  */
 export const NativeSurfaceSuppressor = () => {
   const claimId = useId();
-  useEffect(() => {
+  useIsomorphicLayoutEffect(() => {
     claimNativeSurfaceSuppression(claimId);
     return () => releaseNativeSurfaceSuppression(claimId);
   }, [claimId]);

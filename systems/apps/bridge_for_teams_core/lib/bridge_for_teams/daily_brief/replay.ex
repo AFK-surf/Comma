@@ -150,8 +150,8 @@ defmodule BridgeForTeams.DailyBrief.Replay do
 
     window_counts =
       public_messages
-      |> Enum.filter(&(&1.actor_kind == "user" and &1.actor_id == member.slack_user_id))
-      |> Enum.frequencies_by(& &1.channel_id)
+      |> Focus.window_channel_counts()
+      |> Map.get(member.slack_user_id, %{})
 
     focus = Focus.of(member, [], MapSet.new(readable), window_counts)
 

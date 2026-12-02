@@ -18515,6 +18515,17 @@
         }
       }
     },
+    "Credits end" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "额度结束时间"
+          }
+        }
+      }
+    },
     "Credits expire" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -21949,6 +21960,17 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "加入"
+          }
+        }
+      }
+    },
+    "%@ joined your People" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ 已加入你的伙伴"
           }
         }
       }

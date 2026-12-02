@@ -1,0 +1,1769 @@
+.comma-chat-thread-zone {
+  position: relative;
+  display: flex;
+  min-height: 0;
+  flex: 1;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.comma-chat-thread {
+  --comma-chat-thread-top-inset: 24px;
+
+  display: flex;
+  min-height: 100%;
+  justify-content: center;
+  padding: 24px 24px 0;
+}
+
+/* A send's glide (outgoingBubbleMotion) draws the column lower than its
+   layout while it eases back. What it pushes past the thread's end is below
+   the viewport; clipping it keeps the offset out of the scroll range. */
+.comma-chat-thread[data-outgoing-glide="true"] {
+  overflow-y: clip;
+}
+
+/* The scroll content's height is auto, so a percentage min-height on this
+   thread never resolves and the empty mark stays at the top. The viewport is
+   a size container, so the empty thread can take its block size and center. */
+.comma-chat-thread[data-empty="true"] {
+  min-height: 100cqb;
+}
+
+.comma-chat-column,
+.comma-chat-composer-frame {
+  /* One content edge for messages, follow-ups, task panels, and the input.
+     Avatars occupy this gutter without taking space in individual rows. */
+  --comma-chat-avatar-gutter: calc(24px + var(--spacing-md));
+  width: 100%;
+  max-width: 744px;
+  padding-inline-start: var(--comma-chat-avatar-gutter);
+}
+
+.comma-chat-column {
+  --comma-chat-message-gap: var(--spacing-2xl);
+  --comma-chat-consecutive-message-gap: var(--spacing-sm);
+
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: var(--comma-chat-message-gap);
+}
+
+/* Inline-size container for the user bubble width cap: the row spans the
+   column's content box in every variant, so 100cqi resolves to the column's
+   width even though everything between the row and the bubble is
+   shrink-to-fit (the flex-end chain). Not the column itself: a container
+   holding the whole transcript made each streamed word lay it all out. */
+.comma-chat-message-user {
+  container-type: inline-size;
+}
+
+/* Layout containment keeps transcript growth inside the scrollport. Its size
+   is already contained (container-type), but without layout containment every
+   new line of a streaming reply or unfolded block also relaid out the page
+   around it, such as the Home rails: in a long Home chat that took a
+   streaming frame's Layout from about 8ms to 12ms and its longest frames to
+   26ms. The viewport also becomes the containing block for fixed descendants
+   and a stacking context. Nothing in the transcript relies on either: the
+   outgoing bubble flies in the top layer (outgoingBubbleMotion), media
+   previews, menus and hover cards render in portals, the video
+   picture-in-picture window lives outside the thread, and every negative
+   z-index inside a message sits in its own isolated stacking context. */
+.comma-chat-scroll-viewport {
+  container-type: size;
+  contain: layout;
+}
+
+/* A reply reveal transfers keyboard position to the message, not a selectable
+   full-width row. Keep the arrival comma on the bubble itself. */
+.comma-chat-column article[data-message-id][tabindex="-1"]:focus {
+  outline: none;
+}
+
+/* "Reveal in Chat" can land the jump anywhere in view, so the announcing
+   message lights up once to say where it ended. The tint rides an overlay so
+   the animation stays on opacity, and `isolation: isolate` keeps the
+   z-index: -1 overlay inside the message's own stacking context instead of
+   letting it slip behind an ancestor background. */
+[data-reveal-highlight="true"] {
+  position: relative;
+  isolation: isolate;
+}
+
+[data-reveal-highlight="true"]::after {
+  /* Two pulses, each 140ms in and the rest dissolving. */
+  --comma-reveal-highlight-duration: 1100ms;
+  content: "";
+  position: absolute;
+  z-index: -1;
+  inset: calc(-1 * var(--spacing-xs)) calc(-1 * var(--spacing-sm));
+  border-radius: var(--radius-lg);
+  background: var(--color-utility-brand-50);
+  pointer-events: none;
+  opacity: 0;
+  /* Strong ease-out on the way in: the tint has to arrive at once, because the
+     eye is still hunting. The built-in ease-in-out would ramp it up slowly at
+     exactly the wrong moment. */
+  animation: comma-chat-reveal-highlight var(--comma-reveal-highlight-duration)
+    var(--motion-easing-smooth-out);
+}
+
+/* Drive rows already provide padding; keep the same comma within the row. */
+[data-testid^="drive-file-"][data-reveal-highlight="true"]::after {
+  inset: 0;
+  border-radius: inherit;
+}
+
+/* Two pulses, roughly 540ms apart. Each is full within 140ms and then decays,
+   with no plateau, so it reads as a flash rather than a selection that
+   lingers. The second lands softer: once the first has taken the eye, a repeat
+   at full strength only nags. Opacity alone, so the motion is already safe
+   under reduced motion and needs no quieter variant. */
+@keyframes comma-chat-reveal-highlight {
+  13% {
+    opacity: 0.6;
+    /* Each decay runs linear. Carrying the strong ease-out through would dump
+       the whole drop into its first 130ms, which reads as the highlight being
+       snatched away rather than fading out. */
+    animation-timing-function: linear;
+  }
+  49% {
+    opacity: 0;
+    /* Back to the strong ease-out so the second pulse snaps on like the first. */
+    animation-timing-function: var(--motion-easing-smooth-out);
+  }
+  62% {
+    opacity: 0.45;
+    animation-timing-function: linear;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+.comma-chat-turn-shell {
+  min-height: 0;
+  min-width: 0;
+  flex: none;
+}
+
+/* Each send moves this marker to the new turn, so it may change only the box's
+   geometry, never its display type: flipping the previous turn from flex to
+   block rebuilt its whole layout subtree. The shell wraps a single turn and is
+   a flex item of the column, so as a block it lays that turn out identically. */
+.comma-chat-turn-shell[data-chat-latest-turn="true"] {
+  padding-bottom: 48px;
+}
+
+.comma-chat-latest-turn {
+  min-height: 200px;
+}
+
+.comma-chat-turn-shell ~ .comma-chat-turn-shell[data-chat-latest-turn="true"] {
+  margin-block-start: max(
+    0px,
+    calc(var(--comma-chat-thread-top-inset) - var(--comma-chat-message-gap))
+  );
+}
+
+.comma-chat-turn {
+  /* The turn's own row rhythm, published so the rules that have to cancel it
+     out (consecutive agent outputs, the timestamp's wider separation) stay
+     correct without restating the value. */
+  --comma-chat-turn-row-gap: var(--spacing-md);
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  column-gap: var(--spacing-2xl);
+  row-gap: var(--comma-chat-turn-row-gap);
+}
+
+/* Same-role messages keep their ownership shells and use a tighter rhythm. */
+.comma-chat-column > .comma-chat-turn-shell[data-continues-role="true"] {
+  margin-block-start: calc(
+    var(--comma-chat-consecutive-message-gap) - var(--comma-chat-message-gap)
+  );
+}
+
+.comma-chat-turn > .comma-chat-message-assistant + .comma-chat-message-assistant,
+.comma-chat-turn > .comma-chat-message-user + .comma-chat-message-user {
+  margin-block-start: calc(
+    var(--comma-chat-consecutive-message-gap) - var(--comma-chat-turn-row-gap)
+  );
+}
+
+/* The scroll viewport is the size container, so its height reaches the turn
+   as a length and never as an inherited property the whole transcript would
+   have to restyle for. */
+.comma-chat-current-turn {
+  min-block-size: max(0px, calc(100cqb - var(--spacing-2xl)));
+}
+
+.comma-task-review-action {
+  display: grid;
+  width: min(480px, 100%);
+  min-height: 58px;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+  border: 1px solid var(--color-border-primary);
+  border-radius: 8px;
+  background: var(--color-bg-secondary);
+  padding: 10px 12px;
+}
+
+.comma-task-review-copy {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.comma-task-review-label {
+  color: var(--color-text-tertiary);
+  font-size: var(--text-micro);
+  line-height: var(--text-micro--line-height);
+}
+
+.comma-task-review-title {
+  color: var(--color-text-primary);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  line-height: var(--text-sm--line-height);
+}
+
+.comma-task-review-feedback {
+  grid-column: 1 / -1;
+  margin: 0;
+  color: var(--color-text-warning-primary);
+  font-size: 0.75rem;
+  line-height: 1.125rem;
+}
+
+.comma-chat-message-user {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  user-select: text;
+}
+
+/* In a Task together, another person's message reads as theirs: on the left,
+   under their face and name, in a quiet bubble rather than the account's. */
+.comma-chat-message-other {
+  position: relative;
+  align-items: flex-start;
+}
+
+.comma-chat-message-other > .comma-chat-assistant-source-avatar {
+  position: absolute;
+  inset-block-end: 0;
+  inset-inline-start: calc(-1 * var(--comma-chat-avatar-gutter));
+}
+
+/* The bubble starts at the column's edge, as an Agent's does; Copy follows it. */
+.comma-chat-message-other .comma-chat-user-bubble-row {
+  flex-direction: row;
+}
+
+.comma-chat-message-other .comma-chat-user-bubble-slot {
+  justify-content: flex-start;
+}
+
+.comma-chat-message-other .comma-chat-user-bubble {
+  --comma-chat-user-bubble-background: var(--color-markdown-bg-message);
+  --comma-chat-user-bubble-foreground: var(--color-text-primary);
+}
+
+.comma-chat-message-other .comma-chat-block-extras,
+.comma-chat-message-other .comma-chat-attachments {
+  align-items: flex-start;
+}
+
+/* A Task together's word that someone left or was taken out: a quiet line
+   across the thread, as its time separators are. */
+.comma-chat-member-change {
+  padding-block: var(--spacing-sm);
+  color: var(--color-text-tertiary);
+  font-size: var(--text-xs);
+  line-height: var(--text-xs--line-height);
+  text-align: center;
+}
+
+/* A quoted passage the sender picked out of the thread. The tile itself is
+   the composer's staged-quote chip (opening lines, full text on hover); this
+   wrapper just seats it in the turn's evenly spaced stack. */
+.comma-chat-message-quote {
+  display: flex;
+  /* Matches the leading-extras gap so images, quote, pills, and bubble read
+     as one evenly spaced stack. */
+  margin: 0 0 var(--spacing-md);
+}
+
+/* Text the sender attached, such as a Routine item: the app's mark and the
+   text's first line on one row, the whole text on hover. It is as wide as its
+   title, up to the width of the file cards beside it. */
+.comma-chat-attached-text {
+  display: inline-flex;
+  max-width: 100%;
+  min-width: 0;
+  align-items: center;
+  gap: var(--spacing-md);
+  padding: var(--spacing-sm) var(--spacing-lg) var(--spacing-sm) var(--spacing-md);
+  border: 0;
+  border-radius: var(--radius-xl);
+  background: var(--color-bg-popup-primary);
+  box-shadow: inset 0 0 0 var(--border-width-0-5) var(--color-border-primary);
+  color: var(--color-text-primary);
+  font-size: var(--text-sm);
+  line-height: var(--text-sm--line-height);
+  cursor: default;
+  outline: none;
+}
+
+.comma-chat-attached-text:focus-visible {
+  box-shadow:
+    inset 0 0 0 var(--border-width-0-5) var(--color-border-primary),
+    var(--shadow-focus-gray);
+}
+
+.comma-chat-attached-text-icon {
+  display: inline-flex;
+  width: var(--spacing-3xl);
+  height: var(--spacing-3xl);
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  color: var(--color-fg-secondary);
+}
+
+.comma-chat-attached-text-icon > :where(svg, img) {
+  width: 100%;
+  height: 100%;
+}
+
+.comma-chat-attached-text-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.comma-chat-user-bubble-slot {
+  display: flex;
+  /* The readable-width cap lives here and resolves against the column width
+     via the user row's container query units. A percentage would resolve
+     against the nearest shrink-to-fit ancestor and collapse short messages
+     narrower than natural (the slot settles at bubble+42 and the text wraps
+     early). */
+  max-width: min(
+    500px,
+    calc(100cqi - var(--comma-chat-user-bubble-actions-width, 42px))
+  );
+  flex: none;
+  justify-content: flex-end;
+}
+
+.comma-chat-user-bubble {
+  --comma-chat-user-bubble-background: var(--color-bg-brand-solid);
+  /* Text and the washes on links, task pills and the toggle derive from this,
+     so a platform bubble with a light background can swap it for dark ink. */
+  --comma-chat-user-bubble-foreground: var(--color-text-white);
+  --comma-chat-user-bubble-collapsed-block-size: 480px;
+  --comma-chat-user-bubble-padding-block: 10px;
+
+  position: relative;
+  min-inline-size: 50px;
+  max-width: 100%;
+  overflow: clip;
+  border-radius: 20px;
+  background: var(--comma-chat-user-bubble-background);
+  padding-block: var(--comma-chat-user-bubble-padding-block);
+  padding-inline: 13px;
+  color: var(--comma-chat-user-bubble-foreground);
+  /* Same ramp as the agent body (text-sm, 13px/20px) so a turn reads at one
+     size; the bubble used to sit a step above it at text-regular. */
+  font-size: var(--text-sm);
+  line-height: var(--text-sm--line-height);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+/*
+ * Inline Task mention inside the user bubble (Figma: Comma App 1480:17892). The
+ * pill drops to the xs ramp (12px/18px, medium) on a 20% wash of the bubble's
+ * ink, hugging the 20px line without vertical padding, and the title and
+ * status icon take the bubble's own text token instead of the status colours
+ * the icon carries elsewhere: on brand-solid a green/yellow/grey glyph reads as
+ * noise, and the hover preview still shows the status in full.
+ */
+.comma-chat-user-bubble .comma-inline-task {
+  margin: 0 var(--spacing-xxs);
+  padding: 0 var(--spacing-xs);
+  background-color: color-mix(
+    in srgb,
+    var(--comma-chat-user-bubble-foreground) 20%,
+    transparent
+  );
+  font-size: var(--text-xs);
+  font-weight: var(--font-weight-medium);
+  line-height: var(--text-xs--line-height);
+}
+
+.comma-chat-user-bubble .markdown-stream-link {
+  color: var(--comma-chat-user-bubble-foreground);
+  text-decoration-line: underline;
+}
+
+.comma-chat-user-bubble
+  .comma-inline-task:not(.comma-inline-task--archived):not(
+    .comma-inline-task--unavailable
+  ) {
+  color: var(--comma-chat-user-bubble-foreground);
+}
+
+.comma-chat-user-bubble .comma-inline-task--archived,
+.comma-chat-user-bubble .comma-inline-task--unavailable {
+  color: color-mix(in srgb, var(--comma-chat-user-bubble-foreground) 50%, transparent);
+}
+
+/* A model, skill or tool the person mentioned: its icon and its name in bold, in the bubble's text color. */
+.comma-chat-user-mention {
+  display: inline-flex;
+  align-items: baseline;
+  gap: var(--spacing-xxs);
+  max-width: 100%;
+  vertical-align: baseline;
+}
+
+.comma-chat-user-mention-icon {
+  display: flex;
+  flex-shrink: 0;
+  align-self: center;
+  width: 16px;
+  height: 16px;
+  color: inherit;
+}
+
+.comma-chat-user-mention-icon svg {
+  width: 16px;
+  height: 16px;
+}
+
+/* Brand marks take the text color too, as the composer's tokens do (ai-input-menu.css). */
+.comma-chat-user-mention-icon svg[fill]:not([fill="none"]),
+.comma-chat-user-mention-icon
+  svg
+  [fill]:not([fill="none"]):not([fill="white" i]):not([fill="#fff" i]):not(
+    [fill="#ffffff" i]
+  ):not(mask *):not(clipPath *):not(defs *) {
+  fill: currentColor;
+}
+
+.comma-chat-user-mention-icon
+  svg
+  [stroke]:not([stroke="none"]):not(mask *):not(clipPath *):not(defs *) {
+  stroke: currentColor;
+}
+
+.comma-chat-user-mention-label {
+  font-weight: var(--font-weight-semibold);
+}
+
+/* Unlayered on purpose so it beats the icon's own layered colour utility. */
+.comma-chat-user-bubble .comma-inline-task-icon,
+.comma-chat-user-bubble .comma-inline-task-icon svg {
+  width: 16px;
+  height: 16px;
+  color: inherit;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .comma-chat-user-bubble
+    .comma-inline-task:not(.comma-inline-task--unavailable):not(
+      .comma-inline-task--archived
+    ):not(.comma-inline-task--passive):hover {
+    background-color: color-mix(
+      in srgb,
+      var(--comma-chat-user-bubble-foreground) 30%,
+      transparent
+    );
+  }
+}
+
+.comma-chat-user-bubble
+  .comma-inline-task:not(.comma-inline-task--unavailable):not(
+    .comma-inline-task--archived
+  ):not(.comma-inline-task--passive):active {
+  background-color: color-mix(
+    in srgb,
+    var(--comma-chat-user-bubble-foreground) 30%,
+    transparent
+  );
+}
+
+/* Defer outgoing glyph layout until its measurement frame. Ancestor scroll
+   metrics can otherwise force the full text layout during the mount task. */
+.comma-chat-user-bubble[data-outgoing-measurement="pending"] {
+  content-visibility: hidden;
+}
+
+.comma-chat-user-bubble[data-outgoing-presentation="preparing"] {
+  visibility: hidden;
+}
+
+.comma-chat-user-bubble[data-outgoing-presentation="flying"] {
+  pointer-events: none;
+  will-change: opacity, transform;
+}
+
+.comma-chat-user-bubble[data-outgoing-presentation="flying"][popover] {
+  overflow: visible;
+  border-radius: 0;
+  background: transparent;
+  will-change: transform, clip-path;
+}
+
+.comma-chat-user-bubble[data-outgoing-presentation="flying"][popover]::before {
+  position: absolute;
+  z-index: -1;
+  right: 0;
+  bottom: calc(-1 * var(--comma-chat-flight-tail-depth, 0px));
+  width: var(--comma-chat-flight-width);
+  height: calc(
+    var(--comma-chat-flight-height) + var(--comma-chat-flight-tail-depth, 0px)
+  );
+  background: inherit;
+  content: "";
+}
+
+/* A collapsed bubble's fade spans the flight's material plane, so the wider
+   source shape never shows its side edge. */
+.comma-chat-user-bubble[data-outgoing-presentation="flying"][popover]
+  .comma-chat-user-bubble-fade {
+  inset-inline: auto;
+  right: 0;
+  width: var(--comma-chat-flight-width);
+}
+
+.comma-chat-outgoing-composer-chrome {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  pointer-events: none;
+}
+
+/* A start-aligned flight (outgoingBubbleMotion.ts) is anchored on its start
+   edge: its material plane, its fade and the composer's chrome hang from
+   there. */
+[data-outgoing-align="start"]
+  .comma-chat-user-bubble[data-outgoing-presentation="flying"][popover]::before,
+[data-outgoing-align="start"]
+  .comma-chat-user-bubble[data-outgoing-presentation="flying"][popover]
+  .comma-chat-user-bubble-fade,
+[data-outgoing-align="start"] .comma-chat-outgoing-composer-chrome {
+  right: auto;
+  left: 0;
+}
+
+.comma-chat-user-bubble[data-outgoing-presentation="flying"]::backdrop {
+  background: transparent;
+}
+
+.comma-chat-user-bubble-content {
+  width: fit-content;
+  max-width: 100%;
+  margin-inline: auto;
+  max-block-size: calc(
+    var(--comma-chat-user-bubble-collapsed-block-size) - 2 *
+      var(--comma-chat-user-bubble-padding-block)
+  );
+  /* The collapse clips the text's height only. A mention's avatar that starts
+     a line draws its ring just past the text's edge, in the bubble's padding. */
+  overflow-y: clip;
+  transition: max-block-size var(--motion-duration-spatial-move)
+    var(--motion-easing-surface-smooth-out);
+}
+
+.comma-chat-user-bubble[data-expanded="true"] .comma-chat-user-bubble-content {
+  max-block-size: var(--comma-chat-user-bubble-expanded-block-size);
+}
+
+/* The rest of a very long message (UserMessageBubble splits it after a line
+   near the start) lays out only once it can be seen. The collapsed bubble
+   clips it, so sending the message lays out the first lines, not all of them. */
+.comma-chat-user-bubble-tail {
+  display: block;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 0px;
+}
+
+.comma-chat-user-bubble-tail[data-revealed="true"] {
+  content-visibility: visible;
+}
+
+/* 1rem sentinel: resizes exactly when the root font size changes, which is
+   the only signal a clamped overflowing bubble gets that its scrollHeight
+   (and the necessity of the expand control) must be re-measured. */
+.comma-chat-user-bubble-rem-probe {
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline-start: 0;
+  inline-size: 1rem;
+  block-size: 1rem;
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.comma-chat-user-bubble-fade {
+  position: absolute;
+  z-index: 1;
+  inset-inline: 0;
+  bottom: 0;
+  height: var(--spacing-8xl);
+  /* A tailed bubble does not clip (its tail hangs below the box), so the
+     fade rounds its own corners to the bubble's. */
+  border-radius: inherit;
+  pointer-events: none;
+  background: linear-gradient(
+    to bottom,
+    color-mix(in srgb, var(--comma-chat-user-bubble-background) 0%, transparent) 0%,
+    color-mix(in srgb, var(--comma-chat-user-bubble-background) 12%, transparent) 12%,
+    color-mix(in srgb, var(--comma-chat-user-bubble-background) 34%, transparent) 26%,
+    color-mix(in srgb, var(--comma-chat-user-bubble-background) 62%, transparent) 40%,
+    color-mix(in srgb, var(--comma-chat-user-bubble-background) 84%, transparent) 54%,
+    color-mix(in srgb, var(--comma-chat-user-bubble-background) 96%, transparent) 68%,
+    var(--comma-chat-user-bubble-background) 80%
+  );
+  -webkit-backdrop-filter: blur(var(--blur-sm));
+  backdrop-filter: blur(var(--blur-sm));
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    transparent 0%,
+    rgb(0 0 0 / 16%) 12%,
+    rgb(0 0 0 / 40%) 26%,
+    rgb(0 0 0 / 68%) 40%,
+    rgb(0 0 0 / 88%) 54%,
+    black 68%
+  );
+  mask-image: linear-gradient(
+    to bottom,
+    transparent 0%,
+    rgb(0 0 0 / 16%) 12%,
+    rgb(0 0 0 / 40%) 26%,
+    rgb(0 0 0 / 68%) 40%,
+    rgb(0 0 0 / 88%) 54%,
+    black 68%
+  );
+  transition: opacity var(--motion-duration-state-change)
+    var(--motion-easing-smooth-out);
+}
+
+.comma-chat-user-bubble-toggle-row {
+  position: absolute;
+  z-index: 2;
+  inset-inline: 0;
+  bottom: var(--spacing-xs);
+  display: flex;
+  height: var(--spacing-4xl);
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+
+.comma-chat-user-bubble-toggle {
+  display: inline-flex;
+  height: var(--spacing-4xl);
+  align-items: center;
+  gap: var(--spacing-xxs);
+  padding-inline: var(--spacing-md) var(--spacing-sm);
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: color-mix(in srgb, var(--comma-chat-user-bubble-foreground) 80%, transparent);
+  font-size: var(--text-xs);
+  font-weight: var(--font-weight-medium);
+  line-height: var(--text-xs--line-height);
+  cursor: pointer;
+  pointer-events: auto;
+}
+
+.comma-chat-user-bubble-toggle > svg {
+  width: var(--spacing-2xl);
+  height: var(--spacing-2xl);
+  transition: transform var(--motion-duration-state-change)
+    var(--motion-easing-smooth-out);
+}
+
+button.comma-chat-user-bubble-toggle:hover {
+  color: var(--comma-chat-user-bubble-foreground);
+}
+
+button.comma-chat-user-bubble-toggle:focus-visible {
+  outline: 2px solid var(--comma-chat-user-bubble-foreground);
+  outline-offset: 1px;
+}
+
+.comma-chat-user-bubble[data-expanded="true"] .comma-chat-user-bubble-fade {
+  opacity: 0;
+}
+
+.comma-chat-user-bubble[data-expanded="true"] {
+  padding-block-end: var(--spacing-xs);
+}
+
+.comma-chat-user-bubble[data-expanded="true"] .comma-chat-user-bubble-toggle-row {
+  position: relative;
+  inset-inline: auto;
+  bottom: auto;
+  margin-top: var(--spacing-xs);
+}
+
+.comma-chat-user-bubble[data-expanded="true"] .comma-chat-user-bubble-toggle > svg {
+  transform: rotate(180deg);
+}
+
+.comma-chat-message-assistant {
+  /* Agent bubbles read wider than the user's 500px cap: replies carry the
+     longer prose, code, and paths. */
+  --comma-chat-agent-bubble-max-width: 600px;
+
+  position: relative;
+  display: grid;
+  width: fit-content;
+  max-width: min(
+    calc(var(--comma-chat-agent-bubble-max-width) + 28px + var(--spacing-md)),
+    100%
+  );
+  grid-template-columns: minmax(0, 1fr) 28px;
+  align-items: start;
+  column-gap: var(--spacing-md);
+  color: var(--color-text-primary);
+  font-size: var(--text-sm);
+  line-height: var(--text-sm--line-height);
+  user-select: text;
+}
+
+.comma-chat-assistant-response-body {
+  position: relative;
+  width: fit-content;
+  min-width: 0;
+  max-width: min(var(--comma-chat-agent-bubble-max-width), 100%);
+}
+
+:is(.comma-chat-thread, .comma-chat-reply-thread) .markdown-stream-bubble {
+  width: fit-content;
+  min-width: 50px;
+  max-width: 100%;
+  border-radius: 20px;
+  background: var(--color-markdown-bg-message);
+  padding: 10px 13px;
+  color: var(--color-text-primary);
+  overflow-wrap: anywhere;
+}
+
+/* The first-launch onboarding's thread draws its bubbles with the same tails:
+   the user's on the right, and Comma's own bubble, the user bubble in the
+   assistant's material, on the left. A reply's tail goes on the bubble of its
+   last slot, which the renderer marks: no `:has()` re-checked every slot for
+   each node streamed into the reply. */
+:is(.comma-chat-thread, .comma-chat-reply-thread, .comma-onboarding-thread)
+  [data-bubble-tail="right"]
+  .comma-chat-user-bubble:not([data-outgoing-presentation="flying"]),
+.comma-onboarding-thread
+  [data-bubble-tail="left"]
+  .comma-chat-user-bubble:not([data-outgoing-presentation="flying"]),
+:is(.comma-chat-thread, .comma-chat-reply-thread)
+  [data-bubble-tail="left"]
+  .node-slot
+  > .node-content
+  > .markdown-stream-bubble[data-last-slot] {
+  position: relative;
+  isolation: isolate;
+  overflow: visible;
+  background: transparent;
+  backdrop-filter: none;
+}
+
+:is(.comma-chat-thread, .comma-chat-reply-thread, .comma-onboarding-thread)
+  [data-bubble-tail="right"]
+  .comma-chat-user-bubble:not([data-outgoing-presentation="flying"])::before,
+.comma-onboarding-thread
+  [data-bubble-tail="left"]
+  .comma-chat-user-bubble:not([data-outgoing-presentation="flying"])::before,
+:is(.comma-chat-thread, .comma-chat-reply-thread)
+  [data-bubble-tail="left"]
+  .node-slot
+  > .node-content
+  > .markdown-stream-bubble[data-last-slot]::before,
+.comma-chat-thinking-bubble::before {
+  position: absolute;
+  z-index: -1;
+  inset: 0 0 -7px;
+  background: var(
+    --comma-chat-tail-background,
+    var(--comma-chat-user-bubble-background, var(--color-markdown-bg-message))
+  );
+  backdrop-filter: var(--comma-chat-tail-filter, none);
+  mask-image:
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg'%3E%3Crect width='100%25' height='100%25' rx='20' fill='black'/%3E%3C/svg%3E"),
+    url("./components/chat/assets/message-tail.svg");
+  mask-size:
+    100% calc(100% - 7px),
+    16px 10px;
+  mask-position:
+    0 0,
+    calc(100% - 8px) 100%;
+  mask-repeat: no-repeat;
+  mask-composite: add;
+  pointer-events: none;
+  content: "";
+}
+
+.comma-onboarding-thread
+  [data-bubble-tail="left"]
+  .comma-chat-user-bubble:not([data-outgoing-presentation="flying"])::before,
+:is(.comma-chat-thread, .comma-chat-reply-thread)
+  [data-bubble-tail="left"]
+  .node-slot
+  > .node-content
+  > .markdown-stream-bubble[data-last-slot]::before {
+  transform: scaleX(-1);
+}
+
+:is(.comma-chat-thread, .comma-chat-reply-thread)
+  [data-bubble-tail="left"]
+  .markdown-stream-bubble:is([data-kind="code_block"], [data-kind="table"]) {
+  --comma-chat-tail-background: var(--color-markdown-bg-table);
+}
+
+/* Only the Markdown knows where an image lands, so these keep `:has()`, each
+   on the box it styles: an insertion re-checks just that box, not what it holds. */
+.comma-chat-message-assistant:has(.markdown-stream-image-preview),
+.comma-chat-assistant-response-body:has(.markdown-stream-image-preview) {
+  width: 100%;
+}
+
+:is(.comma-chat-thread, .comma-chat-reply-thread)
+  .markdown-stream-bubble:has(.markdown-stream-image-preview) {
+  width: 100%;
+}
+
+:is(.comma-chat-thread, .comma-chat-reply-thread)
+  .markdown-stream-bubble:is([data-kind="code_block"], [data-kind="table"]) {
+  width: 100%;
+  padding: 0;
+}
+
+:is(.comma-chat-thread, .comma-chat-reply-thread)
+  .markdown-stream-bubble
+  > .markdown-stream-bubble-block:only-child[data-node-type="paragraph"]:not(
+    :has(.markdown-stream-image-preview)
+  ) {
+  width: fit-content;
+  max-width: 100%;
+  margin-inline: auto;
+}
+
+/*
+ * Inline Task mention inside an agent bubble. The bubble already sits on
+ * markdown-bg-message, which the default bg-tertiary/bg-quaternary pill would
+ * vanish into, so the pill steps up to fg-senary at rest and fg-quinary on
+ * hover/press.
+ */
+:is(.comma-chat-thread, .comma-chat-reply-thread)
+  .markdown-stream-bubble
+  .comma-inline-task {
+  background-color: var(--color-fg-senary);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  :is(.comma-chat-thread, .comma-chat-reply-thread)
+    .markdown-stream-bubble
+    .comma-inline-task:not(.comma-inline-task--unavailable):not(
+      .comma-inline-task--archived
+    ):not(.comma-inline-task--passive):hover {
+    background-color: var(--color-fg-quinary);
+  }
+}
+
+:is(.comma-chat-thread, .comma-chat-reply-thread)
+  .markdown-stream-bubble
+  .comma-inline-task:not(.comma-inline-task--unavailable):not(
+    .comma-inline-task--archived
+  ):not(.comma-inline-task--passive):active {
+  background-color: var(--color-fg-quinary);
+}
+
+/*
+ * Inline code needs a separate fill from the agent bubble. Light mode uses
+ * utility-gray-300; dark mode uses the darker shared inline-code background.
+ */
+:is(.comma-chat-thread, .comma-chat-reply-thread)
+  .markdown-stream-bubble
+  .markdown-stream-inline-code {
+  background-color: var(--color-utility-gray-300);
+}
+
+:is(.dark, [data-theme="Dark mode"])
+  :is(.comma-chat-thread, .comma-chat-reply-thread)
+  .markdown-stream-bubble
+  .markdown-stream-inline-code {
+  background-color: var(--color-markdown-bg-inline-code);
+}
+
+:is(.comma-chat-thread, .comma-chat-reply-thread)
+  .markdown-stream-bubble-block
+  + .markdown-stream-bubble-block {
+  margin-top: var(--spacing-lg);
+}
+
+:is(.comma-chat-thread, .comma-chat-reply-thread)
+  .markdown-stream-bubble-block
+  + .markdown-stream-bubble-block[data-node-type="heading"] {
+  margin-top: var(--spacing-2xl);
+}
+
+:is(.comma-chat-thread, .comma-chat-reply-thread)
+  .markdown-stream-bubble
+  > .markdown-stream-bubble-block
+  > .markdown-stream-surface {
+  border-radius: 20px;
+}
+
+.comma-chat-assistant-source-avatar {
+  display: inline-flex;
+  width: 16px;
+  height: 16px;
+  align-items: center;
+  justify-content: center;
+  margin: 4px;
+  border: 0.5px solid var(--color-border-primary);
+  border-radius: 9999px;
+  background: var(--color-text-codex);
+  color: white;
+}
+
+.comma-chat-assistant-source-avatar > svg {
+  width: 12px;
+  height: 12px;
+}
+
+.comma-chat-message-assistant > .comma-chat-assistant-source-avatar {
+  position: absolute;
+  inset-block-end: 0;
+  inset-inline-start: calc(-1 * var(--comma-chat-avatar-gutter));
+}
+
+.comma-chat-assistant-source-avatar.comma-chat-assistant-router-mark {
+  border: none;
+  border-radius: 0;
+  padding: 0;
+  outline: none;
+  background: transparent;
+  color: var(--color-text-primary);
+}
+
+/* All agent marks share a 16px visual size in a 24px column. */
+.comma-chat-assistant-source-avatar.comma-chat-assistant-router-mark
+  > :is(svg, .comma-logo-animation) {
+  width: 16px;
+  height: 16px;
+}
+
+.comma-chat-assistant-source-label {
+  margin-bottom: var(--spacing-xxs);
+  padding-inline-start: 13px;
+  color: var(--color-text-tertiary);
+  font-size: var(--text-xs);
+  line-height: var(--text-xs--line-height);
+}
+
+.comma-chat-assistant-source-label[data-session-slot] {
+  display: flex;
+  width: fit-content;
+  align-items: baseline;
+  gap: var(--spacing-xs);
+}
+
+/* The handle reads as the session's address, like a mention, not as a tag. */
+.comma-chat-assistant-source-slot {
+  color: var(--color-text-quaternary);
+}
+
+/* ---- Worker sessions roster ----------------------------------------
+   One identity per session everywhere: its model maker's mark carrying a
+   state dot, its name, its @handle, then what it is doing. */
+.comma-worker-session-mark {
+  position: relative;
+  display: inline-flex;
+  width: var(--spacing-2xl);
+  height: var(--spacing-2xl);
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+}
+
+.comma-worker-session-dot {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  width: calc(var(--spacing-md) + var(--spacing-xxs));
+  height: calc(var(--spacing-md) + var(--spacing-xxs));
+  box-sizing: border-box;
+  border: var(--spacing-xxs) solid var(--color-bg-primary);
+  border-radius: var(--radius-full);
+  background: var(--color-fg-quaternary);
+}
+
+.comma-worker-session-dot[data-state="active"] {
+  background: var(--color-fg-success-primary);
+}
+
+.comma-worker-session-dot[data-state="waiting"] {
+  background: var(--color-warning-500);
+}
+
+.comma-worker-session-dot[data-state="error"] {
+  background: var(--color-fg-error-primary);
+}
+
+.comma-worker-session-label {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--color-text-primary);
+  font-weight: var(--font-weight-medium);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.comma-worker-session-slot {
+  flex-shrink: 0;
+  color: var(--color-text-quaternary);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+}
+
+.comma-worker-sessions-panel-item {
+  display: flex;
+  min-width: 0;
+  max-width: 100%;
+}
+
+/* One line, in the Environment rows' type: the mark in their 20px glyph
+   slot, then the name and its handle on one baseline. */
+.comma-worker-session-item {
+  display: flex;
+  min-width: 0;
+  min-height: var(--spacing-3xl);
+  align-items: center;
+  gap: var(--spacing-xs);
+  border-radius: var(--radius-sm);
+  font-size: var(--text-sm);
+  line-height: var(--text-sm--line-height);
+  outline: none;
+}
+
+.comma-worker-session-item:focus-visible {
+  box-shadow: var(--shadow-focus-gray);
+}
+
+.comma-worker-session-item > .comma-worker-session-slot {
+  flex-shrink: 0;
+  color: var(--color-text-quaternary);
+  font-family: inherit;
+  font-size: inherit;
+}
+
+.comma-worker-sessions-panel-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacing-xs);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.comma-chat-block-extras {
+  display: flex;
+  max-width: 480px;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+/* Task cards under the message that announced the Tasks. Each is the
+   Tasks board's card inside the surface's Task link; the card paints its own
+   hover and focus ring, so the link adds none. A card is as wide as a Home
+   Tasks card at rest: the rail's resting width less its list's inline
+   padding. The rail property does not inherit, so a resized rail leaves the
+   chat as it is. */
+.comma-chat-task-cards {
+  display: flex;
+  width: min(calc(var(--comma-home-tasks-preferred) - 2 * var(--spacing-xs)), 100%);
+  align-self: flex-start;
+  flex-direction: column;
+  gap: var(--spacing-md);
+  margin-top: var(--spacing-lg);
+}
+
+.comma-chat-task-card {
+  display: block;
+  min-width: 0;
+  color: inherit;
+  text-align: left;
+  text-decoration: none;
+  outline: none;
+}
+
+.comma-chat-task-card:focus-visible [data-slot="task-card"] {
+  box-shadow: var(--shadow-focus-gray);
+}
+
+/* The cap follows the column through the user row's container query units:
+   a one-line pill (a Routine item) is as wide as its whole title at
+   min-content, so the fixed cap alone pushed it past the column's left edge
+   in a narrow chat. */
+.comma-chat-message-user .comma-chat-block-extras {
+  max-width: min(480px, 100cqi);
+  align-items: flex-end;
+}
+
+/* Leading extras open a user turn (images, then file pills above the bubble),
+   so their block gap flips below them; trailing extras keep the gap above. */
+.comma-chat-block-extras[data-placement="leading"] {
+  margin-top: var(--spacing-none);
+  margin-bottom: var(--spacing-md);
+}
+
+/* An attachments-only send has no bubble below the extras to space against. */
+.comma-chat-block-extras[data-placement="leading"]:last-child {
+  margin-bottom: var(--spacing-none);
+}
+
+.comma-chat-ref-card {
+  display: grid;
+  width: min(480px, 100%);
+  min-height: 56px;
+  grid-template-columns: 32px minmax(0, 1fr) 18px;
+  align-items: center;
+  gap: 10px;
+  border: 1px solid var(--color-border-primary);
+  border-radius: var(--radius-xl);
+  background: var(--color-bg-primary);
+  box-shadow: var(--shadow-xs);
+  padding: 8px 10px;
+  color: var(--color-text-primary);
+  text-decoration: none;
+  scale: 1;
+  transition:
+    border-color var(--motion-duration-feedback-in) var(--motion-easing-smooth-out),
+    background-color var(--motion-duration-feedback-in) var(--motion-easing-smooth-out),
+    box-shadow var(--motion-duration-feedback-in) var(--motion-easing-smooth-out),
+    scale var(--motion-duration-press-recoil) var(--motion-easing-press-recoil);
+}
+
+.comma-chat-ref-card:hover {
+  border-color: var(--color-border-secondary);
+  background: var(--color-bg-secondary);
+}
+
+.comma-chat-ref-card:active {
+  scale: 0.99;
+  transition-duration:
+    var(--motion-duration-press-travel), var(--motion-duration-press-travel),
+    var(--motion-duration-press-travel), var(--motion-duration-press-travel);
+  transition-timing-function:
+    var(--motion-easing-press-travel), var(--motion-easing-press-travel),
+    var(--motion-easing-press-travel), var(--motion-easing-press-travel);
+}
+
+.comma-chat-ref-card:focus-visible {
+  outline: 2px solid var(--color-border-brand);
+  outline-offset: 2px;
+}
+
+.comma-chat-ref-card-icon {
+  display: inline-flex;
+  width: 28px;
+  height: 28px;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--color-border-primary);
+  border-radius: var(--radius-sm);
+  background: var(--color-bg-secondary);
+  color: var(--color-text-secondary);
+}
+
+.comma-chat-ref-card-copy {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.comma-chat-ref-card-label {
+  color: var(--color-text-tertiary);
+  font-size: var(--text-micro);
+  line-height: var(--text-micro--line-height);
+}
+
+.comma-chat-ref-card-title {
+  overflow: hidden;
+  color: var(--color-text-primary);
+  font-size: 0.8125rem;
+  font-weight: 500;
+  line-height: 1.125rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.comma-chat-ref-card-chevron {
+  color: var(--color-text-tertiary);
+}
+
+.comma-chat-attachments {
+  display: flex;
+  inline-size: 100%;
+  max-width: 100%;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.comma-chat-message-user .comma-chat-attachments {
+  align-items: flex-end;
+}
+
+.comma-chat-attachment-row {
+  display: flex;
+  max-width: 100%;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.comma-chat-message-user .comma-chat-attachment-row {
+  justify-content: flex-end;
+}
+
+.comma-chat-inline-video-frame {
+  width: 100%;
+}
+
+/* A video played in the message stays inside one bounded box: at most
+   --container-sm wide and --container-xs tall, in a frame no narrower than 3:4
+   and no wider than 21:9. The stage letterboxes whatever falls outside. */
+.comma-chat-inline-video {
+  --chat-panel-video-frame-ratio: clamp(
+    calc(3 / 4),
+    var(--chat-panel-video-aspect-ratio),
+    calc(21 / 9)
+  );
+  --chat-panel-video-inline-max-inline-size: var(--container-sm);
+  --chat-panel-video-inline-max-block-size: var(--container-xs);
+  border: var(--border-width-0-5) solid var(--color-border-primary);
+  border-radius: var(--radius-md);
+}
+
+.comma-chat-inline-video .chat-panel-video-stage {
+  border-radius: calc(var(--radius-md) - var(--border-width-0-5));
+}
+
+.comma-chat-inline-images {
+  display: flex;
+  inline-size: 100%;
+  max-inline-size: 100%;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--spacing-lg);
+}
+
+/* Definite width matching .comma-chat-block-extras (480px): user rows and
+   assistant bodies shrink-to-fit, so 100% alone collapses short file names to
+   their intrinsic width while max-width: 100% still narrows on tight layouts. */
+.comma-chat-file-card-column {
+  display: flex;
+  width: var(--container-sm);
+  max-width: 100%;
+  flex-direction: column;
+  gap: var(--spacing-md);
+}
+
+.comma-chat-attachment-pill {
+  display: inline-flex;
+  max-width: min(280px, 100%);
+  align-items: center;
+  gap: 6px;
+  border: 1px solid var(--color-border-primary);
+  border-radius: 8px;
+  background: var(--color-bg-secondary);
+  padding: 5px 8px;
+  color: var(--color-text-secondary);
+  font-size: 0.75rem;
+  line-height: 1rem;
+}
+
+/* A pill that opens its file: a button that reads as the pill. */
+button.comma-chat-attachment-pill {
+  font: inherit;
+  font-size: 0.75rem;
+  text-align: start;
+  cursor: pointer;
+}
+
+button.comma-chat-attachment-pill:hover {
+  background: var(--color-bg-secondary-hover);
+}
+
+.comma-chat-attachment-file-icon {
+  display: inline-flex;
+  width: 20px;
+  height: 20px;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  border-radius: 4px;
+  background: var(--color-panel-bg-file);
+}
+
+.comma-chat-attachment-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.comma-chat-attachment-size {
+  flex-shrink: 0;
+  color: var(--color-text-tertiary);
+}
+
+/* The folder a file is in on the sender's computer, at most 140px (its path holds the bound, so the pill sizes the
+   folder from there). A short one keeps its width; a long one (cut in its middle) gives way before the file's name
+   does, down to 4rem. */
+.comma-chat-attachment-folder {
+  display: inline-flex;
+  flex-shrink: 0;
+  color: var(--color-text-tertiary);
+  white-space: nowrap;
+}
+
+.comma-chat-attachment-folder[data-long] {
+  min-width: 4rem;
+  flex-shrink: 1000;
+  overflow: hidden;
+}
+
+.comma-chat-attachment-folder > span {
+  max-width: 140px;
+}
+
+.comma-chat-composer-shell {
+  position: relative;
+}
+
+.comma-chat-skill-menu {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  left: 0;
+  z-index: 50;
+  display: flex;
+  width: min(280px, 100%);
+  max-height: 16rem;
+  flex-direction: column;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  border: var(--border-width-0-5) solid var(--color-border-primary);
+  border-radius: var(--radius-xl);
+  background: var(--color-bg-popup-secondary);
+  box-shadow: var(--shadow-lg);
+  padding: var(--spacing-xs);
+  transform-origin: bottom left;
+  transition:
+    opacity var(--motion-duration-menu-enter) var(--motion-easing-surface-smooth-out),
+    translate var(--motion-duration-menu-enter) var(--motion-easing-surface-smooth-out),
+    scale var(--motion-duration-menu-enter) var(--motion-easing-surface-smooth-out);
+
+  @starting-style {
+    opacity: 0;
+    translate: 0 var(--motion-distance-menu-enter);
+    scale: var(--motion-scale-menu-enter);
+  }
+}
+
+.comma-chat-skill-option {
+  --button-press-scale: 0.985;
+  display: flex;
+  min-width: 0;
+  cursor: pointer;
+  flex-direction: column;
+  gap: 2px;
+  border: 0;
+  border-radius: var(--radius-md);
+  background: transparent;
+  padding: 7px 8px;
+  color: var(--color-text-primary);
+  text-align: left;
+}
+
+.comma-chat-skill-option:hover,
+.comma-chat-skill-option[aria-selected="true"] {
+  background: var(--color-sidebar-bg-item);
+}
+
+.comma-chat-skill-name,
+.comma-chat-skill-description {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.comma-chat-skill-name {
+  font-size: 0.8125rem;
+  font-weight: 500;
+}
+
+.comma-chat-skill-description {
+  color: var(--color-text-secondary);
+  font-size: 0.75rem;
+}
+
+.comma-chat-user-bubble-row {
+  display: flex;
+  max-width: 100%;
+  flex-direction: row-reverse;
+  align-items: flex-start;
+  gap: var(--spacing-sm);
+}
+
+/* The 42px default is Copy (28) + row gap + slack; a source icon (24) and its
+   gap widen the actions by 28 more. */
+.comma-chat-user-bubble-row:has(.comma-chat-platform-badge):has(
+    .comma-chat-message-action-button
+  ) {
+  --comma-chat-user-bubble-actions-width: 70px;
+}
+
+.comma-chat-message-actions {
+  display: flex;
+  min-width: 28px;
+  min-height: 28px;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  gap: var(--spacing-xxs);
+  margin-top: 6px;
+  color: var(--color-text-tertiary);
+  opacity: 0;
+  transition: opacity 140ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+.comma-chat-assistant-response-body > .comma-chat-message-actions {
+  position: absolute;
+  inset-inline-start: calc(100% + var(--spacing-md));
+  inset-block-start: 0;
+  margin-top: 24px;
+}
+
+.comma-chat-assistant-response-body:not([data-source-label])
+  > .comma-chat-message-actions {
+  margin-top: 6px;
+}
+
+.comma-chat-reply-lines {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  pointer-events: none;
+  fill: none;
+  stroke: var(--color-border-secondary);
+  stroke-width: 2.5;
+  stroke-linecap: round;
+}
+
+/* Normalized path length avoids measuring SVG geometry on each animation frame.
+   Stable message keys let streaming and resize update the shape without replay. */
+.comma-chat-reply-lines > path {
+  stroke-dasharray: 1;
+  stroke-dashoffset: 0;
+}
+
+.comma-chat-reply-lines > path[data-reply-draw-enter="true"] {
+  animation: comma-chat-reply-draw 420ms var(--motion-easing-surface-smooth-out) both
+    paused;
+}
+
+.comma-chat-reply-lines > path[data-reply-draw-visible="true"] {
+  animation-play-state: running;
+}
+
+@keyframes comma-chat-reply-draw {
+  from {
+    stroke-dashoffset: 1;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .comma-chat-reply-lines > path[data-reply-draw-enter="true"] {
+    animation: none;
+  }
+}
+
+.comma-chat-column :is(.comma-chat-message-user, .comma-chat-message-assistant),
+.comma-chat-reply-lines > path,
+.comma-chat-reply-preview-bubble,
+.comma-chat-reply-preview > .comma-chat-reply-preview-avatar {
+  transition: opacity var(--motion-duration-state-change) ease;
+}
+
+.comma-chat-column [data-reply-chain-state="muted"] {
+  opacity: 0.25;
+}
+
+/* An open reply thread, iMessage style: the transcript dims and blurs behind
+   it, and the thread's messages gather above the composer. The rows fly in
+   and out with the Web Animations API; only the backdrop rides CSS. */
+.comma-chat-reply-thread {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  background: color-mix(in oklch, var(--color-main-panel-bg) 72%, transparent);
+  -webkit-backdrop-filter: blur(var(--blur-md));
+  backdrop-filter: blur(var(--blur-md));
+  animation: comma-chat-reply-thread-in var(--motion-duration-reply-thread-enter)
+    var(--motion-easing-drawer) both;
+}
+
+.comma-chat-reply-thread[data-state="closing"] {
+  pointer-events: none;
+  animation: comma-chat-reply-thread-out var(--motion-duration-reply-thread-exit)
+    var(--motion-easing-drawer) both;
+}
+
+/* Handing over to the next pending card: the backdrop is already up, so the
+   incoming layer does not fade it in again and the outgoing one draws no
+   backdrop of its own while its messages slide away above it. */
+.comma-chat-reply-thread[data-enter="advance"] {
+  animation: none;
+}
+
+.comma-chat-reply-thread[data-state="leaving"] {
+  pointer-events: none;
+  background: transparent;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  animation: none;
+}
+
+.comma-chat-reply-thread-progress {
+  display: block;
+  margin-block-end: var(--spacing-md);
+  color: var(--color-text-quaternary);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+  font-weight: var(--font-weight-medium);
+  line-height: var(--text-xs--line-height);
+  text-align: center;
+}
+
+.comma-chat-reply-thread-content {
+  display: flex;
+  min-height: 100%;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-end;
+  padding: var(--spacing-3xl) var(--spacing-3xl) var(--spacing-xl);
+}
+
+/* Bubble width caps resolve against 100cqi. In the thread that resolves
+   against this column, as in the transcript it resolves against the scroll
+   viewport. The container holds only the thread's few messages. */
+.comma-chat-reply-thread-column {
+  container-type: inline-size;
+}
+
+@keyframes comma-chat-reply-thread-in {
+  from {
+    opacity: 0;
+    -webkit-backdrop-filter: blur(0);
+    backdrop-filter: blur(0);
+  }
+}
+
+@keyframes comma-chat-reply-thread-out {
+  to {
+    opacity: 0;
+    -webkit-backdrop-filter: blur(0);
+    backdrop-filter: blur(0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .comma-chat-reply-thread,
+  .comma-chat-reply-thread[data-state="closing"] {
+    animation-duration: var(--motion-duration-state-change);
+  }
+}
+
+.comma-chat-message-assistant[data-reply-chain-state="active"]
+  > .comma-chat-reply-preview
+  > :is(.comma-chat-reply-preview-bubble, .comma-chat-reply-preview-avatar) {
+  opacity: 1;
+}
+
+.comma-chat-history-gap {
+  padding-block: var(--spacing-lg);
+  color: var(--color-text-tertiary);
+  font-size: var(--text-xs);
+  text-align: center;
+}
+
+.comma-chat-reply-preview {
+  position: relative;
+  grid-column: 1 / -1;
+  display: flex;
+  width: fit-content;
+  max-width: 100%;
+  min-height: 28px;
+  margin-bottom: 12px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--color-text-tertiary);
+  font-size: var(--text-xs);
+  line-height: var(--text-xs--line-height);
+  text-align: start;
+  cursor: pointer;
+}
+
+.comma-chat-reply-preview-bubble {
+  display: block;
+  border: 1px solid var(--color-border-primary);
+  border-radius: 14px;
+  padding: 5px 10px;
+  opacity: 0.7;
+}
+
+.comma-chat-reply-preview-text {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+
+.comma-chat-reply-preview > .comma-chat-reply-preview-avatar {
+  position: absolute;
+  inset-inline-start: calc(-1 * var(--comma-chat-avatar-gutter) + 2px);
+  inset-block-end: 3px;
+  width: 12px;
+  height: 12px;
+  opacity: 0.55;
+}
+
+.comma-chat-reply-preview-avatar > svg,
+.comma-chat-reply-preview-avatar.comma-chat-assistant-router-mark > svg {
+  width: 12px;
+  height: 12px;
+}
+
+.comma-chat-reply-preview-avatar[data-unavailable] {
+  background: var(--color-bg-tertiary);
+}
+
+.comma-chat-user-source-avatar {
+  border: 0;
+  background: transparent;
+}
+
+.comma-chat-user-source-avatar > .comma-user-avatar,
+.comma-chat-user-source-avatar > .comma-user-avatar > :is(img, span) {
+  width: 100%;
+  height: 100%;
+  font-size: 8px;
+  line-height: 1;
+}
+
+.comma-chat-reply-preview:focus-visible .comma-chat-reply-preview-bubble {
+  opacity: 1;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .comma-chat-reply-preview:hover .comma-chat-reply-preview-bubble {
+    opacity: 1;
+  }
+}
+
+.comma-chat-reply-preview:focus-visible {
+  outline: 2px solid var(--color-border-brand);
+  outline-offset: 3px;
+  border-radius: 14px;
+}
+
+.comma-chat-reply-preview:disabled {
+  cursor: default;
+}
+
+.comma-chat-message-assistant[data-reply-preview]
+  > .comma-chat-assistant-response-body {
+  grid-row: 2;
+}
+
+@media (prefers-contrast: more), (prefers-reduced-transparency: reduce) {
+  .comma-chat-reply-preview-bubble,
+  .comma-chat-reply-preview > .comma-chat-reply-preview-avatar {
+    opacity: 1;
+  }
+}
+
+.comma-chat-message-assistant:hover .comma-chat-message-actions,
+.comma-chat-message-assistant:focus-within .comma-chat-message-actions,
+.comma-chat-message-user:hover .comma-chat-message-actions,
+.comma-chat-message-user:focus-within .comma-chat-message-actions {
+  opacity: 1;
+}
+
+.comma-chat-message-action-button {
+  --icon-swap-dur: var(--motion-duration-feedback-in);
+  position: relative;
+  display: inline-flex;
+  inline-size: var(--spacing-2xl);
+  block-size: var(--spacing-2xl);
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  padding: 0;
+  color: inherit;
+  transition:
+    background-color 120ms ease,
+    color 120ms ease,
+    scale 120ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+.comma-chat-message-action-button::before {
+  position: absolute;
+  inset: calc(0px - var(--spacing-xs));
+  content: "";
+}
+
+.comma-chat-message-copy-success-icon {
+  scale: 1.15;
+}
+
+/* Same hover surface as every other icon button (the sidebar toggle sets it). */
+.comma-chat-message-action-button:hover {
+  background: var(--color-sidebar-bg-item);
+  color: var(--color-text-primary);
+}
+
+.comma-chat-message-action-button:active {
+  scale: 0.97;
+}

@@ -60,6 +60,8 @@ export interface SettingsCategoryDefinition {
   title?: string;
   /** Optional control rendered opposite the category title (space-between). */
   titleAction?: ReactNode;
+  /** Compact buttons (Drive's Transfer size) and statuses as coloured text, as the Team Workspace pages use. */
+  compact?: boolean;
   /**
    * A category that is a page of its own rather than a list of setting rows:
    * rendered in place of the panel (title, sections and cards), owning its

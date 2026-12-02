@@ -48,6 +48,10 @@ export const notificationSoundPath = resolve(
   appRoot,
   "../../packages/app/src/components/notifications/assets/notification.wav"
 );
+export const requestSoundPath = resolve(
+  appRoot,
+  "../../packages/app/src/components/notifications/assets/request.wav"
+);
 /**
  * Why Comma asks for the location. macOS shows the location prompt only to a
  * bundle that carries it, the packaged app and this bundle alike; without it
@@ -106,6 +110,9 @@ export async function prepareDevElectronBundle(): Promise<DevElectronBundle> {
   const notificationSound = createHash("sha256")
     .update(readFileSync(notificationSoundPath))
     .digest("hex");
+  const requestSound = createHash("sha256")
+    .update(readFileSync(requestSoundPath))
+    .digest("hex");
   const iconRoot = resolve(appRoot, "build/icons", releaseConfig.flavor);
   const iconSource = resolve(iconRoot, "icon.icon");
   const hasLayeredIcon = existsSync(iconSource);
@@ -132,6 +139,7 @@ export async function prepareDevElectronBundle(): Promise<DevElectronBundle> {
     locationUsageDescription,
     microphoneUsageDescription,
     notificationSound,
+    requestSound,
     sourceApp,
     icon,
   });
@@ -186,6 +194,10 @@ export async function prepareDevElectronBundle(): Promise<DevElectronBundle> {
   copyFileSync(
     notificationSoundPath,
     resolve(appPath, "Contents/Resources", basename(notificationSoundPath))
+  );
+  copyFileSync(
+    requestSoundPath,
+    resolve(appPath, "Contents/Resources", basename(requestSoundPath))
   );
 
   // Editing Info.plist breaks the prebuilt seal, and an unsealed bundle no

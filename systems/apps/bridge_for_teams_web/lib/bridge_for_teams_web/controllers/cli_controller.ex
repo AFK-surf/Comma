@@ -35,7 +35,7 @@ defmodule BridgeForTeamsWeb.CLIController do
     Project
   }
 
-  alias BridgeForTeamsWeb.{LimitParams, ProjectScope}
+  alias BridgeForTeamsWeb.{CLITriage, LimitParams, ProjectScope}
 
   def context(conn, params) do
     with {:ok, org} <- require_org(params),
@@ -519,7 +519,7 @@ defmodule BridgeForTeamsWeb.CLIController do
     [
       "In the Lark Developer Console, add the Bot capability to the app.",
       "Under Events & Callbacks, choose \"Send events to developer's server\" and save the callback URL as the request URL.",
-      "Subscribe to the events im.message.receive_v1, im.message.recalled_v1, im.chat.member.bot.added_v1 and im.chat.member.bot.deleted_v1.",
+      "Subscribe to the events im.message.receive_v1, im.message.recalled_v1, im.chat.member.bot.added_v1, im.chat.member.bot.deleted_v1 and im.chat.disbanded_v1.",
       "Under Permissions & Scopes, batch-import the JSON that bft lark scopes prints. It has im:message.group_msg, so that people can go on in a thread without mentioning the bot, and every message of a group is recorded.",
       "Create a version of the app and publish it; scopes and events take effect with the published version.",
       "Add the bot to a group and mention it, or write to it in a private chat.",
@@ -1100,6 +1100,91 @@ defmodule BridgeForTeamsWeb.CLIController do
     end
   end
 
+  def triage_status(conn, params) do
+    with {:ok, org} <- require_org(params),
+         :ok <- authorize_org(conn, org, "admin"),
+         {:ok, project} <- optional_project(conn, org, params, :read),
+         {:ok, data} <- CLITriage.status(org, project, params) do
+      send_ok(conn, put_triage_scope(data, org, project))
+    else
+      error -> send_cli_error(conn, error)
+    end
+  end
+
+  def triage_chats(conn, params) do
+    with {:ok, org} <- require_org(params),
+         :ok <- authorize_org(conn, org, "admin"),
+         {:ok, project} <- optional_project(conn, org, params, :read),
+         {:ok, data} <- CLITriage.chats(org, project, params) do
+      send_ok(conn, put_triage_scope(data, org, project))
+    else
+      error -> send_cli_error(conn, error)
+    end
+  end
+
+  def triage_set_source(conn, params) do
+    with {:ok, org} <- require_org(params),
+         :ok <- authorize_org(conn, org, "admin"),
+         {:ok, project} <- optional_project(conn, org, params, :write),
+         {:ok, data} <- CLITriage.set_source(org, current_user(conn), project, params) do
+      send_ok(conn, put_triage_scope(data, org, project))
+    else
+      error -> send_cli_error(conn, error)
+    end
+  end
+
+  def triage_add_chats(conn, params) do
+    with {:ok, org} <- require_org(params),
+         :ok <- authorize_org(conn, org, "admin"),
+         {:ok, project} <- optional_project(conn, org, params, :write),
+         {:ok, data} <- CLITriage.add_chats(org, current_user(conn), project, params) do
+      send_ok(conn, put_triage_scope(data, org, project))
+    else
+      error -> send_cli_error(conn, error)
+    end
+  end
+
+  def triage_set_chat(conn, params) do
+    with {:ok, org} <- require_org(params),
+         :ok <- authorize_org(conn, org, "admin"),
+         {:ok, project} <- optional_project(conn, org, params, :write),
+         {:ok, data} <- CLITriage.set_chat(org, current_user(conn), project, params) do
+      send_ok(conn, put_triage_scope(data, org, project))
+    else
+      error -> send_cli_error(conn, error)
+    end
+  end
+
+  def triage_timeline(conn, params) do
+    with {:ok, org} <- require_org(params),
+         :ok <- authorize_org(conn, org, "admin"),
+         {:ok, project} <- optional_project(conn, org, params, :read),
+         {:ok, data} <- CLITriage.timeline(org, project, params) do
+      send_ok(conn, put_triage_scope(data, org, project))
+    else
+      error -> send_cli_error(conn, error)
+    end
+  end
+
+  defp optional_project(conn, org, params, action) do
+    if present?(params["project"]) do
+      with {:ok, project} <- require_project(conn, org, params),
+           :ok <- authorize_project(conn, project, action) do
+        {:ok, project}
+      end
+    else
+      {:ok, nil}
+    end
+  end
+
+  defp put_triage_scope(data, org, nil), do: Map.put(data, "org", public_org(org))
+
+  defp put_triage_scope(data, org, %Project{} = project) do
+    data
+    |> Map.put("org", public_org(org))
+    |> Map.put("project", public_project(project))
+  end
+
   defp required_replay_param(params, key) do
     case params[key] do
       value when is_binary(value) ->
@@ -1191,7 +1276,8 @@ defmodule BridgeForTeamsWeb.CLIController do
             "im.message.receive_v1",
             "im.message.recalled_v1",
             "im.chat.member.bot.added_v1",
-            "im.chat.member.bot.deleted_v1"
+            "im.chat.member.bot.deleted_v1",
+            "im.chat.disbanded_v1"
           ],
           "manual_checklist" => feishu_manual_checklist(),
           "limitations" => [
@@ -1459,7 +1545,7 @@ defmodule BridgeForTeamsWeb.CLIController do
       "Enable group bot (IM) on the org Feishu app binding.",
       "Create or resync the Agent Swarm Feishu connect to generate the callback URL.",
       "Paste the callback URL into Feishu Events & Callbacks.",
-      "Subscribe to im.message.receive_v1, im.message.recalled_v1, im.chat.member.bot.added_v1 and im.chat.member.bot.deleted_v1.",
+      "Subscribe to im.message.receive_v1, im.message.recalled_v1, im.chat.member.bot.added_v1, im.chat.member.bot.deleted_v1 and im.chat.disbanded_v1.",
       "Batch-import the required bot scopes, publish/install the app version, and add the bot to the target group.",
       "Run bft feishu checks --json and then test a real @Comma message."
     ]

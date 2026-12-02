@@ -3,6 +3,7 @@ package accountproxy
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -275,8 +276,8 @@ func TestProviderFailuresRemainDistinguishableWithoutPrivateBodies(t *testing.T)
 				u, _ := url.Parse("http://upstream.test")
 				ctx, _ := observeCall(context.WithValue(context.Background(), "cliproxy.roundtripper", &rewriteTransport{url: u, handler: upstream}), command{ID: "diagnostic", Op: "/v1/responses"})
 				err := execute(ctx, "/v1/responses", json.RawMessage(`{"model":"gpt-5.5","input":"PRIVATE_PROMPT"}`), Credential{Provider: "codex", Credentials: map[string]any{"access_token": "PRIVATE_TOKEN"}}, func([]byte) error { t.Fatal("failed request emitted output"); return nil })
-				oe, ok := err.(*operationError)
-				if !ok || oe.status != tc.status || oe.code != "subscription_request_failed" {
+				var oe *operationError
+				if !errors.As(err, &oe) || oe.status != tc.status || oe.code != "subscription_request_failed" {
 					t.Fatalf("unexpected public result: %v", err)
 				}
 				// Every observation of the call is made once its goroutines are blocked.
@@ -300,6 +301,62 @@ func TestProviderFailuresRemainDistinguishableWithoutPrivateBodies(t *testing.T)
 				}
 				if !found {
 					t.Fatal("missing SDK failure classification")
+				}
+			})
+		})
+	}
+}
+
+// The host stores the class with the failed call. The provider's text stays in
+// the worker, and log records keep the GKE agent's stream field free.
+func TestRefusalReachesHostWithClosedClass(t *testing.T) {
+	for _, tc := range []struct{ name, body, class string }{
+		{"model_not_found", `{"error":{"type":"invalid_request_error","code":"model_not_found","message":"The model gpt-5.5 does not exist or you do not have access to it. PRIVATE_DETAIL"}}`, "model_not_found"},
+		{"cyber_policy", `{"error":{"type":"invalid_request","code":"cyber_policy","message":"PRIVATE_DETAIL"}}`, "cyber_policy"},
+		{"unknown", `{"error":{"code":"PRIVATE_CODE","type":"PRIVATE_TYPE","message":"PRIVATE_DETAIL"}}`, "unclassified"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := captureObservations(t, false)
+				upstream := memoryTransport{http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusBadRequest)
+					fmt.Fprint(w, tc.body)
+				})}
+				u, _ := url.Parse("http://upstream.test")
+				rt := &rewriteTransport{url: u, handler: upstream}
+				input, writer := io.Pipe()
+				reader, output := io.Pipe()
+				go func() {
+					_ = run(context.Background(), input, output, func(ctx context.Context, op string, body json.RawMessage, c Credential, emit emitter) error {
+						return execute(context.WithValue(ctx, "cliproxy.roundtripper", rt), op, body, c, emit)
+					})
+					_ = output.Close()
+				}()
+				defer func() { _ = writer.Close(); _ = reader.Close() }()
+				cmd, _ := json.Marshal(map[string]any{"id": "refusal", "type": "call", "op": "/v1/responses",
+					"body":       map[string]any{"model": "gpt-5.5", "input": "PRIVATE_PROMPT", "stream": true},
+					"credential": map[string]any{"provider": "codex", "credentials": map[string]any{"access_token": "PRIVATE_TOKEN"}}})
+				if err := writeFrame(writer, cmd); err != nil {
+					t.Fatal(err)
+				}
+				frame, err := readFrame(reader)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if strings.Contains(string(frame), "PRIVATE_") {
+					t.Fatal("provider text reached the host")
+				}
+				var got map[string]any
+				_ = json.Unmarshal(frame, &got)
+				if got["type"] != "error" || got["status"] != float64(400) || got["code"] != "subscription_request_failed" || got["failure_class"] != tc.class {
+					t.Fatalf("host event %v", got)
+				}
+				synctest.Wait()
+				for len(h.events) > 0 {
+					if e := <-h.events; e.Data["stream"] != nil {
+						t.Fatalf("%s has a stream field", e.Message)
+					}
 				}
 			})
 		})

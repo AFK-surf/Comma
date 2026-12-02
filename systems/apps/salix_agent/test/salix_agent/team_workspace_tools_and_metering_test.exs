@@ -4,7 +4,7 @@ defmodule SalixAgent.TeamWorkspaceToolsAndMeteringTest do
   alias SalixAgent.{BillingAvailability, LLMMetering, SessionActivity, ToolDisclosure, ToolPolicy}
   alias SalixAgent.Tools.{CftBridge, TeamWorkspaceAdmin}
 
-  test "BillingAvailability.error/1 passes through exhaustion_scope, derives workspace_id from ba_team_ws_*, and builds funding" do
+  test "BillingAvailability.error/1 passes through exhaustion_scope, billing_account_id, settlement, and derives workspace_id from ba_team_ws_*" do
     err =
       BillingAvailability.error(%{
         reason: "insufficient_credits",
@@ -18,12 +18,37 @@ defmodule SalixAgent.TeamWorkspaceToolsAndMeteringTest do
     assert err["workspace_id"] == "wsp_team_1"
 
     assert err["funding"] == %{
+             "billing_account_id" => "ba_team_ws_wsp_team_1",
              "exhaustion_scope" => "team_member_cap",
              "workspace_id" => "wsp_team_1"
            }
 
     assert err["retryable"] == false
     assert err["message"] =~ "organization admin"
+
+    default_settlement_err =
+      BillingAvailability.error(%{
+        reason: "insufficient_credits",
+        billing_account_id: "comma-ba-wsp_1",
+        settlement: nil
+      })
+
+    assert default_settlement_err["funding"] == %{
+             "billing_account_id" => "comma-ba-wsp_1",
+             "settlement" => "default"
+           }
+
+    deduct_err =
+      BillingAvailability.error(%{
+        reason: "insufficient_credits",
+        billing_account_id: "comma-ba-wsp_1",
+        settlement: "deduct"
+      })
+
+    assert deduct_err["funding"] == %{
+             "billing_account_id" => "comma-ba-wsp_1",
+             "settlement" => "deduct"
+           }
 
     pool_err =
       BillingAvailability.error(%{
@@ -36,7 +61,7 @@ defmodule SalixAgent.TeamWorkspaceToolsAndMeteringTest do
     assert pool_err["message"] =~ "credit pool is exhausted"
   end
 
-  test "SessionActivity projects team workspace exhaustion_scope and workspace_id" do
+  test "SessionActivity projects team workspace exhaustion_scope, workspace_id, billing_account_id, and settlement" do
     projected =
       SessionActivity.project(%{
         "session_id" => "ses_1",
@@ -44,7 +69,9 @@ defmodule SalixAgent.TeamWorkspaceToolsAndMeteringTest do
         "issue" => "insufficient_credits",
         "funding" => %{
           "exhaustion_scope" => "team_member_cap",
-          "workspace_id" => "wsp_team_1"
+          "workspace_id" => "wsp_team_1",
+          "billing_account_id" => "ba_team_ws_wsp_team_1",
+          "settlement" => "deduct"
         },
         "updated_at" => 1_700_000_000
       })
@@ -55,7 +82,9 @@ defmodule SalixAgent.TeamWorkspaceToolsAndMeteringTest do
 
     assert projected["issue_detail"] == %{
              "exhaustion_scope" => "team_member_cap",
-             "workspace_id" => "wsp_team_1"
+             "workspace_id" => "wsp_team_1",
+             "billing_account_id" => "ba_team_ws_wsp_team_1",
+             "settlement" => "deduct"
            }
   end
 
@@ -232,6 +261,26 @@ defmodule SalixAgent.TeamWorkspaceToolsAndMeteringTest do
     assert fact.authorized_at == authorized_at
     assert fact.binding_version == 11
     assert fact.settlement == "deduct"
+
+    defmodule FakePlatformRefusalMetering do
+      @behaviour SalixAgent.LLMMetering
+
+      def before_llm_call(_fact),
+        do: {:error, {:billing_unavailable, %{reason: "insufficient_credits"}}}
+
+      def after_llm_call(_fact), do: :ok
+    end
+
+    SystemsRuntime.put_env(:salix_agent, :llm_metering_mod, FakePlatformRefusalMetering)
+
+    assert {:error, refused} =
+             LLMMetering.platform_admit(%{
+               request_id: "req_plat_refused",
+               billing_account_id: "comma-ba-wsp_plat"
+             })
+
+    assert refused.settlement == "deduct"
+    assert refused.billing_account_id == "comma-ba-wsp_plat"
   end
 
   test "LLMMetering.capture_decision/2 preserves authorized_at and binding_version alongside free_router_model" do

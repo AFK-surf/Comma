@@ -108,6 +108,16 @@ describe("a chat file's bytes", () => {
     });
   });
 
+  it("reads a Team Workspace's org icon at the members' route", async () => {
+    const t = setup();
+    t.api.on("GET", "/v1/comma/workspaces/ws%20team/org-icon", () =>
+      bytes(new Uint8Array([5]), "image/png")
+    );
+    expect(
+      await t.read({ source: "org-icon", workspace: "ws team", revision: "abc" })
+    ).toEqual({ value: { bytes: new Uint8Array([5]), type: "image/png" } });
+  });
+
   it("asks for nothing it has no source for: a workspace path that is no uploaded image", async () => {
     const t = setup();
     expect(

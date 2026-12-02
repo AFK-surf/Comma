@@ -30,7 +30,7 @@ defmodule CommaWeb.TeamWorkspacesWebTest do
     @impl true
     def notify_member_account_deleted(params), do: call(:notify_member_account_deleted, params)
     @impl true
-    def resolve_member_binding(params), do: call(:resolve_member_binding, params)
+    def resolve_verified_member_binding(params), do: call(:resolve_member_binding, params)
     @impl true
     def verify_receipt_delivery(params), do: call(:verify_receipt_delivery, params)
     @impl true
@@ -661,8 +661,12 @@ defmodule CommaWeb.TeamWorkspacesWebTest do
       {:error, :not_cft_org}
     end)
 
-    # :not_cft_org falls back to personal domain (link_required since conn_fs/ou_123 isn't linked)
-    assert {:link_required, _url} = TaskRequestTools.targets(feishu_ctx)
+    # :not_cft_org falls back to personal domain: conn_fs/ou_123 isn't linked, and with no
+    # connect to send a private link through, the Router gets guidance and no link at all.
+    assert {:ok, %{"status" => "link_required", "delivery" => "unavailable"} = guidance} =
+             TaskRequestTools.targets(feishu_ctx)
+
+    refute Jason.encode!(guidance) =~ "link="
 
     # 4. Alice -> Bob delegation snapshots recipient binding at send time;
     #    - when Bob's local workspace is still active at v1, BFT verify_receipt_delivery receives v1 snapshot

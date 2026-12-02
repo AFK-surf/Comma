@@ -181,6 +181,30 @@ const triggerFallbacks: Record<string, readonly string[]> = {
   "@": ["＠"],
 };
 
+const mentionPrecedingPattern =
+  /[\s\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{P}]/u;
+const mentionDisallowedPrecedingPattern = /[._%+\\/@＠／-]/u;
+
+function previousCodePoint(text: string, index: number): string {
+  const code = text.charCodeAt(index - 1);
+  if (code >= 0xdc00 && code <= 0xdfff && index >= 2) {
+    const high = text.charCodeAt(index - 2);
+    if (high >= 0xd800 && high <= 0xdbff) {
+      return text.slice(index - 2, index);
+    }
+  }
+  return text.slice(index - 1, index);
+}
+
+function canPrecedeTrigger(trigger: string, previous: string): boolean {
+  if (/\s/u.test(previous)) return true;
+  if (trigger !== "@") return false;
+  return (
+    mentionPrecedingPattern.test(previous) &&
+    !mentionDisallowedPrecedingPattern.test(previous)
+  );
+}
+
 export function findAiInputMenuMatch(
   textBeforeCaret: string,
   registrations: readonly AiInputMenuRegistration[],
@@ -197,7 +221,14 @@ export function findAiInputMenuMatch(
 
     aliases.forEach((alias) => {
       const start = textBeforeCaret.lastIndexOf(alias);
-      if (start < 0 || (start > 0 && !/\s/u.test(textBeforeCaret[start - 1] ?? ""))) {
+      if (
+        start < 0 ||
+        (start > 0 &&
+          !canPrecedeTrigger(
+            registration.trigger,
+            previousCodePoint(textBeforeCaret, start)
+          ))
+      ) {
         return;
       }
 

@@ -100,9 +100,10 @@ const defaultFooterHints: readonly CommandPaletteFooterHint[] = [
 ];
 
 const overlayClassName =
-  "comma-command-palette-overlay fixed inset-0 z-[var(--z-index-modal-overlay)] flex items-center justify-center p-xl outline-none @max-[480px]/comma-window:p-md";
+  "comma-command-palette-overlay comma-dialog-scrim comma-native-surface-overlay fixed inset-0 z-[var(--z-index-modal-overlay)] flex items-center justify-center p-xl outline-none @max-[480px]/comma-window:p-md";
 
-const modalClassName = "comma-command-palette-modal flex outline-none";
+const modalClassName =
+  "comma-command-palette-modal comma-native-surface-modal flex outline-none";
 
 const dialogClassName =
   "comma-command-palette-dialog flex min-h-0 w-full flex-col overflow-hidden rounded-2xl border-[length:var(--border-width-0-5)] " +

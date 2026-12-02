@@ -20,10 +20,12 @@ defmodule BridgeForTeams.Orgs do
   Options:
 
     * `:id` - a reserved Organization id (paid signup).
-    * `:billing_tier` - `:default` (operator, invite, and paid signup Organizations,
-      which receive the platform default entitlement) or `:self_serve`. A self-serve
-      Organization bills to `ba_teams_<org.id>`, is marked `teams_self_serve`, and
-      receives no default entitlement, so it starts with a zero balance.
+    * `:billing_tier` - `:default` (operator and invite Organizations, which
+      receive the platform default unlimited entitlement), `:paid_teams` (new
+      paid signup Organizations billed to `ba_teams_<org.id>` with no
+      `bridge_platform_unlimited` grant so CFT shares `ba_team_pool_<org.id>`
+      with Team Comma Workspaces), or `:self_serve` (bills to
+      `ba_teams_<org.id>`, marked `teams_self_serve`, no default entitlement).
   """
   @spec create_org(map()) :: {:ok, Organization.t()} | {:error, Ecto.Changeset.t() | term()}
   @spec create_org(map(), keyword()) :: {:ok, Organization.t()} | {:error, term()}
@@ -31,7 +33,7 @@ defmodule BridgeForTeams.Orgs do
     attrs = normalize_attrs(attrs)
 
     case Keyword.get(opts, :billing_tier, :default) do
-      tier when tier in [:default, :self_serve] ->
+      tier when tier in [:default, :paid_teams, :self_serve] ->
         Identity.retry_generated(fn -> create_org_once(attrs, tier, opts) end, [:salix_tenant_id])
 
       _other ->
@@ -41,7 +43,7 @@ defmodule BridgeForTeams.Orgs do
 
   defp create_org_once(attrs, tier, opts) do
     tenant_id = Ids.new_tenant_id()
-    org_id = opts[:id] || if(tier == :self_serve, do: SystemsRuntime.Proc.uuid())
+    org_id = opts[:id] || if(tier in [:paid_teams, :self_serve], do: SystemsRuntime.Proc.uuid())
 
     with {:ok, attrs} <- put_billing_account_id(attrs, tier, tenant_id, org_id) do
       changeset =
@@ -77,6 +79,14 @@ defmodule BridgeForTeams.Orgs do
   defp put_billing_account_id(attrs, :default, tenant_id, _org_id),
     do: {:ok, put_default_billing_account_id(attrs, tenant_id)}
 
+  defp put_billing_account_id(attrs, :paid_teams, _tenant_id, org_id) do
+    account_id = BillingCore.TeamWorkspacePools.org_billing_account_id(org_id)
+
+    if blank?(attrs["billing_account_id"]) or attrs["billing_account_id"] == account_id,
+      do: {:ok, Map.put(attrs, "billing_account_id", account_id)},
+      else: {:error, :invalid_paid_teams_billing_account}
+  end
+
   defp put_billing_account_id(attrs, :self_serve, _tenant_id, org_id) do
     account_id = BillingCore.TeamWorkspacePools.org_billing_account_id(org_id)
 
@@ -95,9 +105,13 @@ defmodule BridgeForTeams.Orgs do
 
     case tier do
       :default -> BillingCore.Accounts.ensure_account(account)
+      :paid_teams -> BillingCore.Accounts.ensure_account(account)
       :self_serve -> BillingCore.Accounts.ensure_teams_self_serve_account(account)
     end
   end
+
+  defp issue_default_entitlement(%Organization{}, :paid_teams),
+    do: {:ok, %{skipped: :paid_teams}}
 
   defp issue_default_entitlement(%Organization{}, :self_serve),
     do: {:ok, %{skipped: :self_serve}}

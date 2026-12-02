@@ -100,6 +100,59 @@ defmodule BridgeForTeams.TriageIdentityContextTest do
            end)
   end
 
+  test "drops credential-triggering retained context facts instead of failing Slack freeze" do
+    connect = current_connect()
+    input = identity_input(connect)
+
+    retained = [
+      %{
+        state: :active,
+        kind: "decision",
+        subject: "Authorization",
+        value: "需要管理员审批",
+        source_ref: "triage-context://concat-header",
+        source_count: 1,
+        knowledge_scope: "project",
+        scope_owner: %{"kind" => "project", "id" => "project-1"}
+      },
+      %{
+        state: :active,
+        kind: "project_fact",
+        subject: "密钥",
+        value: "sk-live-abc123def4567890",
+        source_ref: "triage-context://literal-secret",
+        source_count: 1,
+        knowledge_scope: "project",
+        scope_owner: %{"kind" => "project", "id" => "project-1"}
+      },
+      %{
+        state: :active,
+        kind: "decision",
+        subject: "发布流程",
+        value: "需要管理员审批",
+        source_ref: "triage-context://clean-fact",
+        source_count: 1,
+        knowledge_scope: "project",
+        scope_owner: %{"kind" => "project", "id" => "project-1"}
+      }
+    ]
+
+    assert {:ok, frozen} =
+             BridgeForTeams.TriageContext.freeze(
+               input,
+               product_source: ProductSource,
+               product: Map.put(product(represented_agent()), :retained_context, retained),
+               connect: connect,
+               test_pid: SystemsRuntime.Proc.self(),
+               thread_reader: {ThreadReader, test_pid: SystemsRuntime.Proc.self()}
+             )
+
+    refs = Enum.map(frozen["team_project_memory"]["facts"], & &1["source_ref"])
+    assert "triage-context://clean-fact" in refs
+    refute "triage-context://concat-header" in refs
+    refute "triage-context://literal-secret" in refs
+  end
+
   test "identity allowlist rejects source, reader, and sink injection before source reads" do
     input = identity_input(current_connect())
 

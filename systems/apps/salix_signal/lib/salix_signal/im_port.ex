@@ -119,6 +119,19 @@ defmodule SalixSignal.IMPort do
   end
 
   @impl true
+  def group_memberships(account_id, peers) do
+    group_ids = for peer <- peers, {:group, group_id} <- [parse_peer(peer)], do: group_id
+
+    if length(group_ids) == length(peers) do
+      with {:ok, groups} <- Account.group_memberships(account_id, group_ids) do
+        {:ok, Enum.map(groups, &%{"peer" => group_peer(&1.group_id), "title" => &1.title})}
+      end
+    else
+      {:error, :invalid_peer}
+    end
+  end
+
+  @impl true
   def change_members(account_id, peer, action, members) when action in [:add, :remove] do
     with {:group, group_id} <- parse_peer(peer) do
       case action do

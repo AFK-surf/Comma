@@ -79,4 +79,73 @@ final class InboxProjectionTests: XCTestCase {
                        "Nothing to bring back once every row is cleared")
         XCTAssertEqual(InboxProjection.emptyState([review], marks: marks, filter: unfiltered), .caughtUp)
     }
+
+    func testPeopleAndRequestEntriesMergeChronologicallyWithTasks() {
+        let tasks = [task("done-1", status: "completed", at: noon - 3_600)]
+        let people = InboxPeopleData(
+            incoming: [InboxIncomingRequest(id: "req-1", title: "Review venue", senderID: "maya",
+                                            senderName: "Maya Chen", createdAt: Date(timeIntervalSince1970: noon - 7_200))],
+            invitations: [InboxCollaborationInvite(id: "invite-1", title: "Pick dinner", hostID: "maya",
+                                                   hostName: "Maya Chen", invitedAt: Date(timeIntervalSince1970: noon - 600))],
+            sent: [
+                InboxSentRequest(id: "sent-1", title: "Book train", recipientName: "Maya Chen",
+                                 status: "accepted", taskStatus: "completed",
+                                 updatedAt: Date(timeIntervalSince1970: noon - 1_800)),
+                InboxSentRequest(id: "sent-withdrawn", title: "Withdrawn", recipientName: "Maya Chen",
+                                 status: "withdrawn", taskStatus: nil,
+                                 updatedAt: Date(timeIntervalSince1970: noon - 300)),
+            ],
+            joined: [InboxPeopleJoined(id: "grant-1", granteeID: "sam", granteeName: "Sam Rivera",
+                                       acceptedAt: Date(timeIntervalSince1970: noon - 5_400))]
+        )
+        var marks = InboxMarks()
+
+        let entries = InboxProjection.entries(tasks, people: people, marks: marks, filter: InboxProjection.defaultFilter)
+        XCTAssertEqual(entries.map(\.id), [
+            "collaboration:invite-1",
+            "task-request-sent:sent-1",
+            "task:done-1",
+            "people-joined:grant-1",
+            "task-request:req-1",
+        ])
+        XCTAssertTrue(InboxProjection.hasUnread([], people: people, marks: marks))
+
+        // Unread only keeps pending incoming requests and collaboration invitations, hiding sent & joined.
+        let unreadOnly = InboxProjection.entries(tasks, people: people, marks: marks,
+                                                 filter: InboxProjection.defaultFilter, unreadOnly: true)
+        XCTAssertEqual(unreadOnly.map(\.id), ["collaboration:invite-1", "task-request:req-1"])
+        XCTAssertTrue(InboxProjection.hidesRead([], people: InboxPeopleData(sent: people.sent), marks: marks,
+                                                filter: InboxProjection.defaultFilter, unreadOnly: true))
+
+        // Non-default filters hide request/invitation/joined rows, matching desktop applyInboxRequestFilters.
+        let filteredOut = InboxProjection.entries(tasks, people: people, marks: marks,
+                                                  filter: TaskListFilter(statuses: [.done]))
+        XCTAssertEqual(filteredOut.map(\.id), ["task:done-1"])
+
+        // Clearing a sent request or joined entry hides it until its revision advances past the mark.
+        marks.cleared["task-request-sent:sent-1"] = (noon - 1_800) * 1000
+        marks.cleared["people-joined:grant-1"] = (noon - 5_400) * 1000
+        let afterClear = InboxProjection.entries(tasks, people: people, marks: marks, filter: InboxProjection.defaultFilter)
+        XCTAssertEqual(afterClear.map(\.id), ["collaboration:invite-1", "task:done-1", "task-request:req-1"])
+
+        var updatedPeople = people
+        updatedPeople.sent[0] = InboxSentRequest(id: "sent-1", title: "Book train", recipientName: "Maya Chen",
+                                                 status: "accepted", taskStatus: "completed",
+                                                 updatedAt: Date(timeIntervalSince1970: noon - 100))
+        let resurfaced = InboxProjection.entries(tasks, people: updatedPeople, marks: marks, filter: InboxProjection.defaultFilter)
+        XCTAssertEqual(resurfaced.first?.id, "task-request-sent:sent-1")
+    }
+
+    func testTabUnreadDotLightsUpForIncomingRequestWithoutTasks() {
+        let onlyIncoming = InboxPeopleData(incoming: [
+            InboxIncomingRequest(id: "req-1", title: "Check status", senderID: "maya",
+                                 senderName: "Maya Chen", createdAt: Date(timeIntervalSince1970: noon)),
+        ])
+        let onlySent = InboxPeopleData(sent: [
+            InboxSentRequest(id: "sent-1", title: "Book train", recipientName: "Maya Chen",
+                             status: "pending", taskStatus: nil, updatedAt: Date(timeIntervalSince1970: noon)),
+        ])
+        XCTAssertTrue(InboxProjection.hasUnread([], people: onlyIncoming, marks: InboxMarks()))
+        XCTAssertFalse(InboxProjection.hasUnread([], people: onlySent, marks: InboxMarks()))
+    }
 }

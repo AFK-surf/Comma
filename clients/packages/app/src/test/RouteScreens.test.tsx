@@ -767,7 +767,8 @@ describe("HomeRoute startup draft", () => {
 
     expect(screen.getByText("Kept through Settings")).toBeVisible();
     expect(screen.queryByTestId("chat-empty")).toBeNull();
-    expect(screen.queryByRole("button", { name: "Voice input" })).toBeNull();
+    // Voice dictation stays available in active conversations, not only empty startup.
+    expect(screen.getByRole("button", { name: "Voice input" })).toBeVisible();
   });
 
   it("retires the retained conversation when Workspace Chat resolves hidden", async () => {

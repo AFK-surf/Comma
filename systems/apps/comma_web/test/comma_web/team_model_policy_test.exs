@@ -169,6 +169,15 @@ defmodule CommaWeb.TeamModelPolicyTest do
 
   test "a standard Workspace is not governed", ctx do
     standard = Comma.WorkspaceTestSupport.create_ready_workspace!(ctx.user)
+    own = %{"kind" => "catalog", "model" => "gpt-6.1-sol", "allow_paid" => false}
+    router = "/v1/comma/workspaces/#{standard["id"]}/agents/#{standard["router_agent_id"]}/model"
+
+    # A standard Workspace's choices run on its own Profiles: without one
+    # that serves the model, the setting is refused, not stored.
+    assert %{"error" => "model_not_served"} =
+             call(:put, router, ctx.token, %{"selection" => own}) |> json(400)
+
+    SalixAgent.TestSupport.subscription!(standard["salix_tenant_id"], "codex")
     project!(ctx.org_id, 2, %{"allowed_models" => [@b]})
     base = "/v1/comma/workspaces/#{standard["id"]}"
 
@@ -181,10 +190,9 @@ defmodule CommaWeb.TeamModelPolicyTest do
 
     assert length(catalog["models"]) == length(SalixAgent.Models.list())
 
-    router = base <> "/agents/#{standard["router_agent_id"]}/model"
-    assert call(:put, router, ctx.token, %{"selection" => @a}) |> json(200)
+    assert call(:put, router, ctx.token, %{"selection" => own}) |> json(200)
     {:ok, record} = router_record(standard)
-    assert {:ok, @a, :pinned} = AgentModel.choice(record)
+    assert {:ok, ^own, :pinned} = AgentModel.choice(record)
   end
 
   test "a model the org takes out of its allowed list stops running at the next round", ctx do

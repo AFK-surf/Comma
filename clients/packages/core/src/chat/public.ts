@@ -1,6 +1,7 @@
 // What a UI may use of chat (`@comma/core/chat`): the message shapes the core sends and the pure helpers that word
 // and lay them out. Effect-free, and no requests: the conversation itself is the core's (its `chat` topics and calls).
 export * from "./model/protocol";
+export * from "./model/dictation";
 export {
   isPictureOf,
   sharedScreenFileName,
@@ -30,4 +31,10 @@ export {
   toConversationProjection,
 } from "./model/conversationChannel";
 export type * from "./model/conversationChannel";
+export { resolveTaskRef, type TaskRef } from "../task-ref";
 export type { CommaLocalFileRef } from "./api";
+
+/** A transcript reference whose Group has been resolved before opening it. */
+export type ResolvedConversationRef =
+  import("./model/conversationChannel").ChatConversationRef &
+    import("../task-ref").TaskRef;

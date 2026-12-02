@@ -256,6 +256,15 @@ defmodule SalixAgent.LLM do
         entrypoint: Keyword.fetch!(metering, :entrypoint),
         actor_type: Keyword.fetch!(metering, :actor_type)
       })
+      |> then(fn map ->
+        case Keyword.get(metering, :settlement) do
+          settlement when settlement in ["record", "deduct"] ->
+            Map.put(map, :settlement, settlement)
+
+          _ ->
+            map
+        end
+      end)
 
     call = fn _ ->
       remaining =
@@ -766,9 +775,18 @@ defmodule SalixAgent.LLM do
       started_at_ms: SystemsClock.system_time(:millisecond)
     }
 
-    case opt(llm_opts, :model_purpose) do
-      nil -> base
-      purpose -> Map.put(base, :model_purpose, purpose)
+    base =
+      case opt(llm_opts, :model_purpose) do
+        nil -> base
+        purpose -> Map.put(base, :model_purpose, purpose)
+      end
+
+    case opt(llm_opts, :settlement) do
+      settlement when settlement in ["record", "deduct"] ->
+        Map.put(base, :settlement, settlement)
+
+      _ ->
+        base
     end
   end
 

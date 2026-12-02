@@ -433,14 +433,19 @@ defmodule BridgeForTeams.DailyBrief.SharedSource do
     end)
   end
 
-  defp maybe_attach_jev_recall(%{source: source}, messages, members, matchers) do
+  defp maybe_attach_jev_recall(%{source: source, channels: channels}, messages, members, matchers) do
     salix = Salix.impl()
 
     if Code.ensure_loaded?(salix) and function_exported?(salix, :daily_brief_jev_recall, 1) do
+      channel_names = Map.new(channels || [], &{&1.id, &1.name})
+
       p2_candidates =
         Enum.filter(messages, fn m ->
+          text = m[:text] || ""
+
           m.actor_kind not in ["bot", "app"] and
             is_nil(m[:jev_recall_bp] || m["jev_recall_bp"]) and
+            not directed_at_named_user?(m, text) and
             Enum.all?(members, fn member ->
               Classifier.reasons(m, Map.fetch!(matchers, member.id)) == []
             end)
@@ -453,12 +458,17 @@ defmodule BridgeForTeams.DailyBrief.SharedSource do
           p2_candidates
           |> Enum.take(24)
           |> Enum.map(fn m ->
-            %{
+            base = %{
               channel_id: m.channel_id,
               ts: m.ts,
               text: String.slice(m.text || "", 0, 300),
               actor_label: m[:actor_label]
             }
+
+            case Map.get(channel_names, m.channel_id) do
+              name when is_binary(name) and name != "" -> Map.put(base, :channel_name, name)
+              _ -> base
+            end
           end)
 
         case salix.daily_brief_jev_recall(%{
@@ -482,5 +492,9 @@ defmodule BridgeForTeams.DailyBrief.SharedSource do
     end
   rescue
     _ -> messages
+  end
+
+  defp directed_at_named_user?(message, text) do
+    Regex.match?(~r/<@[UW][A-Z0-9]+(?:\|[^>]*)?>/, text) or List.wrap(message[:mentions]) != []
   end
 end

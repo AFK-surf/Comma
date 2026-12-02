@@ -94,8 +94,9 @@ defmodule BridgeForTeams.SelfServeBillingTierTest do
     assert funded.allowed? == true
     assert funded.exhaustion_scope == nil
 
-    # The Organization's CFT account stays unfunded: the pool is a separate account.
-    assert cft_platform_fee(org).allowed? == false
+    cft = cft_platform_fee(org)
+    assert cft.allowed?
+    assert cft.balance_snapshot > 0
   end
 
   test "the self-serve and managed tiers are exclusive" do

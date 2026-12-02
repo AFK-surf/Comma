@@ -96,6 +96,28 @@ theorem thinkingReplay_append (protocol : String) (cfg : Term) (xs ys : List Ter
       Provider.Request.thinkingReplay protocol cfg xs ++ Provider.Request.thinkingReplay protocol cfg ys := by
   unfold Provider.Request.thinkingReplay; split <;> simp
 
+theorem thinkingReplay_length (protocol : String) (cfg : Term) (xs : List Term) :
+    (Provider.Request.thinkingReplay protocol cfg xs).length = xs.length := by
+  unfold Provider.Request.thinkingReplay; split <;> simp
+
+theorem withoutThinking_after_boundary {m : Term} {boundary id : Int}
+    (hunack : (Provider.field m "acknowledged" == a "true") = false)
+    (hid : Provider.field m "id" = .integer id)
+    (hgt : boundary < id) :
+    Provider.Request.withoutThinking m (.integer boundary) = m := by
+  unfold Provider.Request.withoutThinking Provider.Request.dropThinkingAt
+  have hle : ¬ (id ≤ boundary) := Int.not_le.mpr hgt
+  simp [hunack, hid, Term.isInteger, Data.integerValue, hle]
+
+theorem withoutThinking_at_or_before_boundary {m : Term} {boundary id : Int}
+    (hid : Provider.field m "id" = .integer id)
+    (hle : id ≤ boundary) :
+    Provider.Request.withoutThinking m (.integer boundary) = Provider.Request.stripThinking m := by
+  unfold Provider.Request.withoutThinking Provider.Request.dropThinkingAt
+  by_cases h : Provider.field m "acknowledged" == a "true"
+  · simp [h]
+  · simp [h, hid, Term.isInteger, Data.integerValue, hle]
+
 /-- No message of `ys` takes a message of `xs` as input that arrived during its model call
 (`Provider.Messages.arrivedDuring`). `xs` was read before each reply of `ys` was requested. -/
 def Undisturbed (xs ys : List Term) : Prop :=
@@ -153,16 +175,17 @@ theorem replyOrder_append {xs ys : List Term} (h : Undisturbed xs ys) :
   rw [e, List.reverse_append]
 
 /-- The messages `encodedBody` gives `Request.body`: each reply before the input that arrived
-during its call, settled turns shown with their call, the thinking that `cfg` replays, then
-`wire`. -/
+during its call, settled turns shown with their call, the thinking that `cfg` replays, each
+call id bounded, then `wire`. -/
 def wireMessages (protocol : String) (cfg : Term) (xs : List Term) : List Term :=
-  wire protocol (Provider.Request.thinkingReplay protocol cfg
-    (Provider.Messages.settledTurns (protocol == "responses") (Provider.Messages.replyOrder xs)))
+  wire protocol ((Provider.Request.thinkingReplay protocol cfg
+    (Provider.Messages.settledTurns (protocol == "responses") (Provider.Messages.replyOrder xs))).map
+      Provider.Messages.boundedCallIds)
 
 theorem wireMessages_append (protocol : String) (cfg : Term) {xs ys : List Term} (h : Undisturbed xs ys) :
     wireMessages protocol cfg (xs ++ ys) = wireMessages protocol cfg xs ++ wireMessages protocol cfg ys := by
   unfold wireMessages Provider.Messages.settledTurns
-  rw [replyOrder_append h, List.flatMap_append, thinkingReplay_append, wire_append]
+  rw [replyOrder_append h, List.flatMap_append, thinkingReplay_append, List.map_append, wire_append]
 
 theorem encodedBody_run {protocol mode : String} {cfg body : Term} {msgs tools : List Term} {j k : List Term}
     (h : Provider.Request.encodedBody protocol cfg msgs tools mode j = .ok (body, k)) :

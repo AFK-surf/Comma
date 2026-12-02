@@ -46,6 +46,11 @@ defmodule Comma.Accounts.RuntimeConfigTest do
   IO.puts("TELEGRAM_API_BASE=" <> inspect(telegram[:api_base_url]))
   '''
 
+  @handoff_expression ~S"""
+  config = Config.Reader.read!("config/runtime.exs", env: :prod, target: :host)
+  IO.puts("CFT_TO_PERSONAL=" <> inspect(get_in(config, [:comma_core, :cft_to_personal_handoff_enabled])))
+  """
+
   @telegram_env [
     {"COMMA_TELEGRAM_ENABLED", "true"},
     {"COMMA_TELEGRAM_BOT_TOKEN", "bot-token"},
@@ -175,6 +180,14 @@ defmodule Comma.Accounts.RuntimeConfigTest do
     end
   end
 
+  test "a product-only production node makes no personal Comma requests until the JSON turns them on",
+       %{results: results} do
+    assert {output, 0} = results.handoff_default
+    assert output =~ "CFT_TO_PERSONAL=false"
+    assert {output, 0} = results.handoff_enabled
+    assert output =~ "CFT_TO_PERSONAL=true"
+  end
+
   test "selfhost HTTP cookies reject non-loopback origins", %{results: results} do
     {output, status} = results.selfhost_http
     refute status == 0
@@ -300,6 +313,11 @@ defmodule Comma.Accounts.RuntimeConfigTest do
          expression:
            @read_config <>
              ~S|; auth = get_in(config, [:comma_core, :auth]); IO.inspect({auth[:email_delivery], auth[:expose_codes], get_in(config, [:comma_core, :mail])[:tls]})|},
+      # `case_env/2` runs a `comma_product`-only node.
+      handoff_default: {base, comma_environment: "production", expression: @handoff_expression},
+      handoff_enabled:
+        {write_runtime_config!(dir, %{comma: %{cft_to_personal_handoff_enabled: true}}),
+         comma_environment: "production", expression: @handoff_expression},
       selfhost_http:
         {base,
          comma_environment: "selfhost",

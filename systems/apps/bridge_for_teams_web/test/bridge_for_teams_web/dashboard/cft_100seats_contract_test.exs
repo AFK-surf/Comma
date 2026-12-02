@@ -1318,7 +1318,7 @@ defmodule BridgeForTeamsWeb.Dashboard.Cft100SeatsContractTest do
       assert pool["purchased_seats"] == 100
       assert pool["member_count"] == 101
       assert pool["over_purchased_seats"] == true
-      assert pool["cft_billed_separately"] == true
+      assert pool["cft_billed_separately"] == false
       assert pool["granted_credits"] == 100 * 80_000_000
 
       # Part B: 49-member M2Square org (30 licensed seats) still obtains a valid renewal quote

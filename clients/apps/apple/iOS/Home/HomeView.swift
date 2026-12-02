@@ -54,7 +54,7 @@ struct HomeView: View {
                             tasks: store.tasks, labelCatalog: nil)
         }
         .sheet(isPresented: $archivedOpen) {
-            ArchivedTasksView(store: store) { task in Task { await store.openTask(id: task.id) } }
+            ArchivedTasksView(store: store) { task in Task { await store.openTask(id: task.id, group: task.groupID) } }
                 .environment(\.inSheet, true)
         }
         .sheet(isPresented: $navigation.newTaskOpen) {

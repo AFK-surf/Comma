@@ -43,7 +43,7 @@ export function readPreparedConversation(
     const conversation = yield* ctx.api.request(
       account,
       "GET",
-      `${conversationBasePath(ctx, input.groupId, input.conversationId)}?message_limit=${MESSAGE_LIMIT}`,
+      `${conversationBasePath(ctx, input)}?message_limit=${MESSAGE_LIMIT}`,
       commaConversationSchema
     );
     const raw = conversation.messages ?? [];

@@ -278,4 +278,52 @@ defmodule CommaWeb.OpenThreadsTest do
                "t1" => {"C1", "1761990200.000100", "1761990200.000100"}
              })
   end
+
+  test "discover_batches pauses cleanly at the time budget, advancing cursor only through completed oldest-first batches" do
+    batch_1 = [
+      %{"ts" => "1761984000.000100", "text" => "oldest", "permalink" => @start},
+      %{"ts" => "1761984100.000100", "text" => "second", "permalink" => @reply}
+    ]
+
+    batch_2 = [
+      %{"ts" => "1761985000.000100", "text" => "third", "permalink" => @elsewhere}
+    ]
+
+    batch_3 = [
+      %{"ts" => "1761986000.000100", "text" => "newest", "permalink" => "p4"}
+    ]
+
+    # Simulated monotonic clock: idx=1 checks 150 (<200), idx=2 checks 250 (>=200).
+    {:ok, clock} = Agent.start_link(fn -> [150, 250] end)
+
+    now_fun = fn ->
+      Agent.get_and_update(clock, fn
+        [h | t] -> {h, t}
+        [] -> {999, []}
+      end)
+    end
+
+    assert {:ok, entries, processed_until, true} =
+             OpenThreads.discover_batches(
+               [batch_1, batch_2, batch_3],
+               200,
+               fn batch -> {:ok, [%{"batch_first" => hd(batch)["text"]}]} end,
+               now_fun
+             )
+
+    assert entries == [%{"batch_first" => "oldest"}, %{"batch_first" => "third"}]
+    assert processed_until == "1761985000.000100"
+
+    # A model failure still halts with error and moves no cursor.
+    assert {:error, :model_timed_out} =
+             OpenThreads.discover_batches(
+               [batch_1, batch_2],
+               500,
+               fn
+                 ^batch_1 -> {:ok, [%{"batch_first" => "oldest"}]}
+                 ^batch_2 -> {:error, :model_timed_out}
+               end,
+               fn -> 100 end
+             )
+  end
 end

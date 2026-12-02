@@ -24,11 +24,13 @@ import {
 import type { Ctx } from "../ctx.ts";
 import {
   conversationBasePath,
+  groupConversationPath,
   isTaskTogether,
   memberRouteGone,
   membershipsKnown,
+  collaborationTaskPath,
 } from "../collaborations.ts";
-import { isTaskFilePath, taskFileTask } from "./model/protocol.ts";
+import type { TaskRef } from "../task-ref.ts";
 import type { ClientLocation } from "../location-sharing.ts";
 import { header } from "../host.ts";
 import { readEvents } from "../sse.ts";
@@ -104,13 +106,15 @@ export function createChatApi(
   clientLocation: (groupId: string) => ClientLocation | undefined = () => undefined
 ): ChatApi {
   // A Task the account joined as a member is read and written through its member route.
-  const conversationPath = (group: string, conversation: string) =>
-    conversationBasePath(ctx, group, conversation);
+  const conversationPath = (task: TaskRef) => conversationBasePath(ctx, task);
   // A member route that finds its Task gone (404): the account is out of it; its memberships are read again.
   const memberGone = (path: string, error: CoreError) => {
-    const task = /^\/v1\/comma\/collaborations\/[^/]+\/([^/?]+)/.exec(path)?.[1];
-    return error.status === 404 && task
-      ? memberRouteGone(ctx, decodeURIComponent(task))
+    const address = /^\/v1\/comma\/collaborations\/([^/]+)\/([^/?]+)/.exec(path);
+    return error.status === 404 && address?.[1] && address[2]
+      ? memberRouteGone(ctx, {
+          groupId: decodeURIComponent(address[1]),
+          conversationId: decodeURIComponent(address[2]),
+        })
       : Effect.void;
   };
   // Every request first knows the account's memberships, so its path is the right one.
@@ -217,8 +221,7 @@ export function createChatApi(
     });
   // A file into a Task together's own folder (its host's or a member's): the raw bytes, named in the query.
   const uploadTaskFile = (
-    groupId: string,
-    conversationId: string,
+    task: TaskRef,
     attrs: { data: Blob; name: string }
   ): Effect.Effect<CommaGroupFile, Error> =>
     Effect.gen(function* () {
@@ -229,7 +232,7 @@ export function createChatApi(
         ctx.api.raw(
           account,
           "POST",
-          `${route`/v1/comma/collaborations/${groupId}/${conversationId}/files`}?${new URLSearchParams({ name: attrs.name })}`,
+          `${collaborationTaskPath(task)}/files?${new URLSearchParams({ name: attrs.name })}`,
           {
             headers: [["content-type", "application/octet-stream"]],
             body,
@@ -256,29 +259,29 @@ export function createChatApi(
         commaConversationSchema,
         {}
       ),
-    acceptTaskReview: (groupId, conversationId, reviewVersion) =>
+    acceptTaskReview: (task, reviewVersion) =>
       json(
         "POST",
-        () => `${conversationPath(groupId, conversationId)}/accept${mutationQuery}`,
+        () => `${conversationPath(task)}/accept${mutationQuery}`,
         commaConversationSchema,
         {
           review_version: reviewVersion,
         }
       ),
-    setTaskStatus: (groupId, conversationId, status, expectedUpdatedAt) =>
+    setTaskStatus: (task, status, expectedUpdatedAt) =>
       json(
         "POST",
-        () => `${conversationPath(groupId, conversationId)}/status${mutationQuery}`,
+        () => `${conversationPath(task)}/status${mutationQuery}`,
         commaConversationSchema,
         {
           status,
           expected_updated_at: expectedUpdatedAt,
         }
       ),
-    setTaskRun: (groupId, conversationId, run) =>
+    setTaskRun: (task, run) =>
       json(
         "PUT",
-        () => `${conversationPath(groupId, conversationId)}/run${mutationQuery}`,
+        () => `${conversationPath(task)}/run${mutationQuery}`,
         commaConversationSchema,
         {
           runs_on:
@@ -305,14 +308,14 @@ export function createChatApi(
                   },
         }
       ),
-    listMessages: (groupId, conversationId, query) => {
+    listMessages: (task, query) => {
       const params = new URLSearchParams({ limit: String(query.limit) });
       if (query.before !== undefined) params.set("before", String(query.before));
       if (query.after !== undefined) params.set("after", String(query.after));
       if (query.view !== undefined) params.set("view", query.view);
       return json(
         "GET",
-        () => `${conversationPath(groupId, conversationId)}/messages?${params}`,
+        () => `${conversationPath(task)}/messages?${params}`,
         commaMessagePageSchema
       ).pipe(
         Effect.map((page) => ({
@@ -323,15 +326,15 @@ export function createChatApi(
         }))
       );
     },
-    pollConversation: (groupId, conversationId, opts = {}) =>
+    pollConversation: (task, opts = {}) =>
       lift(
         Effect.suspend(() =>
           ctx.api
             .get(
               account,
               opts.afterSeq === undefined
-                ? conversationPath(groupId, conversationId)
-                : `${conversationPath(groupId, conversationId)}?after_seq=${opts.afterSeq}`,
+                ? conversationPath(task)
+                : `${conversationPath(task)}?after_seq=${opts.afterSeq}`,
               commaConversationSchema,
               opts.etag
             )
@@ -356,83 +359,70 @@ export function createChatApi(
         route`/v1/comma/workspaces/${workspaceId}/skills`,
         z.object({ data: z.array(commaSkillSchema) }).passthrough()
       ).pipe(Effect.map((page) => page.data)),
-    uploadGroupFile: (groupId, attrs) =>
-      attrs.conversation !== undefined && isTaskTogether(ctx, attrs.conversation)
-        ? uploadTaskFile(groupId, attrs.conversation, attrs)
-        : Effect.gen(function* () {
-            const boundary = `----comma-${env.uuid()}`;
-            const file = new Uint8Array(
-              yield* Effect.promise(() => attrs.data.arrayBuffer())
-            );
-            const name = attrs.name.replace(/["\r\n]/g, "_");
-            const head = utf8(
-              `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${name}"\r\n` +
-                `Content-Type: ${attrs.data.type || "application/octet-stream"}\r\n\r\n`
-            );
-            const tail = utf8(`\r\n--${boundary}--\r\n`);
-            const body = new Uint8Array(head.length + file.length + tail.length);
-            body.set(head, 0);
-            body.set(file, head.length);
-            body.set(tail, head.length + file.length);
-            return yield* lift(
-              ctx.api
-                .raw(account, "POST", route`/v1/comma/groups/${groupId}/files`, {
-                  headers: [
-                    ["content-type", `multipart/form-data; boundary=${boundary}`],
-                  ],
-                  body,
-                  // As a part of a local file: a slow uplink, shared by the photos picked together, still finishes.
-                  timeoutMs:
-                    REQUEST_TIMEOUT_MS + Math.ceil(body.length / 32_768) * 1_000,
-                })
-                .pipe(
-                  Effect.flatMap((response) => {
-                    const out = commaGroupFileSchema.safeParse(
-                      JSON.parse(new TextDecoder().decode(response.body))
+    uploadGroupFile: (target, attrs) => {
+      if (typeof target !== "string" && isTaskTogether(ctx, target))
+        return uploadTaskFile(target, attrs);
+      const groupId = typeof target === "string" ? target : target.groupId;
+      return Effect.gen(function* () {
+        const boundary = `----comma-${env.uuid()}`;
+        const file = new Uint8Array(
+          yield* Effect.promise(() => attrs.data.arrayBuffer())
+        );
+        const name = attrs.name.replace(/["\r\n]/g, "_");
+        const head = utf8(
+          `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${name}"\r\n` +
+            `Content-Type: ${attrs.data.type || "application/octet-stream"}\r\n\r\n`
+        );
+        const tail = utf8(`\r\n--${boundary}--\r\n`);
+        const body = new Uint8Array(head.length + file.length + tail.length);
+        body.set(head, 0);
+        body.set(file, head.length);
+        body.set(tail, head.length + file.length);
+        return yield* lift(
+          ctx.api
+            .raw(account, "POST", route`/v1/comma/groups/${groupId}/files`, {
+              headers: [["content-type", `multipart/form-data; boundary=${boundary}`]],
+              body,
+              // As a part of a local file: a slow uplink, shared by the photos picked together, still finishes.
+              timeoutMs: REQUEST_TIMEOUT_MS + Math.ceil(body.length / 32_768) * 1_000,
+            })
+            .pipe(
+              Effect.flatMap((response) => {
+                const out = commaGroupFileSchema.safeParse(
+                  JSON.parse(new TextDecoder().decode(response.body))
+                );
+                return out.success
+                  ? Effect.succeed(out.data)
+                  : Effect.fail(
+                      new CoreError("bad_response", "an upload's answer was not a file")
                     );
-                    return out.success
-                      ? Effect.succeed(out.data)
-                      : Effect.fail(
-                          new CoreError(
-                            "bad_response",
-                            "an upload's answer was not a file"
-                          )
-                        );
-                  })
-                )
-            );
-          }),
+              })
+            )
+        );
+      });
+    },
     ...(ctx.host.uploadsLocalFiles && ctx.host.readLocalFile
       ? {
           uploadLocalFile: (
-            groupId: string,
-            attrs: {
-              localFileRef: string;
-              name: string;
-              size: number;
-              conversation?: string | undefined;
-            }
+            ...[target, attrs]: Parameters<NonNullable<ChatApi["uploadLocalFile"]>>
           ) => {
             const read = ctx.host.readLocalFile!.bind(ctx.host);
             // A Task together's file goes whole into its own folder (25 MB at most, which the server checks).
-            if (
-              attrs.conversation !== undefined &&
-              isTaskTogether(ctx, attrs.conversation)
-            ) {
-              const conversation = attrs.conversation;
+            if (typeof target !== "string" && isTaskTogether(ctx, target)) {
               return lift(
                 read(attrs.localFileRef, 0, attrs.size).pipe(
                   Effect.mapError((error) => new CoreError("network", error.message))
                 )
               ).pipe(
                 Effect.flatMap((whole) =>
-                  uploadTaskFile(groupId, conversation, {
+                  uploadTaskFile(target, {
                     data: new Blob([whole as Uint8Array<ArrayBuffer>]),
                     name: attrs.name,
                   })
                 )
               );
             }
+            const groupId = typeof target === "string" ? target : target.groupId;
             return uploadInParts(groupId, attrs, (offset, length) =>
               read(attrs.localFileRef, offset, length).pipe(
                 Effect.mapError((error) => new CoreError("network", error.message))
@@ -441,27 +431,25 @@ export function createChatApi(
           },
         }
       : {}),
-    storeConversationFile: (groupId, file) =>
+    storeConversationFile: (file) =>
       json(
         "POST",
-        route`/v1/comma/groups/${groupId}/conversations/${file.conversationId}/messages/${file.messageId}/attachments/${String(file.index)}/workspace-file`,
+        `${groupConversationPath(file)}${route`/messages/${file.messageId}/attachments/${String(file.index)}/workspace-file`}`,
         commaGroupFileSchema,
         {}
       ),
-    fetchGroupFile: (groupId, path, options) => {
-      const task = isTaskFilePath(path)
-        ? (taskFileTask(path) ?? options?.taskId)
-        : undefined;
-      const endpoint = task
-        ? route`/v1/comma/collaborations/${groupId}/${task}/files`
-        : route`/v1/comma/groups/${groupId}/files`;
+    fetchGroupFile: (target, path) => {
+      const endpoint =
+        typeof target === "string"
+          ? route`/v1/comma/groups/${target}/files`
+          : `${collaborationTaskPath(target)}/files`;
       return bytes("GET", `${endpoint}?${new URLSearchParams({ path })}`);
     },
     fetchAgentBlob: (groupId, agentId, ref) =>
       bytes("POST", route`/v1/comma/groups/${groupId}/agents/${agentId}/resources`, {
         ref,
       }),
-    sendMessage: (groupId, conversationId, attrs) => {
+    sendMessage: (task, attrs) => {
       const answer = attrs.questionAnswer;
       const message =
         attrs.localFiles?.length || answer
@@ -491,7 +479,7 @@ export function createChatApi(
           : { type: "text" as const, text: attrs.text };
       return json(
         "POST",
-        () => `${conversationPath(groupId, conversationId)}/messages${mutationQuery}`,
+        () => `${conversationPath(task)}/messages${mutationQuery}`,
         commaConversationSchema,
         {
           message,
@@ -503,36 +491,37 @@ export function createChatApi(
           ...(attrs.messageType ? { message_type: attrs.messageType } : {}),
           ...(attrs.clientEntry ? { client_entry: attrs.clientEntry } : {}),
           ...clientTimezone(),
-          ...withClientLocation(clientLocation(groupId)),
+          ...withClientLocation(clientLocation(task.groupId)),
           ...(attrs.skills?.length ? { skills: attrs.skills } : {}),
         }
       );
     },
-    streamConversationEvents: (groupId, conversationId, opts) => {
+    streamConversationEvents: (task, opts) => {
       const query = new URLSearchParams({
         message_limit: String(STREAM_MESSAGE_LIMIT),
       });
       if (opts.afterSeq !== undefined) query.set("after_seq", String(opts.afterSeq));
       if (opts.waitMs !== undefined) query.set("wait", String(opts.waitMs));
       return stream(
-        () => `${conversationPath(groupId, conversationId)}/events?${query}`,
+        () => `${conversationPath(task)}/events?${query}`,
         (value, name) => opts.onEvent(commaConversationEventSchema.parse(value), name)
       );
     },
-    streamConversationListEvents: (groupId, opts) => {
+    streamConversationListEvents: (task, opts) => {
       const query = new URLSearchParams();
       if (opts.waitMs !== undefined) query.set("wait", String(opts.waitMs));
-      if (opts.conversationId) query.set("conversation_id", opts.conversationId);
+      if (task.conversationId) query.set("conversation_id", task.conversationId);
       const search = query.size ? `?${query}` : "";
       // A member follows their one Task through its own stream.
       return stream(
-        () =>
-          (opts.conversationId &&
-          conversationBasePath(ctx, groupId, opts.conversationId).startsWith(
-            "/v1/comma/collaborations/"
-          )
-            ? `${conversationBasePath(ctx, groupId, opts.conversationId)}/events`
-            : route`/v1/comma/groups/${groupId}/conversations/events`) + search,
+        () => {
+          const path = conversationPath(task);
+          return (
+            (path.startsWith("/v1/comma/collaborations/")
+              ? `${path}/events`
+              : route`/v1/comma/groups/${task.groupId}/conversations/events`) + search
+          );
+        },
         (value, name) => {
           if (name === "task_participant_statuses") {
             opts.onParticipantStatuses?.(

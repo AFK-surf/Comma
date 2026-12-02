@@ -24,7 +24,10 @@ defmodule SalixAgent.Tools.DailyBrief do
        &__MODULE__.set_project/2, @auto_wait_seconds, [roles: ["router"]]},
       {"daily_brief.set_github",
        "Set the current Slack, Feishu, or Lark requester's GitHub login for their own daily brief, for their explicit request (\"我的 GitHub 是 alice\"): the brief then looks up the pull requests that login merged or closed. An empty login clears it. The answer is the login now; report it in plain words.",
-       &__MODULE__.set_github/2, @auto_wait_seconds, [roles: ["router"]]}
+       &__MODULE__.set_github/2, @auto_wait_seconds, [roles: ["router"]]},
+      {"daily_brief.set_profile",
+       "Update the current Slack, Feishu, or Lark requester's own daily brief ownership profile, for their explicit request: kind \"role\" sets or clears their role/title, \"duty\" adds or removes a domain they own, and \"exclusion\" adds or removes a topic or domain they do not own. mode is \"add\" or \"remove\". Report the updated profile in plain words.",
+       &__MODULE__.set_profile/2, @auto_wait_seconds, [roles: ["router"]]}
     ]
   end
 
@@ -44,6 +47,14 @@ defmodule SalixAgent.Tools.DailyBrief do
 
   def set_github(args, ctx),
     do: change(ctx, "daily_brief.set_github", :set_github, [value(args, "login")])
+
+  def set_profile(args, ctx),
+    do:
+      change(ctx, "daily_brief.set_profile", :set_profile, [
+        value(args, "kind"),
+        value(args, "value"),
+        value(args, "mode")
+      ])
 
   defp change(ctx, name, function, args) do
     with {:ok, origin} <- requester_origin(ctx),

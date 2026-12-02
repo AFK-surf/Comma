@@ -191,7 +191,7 @@ internal class ArchivedTasksSheet(
                 row.bind(task, pinned = false)
                 // On the sheet's surface, as the filter sheet's rows are, rather than the page's.
                 row.setBackgroundColor(activity.getColor(R.color.token_card_primary))
-                row.setOnClickListener { dismiss(); store.openTask(task.id) }
+                row.setOnClickListener { dismiss(); store.openTask(task.id, task.groupId) }
                 row.setOnLongClickListener {
                     actions.menu(task, archiveChanged = ::remove).show(it, haptic = true); true
                 }
@@ -266,7 +266,7 @@ internal class ShareSheet(
         page.section(error)
         setContent(page)
         activity.lifecycleScope.launch {
-            try { share = store.call { share(it, task.id) } } catch (cancel: CancellationException) { throw cancel } catch (_: Exception) {
+            try { share = store.callForTask(task) { share(it, task.id) } } catch (cancel: CancellationException) { throw cancel } catch (_: Exception) {
                 error.text = activity.getString(R.string.app_failure_generic); error.isVisible = true
             }
             loaded = true
@@ -333,7 +333,7 @@ internal class ShareSheet(
         render()
         activity.lifecycleScope.launch {
             try {
-                share = store.call(block)
+                share = store.callForTask(task, block)
                 store.refresh()
             } catch (cancel: CancellationException) {
                 throw cancel

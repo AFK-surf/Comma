@@ -40,6 +40,7 @@ defmodule SalixIM.QQInbound do
   require Logger
 
   alias SalixIM.{
+    ChatPresence.Observed,
     ProviderConnects,
     ProviderObservations,
     ProviderRecipientIdentity,
@@ -79,6 +80,16 @@ defmodule SalixIM.QQInbound do
         if type in ["C2C_MESSAGE_CREATE", "GROUP_AT_MESSAGE_CREATE", "GROUP_MESSAGE_CREATE"],
           do: QQTiming.source_timestamp(event["timestamp"])
 
+        sent_ms = sent_at_ms(event["timestamp"])
+
+        ts =
+          case {sent_ms, Integer.parse(header(headers, "x-signature-timestamp"))} do
+            {ms, _} when is_integer(ms) -> ms * 1_000
+            {_, {seconds, ""}} -> seconds * 1_000_000
+            _ -> SystemsClock.system_time(:second) * 1_000_000
+          end
+
+        Observed.qq(connect, type, event["group_openid"], ts)
         dispatch(connect, type, event, payload)
 
       error ->

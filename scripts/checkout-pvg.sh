@@ -229,14 +229,40 @@ fetch_commit() {
 
 fetch() {
   # Git's environment configuration applies only to this process and children.
+  local max_attempts="${PVG_FETCH_MAX_ATTEMPTS:-3}"
+  local delay="${PVG_FETCH_RETRY_DELAY:-2}"
+  [[ "$max_attempts" =~ ^[1-9][0-9]*$ ]] || max_attempts=3
+  [[ "$delay" =~ ^[0-9]+$ ]] || delay=2
+  local auth=""
   if [[ -n "${GH_TOKEN:-}" ]]; then
-    local auth
     auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
-    GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.$GITHUB_SERVER_URL/.extraheader" \
-      GIT_CONFIG_VALUE_0="$auth" git -c gc.auto=0 fetch --force "$@"
-  else
-    git -c gc.auto=0 fetch --force "$@"
   fi
+  local attempt=1 status=0
+  while true; do
+    if [[ -n "$auth" ]]; then
+      if GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.$GITHUB_SERVER_URL/.extraheader" \
+        GIT_CONFIG_VALUE_0="$auth" git -c gc.auto=0 fetch --force "$@"; then
+        return 0
+      else
+        status=$?
+      fi
+    else
+      if git -c gc.auto=0 fetch --force "$@"; then
+        return 0
+      else
+        status=$?
+      fi
+    fi
+    if (( attempt >= max_attempts )); then
+      return "$status"
+    fi
+    echo "::warning::Synch git: fetch failed (attempt $attempt/$max_attempts, exit $status); retrying in ${delay}s" >&2
+    if (( delay > 0 )); then
+      sleep "$delay"
+      delay=$((delay * 2))
+    fi
+    attempt=$((attempt + 1))
+  done
 }
 
 case "${1:-checkout}" in

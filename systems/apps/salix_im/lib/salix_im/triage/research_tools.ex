@@ -28,6 +28,7 @@ defmodule SalixIM.Triage.ResearchTools do
     loop.pause loop.resume loop.delete loop.webhook loop.subscribe cloud_vm.start
     device.secret_delete tailnet.disconnect
     daily_brief.set_time daily_brief.set_channel daily_brief.set_project daily_brief.set_github
+    daily_brief.set_profile
   )
 
   @contentless_prefixes ~w(recommendations. plugin. skill. oauth. runtime. location. peers. calendar.)

@@ -1,0 +1,62 @@
+#!/bin/sh
+# Starts the long-lived Pion station for a CMFT L4ES sandbox as the login user
+# (comma). Mutually exclusive with comma-station.service (which activates on
+# SALIX_WORKLOAD_CREDENTIAL). State lives on the semi-persistent data disk
+# under $HOME/.stillfail so restarts preserve station keys and conversations.
+set -eu
+
+secrets=/run/sbx/secrets
+data="${STILLFAIL_HOME:-$HOME/.stillfail}"
+config_file="$data/config.json"
+cloud_file="$data/mesh/cloud.json"
+station_bin="${CMFT_STATION_BIN:-/opt/stillfail-station/station/stillfail-station-pion}"
+
+mkdir -p "$data" "$HOME/.tmp"
+chmod 0700 "$data"
+
+# Ensure managedProfiles: true is persisted in config.json (mode 0600) while
+# preserving any existing configuration keys.
+node -e '
+const fs = require("fs");
+const path = process.argv[1];
+let cfg = {};
+try {
+  const raw = fs.readFileSync(path, "utf8");
+  const parsed = JSON.parse(raw);
+  if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) cfg = parsed;
+} catch (_) {}
+cfg.managedProfiles = true;
+const tmp = path + ".tmp." + process.pid;
+fs.writeFileSync(tmp, JSON.stringify(cfg, null, 2) + "\n", { mode: 0o600 });
+fs.chmodSync(tmp, 0o600);
+fs.renameSync(tmp, path);
+' "$config_file"
+
+export STILLFAIL_MANAGED_PROFILES=1
+export STILLFAIL_HOME="$data"
+export TMPDIR="$HOME/.tmp"
+
+if [ ! -x "$station_bin" ]; then
+  echo "cmft-station-start: station binary not found or not executable: $station_bin" >&2
+  exit 1
+fi
+
+# First boot: enroll with Comma using the single-use CMFT enroll token.
+# Subsequent boots skip enrollment and reuse the persistent identity in
+# $data/mesh/cloud.json.
+if [ ! -f "$cloud_file" ]; then
+  if [ ! -r "$secrets/CMFT_ENROLL_TOKEN" ]; then
+    echo "cmft-station-start: missing $secrets/CMFT_ENROLL_TOKEN" >&2
+    exit 1
+  fi
+  if [ -z "${CMFT_CLOUD_ORIGIN:-}" ]; then
+    echo "cmft-station-start: missing CMFT_CLOUD_ORIGIN" >&2
+    exit 1
+  fi
+  enroll_token=$(cat "$secrets/CMFT_ENROLL_TOKEN")
+  "$station_bin" enroll "$CMFT_CLOUD_ORIGIN" "$enroll_token" \
+    --provider comma \
+    --data "$data"
+fi
+
+exec "$station_bin" run --data "$data"

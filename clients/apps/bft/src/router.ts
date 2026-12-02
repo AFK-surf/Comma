@@ -19,7 +19,13 @@ import type { BftSession, BftWizardStep } from "./api";
  * `/onboarding[/profile|/integrations]`.
  */
 
-export const settingsPages = ["general", "models", "sso", "integrations"] as const;
+export const settingsPages = [
+  "general",
+  "models",
+  "sso",
+  "integrations",
+  "billing",
+] as const;
 export type SettingsPage = (typeof settingsPages)[number];
 
 /**

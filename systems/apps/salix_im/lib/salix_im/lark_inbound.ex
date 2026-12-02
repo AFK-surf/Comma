@@ -294,16 +294,16 @@ defmodule SalixIM.LarkInbound do
 
       LarkSuiteAddressee.directed_elsewhere?(connect, message) ->
         unless owned_thread?(connect, message, sender) do
-          SalixIM.LarkSuiteTriage.observe_ambient("lark", connect, message, sender)
+          SalixIM.GroupTriage.LarkSuite.observe_ambient("lark", connect, message, sender)
         end
 
         {:ignored, :not_for_bot}
 
       # A group message that is not for the Router may still be one the
-      # Group's triage watches (`SalixIM.LarkSuiteTriage`); the answer to Lark
+      # Group's triage watches (`SalixIM.GroupTriage`); the answer to Lark
       # stays the same.
       not for_bot?(connect, message, sender) ->
-        SalixIM.LarkSuiteTriage.observe_ambient("lark", connect, message, sender)
+        SalixIM.GroupTriage.LarkSuite.observe_ambient("lark", connect, message, sender)
         {:ignored, :not_for_bot}
 
       true ->
@@ -374,14 +374,17 @@ defmodule SalixIM.LarkInbound do
          %{"header" => %{"event_type" => "im.chat.member.bot.added_v1"}} = envelope,
          _request_id
        ) do
+    SalixIM.ChatPresence.LarkSuite.observe_event(connect, envelope)
     SalixIM.LarkChatJoin.enqueue("lark", connect, envelope)
   end
 
   defp dispatch(
-         _connect,
-         %{"header" => %{"event_type" => "im.chat.member.bot.deleted_v1"}},
+         connect,
+         %{"header" => %{"event_type" => type}} = envelope,
          _request_id
-       ) do
+       )
+       when type in ["im.chat.member.bot.deleted_v1", "im.chat.disbanded_v1"] do
+    SalixIM.ChatPresence.LarkSuite.observe_event(connect, envelope)
     {:ignored, :bot_left_chat}
   end
 

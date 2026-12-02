@@ -83,31 +83,29 @@ defmodule BillingStripe.Webhooks do
   defp process_journaled(event) do
     repo = SystemsRuntime.fetch_env!(:billing_stripe, :repo)
 
-    # The journal survives a request crash, but its business effects and the
-    # processed marker commit together. A concurrent retry waits on this row;
-    # processing/failed rows are retryable without a lease or a recovery worker.
+    # Provider reads for org top-ups run before the journal transaction.
+    # Business effects and the processed marker still commit together.
     result =
-      repo.transaction(fn ->
-        %{rows: [[status]]} =
-          Ecto.Adapters.SQL.query!(
-            repo,
-            "SELECT status FROM billing_stripe_events WHERE id = $1 FOR UPDATE",
-            [event["id"]]
-          )
+      if event_status(repo, event["id"], "") == "processed" do
+        {:ok, {%{duplicate: true}, true}}
+      else
+        with {:ok, apply_event} <- safe_call(fn -> Events.prepare(event) end) do
+          repo.transaction(fn ->
+            if event_status(repo, event["id"], " FOR UPDATE") == "processed" do
+              {%{duplicate: true}, true}
+            else
+              case safe_call(apply_event) do
+                {:ok, result} ->
+                  mark_event(repo, event["id"], "processed", nil)
+                  {result, false}
 
-        if status == "processed" do
-          {%{duplicate: true}, true}
-        else
-          case safe_process(event) do
-            {:ok, result} ->
-              mark_event(repo, event["id"], "processed", nil)
-              {result, false}
-
-            {:error, reason} ->
-              repo.rollback(reason)
-          end
+                {:error, reason} ->
+                  repo.rollback(reason)
+              end
+            end
+          end)
         end
-      end)
+      end
 
     case result do
       {:ok, {res, false}} ->
@@ -138,8 +136,19 @@ defmodule BillingStripe.Webhooks do
     end
   end
 
-  defp safe_process(event) do
-    Events.process(event)
+  defp event_status(repo, id, lock) do
+    %{rows: [[status]]} =
+      Ecto.Adapters.SQL.query!(
+        repo,
+        "SELECT status FROM billing_stripe_events WHERE id = $1" <> lock,
+        [id]
+      )
+
+    status
+  end
+
+  defp safe_call(fun) do
+    fun.()
   rescue
     error -> {:error, {:exception, error.__struct__, Exception.message(error)}}
   end

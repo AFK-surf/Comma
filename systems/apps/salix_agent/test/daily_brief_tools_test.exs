@@ -26,6 +26,12 @@ defmodule SalixAgent.DailyBriefToolsTest do
       SystemsRuntime.Proc.send(owner, {:set_project, group_id, origin, term, mode})
       {:ok, %{"projects" => [term]}}
     end
+
+    def set_profile(group_id, origin, kind, value, mode) do
+      owner = SystemsRuntime.get_env(:salix_agent, :daily_brief_test_owner)
+      SystemsRuntime.Proc.send(owner, {:set_profile, group_id, origin, kind, value, mode})
+      {:ok, %{"role" => value, "duties" => [], "exclusions" => []}}
+    end
   end
 
   setup do
@@ -110,5 +116,12 @@ defmodule SalixAgent.DailyBriefToolsTest do
              ~s({"projects":["Photon"]})
 
     assert_received {:set_project, "group", ^origin, "Photon", "add"}
+
+    assert DailyBriefTools.set_profile(
+             %{"kind" => "role", "value" => "iOS Lead", "mode" => "add"},
+             ctx
+           ) =~ ~s("role":"iOS Lead")
+
+    assert_received {:set_profile, "group", ^origin, "role", "iOS Lead", "add"}
   end
 end

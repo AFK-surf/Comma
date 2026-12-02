@@ -10,7 +10,7 @@ import { ChevronRightSmallIcon, CubeIcon } from "../icons";
  * while the `px-md` of `size="xs"` would win over `px-lg` in the stylesheet.
  * A text link keeps its link style at 12px.
  */
-export const deviceSettingsButtonClassName = "h-auto px-lg py-xs text-xs";
+export { settingsCompactButtonClassName as deviceSettingsButtonClassName } from "../settings-panel/SettingsPanel";
 /** An overflow menu: a 28px icon button. Its padding hangs past the edge. */
 export const deviceSettingsMenuClassName = "h-7 w-7";
 

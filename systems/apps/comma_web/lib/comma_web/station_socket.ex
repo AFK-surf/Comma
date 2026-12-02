@@ -18,6 +18,9 @@ defmodule CommaWeb.StationSocket do
   each entry of `peers` in the `state` frame carries it while that station is
   online. A station that says nothing has no such hints.
 
+  A CMFT station also reports each turn's raw usage (`cmft_turn_usage`) and
+  its live draft state (`cmft_draft`), handled by `CommaWeb.CmftRuntimeEvents`.
+
   Device tool calls (`CommaWeb.StationTools`) ride the same socket: Comma
   pushes `{"type":"tool","id","request"}` and the station answers
   `{"type":"tool_result","id","response"}` with the §8 response header.
@@ -27,10 +30,11 @@ defmodule CommaWeb.StationSocket do
 
   import Plug.Conn
 
+  alias Comma.Ports.CmftControl
   alias Comma.Stations
   alias Comma.Stations.{Config, Signature, Window}
+  alias CommaWeb.{ChannelBridge, CmftRuntimeEvents, StationPresence}
   alias SalixStore.Stations.Events
-  alias CommaWeb.StationPresence
 
   @silent_ms 90_000
   @check_ms 30_000
@@ -133,12 +137,17 @@ defmodule CommaWeb.StationSocket do
         last_frame: nil,
         last_heard: now_ms(),
         tools: %{},
+        channels: %{},
         reach: nil
       })
 
     case refresh(state) do
-      {:ok, state, frame} -> {:push, frame, state}
-      {:removed, state} -> removed(state)
+      {:ok, state, frame} ->
+        extra_frames = initial_cmft_frames(state)
+        {:push, [frame | extra_frames], state}
+
+      {:removed, state} ->
+        removed(state)
     end
   end
 
@@ -163,6 +172,71 @@ defmodule CommaWeb.StationSocket do
             {:ok, state}
         end
 
+      {:ok, %{"type" => "managed_profiles_status"} = body} ->
+        _ = CmftControl.record_managed_profiles_status(state.station_id, body)
+        {:ok, state}
+
+      {:ok, %{"type" => "cmft_turn_usage"} = body} ->
+        _ = CmftRuntimeEvents.usage({:station, state.station_id}, Map.delete(body, "type"))
+        {:ok, state}
+
+      {:ok, %{"type" => "cmft_draft"} = body} ->
+        _ = CmftRuntimeEvents.draft({:station, state.station_id}, Map.delete(body, "type"))
+        {:ok, state}
+
+      {:ok, %{"type" => "channel_inbound_ack", "id" => id} = body} when is_binary(id) ->
+        case Map.pop(state.channels, id) do
+          {{pid, ref}, channels} ->
+            send(pid, {:comma_station_channel_inbound_ack, ref, body})
+            {:ok, %{state | channels: channels}}
+
+          {nil, _channels} ->
+            {:ok, state}
+        end
+
+      {:ok, %{"type" => "channel_outbound"} = body} ->
+        result = ChannelBridge.handle_channel_outbound(state.station_id, body)
+
+        case body["id"] do
+          id when is_binary(id) and id != "" ->
+            ack =
+              case result do
+                {:ok, _} ->
+                  %{"type" => "channel_outbound_ack", "id" => id, "ok" => true}
+
+                {:error, {:retryable, reason}} ->
+                  %{
+                    "type" => "channel_outbound_ack",
+                    "id" => id,
+                    "ok" => false,
+                    "retryable" => true,
+                    "error" => format_channel_error(reason)
+                  }
+
+                {:error, {:permanent, reason}} ->
+                  %{
+                    "type" => "channel_outbound_ack",
+                    "id" => id,
+                    "ok" => false,
+                    "retryable" => false,
+                    "error" => format_channel_error(reason)
+                  }
+
+                {:error, reason} ->
+                  %{
+                    "type" => "channel_outbound_ack",
+                    "id" => id,
+                    "ok" => false,
+                    "error" => format_channel_error(reason)
+                  }
+              end
+
+            {:push, {:text, Jason.encode!(ack)}, state}
+
+          _ ->
+            {:ok, state}
+        end
+
       _other ->
         {:ok, state}
     end
@@ -178,8 +252,41 @@ defmodule CommaWeb.StationSocket do
     # `type` leads: stations up to still.fail 0.1.8076 read a tool frame only when its text starts with it.
     frame =
       Jason.encode!(Jason.OrderedObject.new([{"type", "tool"}, {"id", id}, {"request", request}]))
+
     send(pid, {:comma_station_tool_sent, ref})
     {:push, {:text, frame}, %{state | tools: Map.put(state.tools, id, {pid, ref})}}
+  end
+
+  def handle_info({:comma_station_cmft_profiles, _station_id}, state) do
+    case CmftControl.managed_profiles_frame(state.station_id) do
+      {:ok, frame} -> {:push, {:text, Jason.encode!(frame)}, state}
+      _ -> {:ok, state}
+    end
+  end
+
+  def handle_info({:comma_station_cmft_profiles_refresh, profile_ids}, state)
+      when is_list(profile_ids) do
+    frame = %{
+      "type" => "managed_profiles_refresh",
+      "profile_ids" => profile_ids
+    }
+
+    {:push, {:text, Jason.encode!(frame)}, state}
+  end
+
+  def handle_info({:comma_station_cmft_mcp, _station_id}, state) do
+    case CmftControl.managed_mcp_servers_frame(state.station_id, state.origin) do
+      {:ok, frame} -> {:push, {:text, Jason.encode!(frame)}, state}
+      _ -> {:ok, state}
+    end
+  end
+
+  def handle_info({:comma_station_channel_inbound, ref, pid, %{"id" => id} = frame}, state)
+      when is_binary(id) do
+    send(pid, {:comma_station_channel_inbound_sent, ref})
+
+    {:push, {:text, Jason.encode!(frame)},
+     %{state | channels: Map.put(state.channels, id, {pid, ref})}}
   end
 
   def handle_info({:comma_station, :replaced, pid}, state) when pid != self(),
@@ -214,8 +321,27 @@ defmodule CommaWeb.StationSocket do
     for {_id, {pid, ref}} <- Map.get(state, :tools, %{}),
         do: send(pid, {:comma_station_tool_lost, ref})
 
+    for {_id, {pid, ref}} <- Map.get(state, :channels, %{}),
+        do: send(pid, {:comma_station_channel_inbound_lost, ref})
+
     Stations.disconnected(state.station_id)
     :ok
+  end
+
+  defp initial_cmft_frames(state) do
+    profiles =
+      case CmftControl.managed_profiles_frame(state.station_id) do
+        {:ok, frame} -> [{:text, Jason.encode!(frame)}]
+        _ -> []
+      end
+
+    mcp =
+      case CmftControl.managed_mcp_servers_frame(state.station_id, state.origin) do
+        {:ok, frame} -> [{:text, Jason.encode!(frame)}]
+        _ -> []
+      end
+
+    profiles ++ mcp
   end
 
   # Re-reads the owner rows; follows a move to another Group. A new socket has
@@ -326,6 +452,11 @@ defmodule CommaWeb.StationSocket do
   defp ip(v4), do: :inet.parse_ipv4strict_address(String.to_charlist(v4))
 
   defp removed(state), do: {:stop, :normal, {4004, "station_removed"}, state}
+
+  defp format_channel_error(reason) when is_binary(reason), do: reason
+  defp format_channel_error(reason) when is_atom(reason), do: Atom.to_string(reason)
+  defp format_channel_error({:bad_request, msg}) when is_binary(msg), do: msg
+  defp format_channel_error(reason), do: inspect(reason)
 
   defp now_ms, do: SystemsClock.monotonic_time(:millisecond)
 end

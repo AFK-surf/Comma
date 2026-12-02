@@ -14,6 +14,10 @@ defmodule BridgeForTeams.Schema.DailyBriefMember do
   `dm_status` records the member's own choice about direct messages. Only `on`
   carries the OAuth connection that reads them; only a Slack member can turn
   it on.
+
+  `brief_claimed_at` is when the last scheduled brief was claimed.
+  `brief_retry_at` is set while that brief is unfinished: from then on the
+  same day it may be claimed again, after a failure or a Pod that died.
   """
 
   use Ecto.Schema
@@ -43,6 +47,7 @@ defmodule BridgeForTeams.Schema.DailyBriefMember do
     field :dm_status, :string, default: "off"
     field :oauth_connection_id, :string
     field :brief_claimed_at, :utc_datetime_usec
+    field :brief_retry_at, :utc_datetime_usec
     field :brief_requested_at, :utc_datetime_usec
     field :station_task_notified, :map, default: %{}
     has_many :aliases, BridgeForTeams.Schema.DailyBriefAlias, foreign_key: :member_id

@@ -11,15 +11,17 @@ defmodule CommaWeb.MemberPortrait do
   The Router reads and corrects the section with its memory tools; the owner
   asks it to. The proactive check reads the whole file (up to 6,144 bytes).
 
-  The Router model writes the portrait from the owner's own Slack messages of
-  the last 30 days (each with the thread it answered), their own work in other
-  sources, bounded non-junk personal mail signals (`personalSignals`), Router
-  memory notes, recent tasks, the Home conversation, the rest of the file and
-  the previous portrait, at most once a day. Each entry must cite evidence from
-  that input or be a previous entry copied unchanged; an entry not confirmed for
-  60 days expires, except an exclusion, a preference, or an interest (capped at
-  5 interest entries). Only a Workspace whose owner is its only member gets a
-  portrait.
+  The Router model writes the portrait from the owner's own Slack/Feishu/Lark
+  messages of the last 30 days (each with the thread it answered when available),
+  their own sent Gmail/Outlook emails of the last 30 days (`sentMail`),
+  collaborative meetings already in the calendar pool (`calendar`), their own
+  work in other sources, bounded non-junk personal mail signals
+  (`personalSignals`), Router memory notes, recent tasks, the owner's own
+  substantive Home messages, the rest of the file and the previous portrait, at
+  most once a day. Each entry must cite evidence from that input or be a
+  previous entry copied unchanged; an entry not confirmed for 60 days expires,
+  except an exclusion, a preference, or an interest (capped at 5 interest
+  entries). Only a Workspace whose owner is its only member gets a portrait.
   """
   use Oban.Worker,
     queue: :comma_external,
@@ -46,6 +48,7 @@ defmodule CommaWeb.MemberPortrait do
   alias CommaWeb.{
     HomeMail,
     ProactivePeriodicRetry,
+    RecommendationComposioMemberSource,
     RecommendationOAuthSource,
     RecommendationRenderer
   }
@@ -65,7 +68,19 @@ defmodule CommaWeb.MemberPortrait do
   @tasks_days 30
   @personal_signal_limit 15
   @personal_signal_bytes 3_000
+  @sent_mail_limit 25
+  @sent_mail_bytes 4_000
+  @calendar_signal_limit 15
+  @calendar_signal_bytes 2_400
+  @home_history_limit 24
+  @home_history_bytes 2_400
+  @home_owner_types [nil, "text", "quick_chat"]
+  @dismissed_card_texts MapSet.new(["dismissed.", "skip this question. you decide."])
+  @max_entries 14
+  @max_alias_entries 2
   @max_interest_entries 5
+  @polluted_alias_re ~r/(?:\[bot\]|\b(?:support|ops|sales|hello|info|team|billing|admin|alerts?|noreply|no-reply|notifications?|mailer-daemon)@|\b(?:koma|comma\s+(?:bot|agent|router|assistant)|slackbot|github-actions|dependabot|renovate|circleci|codecov|sentry-bot|linear-bot|notion-bot)\b|\b[a-z0-9_-]+[-_]bot\b|机器人账号|系统机器人)/iu
+  @passive_alert_duty_re ~r/(?:\b(?:receives?|gets?)\b.{0,48}\b(?:alerts?|notifications?|digests?|newsletters?|receipts?|summaries|summary|reports?|statements?|automated\s+emails?)\b|\b(?:cc'?d|copied)\s+on\b.{0,48}\b(?:alerts?|notifications?|digests?|reports?|statements?)\b|\bsubscribed to\b|被动接收|(?:接收|收到).{0,32}(?:自动通知|监控通知|通知邮件|告警邮件|告警|汇总邮件|摘要邮件|简报邮件|订阅邮件|日报|周报|月报|回执|对账单|自动汇总|自动生成.{0,16}(?:汇总|摘要|简报|日报|周报|报告)|抄送.{0,16}(?:汇总|日报|周报|对账单|告警|通知)))/iu
   @personal_signal_noise_re ~r/(\[ALERT|\[RESOLVED|\[P[0-3]\]|Run failed:|PR run failed:|\b(verification|verify|passcode|otp|one[- ]time|login code|security code|sign[- ]in (code|link)|magic link|login link|steam guard|reset (your )?password|password reset|two[- ]factor|2fa|authentication code|auth code|bank statement|debit card|credit card|wire transfer|tax return|medical|patient portal|lab results?)\b|\b(sign[- ]?in|log[- ]?in|authenticate|access your account)\b.{0,40}\b\d{4,8}\b|\b\d{4,8}\b.{0,40}\b(sign[- ]?in|log[- ]?in|access your account|continue)\b|登录验证码|验证码|动态码|登录码|安全码|校验码|重置密码|银行账单|借记卡|信用卡|体检报告)/isu
   @portrait_bytes 3_072
   @view_bytes 6_144
@@ -84,6 +99,13 @@ defmodule CommaWeb.MemberPortrait do
     "interest" => ["兴趣", "interest"],
     "exclusion" => ["不归你", "exclusion"]
   }
+  @label_to_kind for(
+                   {kind, labels} <- @labels,
+                   label <- labels,
+                   into: %{},
+                   do: {String.downcase(label), kind}
+                 )
+  @leading_label_re ~r/\A(名字与账号|alias|职责|duty|进行中|ongoing|常在|place|偏好|preference|兴趣|interest|不归你|exclusion)\s*[:：]\s*/iu
 
   @doc "Localized display labels for a portrait entry `kind`."
   def kind_labels(kind) when is_binary(kind), do: Map.get(@labels, kind, [])
@@ -141,13 +163,30 @@ defmodule CommaWeb.MemberPortrait do
          :ok <- authorize_storage_write(agent, @path, billing),
          {:ok, own, handle} <- own_messages(workspace, profile),
          {:ok, history} <-
-           Conversations.list_group_conversation_messages(ctx.group_id, home, tail: 12, limit: 12),
+           Conversations.list_group_conversation_messages(ctx.group_id, home,
+             tail: @home_history_limit,
+             limit: @home_history_limit
+           ),
+         pool_items =
+           profile.id
+           |> Comma.MemberSourceItems.current()
+           |> Enum.flat_map(&(&1.items || [])),
          extra = %{
            "memory" => memory_notes(agent),
            "tasks" => recent_tasks(ctx.group_id, profile.user_id, workspace),
-           "personalSignals" => personal_signals(profile)
+           "personalSignals" => personal_signals_from_items(pool_items),
+           "calendar" => calendar_signals_from_items(pool_items),
+           "sentMail" => sent_mail(workspace, profile)
          },
-         input = input(own, history, statements(note), handle, own_work(profile), extra),
+         input =
+           input(
+             own,
+             history,
+             statements(note),
+             handle,
+             own_work_from_items(pool_items),
+             extra
+           ),
          {:ok, model} <- RecommendationRuntime.model(agent),
          {:ok, answer} <-
            RecommendationRenderer.portrait(workspace, model, profile, input, @timeout_ms),
@@ -206,8 +245,14 @@ defmodule CommaWeb.MemberPortrait do
   edit. It costs no provider read.
   """
   def own_work(%RecommendationProfile{id: id}) do
-    for %{items: items} <- Comma.MemberSourceItems.current(id),
-        item <- items,
+    id
+    |> Comma.MemberSourceItems.current()
+    |> Enum.flat_map(&(&1.items || []))
+    |> own_work_from_items()
+  end
+
+  defp own_work_from_items(items) when is_list(items) do
+    for item <- items,
         item.relationship in @own_work_relations,
         do: %{
           "app" => item.app,
@@ -280,18 +325,103 @@ defmodule CommaWeb.MemberPortrait do
     |> Enum.join("\n")
   end
 
-  defp personal_mail_item?(item) do
+  @doc """
+  Recent calendar meetings already in the pool (Google Calendar, Outlook, or
+  Feishu/Lark calendar events), prioritizing collaborative meetings with other
+  attendees and deduplicating recurring titles, with zero extra provider reads.
+  """
+  def calendar_signals(%RecommendationProfile{id: id}) do
+    id
+    |> Comma.MemberSourceItems.current()
+    |> Enum.flat_map(&(&1.items || []))
+    |> calendar_signals_from_items()
+  end
+
+  @doc false
+  def calendar_signals_from_items(items) when is_list(items) do
+    for item <- items,
+        calendar_signal_item?(item),
+        raw_title = item.title || "",
+        title = clean_text(raw_title, 160),
+        title != "",
+        raw_body = personal_signal_raw_body(item),
+        not Regex.match?(@personal_signal_noise_re, raw_title),
+        not Regex.match?(@personal_signal_noise_re, raw_body) do
+      facts = if is_map(item.facts), do: item.facts, else: %{}
+      attendee_count = facts["attendeeCount"]
+      collaborative = if is_integer(attendee_count) and attendee_count > 0, do: 1, else: 0
+
+      app =
+        if is_binary(item.app) and String.trim(item.app) != "",
+          do: item.app,
+          else: item.toolkit
+
+      entry =
+        %{
+          "app" => app,
+          "title" => title,
+          "start" => format_calendar_start(facts["start"]),
+          "attendees" => clean_text(facts["attendeesSummary"], 160),
+          "attendeeCount" => attendee_count,
+          "url" => item.url
+        }
+        |> Map.reject(fn {_k, v} -> v in [nil, ""] end)
+
+      {{collaborative, calendar_sort_key(item, facts)}, String.downcase(title), entry}
+    end
+    |> Enum.sort_by(&elem(&1, 0), :desc)
+    |> Enum.uniq_by(&elem(&1, 1))
+    |> Enum.map(&elem(&1, 2))
+    |> Enum.take(@calendar_signal_limit)
+    |> bound_entries(@calendar_signal_bytes)
+  end
+
+  defp calendar_signal_item?(item) do
+    item.toolkit == "googlecalendar" or
+      (item.toolkit in ~w(outlook feishu lark) and calendar_event?(item))
+  end
+
+  defp calendar_event?(item) do
     facts = if is_map(item.facts), do: item.facts, else: %{}
     provider_ids = if is_map(item.provider_ids), do: item.provider_ids, else: %{}
-    code_marked? = get_in(item.attention || %{}, ["assessment", "code"]) == true
 
-    calendar_event? =
-      Map.has_key?(facts, "start") or Map.has_key?(facts, "attendeeCount") or
-        Map.has_key?(provider_ids, "eventId")
+    Map.has_key?(facts, "start") or Map.has_key?(facts, "attendeeCount") or
+      Map.has_key?(provider_ids, "eventId")
+  end
+
+  defp format_calendar_start(%{"dateTime" => dt}) when is_binary(dt), do: String.slice(dt, 0, 32)
+  defp format_calendar_start(%{"date" => d}) when is_binary(d), do: String.slice(d, 0, 16)
+  defp format_calendar_start(dt) when is_binary(dt), do: String.slice(dt, 0, 32)
+  defp format_calendar_start(_other), do: nil
+
+  defp calendar_sort_key(item, facts) do
+    start_us =
+      case format_calendar_start(facts["start"]) do
+        s when is_binary(s) ->
+          case DateTime.from_iso8601(s) do
+            {:ok, dt, _} -> DateTime.to_unix(dt, :microsecond)
+            _ -> nil
+          end
+
+        _ ->
+          nil
+      end
+
+    seen_us =
+      case item.first_seen_at do
+        %DateTime{} = dt -> DateTime.to_unix(dt, :microsecond)
+        _ -> 0
+      end
+
+    start_us || seen_us
+  end
+
+  defp personal_mail_item?(item) do
+    code_marked? = get_in(item.attention || %{}, ["assessment", "code"]) == true
 
     item.toolkit in ~w(gmail outlook) and
       item.relationship != "in_your_junk_folder" and
-      not calendar_event? and
+      not calendar_event?(item) and
       not code_marked?
   end
 
@@ -339,45 +469,147 @@ defmodule CommaWeb.MemberPortrait do
     receipt_us || seen_us
   end
 
-  # Reads the owner's own Slack messages when an enabled Slack source is
-  # readable. A failed or disconnected Slack grant degrades to no Slack
-  # messages instead of aborting portrait refreshes from other sources.
+  # Reads the owner's own Slack, Feishu, and Lark messages when enabled sources
+  # are readable. Failed or disconnected grants degrade cleanly instead of
+  # aborting portrait refreshes from other sources.
   defp own_messages(workspace, profile) do
     sources =
-      for %{"enabled" => true, "appId" => "slack"} = source <- profile.sources || [],
-          do: source
+      (profile.sources || [])
+      |> Enum.filter(&(&1["enabled"] == true and &1["appId"] in ~w(slack feishu lark)))
+      |> Enum.sort_by(&if(&1["appId"] == "slack", do: 0, else: 1))
 
-    resolve_own_messages(
-      sources,
-      &RecommendationOAuthSource.own_slack_messages(workspace, profile.user_id, &1)
-    )
+    resolve_own_messages(sources, fn
+      %{"appId" => "slack"} = source ->
+        RecommendationOAuthSource.own_slack_messages(workspace, profile.user_id, source)
+
+      %{"appId" => app} = source when app in ~w(feishu lark) ->
+        RecommendationOAuthSource.own_lark_messages(workspace, profile.user_id, source)
+    end)
   end
 
   @doc false
   def resolve_own_messages(sources, read_fun)
       when is_list(sources) and is_function(read_fun, 1) do
-    Enum.reduce_while(sources, {:ok, [], nil}, fn source, acc ->
+    {messages, handle} =
+      Enum.reduce(sources, {[], nil}, fn source, {acc_msgs, acc_handle} ->
+        case read_fun.(source) do
+          {:ok, own, subject} when is_list(own) ->
+            next_handle =
+              acc_handle || (is_map(subject) && subject["handle"]) || nil
+
+            {acc_msgs ++ own, next_handle}
+
+          {:error, reason} ->
+            Logger.warning(
+              "member_portrait own_messages skipped app=#{inspect(source["appId"])} reason=#{inspect(reason, limit: 3)}"
+            )
+
+            {acc_msgs, acc_handle}
+
+          other ->
+            Logger.warning(
+              "member_portrait own_messages skipped app=#{inspect(source["appId"])} reason=#{inspect(other, limit: 3)}"
+            )
+
+            {acc_msgs, acc_handle}
+        end
+      end)
+
+    sorted =
+      messages
+      |> Enum.with_index()
+      |> Enum.sort_by(fn {msg, idx} -> {own_message_ts(msg), -idx} end, :desc)
+      |> Enum.map(&elem(&1, 0))
+      |> Enum.uniq_by(fn msg -> {msg["permalink"], msg["ts"], msg["text"]} end)
+
+    {:ok, sorted, handle}
+  end
+
+  defp own_message_ts(%{"ts" => ts}) when is_binary(ts) do
+    case Float.parse(ts) do
+      {secs, ""} ->
+        trunc(secs * 1_000_000)
+
+      _ ->
+        case DateTime.from_iso8601(ts) do
+          {:ok, dt, _} -> DateTime.to_unix(dt, :microsecond)
+          _ -> 0
+        end
+    end
+  end
+
+  defp own_message_ts(_msg), do: 0
+
+  # Reads bounded metadata of the owner's own sent Gmail/Outlook mail from the
+  # last 30 days. Failures degrade cleanly without aborting portrait refresh.
+  defp sent_mail(workspace, profile) do
+    sources =
+      for %{"enabled" => true, "kind" => "composio", "toolkit" => toolkit} = source <-
+            profile.sources || [],
+          toolkit in ~w(gmail outlook),
+          do: source
+
+    now = SystemsClock.utc_now()
+
+    resolve_sent_mail(
+      sources,
+      &RecommendationComposioMemberSource.own_sent_mail(workspace, profile.user_id, &1, now)
+    )
+  end
+
+  @doc false
+  def resolve_sent_mail(sources, read_fun)
+      when is_list(sources) and is_function(read_fun, 1) do
+    sources
+    |> Enum.flat_map(fn source ->
       case read_fun.(source) do
-        {:ok, own, subject} when is_list(own) ->
-          handle = if is_map(subject), do: subject["handle"], else: nil
-          {:halt, {:ok, own, handle}}
+        {:ok, items, _subject} when is_list(items) ->
+          items
 
         {:error, reason} ->
           Logger.warning(
-            "member_portrait slack own_messages skipped reason=#{inspect(reason, limit: 3)}"
+            "member_portrait sent_mail skipped toolkit=#{inspect(source["toolkit"])} reason=#{inspect(reason, limit: 3)}"
           )
 
-          {:cont, acc}
+          []
 
         other ->
           Logger.warning(
-            "member_portrait slack own_messages skipped reason=#{inspect(other, limit: 3)}"
+            "member_portrait sent_mail skipped toolkit=#{inspect(source["toolkit"])} reason=#{inspect(other, limit: 3)}"
           )
 
-          {:cont, acc}
+          []
       end
     end)
+    |> filter_sent_mail()
   end
+
+  @doc false
+  def filter_sent_mail(items) when is_list(items) do
+    items
+    |> Enum.filter(&is_map/1)
+    |> Enum.reject(fn item ->
+      subject = item["subject"] || ""
+      snippet = item["snippet"] || ""
+
+      (subject == "" and snippet == "") or
+        Regex.match?(@personal_signal_noise_re, subject) or
+        Regex.match?(@personal_signal_noise_re, snippet)
+    end)
+    |> Enum.sort_by(&sent_mail_sort_key/1, :desc)
+    |> Enum.uniq_by(&{&1["url"], &1["subject"], &1["to"]})
+    |> Enum.take(@sent_mail_limit)
+    |> bound_entries(@sent_mail_bytes)
+  end
+
+  defp sent_mail_sort_key(%{"sentAt" => ts}) when is_binary(ts) do
+    case DateTime.from_iso8601(ts) do
+      {:ok, dt, _} -> DateTime.to_unix(dt, :microsecond)
+      _ -> 0
+    end
+  end
+
+  defp sent_mail_sort_key(_item), do: 0
 
   # Bounded read of the Router's non-scoped semantic notes (`people.md`,
   # `glossary.md`) and newest daily episodes so the portrait captures active
@@ -536,12 +768,15 @@ defmodule CommaWeb.MemberPortrait do
   defp slice_utf8(_text, _max_bytes), do: ""
 
   @doc """
-  The portrait input: the owner's own messages (newest first, bounded), their
-  own work in other sources, recent filtered personal mail signals
-  (`personalSignals`), recent Router memory notes and episodes (`memory`),
-  recent Comma Tasks and connected station chats (`tasks`), the Home
-  conversation, the memory file's other lines (`facts`) and its portrait lines
-  (`previous`), and the owner's handle.
+  The portrait input: the owner's own messages across Slack/Feishu/Lark (newest
+  first, bounded), their own sent Gmail/Outlook mail (`sentMail`), pooled
+  calendar meetings (`calendar`), their own work in other sources, recent
+  filtered personal mail signals (`personalSignals`), recent Router memory notes
+  and episodes (`memory`), recent Comma Tasks and connected station chats
+  (`tasks`), the owner's own substantive Home messages (excluding agent
+  reminders and skipped/dismissed question-card replies), the memory file's
+  other lines (`facts`) and its portrait lines (`previous`), and the owner's
+  handle.
   """
   def input(own_messages, home_messages, statements, handle, own_work \\ [], extra \\ %{}) do
     own =
@@ -582,39 +817,114 @@ defmodule CommaWeb.MemberPortrait do
       |> Enum.take(@personal_signal_limit)
       |> bound_entries(@personal_signal_bytes)
 
+    sent =
+      extra
+      |> Map.get("sentMail", [])
+      |> List.wrap()
+      |> Enum.filter(&is_map/1)
+      |> Enum.take(@sent_mail_limit)
+      |> bound_entries(@sent_mail_bytes)
+
+    calendar =
+      extra
+      |> Map.get("calendar", [])
+      |> List.wrap()
+      |> Enum.filter(&is_map/1)
+      |> Enum.take(@calendar_signal_limit)
+      |> bound_entries(@calendar_signal_bytes)
+
     %{
       "member" => handle,
       "ownMessages" => own,
+      "sentMail" => sent,
+      "calendar" => calendar,
       "ownWork" => Enum.take(own_work, @own_work_limit),
       "personalSignals" => personal,
       "memory" => memory,
       "tasks" => tasks,
-      "conversation" =>
-        CommaWeb.ProactiveCheck.attention_input([], home_messages)["conversation"],
+      "conversation" => member_home_conversation(home_messages),
       "facts" => Enum.map(facts, & &1["text"]),
-      "previous" => Enum.map(previous, &previous_entry/1)
+      "previous" =>
+        previous
+        |> Enum.map(&previous_entry/1)
+        |> Enum.reject(&polluted_kind_text?(&1["text"]))
     }
     |> Map.reject(fn {_key, value} -> value in [nil, []] end)
   end
 
+  # Only the member's own substantive Home messages may ground portrait entries.
+  # Proactive notifications and agent replies (`actor_type: "agent"`) are
+  # excluded so a false-positive reminder cannot echo into `/memory/semantic/user.md`
+  # and reinforce itself on future checks.
+  defp member_home_conversation(messages) when is_list(messages) do
+    messages
+    |> Enum.filter(&substantive_member_home_message?/1)
+    |> Enum.reverse()
+    |> Enum.reduce({[], @home_history_bytes}, fn message, {rows, budget} ->
+      text = home_message_text(message)
+
+      if text == "" or dismissed_card_reply?(message, text) or byte_size(text) > budget,
+        do: {rows, budget},
+        else: {[%{"from" => "member", "text" => text} | rows], budget - byte_size(text)}
+    end)
+    |> elem(0)
+  end
+
+  defp member_home_conversation(_messages), do: []
+
+  defp substantive_member_home_message?(%{"kind" => "message", "actor_type" => "user"} = message) do
+    get_in(message, ["metadata", "message_type"]) in @home_owner_types
+  end
+
+  defp substantive_member_home_message?(_message), do: false
+
+  defp home_message_text(%{"content" => content}) when is_list(content) do
+    content
+    |> Enum.filter(&(is_map(&1) and &1["type"] == "text" and is_binary(&1["text"])))
+    |> Enum.map_join("\n", & &1["text"])
+    |> String.trim()
+    |> String.slice(0, 400)
+  end
+
+  defp home_message_text(_message), do: ""
+
+  defp dismissed_card_reply?(%{"content" => content}, text) do
+    skipped? =
+      content
+      |> List.wrap()
+      |> Enum.any?(&match?(%{"type" => "question_answer", "skipped" => true}, &1))
+
+    skipped? or MapSet.member?(@dismissed_card_texts, String.downcase(text))
+  end
+
+  defp dismissed_card_reply?(_message, text),
+    do: MapSet.member?(@dismissed_card_texts, String.downcase(text))
+
   @doc """
   The entries of a model answer that have a known kind and at least one
   evidence the input contains: a permalink or URL of the input, `"home"`,
-  `"facts"`, `"memory"`, `"tasks"`, or `"personalSignals"`, which date the
-  entry `today`, or `"previous"` for a previous entry copied unchanged, which
-  keeps its date. An entry not confirmed for #{@expire_days} days expires,
-  except an exclusion, preference, or interest. Returns
-  `{:error, :invalid_portrait}` for an answer that is not a list of entries.
+  `"facts"`, `"memory"`, `"tasks"`, `"sentMail"`, `"calendar"`, or
+  `"personalSignals"`, which date the entry `today`, or `"previous"` for a
+  previous entry copied unchanged, which keeps its date. An entry not confirmed
+  for #{@expire_days} days expires, except an exclusion, preference, or
+  interest. Returns `{:error, :invalid_portrait}` for an answer that is not a
+  list of entries.
   """
   def build(answer, input, today \\ SystemsClock.utc_now() |> DateTime.to_date())
 
   def build(%{"entries" => entries}, input, today) when is_list(entries) do
-    seen = Map.new(input["previous"] || [], &{&1["text"], &1["seen"]})
+    seen =
+      Map.new(input["previous"] || [], fn entry ->
+        {kind_text(entry["text"] || ""), entry["seen"]}
+      end)
+
     corpus = corpus(input)
 
     allowed =
       MapSet.new(
         Enum.map(input["ownMessages"] || [], & &1["permalink"]) ++
+          Enum.map(input["sentMail"] || [], & &1["url"]) ++
+          Enum.map(input["calendar"] || [], & &1["url"]) ++
           Enum.map(input["ownWork"] || [], & &1["url"]) ++
           Enum.map(input["personalSignals"] || [], & &1["url"]) ++
           Enum.map(input["memory"] || [], & &1["path"]) ++
@@ -624,7 +934,9 @@ defmodule CommaWeb.MemberPortrait do
               {"facts", "facts"},
               {"memory", "memory"},
               {"tasks", "tasks"},
-              {"personalSignals", "personalSignals"}
+              {"personalSignals", "personalSignals"},
+              {"sentMail", "sentMail"},
+              {"calendar", "calendar"}
             ],
             input[key] not in [nil, []],
             do: evidence
@@ -635,11 +947,18 @@ defmodule CommaWeb.MemberPortrait do
      Enum.flat_map(entries, fn
        %{"kind" => kind, "text" => text, "evidence" => evidence} = entry
        when is_binary(text) and text != "" and is_list(evidence) ->
-         text = text |> String.replace(~r/\s+/u, " ") |> String.slice(0, 240)
+         text =
+           text
+           |> String.replace(~r/\s+/u, " ")
+           |> strip_leading_kind_labels()
+           |> String.slice(0, 240)
+           |> String.trim()
+
          date = entry_date(evidence, allowed, seen[kind <> ": " <> text], today)
          raw_watch = if is_list(entry["watch"]), do: entry["watch"], else: []
 
-         if kind in RecommendationRenderer.portrait_kinds() and date != nil and
+         if text != "" and kind in RecommendationRenderer.portrait_kinds() and date != nil and
+              not polluted_entry?(kind, text) and
               (kind in ~w(exclusion preference interest) or Date.diff(today, date) <= @expire_days),
             do: [
               %{"kind" => kind, "text" => text, "seen" => date}
@@ -651,10 +970,108 @@ defmodule CommaWeb.MemberPortrait do
        _ ->
          []
      end)
-     |> cap_interest_entries()}
+     |> dedup_entries()
+     |> cap_interest_entries()
+     |> cap_entries()}
   end
 
   def build(_answer, _input, _today), do: {:error, :invalid_portrait}
+
+  defp dedup_entries(entries) do
+    entries
+    |> Enum.reduce({[], %{}}, fn entry, {acc, index_by_key} ->
+      key = {entry["kind"], String.downcase(entry["text"])}
+
+      case Map.fetch(index_by_key, key) do
+        :error ->
+          {acc ++ [entry], Map.put(index_by_key, key, length(acc))}
+
+        {:ok, idx} ->
+          updated =
+            List.update_at(acc, idx, fn existing ->
+              merged_watch =
+                (List.wrap(existing["watch"]) ++ List.wrap(entry["watch"]))
+                |> Enum.uniq_by(&String.downcase/1)
+                |> Enum.take(4)
+
+              seen =
+                if Date.compare(entry["seen"], existing["seen"]) == :gt,
+                  do: entry["seen"],
+                  else: existing["seen"]
+
+              existing
+              |> Map.put("seen", seen)
+              |> then(fn map ->
+                if merged_watch == [], do: map, else: Map.put(map, "watch", merged_watch)
+              end)
+            end)
+
+          {updated, index_by_key}
+      end
+    end)
+    |> elem(0)
+  end
+
+  defp cap_entries(entries) when length(entries) <= @max_entries, do: entries
+
+  defp cap_entries(entries) do
+    indexed = Enum.with_index(entries)
+
+    newest_first = fn list ->
+      Enum.sort_by(
+        list,
+        fn {e, idx} ->
+          seen_key =
+            case e["seen"] do
+              %Date{} = d -> Date.to_iso8601(d)
+              s when is_binary(s) -> s
+              _ -> "0000-00-00"
+            end
+
+          {seen_key, -idx}
+        end,
+        :desc
+      )
+    end
+
+    {guards, rest} =
+      Enum.split_with(indexed, fn {e, _} -> e["kind"] in ~w(exclusion preference) end)
+
+    {aliases, rest} = Enum.split_with(rest, fn {e, _} -> e["kind"] == "alias" end)
+    {duties, rest} = Enum.split_with(rest, fn {e, _} -> e["kind"] == "duty" end)
+    {ongoing, rest} = Enum.split_with(rest, fn {e, _} -> e["kind"] == "ongoing" end)
+    {interests, places} = Enum.split_with(rest, fn {e, _} -> e["kind"] == "interest" end)
+
+    {primary_aliases, extra_aliases} = Enum.split(newest_first.(aliases), @max_alias_entries)
+    {primary_work, extra_work} = Enum.split(newest_first.(duties) ++ newest_first.(ongoing), 7)
+    {primary_interests, extra_interests} = Enum.split(newest_first.(interests), 3)
+
+    (newest_first.(guards) ++
+       primary_aliases ++
+       primary_work ++
+       primary_interests ++
+       newest_first.(places) ++ extra_work ++ extra_interests ++ extra_aliases)
+    |> Enum.take(@max_entries)
+    |> Enum.sort_by(&elem(&1, 1))
+    |> Enum.map(&elem(&1, 0))
+  end
+
+  defp polluted_entry?("alias", text) when is_binary(text),
+    do: Regex.match?(@polluted_alias_re, text)
+
+  defp polluted_entry?(kind, text) when kind in ~w(duty ongoing) and is_binary(text),
+    do: Regex.match?(@passive_alert_duty_re, text)
+
+  defp polluted_entry?(_kind, _text), do: false
+
+  defp polluted_kind_text?(text) when is_binary(text) do
+    case extract_kind_and_rest(text) do
+      {kind, rest} -> polluted_entry?(kind, rest)
+      nil -> false
+    end
+  end
+
+  defp polluted_kind_text?(_text), do: false
 
   defp cap_interest_entries(entries) do
     entries
@@ -678,8 +1095,24 @@ defmodule CommaWeb.MemberPortrait do
     [
       Enum.flat_map(
         input["ownMessages"] || [],
-        &[&1["text"], &1["thread"], "#" <> (&1["channel"] || "")]
+        fn msg ->
+          channel =
+            case {msg["source"], msg["channel"]} do
+              {source, ch} when source in [nil, "slack"] and is_binary(ch) and ch != "" ->
+                "#" <> ch
+
+              {_, ch} when is_binary(ch) and ch != "" ->
+                ch
+
+              _ ->
+                nil
+            end
+
+          [msg["text"], msg["thread"], channel]
+        end
       ),
+      Enum.flat_map(input["sentMail"] || [], &[&1["subject"], &1["snippet"], &1["to"]]),
+      Enum.flat_map(input["calendar"] || [], &[&1["title"], &1["attendees"]]),
       Enum.flat_map(input["ownWork"] || [], &[&1["title"], &1["url"]]),
       Enum.flat_map(input["personalSignals"] || [], &[&1["title"], &1["excerpt"]]),
       Enum.flat_map(input["memory"] || [], &[&1["path"], &1["text"]]),
@@ -919,24 +1352,38 @@ defmodule CommaWeb.MemberPortrait do
 
   # The model sees and copies entries as "<kind>: <text>", in the kind's code.
   # Accepts both ASCII ":" and Chinese full-width "：" so Router-edited zh-CN
-  # portrait lines preserve exclusions and interest filtering.
-  defp kind_text(body) do
-    Enum.find_value(@labels, body, fn {kind, labels} ->
-      Enum.find_value(labels, fn label ->
-        cond do
-          String.starts_with?(body, label <> ":") ->
-            kind <>
-              ": " <> (body |> String.replace_prefix(label <> ":", "") |> String.trim_leading())
+  # portrait lines preserve exclusions and interest filtering, and strips
+  # stacked redundant prefixes (e.g. "duty: duty: ...") when reading stored lines.
+  defp kind_text(body) when is_binary(body) do
+    trimmed = body |> String.trim_leading() |> unprefixed() |> String.trim_leading()
 
-          String.starts_with?(body, label <> "：") ->
-            kind <>
-              ": " <> (body |> String.replace_prefix(label <> "：", "") |> String.trim_leading())
+    case extract_kind_and_rest(trimmed) do
+      {kind, rest} -> kind <> ": " <> strip_leading_kind_labels(rest)
+      nil -> body
+    end
+  end
 
-          true ->
-            nil
-        end
-      end)
-    end)
+  defp kind_text(_body), do: ""
+
+  defp strip_leading_kind_labels(text) when is_binary(text) do
+    trimmed = text |> String.trim_leading() |> unprefixed() |> String.trim_leading()
+
+    case extract_kind_and_rest(trimmed) do
+      {_kind, rest} -> strip_leading_kind_labels(rest)
+      nil -> trimmed
+    end
+  end
+
+  defp extract_kind_and_rest(body) when is_binary(body) do
+    case Regex.run(@leading_label_re, body, return: :index) do
+      [{0, full_len}, {label_start, label_len}] ->
+        label = body |> binary_part(label_start, label_len) |> String.downcase()
+        rest = binary_part(body, full_len, byte_size(body) - full_len)
+        {Map.fetch!(@label_to_kind, label), rest}
+
+      _ ->
+        nil
+    end
   end
 
   @doc """
@@ -1039,8 +1486,13 @@ defmodule CommaWeb.MemberPortrait do
   def view(statements) do
     {portrait, facts} = Enum.split_with(statements || [], &portrait?/1)
 
-    (portrait ++ facts)
-    |> Enum.map(& &1["text"])
+    cleaned_portrait =
+      portrait
+      |> Enum.map(&clean_portrait_statement(&1["text"]))
+      |> Enum.reject(&is_nil/1)
+
+    (cleaned_portrait ++ Enum.map(facts, & &1["text"]))
+    |> Enum.filter(&is_binary/1)
     |> Enum.reduce_while({[], @view_bytes}, fn text, {kept, budget} ->
       size = byte_size(text)
 
@@ -1051,4 +1503,29 @@ defmodule CommaWeb.MemberPortrait do
     |> elem(0)
     |> Enum.reverse()
   end
+
+  defp clean_portrait_statement(text) when is_binary(text) do
+    prefix = Enum.find(@prefixes, &String.starts_with?(text, &1))
+
+    if is_binary(prefix) do
+      body = String.replace_prefix(text, prefix, "")
+
+      case extract_kind_and_rest(String.trim_leading(body)) do
+        {kind, rest} ->
+          cleaned_rest = strip_leading_kind_labels(rest)
+          display_label = if prefix == "关于你 · ", do: hd(@labels[kind]), else: kind
+
+          if polluted_entry?(kind, cleaned_rest),
+            do: nil,
+            else: prefix <> display_label <> ": " <> cleaned_rest
+
+        nil ->
+          text
+      end
+    else
+      text
+    end
+  end
+
+  defp clean_portrait_statement(_text), do: nil
 end

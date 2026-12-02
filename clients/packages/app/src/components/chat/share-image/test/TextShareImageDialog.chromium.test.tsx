@@ -1,5 +1,9 @@
 import { CommaI18nProvider } from "@comma/i18n/react";
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import {
+  markNativeSurfaceHidden,
+  markNativeSurfaceVisible,
+} from "@comma/ui/components/native-surface/nativeSurfaceSuppression";
+import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import jsQR from "jsqr";
 import { afterEach, describe, expect, it } from "vitest";
 import { page } from "vitest/browser";
@@ -7,8 +11,11 @@ import "@comma/app/styles.css";
 import { TextShareImageDialog } from "../TextShareImageDialog";
 import { shareCardQrRects } from "../renderShareCardCanvas";
 
+const TEST_NATIVE_SURFACE_ID = "test-browser-sidebar-share";
+
 describe("TextShareImageDialog (Chromium canvas & QR verification)", () => {
   afterEach(() => {
+    markNativeSurfaceHidden(TEST_NATIVE_SURFACE_ID);
     cleanup();
   });
 
@@ -69,5 +76,97 @@ describe("TextShareImageDialog (Chromium canvas & QR verification)", () => {
         "https://play.google.com/store/apps/details?id=surf.comma.android"
       );
     });
+  });
+
+  it("holds the overlay invisible with paused entrance until a visible native surface hides, then animates in", async () => {
+    await page.viewport(1280, 900);
+    markNativeSurfaceVisible(TEST_NATIVE_SURFACE_ID);
+
+    render(
+      <CommaI18nProvider locale="en">
+        <TextShareImageDialog
+          isOpen
+          onClose={() => {}}
+          payload={{
+            beforeContext: "",
+            selectedText:
+              "Share modal should wait for the native browser view to hide.",
+            afterContext: "",
+            beforeJoin: "inline",
+            afterJoin: "inline",
+            authorRole: "assistant",
+          }}
+          sourceTitle="Share test"
+        />
+      </CommaI18nProvider>
+    );
+
+    const dialog = screen.getByTestId("text-share-image-dialog");
+    const overlay = dialog.closest<HTMLElement>(".comma-text-share-overlay");
+    const modal = dialog.closest<HTMLElement>(".comma-text-share-modal");
+    expect(overlay).not.toBeNull();
+    expect(modal).not.toBeNull();
+
+    expect(document.documentElement.dataset.nativeSurfaceHiding).toBe("true");
+    expect(getComputedStyle(overlay!).opacity).toBe("0");
+    expect(getComputedStyle(overlay!).animationPlayState).toBe("paused");
+    expect(getComputedStyle(modal!).opacity).toBe("0");
+    expect(getComputedStyle(modal!).animationPlayState).toBe("paused");
+
+    act(() => markNativeSurfaceHidden(TEST_NATIVE_SURFACE_ID));
+
+    expect(document.documentElement.dataset.nativeSurfaceHiding).toBeUndefined();
+    expect(getComputedStyle(overlay!).animationPlayState).toBe("running");
+    expect(getComputedStyle(modal!).animationPlayState).toBe("running");
+
+    await Promise.all(
+      [...overlay!.getAnimations(), ...modal!.getAnimations()].map(
+        (animation) => animation.finished
+      )
+    );
+    expect(Number.parseFloat(getComputedStyle(overlay!).opacity)).toBe(1);
+    expect(Number.parseFloat(getComputedStyle(modal!).opacity)).toBe(1);
+  });
+
+  it("dismisses immediately without flashing when closed while a native surface is still hiding", async () => {
+    await page.viewport(1280, 900);
+    markNativeSurfaceVisible(TEST_NATIVE_SURFACE_ID);
+
+    const payload = {
+      beforeContext: "",
+      selectedText: "Cancel before native view hides.",
+      afterContext: "",
+      beforeJoin: "inline" as const,
+      afterJoin: "inline" as const,
+      authorRole: "assistant" as const,
+    };
+
+    const view = render(
+      <CommaI18nProvider locale="en">
+        <TextShareImageDialog
+          isOpen
+          onClose={() => {}}
+          payload={payload}
+          sourceTitle="Share cancel"
+        />
+      </CommaI18nProvider>
+    );
+
+    expect(screen.getByTestId("text-share-image-dialog")).toBeInTheDocument();
+    expect(document.documentElement.dataset.nativeSurfaceHiding).toBe("true");
+
+    view.rerender(
+      <CommaI18nProvider locale="en">
+        <TextShareImageDialog
+          isOpen={false}
+          onClose={() => {}}
+          payload={payload}
+          sourceTitle="Share cancel"
+        />
+      </CommaI18nProvider>
+    );
+
+    expect(screen.queryByTestId("text-share-image-dialog")).toBeNull();
+    expect(document.documentElement.dataset.nativeSurfaceHiding).toBeUndefined();
   });
 });

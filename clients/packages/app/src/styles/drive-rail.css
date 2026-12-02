@@ -1,0 +1,50 @@
+/* Match Home's rail fold: the layout closes while its fixed-width content
+   fades, slides left and scales gently, without squeezing folder labels. */
+.comma-drive-space-rail-slot {
+  position: relative;
+  width: var(--comma-drive-space-rail-width);
+  min-width: 0;
+  min-height: 0;
+  flex-shrink: 0;
+  overflow: clip;
+  visibility: visible;
+  transition:
+    width var(--comma-shell-transition-duration) var(--comma-rail-fold-ease),
+    visibility 0s linear;
+}
+.comma-drive-space-rail-slot > nav {
+  height: 100%;
+  opacity: 1;
+  transform: translateX(0) scale(1);
+  transform-origin: left center;
+  transition:
+    opacity var(--comma-shell-transition-duration) var(--comma-rail-fold-ease),
+    transform var(--comma-shell-transition-duration) var(--comma-rail-fold-ease);
+}
+.comma-drive-space-rail-slot[data-folded="true"] {
+  width: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition-delay: 0s, var(--comma-shell-transition-duration);
+}
+.comma-drive-space-rail-slot[data-folded="true"] > nav {
+  opacity: 0;
+  transform: translateX(calc(-1 * var(--comma-rail-fold-shift)))
+    scale(var(--comma-rail-fold-scale));
+}
+@media (prefers-reduced-motion: reduce) {
+  .comma-drive-space-rail-slot,
+  .comma-drive-space-rail-slot > nav {
+    transition: none;
+  }
+  .comma-drive-space-rail-slot[data-folded] > nav {
+    transform: none;
+  }
+}
+:root[data-comma-reduced-motion="true"] .comma-drive-space-rail-slot,
+:root[data-comma-reduced-motion="true"] .comma-drive-space-rail-slot > nav {
+  transition: none;
+}
+:root[data-comma-reduced-motion="true"] .comma-drive-space-rail-slot > nav {
+  transform: none;
+}

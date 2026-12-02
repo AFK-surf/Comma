@@ -614,7 +614,8 @@ defmodule SalixIM.DailyBriefSource do
          slack_user_id: user["id"],
          workspace_id: connect["workspace_id"],
          timezone: present(user["tz"]) || "Etc/UTC",
-         names: names
+         names: names,
+         title: present(profile["title"])
        }}
     else
       :error

@@ -376,28 +376,28 @@ defmodule Salix.Bindings.MeetingConnectDispatch do
   end
 
   defp select_meeting_env(group_id, connect_id \\ nil) do
-    case Registry.page_by_group(group_id, limit: 100) do
-      {:ok, %{records: records}} ->
-        records
-        |> Enum.filter(&meeting_ready?/1)
-        |> Enum.filter(fn record ->
-          is_nil(connect_id) or get_in(record, ["meta", "connect_id"]) == connect_id
-        end)
-        |> case do
-          [rec | _] -> {:ok, rec["connector_run_id"]}
-          [] -> {:error, :no_meeting_runtime_available}
-        end
+    keep = fn record ->
+      meeting_ready?(record) and
+        (is_nil(connect_id) or get_in(record, ["meta", "connect_id"]) == connect_id)
+    end
 
-      {:error, _} = err ->
-        err
+    case Registry.page_by_group(group_id, limit: 1, coding_sandboxes: :exclude, keep: keep) do
+      {:ok, %{records: [rec | _]}} -> {:ok, rec["connector_run_id"]}
+      {:ok, %{records: []}} -> {:error, :no_meeting_runtime_available}
+      {:error, _} = err -> err
     end
   end
 
   defp select_meeting_record(group_id) do
-    with {:ok, %{records: records}} <- Registry.page_by_group(group_id, limit: 100) do
-      case Enum.find(records, &meeting_ready?/1) do
-        nil -> {:error, :no_meeting_runtime_available}
-        record -> {:ok, record}
+    with {:ok, %{records: records}} <-
+           Registry.page_by_group(group_id,
+             limit: 1,
+             coding_sandboxes: :exclude,
+             keep: &meeting_ready?/1
+           ) do
+      case records do
+        [record | _] -> {:ok, record}
+        [] -> {:error, :no_meeting_runtime_available}
       end
     end
   end

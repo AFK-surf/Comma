@@ -146,3 +146,252 @@ export function placeCaretInText(text: Text, offset: number) {
   selection.removeAllRanges();
   selection.addRange(range);
 }
+
+function nodePlainTextLength(
+  node: Node,
+  tokenMap: Map<string, AiInputRichTokenSegment>
+): number {
+  if (node.nodeType === Node.TEXT_NODE) {
+    return (node.textContent ?? "").length;
+  }
+  if (!(node instanceof HTMLElement)) return 0;
+  const tokenId = node.dataset.aiInputToken;
+  if (tokenId) {
+    return tokenMap.get(tokenId)?.plainText.length ?? 0;
+  }
+  if (node.dataset.aiInputTokenSpacer !== undefined) return 1;
+  if (node.dataset.aiInputTrailingBreak !== undefined) return 0;
+  if (node.tagName === "BR") return 1;
+  let total =
+    node !== node.parentElement?.firstChild && /^(DIV|P)$/u.test(node.tagName) ? 1 : 0;
+  node.childNodes.forEach((child) => {
+    total += nodePlainTextLength(child, tokenMap);
+  });
+  return total;
+}
+
+function boundaryPlainOffset(
+  editor: HTMLElement,
+  container: Node,
+  offset: number,
+  tokenMap: Map<string, AiInputRichTokenSegment>,
+  snapTokenEnd: boolean
+): number {
+  const startElement =
+    container instanceof Element ? container : container.parentElement;
+  const insideToken = startElement?.closest<HTMLElement>(
+    "[data-ai-input-token], [data-ai-input-token-spacer]"
+  );
+  let targetContainer = container;
+  let targetOffset = offset;
+  if (insideToken && editor.contains(insideToken) && insideToken.parentNode) {
+    const siblings = Array.from(insideToken.parentNode.childNodes);
+    const index = siblings.indexOf(insideToken);
+    targetContainer = insideToken.parentNode;
+    targetOffset = snapTokenEnd ? index + 1 : index;
+  }
+
+  let total = 0;
+  let found = false;
+
+  const walk = (node: Node) => {
+    if (found) return;
+    if (node === targetContainer) {
+      if (node.nodeType === Node.TEXT_NODE) {
+        total += Math.min(targetOffset, (node.textContent ?? "").length);
+        found = true;
+        return;
+      }
+      if (
+        node instanceof HTMLElement &&
+        node !== editor &&
+        node !== node.parentElement?.firstChild &&
+        /^(DIV|P)$/u.test(node.tagName)
+      ) {
+        total += 1;
+      }
+      const limit = Math.min(targetOffset, node.childNodes.length);
+      for (let i = 0; i < limit; i += 1) {
+        total += nodePlainTextLength(node.childNodes[i]!, tokenMap);
+      }
+      found = true;
+      return;
+    }
+
+    if (node.nodeType === Node.TEXT_NODE) {
+      total += (node.textContent ?? "").length;
+      return;
+    }
+    if (!(node instanceof HTMLElement)) return;
+    const tokenId = node.dataset.aiInputToken;
+    if (tokenId) {
+      total += tokenMap.get(tokenId)?.plainText.length ?? 0;
+      return;
+    }
+    if (node.dataset.aiInputTokenSpacer !== undefined) {
+      total += 1;
+      return;
+    }
+    if (node.dataset.aiInputTrailingBreak !== undefined) return;
+    if (node.tagName === "BR") {
+      total += 1;
+      return;
+    }
+    if (
+      node !== editor &&
+      node !== node.parentElement?.firstChild &&
+      /^(DIV|P)$/u.test(node.tagName)
+    ) {
+      total += 1;
+    }
+    for (let i = 0; i < node.childNodes.length; i += 1) {
+      walk(node.childNodes[i]!);
+      if (found) return;
+    }
+  };
+
+  walk(editor);
+  return total;
+}
+
+/**
+ * Reads the current selection inside `editor` as offsets in `richValue.plainText`.
+ * Any boundary inside a token pill snaps cleanly to the token boundary so edits
+ * never split a mention or skill token's raw markdown.
+ */
+export function readRichSelectionRange(
+  editor: HTMLElement,
+  tokenMap: Map<string, AiInputRichTokenSegment>
+): { start: number; end: number } | null {
+  const selection = editor.ownerDocument.getSelection();
+  if (!selection || selection.rangeCount === 0) return null;
+  const range = selection.getRangeAt(0);
+  if (!editor.contains(range.startContainer) || !editor.contains(range.endContainer)) {
+    return null;
+  }
+  const start = boundaryPlainOffset(
+    editor,
+    range.startContainer,
+    range.startOffset,
+    tokenMap,
+    false
+  );
+  const end = range.collapsed
+    ? start
+    : boundaryPlainOffset(editor, range.endContainer, range.endOffset, tokenMap, true);
+  return { start: Math.min(start, end), end: Math.max(start, end) };
+}
+
+/**
+ * Places the DOM caret at `targetOffset` in `richValue.plainText` coordinates,
+ * stepping cleanly past token pills and token spacers.
+ */
+export function placeRichCaretAtPlainOffset(
+  editor: HTMLElement,
+  tokenMap: Map<string, AiInputRichTokenSegment>,
+  targetOffset: number
+) {
+  const selection = editor.ownerDocument.getSelection();
+  if (!selection) return;
+  let remaining = Math.max(0, targetOffset);
+  let placed = false;
+
+  const setBoundary = (container: Node, offset: number) => {
+    const range = editor.ownerDocument.createRange();
+    range.setStart(container, offset);
+    range.collapse(true);
+    selection.removeAllRanges();
+    selection.addRange(range);
+    placed = true;
+  };
+
+  const setAfter = (node: Node) => {
+    const range = editor.ownerDocument.createRange();
+    range.setStartAfter(node);
+    range.collapse(true);
+    selection.removeAllRanges();
+    selection.addRange(range);
+    placed = true;
+  };
+
+  const setBefore = (node: Node) => {
+    const range = editor.ownerDocument.createRange();
+    range.setStartBefore(node);
+    range.collapse(true);
+    selection.removeAllRanges();
+    selection.addRange(range);
+    placed = true;
+  };
+
+  const walk = (node: Node) => {
+    if (placed) return;
+    if (node.nodeType === Node.TEXT_NODE) {
+      const length = (node.textContent ?? "").length;
+      if (remaining <= length) {
+        setBoundary(node, remaining);
+        return;
+      }
+      remaining -= length;
+      return;
+    }
+    if (!(node instanceof HTMLElement)) return;
+    const tokenId = node.dataset.aiInputToken;
+    if (tokenId) {
+      const length = tokenMap.get(tokenId)?.plainText.length ?? 0;
+      if (remaining === 0) {
+        setBefore(node);
+        return;
+      }
+      if (remaining <= length) {
+        setAfter(node);
+        return;
+      }
+      remaining -= length;
+      return;
+    }
+    if (node.dataset.aiInputTokenSpacer !== undefined) {
+      if (remaining === 0) {
+        setBefore(node);
+        return;
+      }
+      if (remaining <= 1) {
+        setAfter(node);
+        return;
+      }
+      remaining -= 1;
+      return;
+    }
+    if (node.dataset.aiInputTrailingBreak !== undefined) return;
+    if (node.tagName === "BR") {
+      if (remaining === 0) {
+        setBefore(node);
+        return;
+      }
+      remaining -= 1;
+      if (remaining === 0) {
+        setAfter(node);
+      }
+      return;
+    }
+    if (
+      node !== editor &&
+      node !== node.parentElement?.firstChild &&
+      /^(DIV|P)$/u.test(node.tagName)
+    ) {
+      if (remaining === 0) {
+        setBefore(node);
+        return;
+      }
+      remaining -= 1;
+    }
+    for (let i = 0; i < node.childNodes.length; i += 1) {
+      walk(node.childNodes[i]!);
+      if (placed) return;
+    }
+  };
+
+  walk(editor);
+  if (!placed) {
+    placeCaretAtEnd(editor);
+  }
+}

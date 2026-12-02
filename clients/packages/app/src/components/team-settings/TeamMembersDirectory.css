@@ -1,3 +1,9 @@
+/* Cells keep a gutter between columns; the first and last keep the panel's card inset, so the names line up with
+   the page title while the group bars run the full width. */
+.team-members-table :is(th, td).team-members-name {
+  padding-inline-start: var(--spacing-xl);
+}
+
 .team-members-table thead th {
   padding: 0 var(--spacing-md) var(--spacing-sm);
   font-weight: var(--font-weight-medium);
@@ -5,104 +11,54 @@
 }
 
 .team-members-table .team-members-role {
-  width: 26%;
+  width: var(--spacing-9xl);
 }
 
-.team-members-table-admin .team-members-role {
-  width: 15%;
+.team-members-table .team-members-joined {
+  width: calc(var(--spacing-9xl) + var(--spacing-xl));
 }
 
-.team-members-table .team-members-workspace {
-  width: 19%;
-}
-
+/* Room for a custom limit's badge beside the amount. */
 .team-members-table .team-members-usage {
-  width: 25%;
+  width: calc(var(--spacing-11xl) + var(--spacing-3xl));
 }
 
 .team-members-table .team-members-actions {
   width: var(--spacing-5xl);
 }
 
-.team-members-row > :is(th, td) {
-  padding: var(--spacing-md);
-  vertical-align: top;
+/* Rules key on a cell's own class, not :first-child/:last-child, so a restyle of the page checks them only here. */
+.team-members-table .team-members-last:not(.team-members-actions) {
+  padding-inline-end: var(--spacing-xl);
 }
 
-.team-members-row + .team-members-row > :is(th, td) {
-  border-top: 1px solid var(--color-border-secondary);
+.team-members-row > :is(th, td) {
+  padding: var(--spacing-md);
+  vertical-align: middle;
+}
+
+.team-members-row > .team-members-name {
+  padding-inline-start: var(--spacing-xl);
+  border-start-start-radius: var(--radius-md);
+  border-end-start-radius: var(--radius-md);
+}
+
+.team-members-row > .team-members-last {
+  border-start-end-radius: var(--radius-md);
+  border-end-end-radius: var(--radius-md);
 }
 
 .team-members-row > .team-members-actions {
   padding: 0;
 }
 
-.team-members-compact-label {
-  display: none;
+.team-members-row:hover > :is(th, td) {
+  background: var(--color-bg-secondary-hover);
 }
 
+/* A narrow window keeps who and which role; usage and the join date fall away. */
 @container members (width < 32rem) {
-  .team-members-table-admin,
-  .team-members-table-admin tbody,
-  .team-members-table-admin tbody > tr:not(.team-members-row) > td {
-    display: block;
-  }
-
-  .team-members-table-admin thead {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    padding: 0;
-    overflow: hidden;
-    clip-path: inset(50%);
-    white-space: nowrap;
-  }
-
-  .team-members-table-admin tbody > tr:not(.team-members-row) {
-    display: block;
-  }
-
-  .team-members-table-admin .team-members-row {
-    display: grid;
-    grid-template-columns: minmax(0, 0.95fr) minmax(0, 1fr) minmax(0, 1.2fr);
-    gap: var(--spacing-sm) var(--spacing-md);
-    align-items: start;
-    padding: var(--spacing-md);
-  }
-
-  .team-members-table-admin .team-members-row + .team-members-row {
-    border-top: 1px solid var(--color-border-secondary);
-  }
-
-  .team-members-table-admin .team-members-row > :is(th, td) {
-    width: auto;
-    min-width: 0;
-    padding: 0;
-    border: 0;
-  }
-
-  .team-members-table-admin .team-members-name {
-    grid-column: 1 / -1;
-  }
-
-  .team-members-table-actions .team-members-name {
-    grid-column: 1 / 3;
-  }
-
-  .team-members-table-admin .team-members-actions {
-    grid-area: 1 / 3;
-    justify-self: end;
-  }
-
-  .team-members-table-admin .team-members-role {
-    align-self: end;
-  }
-
-  .team-members-compact-label {
-    display: block;
-    overflow-wrap: anywhere;
-    color: var(--color-text-tertiary);
-    font-size: var(--text-xs);
-    line-height: var(--text-xs--line-height);
+  .team-members-table :is(.team-members-usage, .team-members-joined) {
+    display: none;
   }
 }

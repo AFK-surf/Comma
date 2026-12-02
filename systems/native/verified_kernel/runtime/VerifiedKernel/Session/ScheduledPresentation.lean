@@ -35,7 +35,8 @@ private def callIdentity (call : Term) : Term :=
 
 private def makeCall (origin call restricted : Term) : KernelM Term := do
   let .tuple [.atom "ok", conversation, requestId] ← identity origin | return absent
-  let call := call.default (.map [(a "id", requestId), (a "name", b "call"),
+  let .binary requestBytes := requestId | fail "badarg"
+  let call := call.default (.map [(a "id", RepairQuery.scheduledCallIdFor requestBytes), (a "name", b "call"),
     (a "args", .map [(b "tool", b "im_api.internal.send_message")])])
   let summary := b "This scheduled run could not be completed because a required integration was unavailable. The result was recorded only in this Task; the Router must handle any requested external reporting."
   let params := Term.map [(b "connect_id", b "internal"), (b "conversation_id", conversation),

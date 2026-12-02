@@ -736,9 +736,7 @@ export class ConversationChannel {
   }
 
   acceptTaskReview(reviewVersion: number): Effect.Effect<void, Error> {
-    return this.applyTaskCommand(() =>
-      this.api.acceptTaskReview(this.groupId, this.conversationId, reviewVersion)
-    );
+    return this.applyTaskCommand(() => this.api.acceptTaskReview(this, reviewVersion));
   }
 
   setTaskStatus(
@@ -746,20 +744,13 @@ export class ConversationChannel {
     expectedUpdatedAt: number
   ): Effect.Effect<void, Error> {
     return this.applyTaskCommand(() =>
-      this.api.setTaskStatus(
-        this.groupId,
-        this.conversationId,
-        status,
-        expectedUpdatedAt
-      )
+      this.api.setTaskStatus(this, status, expectedUpdatedAt)
     );
   }
 
   /** Runs the Task on another model, perhaps in another place (`PUT …/run`); its run comes with the stream again. */
   setTaskRun(run: ChatTaskRunChoice): Effect.Effect<void, Error> {
-    return this.applyTaskCommand(() =>
-      this.api.setTaskRun(this.groupId, this.conversationId, run)
-    );
+    return this.applyTaskCommand(() => this.api.setTaskRun(this, run));
   }
 
   private applyTaskCommand(
@@ -1759,7 +1750,7 @@ export class ConversationChannel {
     if (pending.localFiles?.length) {
       attrs.localFiles = pending.localFiles;
     }
-    return this.api.sendMessage(this.groupId, this.conversationId, attrs).pipe(
+    return this.api.sendMessage(this, attrs).pipe(
       Effect.tap((conversation) =>
         Effect.sync(() => {
           if (conversation.kind === "agent_task") {
@@ -1887,11 +1878,10 @@ export class ConversationChannel {
       if (localFile && this.api.uploadLocalFile) {
         return this.settleUploaded(
           id,
-          this.api.uploadLocalFile(this.groupId, {
+          this.api.uploadLocalFile(this, {
             localFileRef: localFile.localFileRef,
             name: localFile.displayName,
             size: localFile.size,
-            conversation: this.conversationId,
           }),
           MAX_UPLOAD_BYTES
         );
@@ -1900,7 +1890,10 @@ export class ConversationChannel {
       if (conversationFile)
         return this.settleUploaded(
           id,
-          this.api.storeConversationFile(this.groupId, conversationFile),
+          this.api.storeConversationFile({
+            ...conversationFile,
+            groupId: this.groupId,
+          }),
           MAX_UPLOAD_BYTES
         );
       const file = this.attachmentFiles.get(id);
@@ -1930,10 +1923,9 @@ export class ConversationChannel {
         Effect.flatMap((ready) =>
           this.settleUploaded(
             id,
-            this.api.uploadGroupFile(this.groupId, {
+            this.api.uploadGroupFile(this, {
               data: ready.data,
               name: ready.name,
-              conversation: this.conversationId,
             }),
             MAX_ATTACHMENT_BYTES
           )
@@ -2134,7 +2126,7 @@ export class ConversationChannel {
           currentStreamIncarnation
         );
 
-        const streamOpts: Parameters<CommaApiClient["streamConversationEvents"]>[2] = {
+        const streamOpts: Parameters<CommaApiClient["streamConversationEvents"]>[1] = {
           onEvent: (event, eventName) => {
             if (
               this.active &&
@@ -2160,11 +2152,7 @@ export class ConversationChannel {
         const heldThrough = this.coverage.tail?.[1];
         if (heldThrough !== undefined) streamOpts.afterSeq = heldThrough;
 
-        yield* this.api.streamConversationEvents(
-          this.groupId,
-          this.conversationId,
-          streamOpts
-        );
+        yield* this.api.streamConversationEvents(this, streamOpts);
 
         if (
           !this.active ||
@@ -2219,14 +2207,10 @@ export class ConversationChannel {
     return Effect.gen({ self: this }, function* () {
       // What is held is not read again, only the messages after it.
       const heldThrough = this.coverage.tail?.[1];
-      const result = yield* this.api.pollConversation(
-        this.groupId,
-        this.conversationId,
-        {
-          ...(this.taskEtag ? { etag: this.taskEtag } : {}),
-          ...(heldThrough !== undefined ? { afterSeq: heldThrough } : {}),
-        }
-      );
+      const result = yield* this.api.pollConversation(this, {
+        ...(this.taskEtag ? { etag: this.taskEtag } : {}),
+        ...(heldThrough !== undefined ? { afterSeq: heldThrough } : {}),
+      });
 
       if (!this.active || pollEpoch !== this.epoch || controller.signal.aborted) {
         return true;
@@ -2266,8 +2250,7 @@ export class ConversationChannel {
   ): Effect.Effect<void, Error> {
     // Keep the last reliable snapshot through finite-wait EOF and reconnect.
     // Only this incarnation can replace it; stop/auth loss clears the scope.
-    return this.api.streamConversationListEvents(this.groupId, {
-      conversationId: this.conversationId,
+    return this.api.streamConversationListEvents(this, {
       onParticipantStatuses: (event) => {
         if (
           !this.active ||
@@ -2991,7 +2974,7 @@ export class ConversationChannel {
     const read = Effect.gen({ self: this }, function* () {
       let before = first;
       for (let pages = 0; pages < MAX_OLDER_PAGES; pages++) {
-        const page = yield* this.api.listMessages(this.groupId, this.conversationId, {
+        const page = yield* this.api.listMessages(this, {
           before,
           limit: OLDER_PAGE,
         });
@@ -3042,7 +3025,7 @@ export class ConversationChannel {
       for (;;) {
         const before = this.activityBefore ?? this.coverage.ranges[0]?.[0];
         if (before === undefined) return;
-        const page = yield* this.api.listMessages(this.groupId, this.conversationId, {
+        const page = yield* this.api.listMessages(this, {
           before,
           limit: ACTIVITY_PAGE,
           view: "activity",
@@ -3101,7 +3084,7 @@ export class ConversationChannel {
       for (let pages = 0; pages < MAX_GAP_PAGES; pages++) {
         const watermark = this.coverage.beforeTail?.[1];
         if (watermark === undefined || this.epoch !== epoch) return;
-        const page = yield* this.api.listMessages(this.groupId, this.conversationId, {
+        const page = yield* this.api.listMessages(this, {
           after: watermark,
           limit: GAP_PAGE,
         });

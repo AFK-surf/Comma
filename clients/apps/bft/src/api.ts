@@ -1,4 +1,19 @@
 import { z } from "zod";
+import { messages } from "./messages";
+import {
+  autoTopupSchema,
+  billingAuditSchema,
+  billingControlsSchema,
+  billingOverviewSchema,
+  type BillingAudit,
+  type BillingAuditFilters,
+  type BillingAuditQuery,
+  type BillingAutoTopup,
+  type BillingAutoTopupUpdate,
+  type BillingControls,
+  type BillingControlsUpdate,
+  type BillingOverview,
+} from "./billingApi";
 
 /*
  * Same-origin JSON contract served by Phoenix under /dashboard/api/v1. The
@@ -2453,7 +2468,7 @@ export const triageNoticeSchema = z.object({ notice: z.string().catch("") });
 
 /* Feishu / Lark triage (`/orgs/:org/lark-triage`): the Swarms' Feishu and
  * Lark connects, their watched group chats and the settled batches. */
-export const larkTriageProviders = ["feishu", "lark"] as const;
+export const larkTriageProviders = ["feishu", "lark", "telegram"] as const;
 export type BftLarkTriageProvider = (typeof larkTriageProviders)[number];
 
 const larkTriageChatSchema = z.object({
@@ -2467,6 +2482,8 @@ const larkTriageSourceSchema = z.object({
   provider: z.enum(larkTriageProviders).catch("feishu"),
   app_name: nullableText,
   enabled: z.boolean().catch(false),
+  /** Telegram only: the bot reads every group message (privacy mode off). */
+  reads_all_messages: z.boolean().nullable().catch(null),
   chats: z.array(larkTriageChatSchema).catch([]),
 });
 
@@ -4076,6 +4093,26 @@ export interface BftApi {
   removeRunner(org: string, runnerId: string): Promise<{ id: string }>;
   settingsGeneral(org: string, signal?: AbortSignal): Promise<BftSettingsGeneral>;
   teamsBillingPortal(org: string): Promise<{ url: string }>;
+  billingOverview(org: string, signal?: AbortSignal): Promise<BillingOverview>;
+  billingTopupCheckout(
+    org: string,
+    amount: { amount_cents: number; save_card: boolean }
+  ): Promise<{ id: string; url: string }>;
+  billingSetupCheckout(org: string): Promise<{ id: string; url: string }>;
+  updateBillingAutoTopup(
+    org: string,
+    settings: BillingAutoTopupUpdate
+  ): Promise<BillingAutoTopup>;
+  billingControls(org: string, signal?: AbortSignal): Promise<BillingControls>;
+  updateBillingControls(
+    org: string,
+    changes: BillingControlsUpdate
+  ): Promise<BillingControls>;
+  billingAudit(
+    org: string,
+    filters: BillingAuditQuery,
+    signal?: AbortSignal
+  ): Promise<BillingAudit>;
   teamsBillingRenew(
     org: string,
     renewal: TeamsBillingRenewal
@@ -4212,6 +4249,25 @@ export interface BftApi {
 export const apiBasePath = "/dashboard/api/v1";
 
 const orgPath = (org: string) => `/orgs/${encodeURIComponent(org)}`;
+const billingPath = (org: string, rest: string) => `${orgPath(org)}/billing${rest}`;
+
+const auditSearch = (filters: BillingAuditQuery, format?: "csv" | "json") => {
+  const params = Object.entries(filters).flatMap(([key, value]) =>
+    value === null || value === "" || value === undefined ? [] : [[key, String(value)]]
+  );
+  if (format) params.push(["format", format]);
+  const query = new URLSearchParams(params).toString();
+  return query ? `?${query}` : "";
+};
+
+export function billingAuditExportHref(
+  org: string,
+  filters: BillingAuditFilters,
+  format: "csv" | "json"
+) {
+  return `${apiBasePath}${billingPath(org, "/usage-audit/export")}${auditSearch(filters, format)}`;
+}
+
 const cliLoginPath = (code: string, rest = "") =>
   `/cli/device-login/${encodeURIComponent(code)}${rest}`;
 const onboardingPath = (rest: string, org?: string) =>
@@ -4257,9 +4313,10 @@ export function createBftApi(options: BftApiOptions = {}): BftApi {
     path: string,
     schema: z.ZodType<T>,
     signal: AbortSignal | undefined,
-    write?: Write<T>
+    write?: Write<T>,
+    direct = false
   ): Promise<T> {
-    const data = await exchange(path, schema, signal, write);
+    const data = await exchange(path, schema, signal, write, direct);
     const changes = write?.changes ?? true;
     if (write && (typeof changes === "function" ? changes(data) : changes)) {
       for (const listener of writeListeners) listener();
@@ -4271,7 +4328,8 @@ export function createBftApi(options: BftApiOptions = {}): BftApi {
     path: string,
     schema: z.ZodType<T>,
     signal: AbortSignal | undefined,
-    write: { method: WriteMethod; body?: unknown; idempotencyKey?: string } | undefined
+    write: { method: WriteMethod; body?: unknown; idempotencyKey?: string } | undefined,
+    direct = false
   ): Promise<T> {
     const init: RequestInit = {
       credentials: "same-origin",
@@ -4314,6 +4372,18 @@ export function createBftApi(options: BftApiOptions = {}): BftApi {
           fieldErrors(details?.fields, message)
         );
       }
+      if (direct) {
+        const error = z
+          .object({ error: z.string(), field: z.string().optional() })
+          .safeParse(body);
+        if (error.success) {
+          throw new BftApiError(
+            response.status,
+            messages.common.writeFailed,
+            error.data.error
+          );
+        }
+      }
       // Only Plug's CSRF check answers a dashboard write with a bare 403.
       throw new BftApiError(
         response.status,
@@ -4322,7 +4392,11 @@ export function createBftApi(options: BftApiOptions = {}): BftApi {
       );
     }
 
-    const envelope = z.object({ ok: z.literal(true), data: schema }).safeParse(body);
+    const envelope = (
+      direct
+        ? z.object({ data: schema })
+        : z.object({ ok: z.literal(true), data: schema })
+    ).safeParse(direct ? { data: body } : body);
     if (!envelope.success) {
       throw new BftApiError(
         response.status,
@@ -5309,6 +5383,50 @@ export function createBftApi(options: BftApiOptions = {}): BftApi {
         signal
       );
     },
+    billingOverview: (org, signal) =>
+      getJson(billingPath(org, "/overview"), billingOverviewSchema, signal),
+    billingTopupCheckout: (org, amount) =>
+      send(
+        "POST",
+        billingPath(org, "/topup-checkout"),
+        z.object({ id: z.string(), url: z.string() }),
+        amount,
+        false
+      ),
+    billingSetupCheckout: (org) =>
+      send(
+        "POST",
+        billingPath(org, "/setup-checkout"),
+        z.object({ id: z.string(), url: z.string() }),
+        {},
+        false
+      ),
+    updateBillingAutoTopup: (org, settings) =>
+      send("PATCH", billingPath(org, "/auto-topup"), autoTopupSchema, settings),
+    billingControls: (org, signal) =>
+      request(
+        billingPath(org, "/controls"),
+        billingControlsSchema,
+        signal,
+        undefined,
+        true
+      ),
+    updateBillingControls: (org, changes) =>
+      request(
+        billingPath(org, "/controls"),
+        billingControlsSchema,
+        undefined,
+        { method: "PATCH", body: changes },
+        true
+      ),
+    billingAudit: (org, filters, signal) =>
+      request(
+        billingPath(org, `/usage-audit${auditSearch(filters)}`),
+        billingAuditSchema,
+        signal,
+        undefined,
+        true
+      ),
     teamsBillingPortal: (org) =>
       send(
         "POST",

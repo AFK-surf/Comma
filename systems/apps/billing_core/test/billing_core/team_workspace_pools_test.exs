@@ -898,6 +898,7 @@ defmodule BillingCore.TeamWorkspacePoolsTest do
                repo: BillingCore.Repo,
                billing_account_id: member_ba,
                source_key: "src_record_suspended",
+               group_id: "group-record-workspace",
                resource_kind: "llm",
                provider: "test_provider",
                sku: "test_sku",
@@ -908,6 +909,9 @@ defmodule BillingCore.TeamWorkspacePoolsTest do
 
     assert rec.charged_credits == 0
     assert rec.status == "unlimited_metered"
+
+    assert [[^org_id, "group-record-workspace", "bft_sink_u1"]] =
+             ledger_attribution(member_ba, "src_record_suspended")
 
     assert [[0]] =
              Ecto.Adapters.SQL.query!(
@@ -1713,6 +1717,639 @@ defmodule BillingCore.TeamWorkspacePoolsTest do
                binding_version: 1,
                meter_components: [%{component: :input, meter_unit: :token, quantity: 60}]
              })
+  end
+
+  test "CFT org account without bridge_platform_unlimited shares ba_team_pool_<org> with Team Workspaces while legacy unlimited org stays isolated until revoked" do
+    now = SystemsClock.utc_now() |> DateTime.truncate(:second)
+    w_start = DateTime.add(now, -3600, :second)
+    w_end = DateTime.add(now, 30 * 86_400, :second)
+    seed_test_pricing!()
+
+    # 1. New paid CFT org: ba_teams_<org> (surface: bridge, teams_self_serve: false, NO unlimited grant)
+    org_id =
+      "org_shared_cft_" <> Integer.to_string(SystemsRuntime.Proc.unique_integer([:positive]))
+
+    org_ba = "ba_teams_" <> org_id
+    pool_ba = "ba_team_pool_" <> org_id
+    ws_id = "ws_shared_cft_" <> org_id
+    member_ba = "ba_team_ws_" <> ws_id
+
+    :ok =
+      BillingCore.Accounts.ensure_account(%{
+        repo: BillingCore.Repo,
+        billing_account_id: org_ba,
+        surface: "bridge",
+        product_owner_type: "organization",
+        product_owner_id: org_id
+      })
+
+    assert {:ok, _} = TeamWorkspacePools.ensure_pool(org_id, org_ba, repo: BillingCore.Repo)
+    _win_id = insert_window!(org_id, pool_ba, w_start, w_end)
+    insert_pool_grant!(pool_ba, 1_000, w_start, w_end, "grant_shared_cft_" <> org_id)
+
+    assert {:ok, _} =
+             TeamWorkspacePools.upsert_member_cap(%{
+               repo: BillingCore.Repo,
+               member_billing_account_id: member_ba,
+               pool_billing_account_id: pool_ba,
+               org_id: org_id,
+               bft_user_id: "bft_shared_u1",
+               comma_user_id: "usr_shared_1",
+               workspace_id: ws_id,
+               binding_id: "bind_shared_1",
+               binding_version: 1,
+               cap_credits: 400,
+               actor_user_id: "admin_1",
+               at: w_start
+             })
+
+    # FeeControl authorizes CFT org account against the shared pool balance (no per-member cap).
+    assert {:ok, cft_ok} =
+             FeeControl.authorize(%{
+               repo: BillingCore.Repo,
+               billing_account_id: org_ba,
+               resource_kind: :llm,
+               action: :start,
+               estimated_credits: 700,
+               checked_at: now
+             })
+
+    assert cft_ok.allowed? == true
+    assert cft_ok.entitlement_mode == :metered
+    assert cft_ok.balance_snapshot == 1_000
+    assert cft_ok.exhaustion_scope == nil
+
+    # CFT charges 600 credits directly from ba_team_pool_<org> (exceeds member cap 400, within pool 1000).
+    cft_event = %{
+      repo: BillingCore.Repo,
+      billing_account_id: org_ba,
+      surface: "bridge",
+      product_owner_type: "organization",
+      product_owner_id: org_id,
+      group_id: "group-swarm",
+      bft_user_id: "bft_shared_u1",
+      source_key: "src_cft_shared_1_" <> org_id,
+      resource_kind: "llm",
+      provider: "test_provider",
+      sku: "test_sku",
+      metered_at: now,
+      meter_components: [%{component: :input, meter_unit: :token, quantity: 600}]
+    }
+
+    assert {:ok, %{charged_credits: 600, pool_debit: 600, balance_after: 400, idempotent: false}} =
+             RepoCharges.charge_meter_event(cft_event)
+
+    # Idempotent replay does not double-debit the shared pool.
+    assert {:ok, %{charged_credits: 600, balance_after: 400, idempotent: true}} =
+             RepoCharges.charge_meter_event(cft_event)
+
+    # Team Workspace member then charges 250 from the same pool -> 150 remaining.
+    assert {:ok, %{charged_credits: 250, pool_debit: 250, balance_after: 150, idempotent: false}} =
+             RepoCharges.charge_meter_event(%{
+               repo: BillingCore.Repo,
+               billing_account_id: member_ba,
+               group_id: "group-workspace",
+               source_key: "src_ws_shared_1_" <> org_id,
+               resource_kind: "llm",
+               provider: "test_provider",
+               sku: "test_sku",
+               metered_at: now,
+               meter_components: [%{component: :input, meter_unit: :token, quantity: 250}]
+             })
+
+    assert [[^org_id, "group-swarm", "bft_shared_u1"]] =
+             ledger_attribution(org_ba, cft_event.source_key)
+
+    assert [[^org_id, "group-workspace", "bft_shared_u1"]] =
+             ledger_attribution(member_ba, "src_ws_shared_1_" <> org_id)
+
+    # Snapshot accounts for both member (250) and CFT (600) usage against the shared pool.
+    assert {:ok, %{pool: snap_pool, members_by_bft_user_id: snap_members}} =
+             TeamWorkspacePools.get_org_usage_snapshot(org_id, now, repo: BillingCore.Repo)
+
+    assert snap_pool.granted_credits == 1_000
+    assert snap_pool.remaining_credits == 150
+    assert snap_pool.used_credits == 850
+    assert snap_pool.cft_used_credits == 600
+    assert snap_pool.cft_shares_pool == true
+    assert snap_members["bft_shared_u1"].used_credits == 250
+
+    assert {:ok, member_summary} =
+             TeamWorkspacePools.get_member_summary(member_ba, now, repo: BillingCore.Repo)
+
+    assert member_summary.cft_shares_pool == true
+    assert member_summary.pool_remaining_credits == 150
+    assert member_summary.effective_remaining_credits == 150
+
+    # When CFT asks for more than remaining pool (150), FeeControl denies with :team_pool_exhausted.
+    assert {:ok, cft_denied} =
+             FeeControl.authorize(%{
+               repo: BillingCore.Repo,
+               billing_account_id: org_ba,
+               resource_kind: :llm,
+               action: :start,
+               estimated_credits: 200,
+               checked_at: now
+             })
+
+    assert cft_denied.allowed? == false
+    assert cft_denied.reason == "insufficient_credits"
+    assert cft_denied.exhaustion_scope == :team_pool_exhausted
+    assert cft_denied.balance_snapshot == 150
+
+    # 2. Legacy CFT org WITH bridge_platform_unlimited stays untouched until manually revoked.
+    legacy_org =
+      "org_legacy_cft_" <> Integer.to_string(SystemsRuntime.Proc.unique_integer([:positive]))
+
+    legacy_ba = "ba_teams_" <> legacy_org
+    legacy_pool_ba = "ba_team_pool_" <> legacy_org
+
+    :ok =
+      BillingCore.Accounts.ensure_account(%{
+        repo: BillingCore.Repo,
+        billing_account_id: legacy_ba,
+        surface: "bridge",
+        product_owner_type: "organization",
+        product_owner_id: legacy_org
+      })
+
+    assert {:ok, _} =
+             TeamWorkspacePools.ensure_pool(legacy_org, legacy_ba, repo: BillingCore.Repo)
+
+    _legacy_win = insert_window!(legacy_org, legacy_pool_ba, w_start, w_end)
+    insert_pool_grant!(legacy_pool_ba, 1_000, w_start, w_end, "grant_legacy_cft_" <> legacy_org)
+
+    {:ok, unlimited_grant} =
+      Credits.issue_grant(%{
+        repo: BillingCore.Repo,
+        billing_account_id: legacy_ba,
+        credits: 0,
+        valid_from: w_start,
+        expires_at: DateTime.add(w_end, 365 * 86_400, :second),
+        source_type: "default_entitlement",
+        source_id: "bridge_platform_unlimited",
+        source_event_id: "legacy_unlimited_" <> legacy_org,
+        idempotency_key: "test:legacy_unlimited:" <> legacy_org,
+        policy_snapshot: %{"usage_credits" => %{"mode" => "unlimited_metered"}}
+      })
+
+    assert {:ok, legacy_dec} =
+             FeeControl.authorize(%{
+               repo: BillingCore.Repo,
+               billing_account_id: legacy_ba,
+               resource_kind: :llm,
+               action: :start,
+               estimated_credits: 5_000,
+               checked_at: now
+             })
+
+    assert legacy_dec.allowed? == true
+    assert legacy_dec.reason == "allowed_unlimited"
+    assert legacy_dec.entitlement_mode == :unlimited_metered
+
+    assert {:ok, %{status: "unlimited_metered", charged_credits: 0}} =
+             RepoCharges.charge_meter_event(%{
+               repo: BillingCore.Repo,
+               billing_account_id: legacy_ba,
+               surface: "bridge",
+               product_owner_type: "organization",
+               product_owner_id: legacy_org,
+               group_id: "group-legacy",
+               source_key: "src_legacy_cft_1_" <> legacy_org,
+               resource_kind: "llm",
+               provider: "test_provider",
+               sku: "test_sku",
+               metered_at: now,
+               meter_components: [%{component: :input, meter_unit: :token, quantity: 300}]
+             })
+
+    assert [[^legacy_org, "group-legacy", nil]] =
+             ledger_attribution(legacy_ba, "src_legacy_cft_1_" <> legacy_org)
+
+    # Legacy pool stays untouched and reports cft_shares_pool == false.
+    assert {:ok, %{pool: legacy_snap}} =
+             TeamWorkspacePools.get_org_usage_snapshot(legacy_org, now, repo: BillingCore.Repo)
+
+    assert legacy_snap.remaining_credits == 1_000
+    assert legacy_snap.used_credits == 0
+    assert legacy_snap.cft_used_credits == 0
+    assert legacy_snap.cft_shares_pool == false
+
+    # Manually revoking bridge_platform_unlimited switches the legacy org onto the shared pool.
+    Ecto.Adapters.SQL.query!(
+      BillingCore.Repo,
+      "UPDATE credit_grants SET status = 'revoked', updated_at = now() WHERE id = $1",
+      [unlimited_grant.id]
+    )
+
+    assert {:ok, %{pool: switched_snap}} =
+             TeamWorkspacePools.get_org_usage_snapshot(legacy_org, now, repo: BillingCore.Repo)
+
+    assert switched_snap.cft_shares_pool == true
+
+    assert {:ok, %{charged_credits: 300, pool_debit: 300, balance_after: 700}} =
+             RepoCharges.charge_meter_event(%{
+               repo: BillingCore.Repo,
+               billing_account_id: legacy_ba,
+               surface: "bridge",
+               product_owner_type: "organization",
+               product_owner_id: legacy_org,
+               source_key: "src_legacy_cft_2_" <> legacy_org,
+               resource_kind: "llm",
+               provider: "test_provider",
+               sku: "test_sku",
+               metered_at: now,
+               meter_components: [%{component: :input, meter_unit: :token, quantity: 300}]
+             })
+  end
+
+  test "personal charges do not retain organization attribution" do
+    account = "ba_personal_usage_audit"
+
+    assert {:ok, _} =
+             RepoCharges.charge_meter_event(%{
+               billing_account_id: account,
+               source_key: "personal-usage",
+               resource_kind: "llm",
+               provider: "test_provider",
+               sku: "test_sku",
+               surface: "comma",
+               product_owner_type: "workspace",
+               product_owner_id: "personal-workspace",
+               group_id: "group-personal",
+               metered_at: SystemsClock.utc_now(),
+               meter_components: [%{component: :input, meter_unit: :token, quantity: 3}]
+             })
+
+    assert [[nil, nil, nil]] = ledger_attribution(account, "personal-usage")
+  end
+
+  test "a self-serve CFT Swarm and Team Workspace spend prepaid credits with isolated personal billing" do
+    repo = BillingCore.Repo
+    at = ~U[2026-12-31 23:59:59Z]
+    next_month = ~U[2027-01-01 00:00:00Z]
+    org_id = "org_payg"
+    org_ba = TeamWorkspacePools.org_billing_account_id(org_id)
+    pool_ba = TeamWorkspacePools.pool_billing_account_id(org_id)
+    member_ba = TeamWorkspacePools.member_billing_account_id("ws_payg")
+    personal_ws = "ws_personal_payg"
+    personal_ba = "ba_comma_" <> personal_ws
+
+    assert :ok =
+             Accounts.ensure_teams_self_serve_account(%{
+               repo: repo,
+               billing_account_id: org_ba,
+               surface: "bridge",
+               product_owner_type: "organization",
+               product_owner_id: org_id
+             })
+
+    cap = %{
+      repo: repo,
+      member_billing_account_id: member_ba,
+      pool_billing_account_id: pool_ba,
+      org_id: org_id,
+      bft_user_id: "payg_member",
+      comma_user_id: "payg_user",
+      workspace_id: "ws_payg",
+      binding_id: "payg_binding",
+      binding_version: 1,
+      cap_credits: 100,
+      at: at
+    }
+
+    assert {:ok, _} = TeamWorkspacePools.upsert_member_cap(cap)
+
+    prepaid = insert_pool_grant!(pool_ba, 1_000, ~U[2026-01-01 00:00:00Z], nil, "prepaid")
+
+    personal_owner = %{
+      surface: "comma",
+      product_owner_type: "workspace",
+      product_owner_id: personal_ws
+    }
+
+    assert :ok =
+             Accounts.ensure_account(
+               Map.merge(personal_owner, %{repo: repo, billing_account_id: personal_ba})
+             )
+
+    personal = insert_pool_grant!(personal_ba, 20, ~U[2026-01-01 00:00:00Z], nil, "personal")
+
+    authorize = fn account_id, credits, checked_at ->
+      {:ok, decision} =
+        FeeControl.authorize(%{
+          repo: repo,
+          billing_account_id: account_id,
+          resource_kind: :llm,
+          action: :start,
+          estimated_credits: credits,
+          checked_at: checked_at
+        })
+
+      decision
+    end
+
+    charge = fn account_id, source_key, credits, metered_at, owner ->
+      RepoCharges.charge_meter_event(
+        Map.merge(owner, %{
+          repo: repo,
+          billing_account_id: account_id,
+          source_key: source_key,
+          resource_kind: "llm",
+          provider: "test_provider",
+          sku: "test_sku",
+          metered_at: metered_at,
+          meter_components: [%{component: :input, meter_unit: :token, quantity: credits}]
+        })
+      )
+    end
+
+    assert %{allowed?: true, balance_snapshot: 1_000} = authorize.(org_ba, 200, at)
+    assert %{allowed?: true, balance_snapshot: 100} = authorize.(member_ba, 100, at)
+    assert %{allowed?: false, balance_snapshot: 20} = authorize.(personal_ba, 21, at)
+
+    assert {:ok, %{grant_debits: [%{grant_id: personal_grant_id, credits: 10}]}} =
+             charge.(personal_ba, "same-source", 10, at, personal_owner)
+
+    assert personal_grant_id == personal.id
+
+    assert {:ok, %{pool_debit: 60, pool_window_id: nil}} =
+             charge.(member_ba, "same-source", 60, at, %{group_id: "group_team_workspace"})
+
+    org_owner = %{
+      surface: "bridge",
+      product_owner_type: "organization",
+      product_owner_id: org_id,
+      group_id: "group_cft_swarm"
+    }
+
+    assert {:ok, %{pool_debit: 200, pool_window_id: nil, balance_after: 740}} =
+             charge.(org_ba, "swarm", 200, at, org_owner)
+
+    assert [
+             [^personal_ba, nil, nil, nil],
+             [^member_ba, ^org_id, "group_team_workspace", "payg_member"],
+             [^org_ba, ^org_id, "group_cft_swarm", nil]
+           ] =
+             repo.query!(
+               """
+               SELECT billing_account_id, org_id, group_id, bft_user_id
+               FROM credit_ledger
+               WHERE billing_account_id = ANY($1::text[])
+               """,
+               [[personal_ba, member_ba, org_ba]]
+             ).rows
+             |> Enum.sort()
+
+    assert %{allowed?: false, exhaustion_scope: :team_member_cap, balance_snapshot: 40} =
+             authorize.(member_ba, 41, at)
+
+    assert {:ok, %{pool_debit: 40, charged_credits: 50, grace_credits: 10, balance_after: 700}} =
+             charge.(member_ba, "in-flight-tail", 50, at, %{})
+
+    assert %{allowed?: true, balance_snapshot: 10} = authorize.(personal_ba, 10, at)
+
+    assert {:ok,
+            %{
+              pool: %{
+                window_id: nil,
+                cft_shares_pool: true,
+                cft_used_credits: 200,
+                remaining_credits: 700,
+                expiring_credits: 0,
+                prepaid_credits: 700,
+                active_grants: [%{"id" => prepaid_id}]
+              },
+              members_by_bft_user_id: %{
+                "payg_member" => %{used_credits: 110, effective_remaining_credits: 0}
+              }
+            }} = TeamWorkspacePools.get_org_usage_snapshot(org_id, at, repo: repo)
+
+    assert prepaid_id == prepaid.id
+
+    assert {:ok, %{used_credits: 110, pool_remaining_credits: 700, cft_shares_pool: true}} =
+             TeamWorkspacePools.get_member_summary(member_ba, at, repo: repo)
+
+    rebound_ba = TeamWorkspacePools.member_billing_account_id("ws_payg_rebound")
+
+    assert {:ok, _} =
+             TeamWorkspacePools.upsert_member_cap(%{
+               cap
+               | member_billing_account_id: rebound_ba,
+                 workspace_id: "ws_payg_rebound",
+                 binding_version: 2
+             })
+
+    assert %{allowed?: false, exhaustion_scope: :team_member_cap} = authorize.(rebound_ba, 1, at)
+    assert %{allowed?: true, balance_snapshot: 100} = authorize.(rebound_ba, 100, next_month)
+
+    expires_at = ~U[2027-02-01 00:00:00Z]
+    window_id = insert_window!(org_id, pool_ba, next_month, expires_at)
+    expiring = insert_pool_grant!(pool_ba, 80, next_month, expires_at, "monthly")
+
+    assert {:ok, %{pool_window_id: ^window_id, grace_credits: 0, grant_debits: debits}} =
+             charge.(org_ba, "fifo-spillover", 100, next_month, org_owner)
+
+    assert debits == [%{grant_id: expiring.id, credits: 80}, %{grant_id: prepaid.id, credits: 20}]
+    assert %{allowed?: true, balance_snapshot: 100} = authorize.(rebound_ba, 100, next_month)
+
+    assert {:ok, %{pool: %{remaining_credits: 680, used_credits: 100, cft_used_credits: 100}}} =
+             TeamWorkspacePools.get_org_usage_snapshot(org_id, next_month, repo: repo)
+  end
+
+  test "charges spend prepaid grants with the same priority in valid_from order" do
+    repo = BillingCore.Repo
+    org_id = "org_prepaid_fifo"
+    org_ba = TeamWorkspacePools.org_billing_account_id(org_id)
+
+    owner = %{
+      repo: repo,
+      billing_account_id: org_ba,
+      surface: "bridge",
+      product_owner_type: "organization",
+      product_owner_id: org_id
+    }
+
+    assert :ok = Accounts.ensure_teams_self_serve_account(owner)
+    assert {:ok, pool} = TeamWorkspacePools.ensure_pool(org_id, org_ba, repo: repo)
+
+    for {id, valid_from} <- [
+          {"grant_zzz", ~U[2026-12-01 00:00:00Z]},
+          {"grant_aaa", ~U[2026-12-02 00:00:00Z]}
+        ] do
+      assert {:ok, _} =
+               Credits.issue_grant(%{
+                 repo: repo,
+                 id: id,
+                 billing_account_id: pool.pool_billing_account_id,
+                 credits: 100,
+                 valid_from: valid_from,
+                 expires_at: nil,
+                 priority: 0,
+                 source_type: "team_workspace_pool",
+                 source_id: id,
+                 source_event_id: id,
+                 idempotency_key: id
+               })
+    end
+
+    assert {:ok, %{grant_debits: [%{grant_id: "grant_zzz", credits: 35}]}} =
+             RepoCharges.charge_meter_event(
+               Map.merge(owner, %{
+                 source_key: "prepaid-fifo",
+                 resource_kind: "llm",
+                 provider: "test_provider",
+                 sku: "test_sku",
+                 metered_at: ~U[2026-12-03 00:00:00Z],
+                 meter_components: [%{component: :input, meter_unit: :token, quantity: 35}]
+               })
+             )
+  end
+
+  test "organization caps share UTC windows across the Team Workspace and its CFT Swarm" do
+    repo = BillingCore.Repo
+    at = ~U[2026-12-30 23:59:59Z]
+    tomorrow = ~U[2026-12-31 00:00:00Z]
+    next_month = ~U[2027-01-01 00:00:00Z]
+    org_id = "org_spend_cap"
+    org_ba = "bridge-ba-org-spend-cap"
+    workspace = "ws_org_spend_cap"
+    member_ba = TeamWorkspacePools.member_billing_account_id(workspace)
+    pool_ba = TeamWorkspacePools.pool_billing_account_id(org_id)
+
+    assert :ok =
+             Accounts.ensure_account(%{
+               repo: repo,
+               billing_account_id: org_ba,
+               surface: "bridge",
+               product_owner_type: "organization",
+               product_owner_id: org_id
+             })
+
+    assert {:ok, _} = TeamWorkspacePools.ensure_pool(org_id, org_ba, repo: repo)
+
+    assert {:ok, _} =
+             TeamWorkspacePools.upsert_member_cap(%{
+               repo: repo,
+               member_billing_account_id: member_ba,
+               pool_billing_account_id: pool_ba,
+               org_id: org_id,
+               bft_user_id: "lin",
+               comma_user_id: "lin-comma",
+               workspace_id: workspace,
+               binding_id: "lin-binding",
+               binding_version: 1,
+               cap_credits: 5_000,
+               at: at
+             })
+
+    insert_pool_grant!(pool_ba, 5_000, ~U[2026-12-01 00:00:00Z], nil, "spend-cap-prepaid")
+
+    authorize = fn account_id, estimate, now ->
+      {:ok, decision} =
+        FeeControl.authorize(%{
+          repo: repo,
+          billing_account_id: account_id,
+          resource_kind: :llm,
+          action: :start,
+          estimated_credits: estimate,
+          checked_at: now
+        })
+
+      decision
+    end
+
+    for {id, amount} <- [{member_ba, 60}, {org_ba, 10}] do
+      assert {:ok, %{charged_credits: ^amount}} =
+               RepoCharges.charge_meter_event(%{
+                 repo: repo,
+                 billing_account_id: id,
+                 surface: "bridge",
+                 product_owner_type: "organization",
+                 product_owner_id: org_id,
+                 source_key: "org-spend-cap-charge",
+                 resource_kind: "llm",
+                 provider: "test_provider",
+                 sku: "test_sku",
+                 metered_at: at,
+                 meter_components: [%{component: :input, meter_unit: :token, quantity: amount}]
+               })
+    end
+
+    # The Swarm's historical row predates ledger attribution.
+    repo.query!(
+      """
+      INSERT INTO credit_ledger (
+        id, billing_account_id, source_key, resource_kind, provider, sku,
+        pricing_components, calculated_credits, charged_credits, grace_credits,
+        balance_after, status, inserted_at
+      ) VALUES (
+        'org-cap-historical', $1, 'org-cap-historical', 'llm', 'test_provider', 'test_sku',
+        '{}', 10, 10, 0, 0, 'charged', $2
+      )
+      """,
+      [org_ba, at]
+    )
+
+    assert %{allowed?: true} = authorize.(org_ba, 500, at)
+    assert %{allowed?: true} = authorize.(member_ba, 500, at)
+
+    assert {:ok, _} =
+             BillingCore.OrgBillingControls.update(org_id, %{
+               "daily_spend_cap_credits" => 100,
+               "monthly_spend_cap_credits" => 150
+             })
+
+    assert %{daily_used_credits: 80, monthly_used_credits: 80} =
+             TeamWorkspacePools.org_period_spend(repo, org_id, at)
+
+    for account <- [org_ba, member_ba] do
+      assert %{allowed?: true} = authorize.(account, 20, at)
+
+      assert %{
+               allowed?: false,
+               exhaustion_scope: :org_spend_cap_exceeded,
+               cap_period: :daily,
+               cap_remaining_credits: 20
+             } = authorize.(account, 21, at)
+
+      assert %{allowed?: true} = authorize.(account, 70, tomorrow)
+
+      assert %{
+               allowed?: false,
+               exhaustion_scope: :org_spend_cap_exceeded,
+               cap_period: :monthly,
+               cap_remaining_credits: 70
+             } = authorize.(account, 71, tomorrow)
+
+      assert %{allowed?: true} = authorize.(account, 100, next_month)
+    end
+
+    assert {:ok, _} =
+             BillingCore.OrgBillingControls.update(org_id, %{"daily_spend_cap_credits" => 80})
+
+    assert %{allowed?: false, cap_period: :daily, cap_remaining_credits: 0} =
+             authorize.(org_ba, 0, at)
+
+    assert :ok =
+             LLMMetering.before_llm_call(%{
+               repo: repo,
+               billing_account_id: org_ba,
+               tenant_account_pool: true,
+               provider: "openrouter",
+               estimated_credits: 10_000
+             })
+  end
+
+  defp ledger_attribution(account, source_key) do
+    Ecto.Adapters.SQL.query!(
+      BillingCore.Repo,
+      """
+      SELECT org_id, group_id, bft_user_id
+      FROM credit_ledger WHERE billing_account_id = $1 AND source_key = $2
+      """,
+      [account, source_key]
+    ).rows
   end
 
   defp seed_test_pricing! do

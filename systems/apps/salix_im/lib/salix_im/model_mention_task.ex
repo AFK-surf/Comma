@@ -201,13 +201,15 @@ defmodule SalixIM.ModelMentionTask do
       {:ok,
        "That Monoid workspace does not support the selected model. Choose another model or Workspace default."}
 
+  def refusal_message({:model, :model_not_served}), do: {:ok, refusal(:model_not_served)}
   def refusal_message({:model, _reason} = reason), do: {:ok, refusal(reason)}
   def refusal_message({:runs_on, _reason, _source} = reason), do: {:ok, refusal(reason)}
   def refusal_message({:bound_runs_on, _bound} = reason), do: {:ok, refusal(reason)}
   def refusal_message({:bound_model, _provider} = reason), do: {:ok, refusal(reason)}
 
-  def refusal_message(reason) when reason in [:invalid_model_configuration, :router_changed],
-    do: {:ok, refusal(reason)}
+  def refusal_message(reason)
+      when reason in [:invalid_model_configuration, :model_not_served, :router_changed],
+      do: {:ok, refusal(reason)}
 
   def refusal_message(_reason), do: :error
 
@@ -361,6 +363,11 @@ defmodule SalixIM.ModelMentionTask do
   defp refusal({:group, _reason} = refusal), do: TaskPlacement.message(refusal)
   defp refusal(:router_changed), do: "the Group's Router changed; send it again"
   defp refusal(:invalid_model_configuration), do: "the model does not take that effort"
+
+  defp refusal(:model_not_served),
+    do:
+      "no enabled account of this workspace serves that model; connect one or pick another model"
+
   defp refusal(reason), do: inspect(reason)
 
   defp text_block(text), do: %{"type" => "text", "text" => text}
@@ -412,8 +419,9 @@ defmodule SalixIM.ModelMentionTask do
       {:ok, _result} ->
         :ok
 
-      {:error, reason} ->
+      {:error, reason} = error ->
         Logger.warning("salix model task context failed reason=#{inspect(reason)}")
+        error
     end
   end
 end

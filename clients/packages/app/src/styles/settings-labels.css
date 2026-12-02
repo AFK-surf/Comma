@@ -1,0 +1,328 @@
+/* ---- Settings › Labels page ---------------------------------------------
+   A page of its own inside Settings: title, toolbar and a full-width table,
+   no setting cards. Gutters match the settings panel's own. */
+.comma-task-labels-page {
+  display: flex;
+  width: 100%;
+  min-height: 100%;
+  flex-direction: column;
+  gap: var(--spacing-3xl);
+  padding: var(--spacing-3xl) var(--spacing-5xl) var(--spacing-6xl);
+}
+
+.comma-task-labels-title {
+  margin: 0;
+  color: var(--color-text-primary);
+  font-size: var(--text-xl);
+  font-weight: var(--font-weight-medium);
+  line-height: var(--text-xl--line-height);
+}
+
+.comma-task-labels-toolbar {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: var(--spacing-md);
+}
+
+.comma-task-labels-toolbar-filter {
+  width: var(--container-xs);
+  max-width: 100%;
+}
+
+/* The filter sits on the same row as New label, which is sized like the
+   settings Reset button (auto height, xs vertical inset); the field box drops
+   its size minimum and takes the same inset so both controls read as one row. */
+.comma-task-labels-toolbar-filter > [data-rac] {
+  /* Line box + the button's xs inset + its 1px border on each side; the field
+     draws its edge as an inset ring, so the border has to be counted in. */
+  min-height: calc(
+    var(--text-sm--line-height) + 2 * var(--spacing-xs) + 2 *
+      var(--border-width-default)
+  );
+}
+
+.comma-task-labels-toolbar-filter input {
+  padding-block: var(--spacing-xs);
+  line-height: var(--text-sm--line-height);
+}
+
+.comma-task-labels-proposals {
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacing-sm);
+  padding: var(--spacing-md) var(--spacing-lg);
+  border: var(--border-width-default) solid var(--color-border-primary);
+  border-radius: var(--radius-xl);
+  background: var(--color-bg-secondary);
+}
+
+.comma-task-labels-proposal {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--spacing-md);
+  font-size: var(--text-sm);
+  line-height: var(--text-sm--line-height);
+}
+
+.comma-task-labels-proposal-copy {
+  display: flex;
+  min-width: 0;
+  flex: 1;
+  flex-direction: column;
+}
+
+.comma-task-labels-proposal-summary {
+  color: var(--color-text-tertiary);
+}
+
+/* The proposed rule is what the person judges; it wraps rather than truncates. */
+.comma-task-labels-proposal-rule {
+  color: var(--color-text-secondary);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.comma-task-labels-proposal-rule[data-missing="true"] {
+  color: var(--color-text-warning-primary);
+}
+
+/* Label changes the Router proposed from this chat, on the chat's shared
+   notice frame (`.comma-chat-notice-card`): the changes listed one per line
+   under the heading, one decision for all of them. The reply above already
+   explained each rule, so the list does not repeat it. */
+.comma-chat-label-proposals {
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacing-sm);
+  margin: var(--spacing-md) 0 var(--spacing-sm);
+}
+
+/* A request for a decision, not a failure: the icon drops the error tone;
+   once approved it turns to the success check. */
+.comma-chat-label-proposals-card .comma-chat-notice-card-icon {
+  color: var(--color-text-tertiary);
+}
+
+.comma-chat-label-proposals-card[data-state="approved"]:not(
+    [data-application-status="pending"]
+  ):not([data-application-status="conflict"])
+  .comma-chat-notice-card-icon {
+  color: var(--color-fg-success-primary);
+}
+
+/* The standing say-so sits opposite the decision, at the far end of the
+   notice frame's actions row; an approved card keeps only the word. */
+.comma-chat-label-proposals-auto {
+  margin-inline-start: auto;
+  /* The notice frame top-aligns its actions so wrapped copy can grow; the
+     checkbox has nothing to grow, so it centres on the buttons' line. Its
+     word leads and the box trails, so the box sits flush with the card edge. */
+  flex-direction: row-reverse;
+  align-self: center;
+}
+
+/* Optical: the box is centred on the 20px line box, whose middle sits a
+   pixel above the letters' own middle (cap height to baseline); one pixel
+   down puts the square level with the word. */
+.comma-chat-label-proposals-auto [data-slot="checkbox-control"] {
+  translate: 0 1px;
+}
+
+.comma-chat-label-proposals-approved {
+  display: inline-flex;
+  min-height: var(--spacing-3xl);
+  align-items: center;
+  color: var(--color-text-secondary);
+  font-weight: var(--font-weight-medium);
+}
+
+/* The distance from the last chip row to the actions matches the 4px between
+   wrapped chip rows: 2px of its own on top of the frame's 2px content gap. */
+.comma-chat-label-proposals-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacing-xxs);
+  margin: 0 0 var(--spacing-xxs);
+  padding: 0;
+  list-style: none;
+}
+
+/* A verb phrase followed by the label chip(s) it names, wrapping as a run. */
+.comma-chat-label-proposals-list li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--spacing-xs);
+}
+
+/* Past three chips a batch folds behind "···": a chip-height, borderless
+   trigger in the quiet action's colors; hovering it lists the rest. */
+.comma-chat-label-proposals-more {
+  display: inline-flex;
+  align-self: stretch;
+  align-items: center;
+  justify-content: center;
+  padding: 0 var(--spacing-xs);
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--color-text-tertiary);
+  cursor: default;
+  transition:
+    background-color var(--motion-duration-feedback-in) var(--motion-easing-smooth-out),
+    color var(--motion-duration-feedback-in) var(--motion-easing-smooth-out);
+}
+
+/* Highlights like the window bar's sidebar toggle. */
+.comma-chat-label-proposals-more:hover {
+  background: var(--color-sidebar-bg-item);
+  color: var(--color-sidebar-icon-primary);
+}
+
+.comma-chat-label-proposals-more:focus-visible {
+  outline: none;
+  box-shadow: var(--shadow-focus-gray);
+}
+
+.comma-chat-label-proposals-more svg {
+  width: var(--spacing-xl);
+  height: var(--spacing-xl);
+}
+
+/* The panel behind "···": the menu surface (its background and hairline
+   frame come from the hover card), hugging its rows at a 4px inset. */
+.comma-hover-card.comma-chat-label-proposals-more-card {
+  width: fit-content;
+  max-width: var(--container-xxs);
+  padding: var(--spacing-xs);
+  background: var(--color-bg-popup-secondary);
+}
+
+/* The folded labels, one per row on the menu surface. */
+.comma-chat-label-proposals-more-list {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--spacing-xs);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+/* Each row is exactly its chip: no line-box strut under an inline chip. */
+.comma-chat-label-proposals-more-list li {
+  display: flex;
+}
+
+.comma-chat-label-proposals-error {
+  margin: var(--spacing-xs) 0 0;
+  color: var(--color-text-error-primary);
+  font-size: var(--text-sm);
+  line-height: var(--text-sm--line-height);
+}
+
+/* ---- Settings › Labels table -------------------------------------------- */
+/* Columns size to their content: the two text columns take what is left,
+   the swatch, numbers and actions shrink-wrap. */
+/* One type size for the whole table — text-sm, regular — so the header, the
+   rows and the loading/empty notes all sit on the same rhythm. */
+.comma-task-labels-table {
+  width: 100%;
+  border-collapse: collapse;
+  color: var(--color-text-primary);
+  font-size: var(--text-sm);
+  font-weight: var(--font-weight-normal);
+  line-height: var(--text-sm--line-height);
+}
+
+.comma-task-labels-table th {
+  font-weight: inherit;
+}
+
+.comma-task-labels-head {
+  color: var(--color-text-tertiary);
+  text-align: left;
+}
+
+.comma-task-labels-row {
+  border-top: var(--border-width-default) solid var(--color-border-secondary);
+  transition: background-color var(--motion-duration-state-change)
+    var(--motion-easing-smooth-out);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .comma-task-labels-row:hover {
+    background: var(--color-bg-secondary);
+  }
+}
+
+.comma-task-labels-cell {
+  padding: var(--spacing-sm) var(--spacing-md);
+  vertical-align: middle;
+}
+
+/* The name keeps room even when a long rule fills the description column;
+   the rule column takes what is left and truncates instead of widening the
+   table (max-width: 0 stops an auto-layout cell from growing to its text). */
+.comma-task-labels-cell:nth-child(2) {
+  min-width: var(--spacing-11xl);
+}
+
+.comma-task-labels-cell:nth-child(3) {
+  width: 100%;
+  max-width: 0;
+}
+
+.comma-task-labels-cell:first-child {
+  padding-left: var(--spacing-xs);
+}
+
+.comma-task-labels-swatch,
+.comma-task-labels-num,
+.comma-task-labels-actions {
+  width: 1%;
+  white-space: nowrap;
+}
+
+.comma-task-labels-num {
+  color: var(--color-text-secondary);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.comma-task-labels-actions {
+  text-align: right;
+}
+
+/* Loading / empty state: one cell across the table, the copy centred in a
+   fixed-height band so the table has a body while nothing is listed. The
+   loading copy shimmers like the Routines "Generating…" line. */
+.comma-task-labels-state {
+  height: calc(var(--spacing-11xl) + var(--spacing-8xl));
+  color: var(--color-text-quaternary);
+  text-align: center;
+  vertical-align: middle;
+}
+
+/* No labels at all: no table, just the empty copy and the first-label action
+   centred in the band the table would have occupied. */
+.comma-task-labels-empty {
+  display: flex;
+  min-height: calc(var(--spacing-11xl) + var(--spacing-8xl));
+  align-items: center;
+  justify-content: center;
+}
+
+/* Error state, laid out like the Routines "unavailable" copy: the message
+   above a compact secondary button, both centred. */
+.comma-task-labels-state-stack {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--spacing-md);
+  color: var(--color-text-quaternary);
+  font-size: var(--text-sm);
+  line-height: var(--text-sm--line-height);
+  text-wrap: balance;
+}

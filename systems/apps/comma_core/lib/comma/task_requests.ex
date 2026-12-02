@@ -32,7 +32,7 @@ defmodule Comma.TaskRequests do
   import Ecto.Query
 
   alias Comma.Data.{TaskRequest, TaskRequestGrant, Workspace}
-  alias Comma.{Repo, Workspaces}
+  alias Comma.{CftPersonalHandoff, Repo, Workspaces}
 
   @invite_ttl_seconds 7 * 24 * 3600
   @request_ttl_seconds 7 * 24 * 3600
@@ -49,6 +49,8 @@ defmodule Comma.TaskRequests do
   @title_bytes 200
   @content_bytes 16_000
   @reason_bytes 1_000
+  # What a Router reports for a request, in characters.
+  @reply_chars 4_000
 
   ## Owner: grants
 
@@ -219,19 +221,26 @@ defmodule Comma.TaskRequests do
         # (`client_request_id`), so accepting again finishes what is left: a
         # Task acceptance until it has its Task, a Router one every time.
         "accepted" when request.accepted_as == "task" and is_nil(request.task_id) ->
-          start_task(workspace, request, edit, users, :owner)
+          cft_checked(request, fn -> start_task(workspace, request, edit, users, :owner) end)
 
         "accepted" when request.accepted_as == "router" ->
-          to_router(user, session, workspace, request, edit, users)
+          cft_checked(request, fn -> to_router(user, session, workspace, request, edit, users) end)
 
         "accepted" ->
           {:ok, incoming_view(request, users, now())}
 
         "pending" ->
           cond do
-            expired?(request, now()) -> {:error, :task_request_expired}
-            edit["to"] == "router" -> to_router(user, session, workspace, request, edit, users)
-            true -> start_task(workspace, request, edit, users, :owner)
+            expired?(request, now()) ->
+              {:error, :task_request_expired}
+
+            edit["to"] == "router" ->
+              cft_checked(request, fn ->
+                to_router(user, session, workspace, request, edit, users)
+              end)
+
+            true ->
+              cft_checked(request, fn -> start_task(workspace, request, edit, users, :owner) end)
           end
 
         _other ->
@@ -240,6 +249,16 @@ defmodule Comma.TaskRequests do
     else
       nil -> {:error, :not_found}
       {:error, _reason} = error -> error
+    end
+  end
+
+  # A request from an organization starts nothing unless its live checks pass
+  # now (`Comma.CftPersonalHandoff`).
+  defp cft_checked(request, run) do
+    if CftPersonalHandoff.cft_personal?(request) do
+      with :ok <- CftPersonalHandoff.verify_request(request), do: run.()
+    else
+      run.()
     end
   end
 
@@ -689,12 +708,22 @@ defmodule Comma.TaskRequests do
     end)
     |> case do
       {:ok, {%Workspace{own_request_mode: "auto_accept"} = workspace, request}} ->
-        request = auto_accept(workspace, request)
-        if request.status == "pending", do: incoming_changed(workspace.id)
+        # An organization's request always waits for the owner's review.
+        request =
+          if CftPersonalHandoff.cft_personal?(request),
+            do: request,
+            else: auto_accept(workspace, request)
+
+        if request.status == "pending" do
+          incoming_changed(workspace.id)
+          Comma.Workers.CollaborationPush.enqueue_task_request(request.id)
+        end
+
         {:ok, sent_view(request, %{workspace.id => workspace}, now(), %{})}
 
       {:ok, {workspace, request}} ->
         incoming_changed(workspace.id)
+        Comma.Workers.CollaborationPush.enqueue_task_request(request.id)
         {:ok, sent_view(request, %{workspace.id => workspace}, now, %{})}
 
       {:error, _reason} = error ->
@@ -810,11 +839,17 @@ defmodule Comma.TaskRequests do
     |> case do
       {:ok, {%TaskRequestGrant{mode: "auto_accept", org_id: nil}, workspace, request}} ->
         request = auto_accept(workspace, request)
-        if request.status == "pending", do: incoming_changed(workspace.id)
+
+        if request.status == "pending" do
+          incoming_changed(workspace.id)
+          Comma.Workers.CollaborationPush.enqueue_task_request(request.id)
+        end
+
         {:ok, sent_view(request, %{workspace.id => workspace}, now(), %{})}
 
       {:ok, {_grant, workspace, request}} ->
         incoming_changed(workspace.id)
+        Comma.Workers.CollaborationPush.enqueue_task_request(request.id)
         {:ok, sent_view(request, %{workspace.id => workspace}, now, %{})}
 
       {:error, _reason} = error ->
@@ -1238,7 +1273,7 @@ defmodule Comma.TaskRequests do
         %{"conversation_id" => task, "status" => status},
         content
       ) do
-    content = String.slice(content, 0, 4_000)
+    content = String.slice(content, 0, @reply_chars)
 
     cond do
       status not in @result_statuses ->
@@ -1272,6 +1307,311 @@ defmodule Comma.TaskRequests do
               do: {:ok, first, :repeated},
               else: {:error, :already_reported}
         end
+    end
+  end
+
+  @doc """
+  What the owner's Router reported for a request from an organization
+  (`Comma.CftPersonalHandoff`): a draft for the Workspace owner to review,
+  never `task_reply`. Written once (`cft_reply_status IS NULL`); the same
+  draft again changes nothing, another is `{:error, :already_reported}`.
+  `reported_at` is set with it, so the Router is not asked again and a
+  release from before reports nothing for it. `{:ok, request, :new | :repeated}`.
+  """
+  def record_cft_draft(
+        %TaskRequest{} = request,
+        group_id,
+        %{"conversation_id" => task, "status" => status},
+        content
+      ) do
+    content = String.slice(content, 0, @reply_chars)
+
+    if status in @result_statuses do
+      now = now()
+
+      from(r in TaskRequest,
+        where: r.id == ^request.id and is_nil(r.cft_reply_status),
+        select: r
+      )
+      |> Repo.update_all(
+        set: [
+          group_id: group_id,
+          task_id: task,
+          task_status: status,
+          cft_reply_draft: content,
+          cft_reply_status: "pending_review",
+          reported_at: now,
+          task_updated_at: now,
+          updated_at: now
+        ]
+      )
+      |> case do
+        {1, [updated]} ->
+          incoming_changed(updated.workspace_id)
+          {:ok, updated, :new}
+
+        {0, _} ->
+          first = Repo.get!(TaskRequest, request.id)
+
+          if first.cft_reply_status == "pending_review" and first.cft_reply_draft == content and
+               first.task_id == task,
+             do: {:ok, first, :repeated},
+             else: {:error, :already_reported}
+      end
+    else
+      {:error, :task_not_finished}
+    end
+  end
+
+  @doc """
+  The Workspace owner publishes the draft of a request from an organization
+  to the chat message it was asked in, as is or edited (`content`). The live
+  checks run first (`Comma.CftPersonalHandoff.verify_request/1`); then
+  `claim_cft_reply/5` freezes the words and queues the delivery. Once frozen
+  the words never change: other words are `{:error, :cft_reply_frozen}`, in
+  every state after the first publish, since they may have reached the chat.
+  Publishing while it waits to go out queues the same delivery again (one
+  still queued or running is not doubled); once out, it answers the request
+  as it is.
+
+  A delivery whose outcome is unknown (`publish_uncertain`) may have reached
+  the chat, and Comma never sends it again. The owner, having looked, closes
+  it with `confirm_posted: true` (`published_confirmed`, nothing sent, nothing
+  told to the organization), once no delivery of it may still be writing
+  (`in_flight?`, given the request id; else `{:error, :cft_reply_in_flight}`).
+  `confirm_posted` on any other reply is `{:error, :cft_reply_not_uncertain}`,
+  and a plain publish of an uncertain one `{:error, :cft_reply_uncertain}`.
+  """
+  def publish_cft_reply(user, session, workspace_id, request_id, attrs, enqueue, in_flight?)
+      when is_function(enqueue, 1) and is_function(in_flight?, 1) and is_map(attrs) do
+    with {:ok, mode} <- reply_mode(attrs),
+         {:ok, workspace, request} <- cft_reply_request(user, session, workspace_id, request_id) do
+      frozen = request.cft_reply_published_content
+
+      same_words =
+        if attrs["content"] in [nil, frozen], do: :ok, else: {:error, :cft_reply_frozen}
+
+      case {mode, request.cft_reply_status} do
+        {:confirm_posted, "publish_uncertain"} ->
+          with :ok <- same_words,
+               :ok <- if(in_flight?.(request.id), do: {:error, :cft_reply_in_flight}, else: :ok),
+               do: confirm_cft_reply_posted(request, workspace["id"])
+
+        {:confirm_posted, _other} ->
+          {:error, :cft_reply_not_uncertain}
+
+        {:publish, status} when status in ["published", "published_confirmed"] ->
+          with :ok <- same_words,
+               do: {:ok, incoming_view(request, users([request.sender_user_id]), now())}
+
+        {:publish, "publishing"} ->
+          with :ok <- same_words,
+               {:ok, _job} <- enqueue.(request),
+               do: {:ok, incoming_view(request, users([request.sender_user_id]), now())}
+
+        {:publish, "publish_uncertain"} ->
+          {:error, :cft_reply_uncertain}
+
+        {:publish, "pending_review"} ->
+          with {:ok, content} <- reply_text(attrs, frozen || request.cft_reply_draft),
+               :ok <- CftPersonalHandoff.verify_request(request) do
+            claim_cft_reply(request, workspace["id"], content, "pending_review", enqueue)
+          end
+
+        _other ->
+          {:error, :cft_reply_not_pending}
+      end
+    end
+  end
+
+  # What the owner asks for, read before the reply's state. The owner may
+  # close an uncertain reply as posted; Comma never sends one again.
+  defp reply_mode(attrs) do
+    cond do
+      Map.has_key?(attrs, "confirm_not_posted") ->
+        {:error,
+         {:bad_request, "an uncertain reply is never sent again; close it with confirm_posted"}}
+
+      true ->
+        case Map.fetch(attrs, "confirm_posted") do
+          :error -> {:ok, :publish}
+          {:ok, false} -> {:ok, :publish}
+          {:ok, true} -> {:ok, :confirm_posted}
+          # An explicit null too: the ask must be said.
+          {:ok, _other} -> {:error, {:bad_request, "confirm_posted must be a boolean"}}
+        end
+    end
+  end
+
+  # The owner saw the words in the chat: closed without sending or telling
+  # anything.
+  defp confirm_cft_reply_posted(request, workspace_id) do
+    now = now()
+
+    from(r in TaskRequest,
+      where:
+        r.id == ^request.id and r.workspace_id == ^workspace_id and
+          r.cft_reply_status == "publish_uncertain",
+      select: r
+    )
+    |> Repo.update_all(
+      set: [cft_reply_status: "published_confirmed", cft_reply_published_at: now, updated_at: now]
+    )
+    |> case do
+      {1, [confirmed]} ->
+        incoming_changed(confirmed.workspace_id)
+        {:ok, incoming_view(confirmed, users([confirmed.sender_user_id]), now)}
+
+      {0, _} ->
+        {:error, :cft_reply_not_pending}
+    end
+  end
+
+  @doc """
+  Freezes `content` as the words of the request's reply and moves it from
+  `from` to `publishing`, queueing the delivery (`enqueue`) in the same
+  transaction. The database decides: only a reply still in `from` whose
+  words are not yet frozen or are these words moves; else
+  `{:error, :cft_reply_frozen}` or `{:error, :cft_reply_not_pending}`.
+  """
+  def claim_cft_reply(%TaskRequest{} = request, workspace_id, content, from, enqueue)
+      when is_binary(content) and from == "pending_review" do
+    Repo.transaction(fn ->
+      from(r in TaskRequest,
+        where:
+          r.id == ^request.id and r.workspace_id == ^workspace_id and
+            r.cft_reply_status == ^from and
+            (is_nil(r.cft_reply_published_content) or r.cft_reply_published_content == ^content),
+        select: r
+      )
+      |> Repo.update_all(
+        set: [
+          cft_reply_status: "publishing",
+          cft_reply_published_content: content,
+          updated_at: now()
+        ]
+      )
+      |> case do
+        {1, [claimed]} ->
+          case enqueue.(claimed) do
+            {:ok, _job} -> claimed
+            {:error, reason} -> Repo.rollback(reason)
+          end
+
+        {0, _} ->
+          case Repo.get(TaskRequest, request.id) do
+            %TaskRequest{cft_reply_status: ^from, cft_reply_published_content: frozen}
+            when is_binary(frozen) and frozen != content ->
+              Repo.rollback(:cft_reply_frozen)
+
+            _other ->
+              Repo.rollback(:cft_reply_not_pending)
+          end
+      end
+    end)
+    |> case do
+      {:ok, claimed} ->
+        incoming_changed(claimed.workspace_id)
+        {:ok, incoming_view(claimed, users([claimed.sender_user_id]), now())}
+
+      {:error, _reason} = error ->
+        error
+    end
+  end
+
+  def claim_cft_reply(_request, _workspace_id, _content, _from, _enqueue),
+    do: {:error, :cft_reply_not_pending}
+
+  @doc """
+  The Workspace owner keeps the draft of a request from an organization to
+  themselves: nothing goes to the organization. Suppressing again answers
+  the request as it is.
+  """
+  def suppress_cft_reply(user, session, workspace_id, request_id) do
+    with {:ok, _workspace, request} <- cft_reply_request(user, session, workspace_id, request_id) do
+      case request.cft_reply_status do
+        "suppressed" ->
+          {:ok, incoming_view(request, users([request.sender_user_id]), now())}
+
+        "pending_review" ->
+          case settle_cft_reply(request, "pending_review", "suppressed") do
+            {:ok, settled} ->
+              {:ok, incoming_view(settled, users([settled.sender_user_id]), now())}
+
+            {:error, _reason} = error ->
+              error
+          end
+
+        _other ->
+          {:error, :cft_reply_not_pending}
+      end
+    end
+  end
+
+  @doc """
+  Moves a request's reply from `from` to `to` (`published` records the
+  time; the words were frozen when the owner published). `{:error,
+  :cft_reply_not_pending}` when it is no longer in `from`.
+  """
+  def settle_cft_reply(%TaskRequest{} = request, from, to)
+      when to in ["pending_review", "publish_uncertain", "published", "suppressed"] do
+    now = now()
+    published = if to == "published", do: [cft_reply_published_at: now], else: []
+
+    from(r in TaskRequest,
+      where: r.id == ^request.id and r.cft_reply_status == ^from,
+      select: r
+    )
+    |> Repo.update_all(set: [cft_reply_status: to, updated_at: now] ++ published)
+    |> case do
+      {1, [settled]} ->
+        incoming_changed(settled.workspace_id)
+        {:ok, settled}
+
+      {0, _} ->
+        {:error, :cft_reply_not_pending}
+    end
+  end
+
+  defp cft_reply_request(user, session, workspace_id, request_id) do
+    with {:ok, workspace} <- authorize_owner(user, session, workspace_id),
+         %TaskRequest{status: "accepted"} = request <- get_incoming(workspace["id"], request_id),
+         true <- CftPersonalHandoff.cft_personal?(request) do
+      {:ok, workspace, request}
+    else
+      {:error, _reason} = error -> error
+      _other -> {:error, :not_found}
+    end
+  end
+
+  defp reply_text(attrs, default) when is_map(attrs) do
+    case attrs["content"] || default do
+      content when is_binary(content) ->
+        content = String.trim(content)
+
+        cond do
+          content == "" ->
+            {:error, {:bad_request, "content is required"}}
+
+          not String.valid?(content) ->
+            {:error, {:bad_request, "text must be a string"}}
+
+          # Characters, as a draft is cut (`record_cft_draft/4`).
+          String.length(content) > @reply_chars ->
+            {:error, {:bad_request, "text is too long"}}
+
+          String.contains?(content, <<0>>) ->
+            {:error, {:bad_request, "text contains a null character"}}
+
+          true ->
+            {:ok, content}
+        end
+
+      nil ->
+        {:error, {:bad_request, "content is required"}}
+
+      _other ->
+        {:error, {:bad_request, "text must be a string"}}
     end
   end
 
@@ -1567,6 +1907,29 @@ defmodule Comma.TaskRequests do
       "expires_at" => unix(request.expires_at),
       "decided_at" => unix(request.decided_at)
     }
+    |> put_present("cft", cft_view(request))
+  end
+
+  # Where an organization's request was asked, and its reply: only for the
+  # Workspace owner, whose own view this is.
+  defp cft_view(%TaskRequest{source: source} = request) do
+    if CftPersonalHandoff.cft_personal?(request) do
+      %{
+        "kind" => CftPersonalHandoff.kind(),
+        "org_name" => source["cft_org_name"],
+        "swarm_name" => source["cft_swarm_name"],
+        "destination" => CftPersonalHandoff.destination(source),
+        "reply" =>
+          if(request.cft_reply_status,
+            do: %{
+              "status" => request.cft_reply_status,
+              "draft" => request.cft_reply_draft,
+              "published_content" => request.cft_reply_published_content,
+              "published_at" => unix(request.cft_reply_published_at)
+            }
+          )
+      }
+    end
   end
 
   defp sent_view(request, workspaces, now, task_state) do

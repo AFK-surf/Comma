@@ -54,6 +54,10 @@ defmodule SalixIM.Ports.SignalAccount do
   @doc "The groups the account belongs to: `peer`, `title`, `revision`, `member_count`, `admin`."
   @callback groups(account_id :: String.t()) :: {:ok, [map()]} | {:error, term()}
 
+  @doc "Full memberships among the requested group peers. A read failure returns an error."
+  @callback group_memberships(account_id :: String.t(), [peer()]) ::
+              {:ok, [map()]} | {:error, term()}
+
   @callback change_members(
               account_id :: String.t(),
               peer(),
@@ -82,6 +86,8 @@ defmodule SalixIM.Ports.SignalAccount do
 
   def join_group(account_id, invite_url), do: impl().join_group(account_id, invite_url)
   def groups(account_id), do: impl().groups(account_id)
+
+  def group_memberships(account_id, peers), do: impl().group_memberships(account_id, peers)
 
   def change_members(account_id, peer, action, members),
     do: impl().change_members(account_id, peer, action, members)
@@ -112,6 +118,8 @@ defmodule SalixIM.Ports.SignalAccount do
     def join_group(_account_id, _invite_url), do: {:error, :signal_unavailable}
     @impl true
     def groups(_account_id), do: {:error, :signal_unavailable}
+    @impl true
+    def group_memberships(_account_id, _peers), do: {:error, :signal_unavailable}
     @impl true
     def change_members(_account_id, _peer, _action, _members), do: {:error, :signal_unavailable}
     @impl true

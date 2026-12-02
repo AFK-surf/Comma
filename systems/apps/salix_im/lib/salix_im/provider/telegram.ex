@@ -20,6 +20,32 @@ defmodule SalixIM.Provider.Telegram do
     end
   end
 
+  # Runtime-only reaction for group triage (`SalixIM.GroupTriage.Telegram`);
+  # no model tool sets reactions.
+  def set_reaction(connect, chat_id, message_id, emoji) do
+    with :ok <- ensure_connected(connect),
+         true <- chat_allowed?(connect, str(chat_id)) || {:error, "chat not allowed"} do
+      request(fn ->
+        Req.post("#{telegram_api_base(connect)}/bot#{connect["bot_token"]}/setMessageReaction",
+          json: %{
+            "chat_id" => str(chat_id),
+            "message_id" => int_or_string(message_id),
+            "reaction" => [%{"type" => "emoji", "emoji" => emoji}]
+          },
+          retry: false,
+          receive_timeout: 10_000
+        )
+      end)
+    end
+  end
+
+  defp int_or_string(value) do
+    case Integer.parse(str(value)) do
+      {int, ""} -> int
+      _other -> str(value)
+    end
+  end
+
   # ---- Telegram dispatch ----
 
   @doc """

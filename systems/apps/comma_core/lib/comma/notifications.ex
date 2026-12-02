@@ -320,13 +320,13 @@ defmodule Comma.Notifications do
   end
 
   @doc """
-  Live `device` addresses of these accounts for station notices, at most 20 per
-  account. The station's Workspace membership is the caller's check; the
-  address is the Auth Session's, wherever it was registered.
+  Live `device` addresses of these accounts, at most 20 per account. Callers
+  must check membership or ownership before delivering; each address belongs to
+  its Auth Session regardless of which Workspace is currently selected.
   """
-  def station_notice_targets([]), do: []
+  def user_device_targets([]), do: []
 
-  def station_notice_targets(user_ids) when is_list(user_ids) do
+  def user_device_targets(user_ids) when is_list(user_ids) do
     now = SystemsClock.utc_now()
 
     from(t in Target,
@@ -344,8 +344,8 @@ defmodule Comma.Notifications do
     |> Enum.flat_map(fn {_user, rows} -> Enum.take(rows, 20) end)
   end
 
-  @doc "Sends one station notice to an address after rechecking its Auth Session."
-  def deliver_station_notice(%Target{kind: "device"} = target, payload) do
+  @doc "Sends one account-scoped notice to a `device` address after rechecking its Auth Session."
+  def deliver_user_notice(%Target{kind: "device"} = target, payload) do
     with {:ok, _user, session} <- Accounts.resolve_session_id(target.auth_session_id),
          :ok <- unrestricted(session) do
       case APNs.send(target, payload) do
@@ -361,6 +361,17 @@ defmodule Comma.Notifications do
       end
     end
   end
+
+  @doc """
+  Live `device` addresses of these accounts for station notices, at most 20 per
+  account. The station's Workspace membership is the caller's check; the
+  address is the Auth Session's, wherever it was registered.
+  """
+  def station_notice_targets(user_ids), do: user_device_targets(user_ids)
+
+  @doc "Sends one station notice to an address after rechecking its Auth Session."
+  def deliver_station_notice(%Target{kind: "device"} = target, payload),
+    do: deliver_user_notice(target, payload)
 
   def recovery_page(cursor) do
     now = SystemsClock.utc_now()

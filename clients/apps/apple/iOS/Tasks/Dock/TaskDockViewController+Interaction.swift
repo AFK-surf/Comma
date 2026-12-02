@@ -158,7 +158,7 @@ extension TaskDockViewController {
     /// Expanded, the header opens the Task details; minimized, it raises the sheet as before.
     func headerTapped() {
         guard progress > 0.5 else { return toggle() }
-        guard pane.workspace.groupID == store.workspace?.groupID else { return }
+        guard store.isOwnTask(pane) else { return }
         view.endEditing(true)
         state.detailsOpen.toggle()
     }

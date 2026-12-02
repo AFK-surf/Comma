@@ -56,7 +56,7 @@ defmodule SalixWeb.Application do
       SalixWeb.StationRelay.Gate,
       SalixWeb.StationTaskIndex,
       background(SalixWeb.SubscriptionRuntimeWorker, :subscription_runtime_worker),
-      background(SalixIM.LarkSuiteTriage.Worker, :lark_suite_triage_worker),
+      background(SalixIM.GroupTriage.Worker, :group_triage_worker),
       {SystemsRuntime.TaskSupervisor,
        name: SalixWeb.ConnectorRequestTaskSupervisor,
        max_children: SystemsRuntime.get_env(:salix_web, :connector_request_task_limit, 64)},

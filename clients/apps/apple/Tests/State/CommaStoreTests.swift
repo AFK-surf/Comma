@@ -148,4 +148,100 @@ final class CommaStoreTests: XCTestCase {
         XCTAssertTrue(store.tasks.isEmpty)
         XCTAssertNil(store.router.pane)
     }
+
+    /// Hosted isolated-group collaborative tasks appear in the workspace list, open in their isolated group, and count as own tasks.
+    func testHostedIsolatedCollaborativeTaskIsListedAndOpenedInItsIsolatedGroup() async throws {
+        let harness = try StoreHarness()
+        let store = harness.store
+        await harness.start()
+        var collabItem = item("collab-1")
+        collabItem["groupId"] = "g-collab-iso"
+        collabItem["workspaceId"] = "w1"
+        collabItem["together"] = ["u-guest"]
+        harness.core.publish("tasks", matching: ["workspace": "w1"], [
+            "source": "live-sync", "activeWorkspaceId": "w1", "items": [item("home-1"), collabItem], "workspaces": [],
+        ])
+        await until { store.tasks.count == 2 }
+        XCTAssertEqual(store.taskSummary(id: "collab-1")?.groupID, "g-collab-iso")
+
+        await store.openTask(id: "collab-1")
+        let pane = try XCTUnwrap(store.task)
+        XCTAssertEqual(pane.workspace.groupID, "g-collab-iso")
+        XCTAssertTrue(store.isOwnTask(pane))
+
+        await store.openTask(id: "member-task", group: "g-other-host")
+        let memberPane = try XCTUnwrap(store.task)
+        XCTAssertEqual(memberPane.workspace.groupID, "g-other-host")
+        XCTAssertFalse(store.isOwnTask(memberPane))
+    }
+
+    /// A `comma://task` deep link preserves its isolated `group` query parameter even before the task list loads.
+    func testTaskDeepLinkPreservesIsolatedGroupBeforeListLoads() async throws {
+        let harness = try StoreHarness()
+        let store = harness.store
+        await harness.start()
+        store.workspaces = [try XCTUnwrap(store.workspace)]
+        XCTAssertTrue(store.tasks.isEmpty)
+
+        let url = try XCTUnwrap(URL(string: "comma://task?workspace=w1&group=g-collab-iso&task=collab-1"))
+        let handled = await CommaApp.handleTaskDeepLink(url, store: store)
+        XCTAssertTrue(handled)
+        let pane = try XCTUnwrap(store.task)
+        XCTAssertEqual(pane.taskID, "collab-1")
+        XCTAssertEqual(pane.workspace.groupID, "g-collab-iso")
+    }
+
+    /// Archived hosted isolated-group tasks remain recognized as own tasks via `pane.summary` and rename against their isolated group, while another host's collaborative task does not.
+    func testArchivedHostedIsolatedTaskRemainsOwnTaskAndRenamesInItsIsolatedGroup() async throws {
+        let harness = try StoreHarness()
+        harness.core.serve("taskSummaries") { topic in
+            switch (topic["group"] as? String, topic["ids"] as? String) {
+            case ("g-collab-iso", "collab-arch"):
+                return ["summaries": [[
+                    "id": "collab-arch",
+                    "group_id": "g-collab-iso",
+                    "title": "Archived collab",
+                    "status": "completed",
+                    "archived_from_bucket": "done",
+                    "kind": "agent_task",
+                    "updated_at": 12,
+                    "together": ["phone-user", "u-guest"],
+                ]]]
+            case ("g-other-host", "guest-collab"):
+                return ["summaries": [[
+                    "id": "guest-collab",
+                    "group_id": "g-other-host",
+                    "title": "Other host collab",
+                    "status": "active",
+                    "kind": "agent_task",
+                    "updated_at": 12,
+                    "together": ["u-other-host", "phone-user"],
+                ]]]
+            default:
+                return nil
+            }
+        }
+        let store = harness.store
+        await harness.start()
+
+        await store.openTask(id: "collab-arch", group: "g-collab-iso")
+        let pane = try XCTUnwrap(store.task)
+        await until { pane.summary?.id == "collab-arch" }
+        XCTAssertNil(store.taskSummary(id: "collab-arch"))
+        XCTAssertTrue(store.isOwnTask(pane))
+        XCTAssertEqual(store.ownTaskSummary(for: pane)?.id, "collab-arch")
+
+        let renamed = await store.renameTask(id: "collab-arch", title: "Renamed archived", group: "g-collab-iso")
+        XCTAssertTrue(renamed)
+        let call = try XCTUnwrap(harness.core.calls("tasks.rename").first)
+        XCTAssertEqual(call["group"] as? String, "g-collab-iso")
+        XCTAssertEqual(call["conversation"] as? String, "collab-arch")
+        XCTAssertEqual(call["title"] as? String, "Renamed archived")
+
+        await store.openTask(id: "guest-collab", group: "g-other-host")
+        let guestPane = try XCTUnwrap(store.task)
+        await until { guestPane.summary?.id == "guest-collab" }
+        XCTAssertFalse(store.isOwnTask(guestPane))
+        XCTAssertNil(store.ownTaskSummary(for: guestPane))
+    }
 }

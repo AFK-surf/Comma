@@ -1,0 +1,391 @@
+/* ---------------------------------------------------------------------------
+   Label colours: one palette for the dot beside a label and the swatch in the
+   picker, each preset a mid-tone from the theme palette. Custom colours are
+   inline `background-color` values set by the picker. */
+.comma-label-dot {
+  flex-shrink: 0;
+  border-radius: var(--radius-full);
+  background: var(--color-gray-light-mode-400);
+}
+
+.comma-label-dot[data-color="none"] {
+  background: transparent;
+  box-shadow: inset 0 0 0 var(--border-width-default) var(--color-border-primary);
+}
+
+.comma-label-dot[data-color="blue"],
+.comma-label-swatch[data-color="blue"] {
+  background: var(--color-blue-light-500);
+}
+
+.comma-label-dot[data-color="indigo"],
+.comma-label-swatch[data-color="indigo"] {
+  background: var(--color-indigo-500);
+}
+
+.comma-label-dot[data-color="purple"],
+.comma-label-swatch[data-color="purple"] {
+  background: var(--color-purple-500);
+}
+
+.comma-label-dot[data-color="pink"],
+.comma-label-swatch[data-color="pink"] {
+  background: var(--color-pink-400);
+}
+
+.comma-label-dot[data-color="orange"],
+.comma-label-swatch[data-color="orange"] {
+  background: var(--color-orange-400);
+}
+
+.comma-label-dot[data-color="warning"],
+.comma-label-swatch[data-color="warning"] {
+  background: var(--color-yellow-400);
+}
+
+.comma-label-dot[data-color="success"],
+.comma-label-swatch[data-color="success"] {
+  background: var(--color-success-400);
+}
+
+.comma-label-dot[data-color="error"],
+.comma-label-swatch[data-color="error"] {
+  background: var(--color-error-400);
+}
+
+.comma-label-dot[data-color="brand"],
+.comma-label-swatch[data-color="brand"] {
+  background: var(--color-brand-400);
+}
+
+.comma-label-picker {
+  padding: var(--spacing-md);
+}
+
+.comma-label-picker-presets {
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-sm);
+}
+
+.comma-label-swatch {
+  position: relative;
+  display: inline-flex;
+  width: var(--spacing-3xl);
+  height: var(--spacing-3xl);
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-full);
+  background: var(--color-gray-light-mode-400);
+  color: var(--color-text-white);
+  cursor: pointer;
+  outline: none;
+  transition:
+    box-shadow var(--motion-duration-state-change) var(--motion-easing-smooth-out),
+    transform var(--motion-duration-press-recoil) var(--motion-easing-press-recoil);
+}
+
+.comma-label-swatch:hover,
+.comma-label-swatch:focus-visible {
+  box-shadow: var(--shadow-focus-gray);
+}
+
+/* Hit area grows into half the gap on each side, so neighbours never overlap;
+   a press gives under the pointer. */
+.comma-label-swatch::after {
+  content: "";
+  position: absolute;
+  inset: calc(-1 * var(--spacing-sm) / 2);
+  border-radius: inherit;
+}
+
+.comma-label-swatch:active {
+  transform: scale(var(--motion-scale-tactile-pressed));
+  transition-duration: var(--motion-duration-press-travel);
+  transition-timing-function: var(--motion-easing-press-travel);
+}
+
+.comma-label-swatch svg {
+  width: var(--spacing-lg);
+  height: var(--spacing-lg);
+}
+
+.comma-label-picker-divider {
+  width: var(--border-width-default);
+  height: var(--spacing-3xl);
+  flex-shrink: 0;
+  margin-inline: var(--spacing-xs);
+  background: var(--color-border-secondary);
+}
+
+/* The custom entry is a hue wheel — not a palette colour by nature. */
+.comma-label-swatch-custom {
+  background: conic-gradient(
+    in oklch longer hue,
+    oklch(0.72 0.17 0),
+    oklch(0.72 0.17 360)
+  );
+}
+
+.comma-label-picker-custom {
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacing-md);
+  margin-top: var(--spacing-md);
+  padding-top: var(--spacing-md);
+  border-top: var(--border-width-0-5) solid var(--color-border-secondary);
+}
+
+/* The panel unfolds in two beats — area, then the hue and hex row. */
+.comma-label-picker-custom > * {
+  opacity: 1;
+  transform: none;
+  transition:
+    opacity var(--motion-duration-menu-enter) var(--motion-easing-surface-smooth-out),
+    transform var(--motion-duration-menu-enter) var(--motion-easing-surface-smooth-out);
+
+  @starting-style {
+    opacity: 0;
+    transform: translateY(var(--spacing-xs));
+  }
+}
+
+.comma-label-picker-custom > :nth-child(2) {
+  transition-delay: var(--motion-duration-reveal-stagger);
+}
+
+/* Concentric with the popover (12px sheet, 8px inset → 4px inside); a faint
+   inner ring keeps the white corner readable against the sheet. */
+.comma-label-area {
+  width: 100%;
+  height: calc(var(--spacing-11xl) + var(--spacing-6xl));
+  border-radius: var(--radius-xs);
+  box-shadow: inset 0 0 0 var(--border-width-default) var(--color-alpha-black-10);
+}
+
+.comma-label-thumb {
+  width: var(--spacing-xl);
+  height: var(--spacing-xl);
+  box-sizing: border-box;
+  border-radius: var(--radius-full);
+  box-shadow:
+    inset 0 0 0 var(--spacing-xxs) var(--color-bg-primary),
+    0 0 0 var(--border-width-default) var(--color-alpha-black-20),
+    var(--shadow-xs);
+}
+
+.comma-label-thumb[data-focus-visible] {
+  box-shadow:
+    inset 0 0 0 var(--spacing-xxs) var(--color-bg-primary),
+    var(--shadow-focus-gray);
+}
+
+.comma-label-picker-row {
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-md);
+}
+
+.comma-label-eyedropper {
+  position: relative;
+  display: inline-flex;
+  width: var(--spacing-3xl);
+  height: var(--spacing-3xl);
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--color-text-secondary);
+  cursor: pointer;
+  outline: none;
+}
+
+.comma-label-eyedropper:hover,
+.comma-label-eyedropper:focus-visible {
+  background: var(--color-bg-quaternary);
+}
+
+.comma-label-eyedropper::after {
+  content: "";
+  position: absolute;
+  inset: calc(-1 * var(--spacing-xs));
+}
+
+.comma-label-eyedropper:active {
+  transform: scale(var(--motion-scale-tactile-pressed));
+}
+
+.comma-label-eyedropper svg {
+  width: var(--spacing-xl);
+  height: var(--spacing-xl);
+}
+
+.comma-label-hue {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.comma-label-hue-track {
+  height: var(--spacing-lg);
+  border-radius: var(--radius-full);
+  box-shadow: inset 0 0 0 var(--border-width-default) var(--color-alpha-black-10);
+}
+
+.comma-label-hue .comma-label-thumb {
+  top: 50%;
+}
+
+.comma-label-hex-swatch {
+  width: var(--spacing-xl);
+  height: var(--spacing-xl);
+  flex: none;
+  border-radius: var(--radius-full);
+  box-shadow: inset 0 0 0 var(--border-width-default) var(--color-alpha-black-10);
+}
+
+.comma-label-hex {
+  flex: none;
+  width: var(--spacing-9xl);
+}
+
+.comma-label-hex-input {
+  display: block;
+  width: 100%;
+  height: var(--spacing-4xl);
+  margin: 0;
+  padding: 0 var(--spacing-lg);
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  box-shadow: inset 0 0 0 var(--border-width-default) var(--color-border-primary);
+  color: var(--color-text-primary);
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  font-variant-numeric: tabular-nums;
+  line-height: var(--text-sm--line-height);
+  outline: none;
+  transition: box-shadow var(--motion-duration-state-change)
+    var(--motion-easing-smooth-out);
+}
+
+.comma-label-hex-input:focus {
+  box-shadow: inset 0 0 0 var(--border-width-default) var(--color-border-brand);
+}
+
+/* ---------------------------------------------------------------------------
+   Inline text field: the input inherits the cell's type and has no padding of
+   its own, so the text stays exactly where the static text was and the row
+   keeps its height; the field's edge is painted outside the box instead. */
+.comma-inline-field {
+  position: relative;
+  display: block;
+  min-width: 0;
+}
+
+.comma-inline-field-input {
+  position: relative;
+  z-index: 1;
+  display: block;
+  width: 100%;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--color-text-primary);
+  font: inherit;
+  line-height: inherit;
+  outline: none;
+}
+
+.comma-inline-field-input::placeholder {
+  color: var(--color-text-placeholder);
+}
+
+/* The field wears the same surface as the popover text editor: the menu
+   sheet, sized like one editor row around the text (row inset above and
+   below, gutter plus row padding to the sides), painted under the text. */
+.comma-inline-field::before {
+  content: "";
+  position: absolute;
+  /* Row inset + the popover's own content padding + its border, so the sheet
+     measures exactly what the editor popover does around the same text. */
+  inset: calc(
+      -1 * (var(--spacing-sm) + var(--spacing-xs) + var(--border-width-default))
+    )
+    calc(-1 * (var(--spacing-sm) + var(--spacing-md) + var(--border-width-default)));
+  border: var(--border-width-0-5) solid var(--color-border-primary);
+  border-radius: var(--radius-xl);
+  background: var(--color-bg-popup-secondary);
+  box-shadow: var(--shadow-lg);
+  pointer-events: none;
+}
+
+/* ---------------------------------------------------------------------------
+   Popover text editor (Settings › Labels name/description): the trigger is the
+   text itself. Its box starts one option-ink-inset to the left of the text
+   (negative margin, so the layout does not change) — that is the inset the
+   selection-aligned popover gives its row, so the row's input ink lands over
+   the trigger's ink, as a Dropdown's checked option does. */
+.comma-inline-editor-trigger {
+  display: inline-block;
+  max-width: 100%;
+  margin-left: calc(
+    -1 * (var(--border-width-0-5) + var(--spacing-sm) + var(--spacing-md))
+  );
+  padding: 0 0 0 calc(var(--border-width-0-5) + var(--spacing-sm) + var(--spacing-md));
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  font: inherit;
+  line-height: inherit;
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: text;
+  outline: none;
+}
+
+.comma-inline-editor-trigger:hover {
+  color: var(--color-text-primary);
+}
+
+.comma-inline-editor-trigger[data-focus-visible] {
+  box-shadow: var(--shadow-focus-gray);
+}
+
+.comma-inline-editor-trigger[data-editing="true"] {
+  opacity: 0;
+}
+
+.comma-inline-editor-row {
+  display: flex;
+  height: calc(var(--text-sm--line-height) + 2 * var(--spacing-sm));
+  align-items: center;
+  padding-inline: calc(var(--spacing-sm) + var(--spacing-md));
+  font-size: var(--text-sm);
+  line-height: var(--text-sm--line-height);
+}
+
+html[data-comma-window-role="meeting-recorder"],
+body[data-comma-window-role="meeting-recorder"],
+body[data-comma-window-role="meeting-recorder"] #root {
+  background: transparent !important;
+  width: 100%;
+  height: 100%;
+}
+
+html[data-comma-window-role="site-permission-menu"],
+body[data-comma-window-role="site-permission-menu"],
+body[data-comma-window-role="site-permission-menu"] #root {
+  background: transparent !important;
+  width: 100%;
+  height: 100%;
+}

@@ -350,6 +350,7 @@ defmodule SalixAgent.PromptCacheKeepalive do
         :metering_disabled,
         :on_tool_delta,
         :on_reasoning_delta,
+        :on_thinking_replay_invalidated,
         :platform_admit,
         :max_tokens,
         :max_completion_tokens,

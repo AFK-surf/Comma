@@ -365,9 +365,17 @@ defmodule SalixIM.TaskExecutionTest do
       {:delivered, ^router, %{trusted_origin: %{"provider" => "internal"}} = payload}
     )
 
-    from_linear = tool_context(f, router, payload)
-    assert from_linear["trusted_origin"]["source_actor_type"] == "provider_user"
+    origin = payload.trusted_origin
+    assert origin["source_actor_type"] == "provider_user"
 
+    assert %{"namespace" => "linear_user", "subject_id" => "linear-user-1"} =
+             origin["principal_ref"]
+
+    refute Map.has_key?(origin["principal_ref"], "connect_id")
+    assert origin["authority"] == %{"integrity" => "data"}
+    assert SalixAgent.Principal.from_origin(origin) == nil
+
+    from_linear = tool_context(f, router, payload)
     assert origin_provider(f, router_create_task(f, from_linear)) == "linear"
   end
 

@@ -237,4 +237,66 @@ defmodule CommaWeb.RecommendationOutlookMemberSourceTest do
                profile: {:ok, %{"mail" => "me@example.com"}}
              )
   end
+
+  test "own_sent_messages reads 30-day SentItems deduplicated by conversation and validates URLs" do
+    request = fn "GET", url, _opts ->
+      uri = URI.parse(url)
+      query = URI.decode_query(uri.query || "")
+
+      case uri.path do
+        "/v1.0/me" ->
+          {:ok, %{"id" => "user-1", "mail" => "me@example.com"}}
+
+        "/v1.0/me/mailFolders/SentItems/messages" ->
+          assert query["$top"] == "25"
+          assert query["$filter"] == "sentDateTime ge 2026-09-03T12:00:00Z"
+          assert query["$orderby"] == "sentDateTime desc"
+
+          {:ok,
+           %{
+             "value" => [
+               %{
+                 "id" => "s1",
+                 "conversationId" => "c1",
+                 "subject" => "Re: SOC2 audit evidence",
+                 "sentDateTime" => "2026-10-02T10:00:00Z",
+                 "bodyPreview" => "Older reply",
+                 "webLink" => "https://outlook.office.com/mail/s1",
+                 "toRecipients" => [
+                   %{"emailAddress" => %{"name" => "Auditor", "address" => "audit@firm.example"}}
+                 ]
+               },
+               %{
+                 "id" => "s2",
+                 "conversationId" => "c1",
+                 "subject" => "Re: SOC2 audit evidence",
+                 "sentDateTime" => "2026-10-03T09:00:00Z",
+                 "bodyPreview" => "Uploaded final access review logs.",
+                 "webLink" => "https://outlook.office.com/mail/s2",
+                 "toRecipients" => [
+                   %{"emailAddress" => %{"name" => "Auditor", "address" => "audit@firm.example"}}
+                 ]
+               },
+               %{
+                 "id" => "bad",
+                 "conversationId" => "c2",
+                 "subject" => "Spoofed host",
+                 "sentDateTime" => "2026-10-03T11:00:00Z",
+                 "bodyPreview" => "Should be dropped",
+                 "webLink" => "https://outlook.evil.example/mail/bad"
+               }
+             ]
+           }}
+      end
+    end
+
+    assert {:ok, [item], %{"provider_user_id" => "user-1"}} =
+             Source.own_sent_messages(request, ~U[2026-10-03 12:00:00Z])
+
+    assert item["app"] == "Outlook"
+    assert item["subject"] == "Re: SOC2 audit evidence"
+    assert item["to"] == "Auditor <audit@firm.example>"
+    assert item["snippet"] == "Uploaded final access review logs."
+    assert item["url"] == "https://outlook.office.com/mail/s2"
+  end
 end

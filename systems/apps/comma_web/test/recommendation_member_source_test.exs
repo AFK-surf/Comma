@@ -464,6 +464,70 @@ defmodule CommaWeb.RecommendationMemberSourceTest do
            ] = CommaWeb.ProactiveEvidence.linked(ctx.workspace, "user", [source], matter)
   end
 
+  test "slack_channel_after keeps 5 follow-up messages, labels image-only replies, and preserves later owner text replies",
+       ctx do
+    source = Map.put(slack_source(ctx), "enabled", true)
+
+    Req.Test.stub(__MODULE__, fn conn ->
+      case conn.request_path do
+        "/api/auth.test" ->
+          Req.Test.json(conn, %{"ok" => true, "user_id" => "UMEMBER", "team_id" => "TWORKSPACE"})
+
+        "/api/conversations.history" ->
+          Req.Test.json(conn, %{
+            "ok" => true,
+            "messages" => [
+              %{"ts" => "1793954260.000000", "user" => "UASKER", "text" => "thanks"},
+              %{
+                "ts" => "1793954250.000000",
+                "user" => "UMEMBER",
+                "text" => "Yes, I can see the doc"
+              },
+              %{
+                "ts" => "1793954240.000000",
+                "user" => "UOTHER",
+                "text" => "",
+                "files" => [%{"mimetype" => "application/pdf"}]
+              },
+              %{"ts" => "1793954230.000000", "user" => "UOTHER", "text" => "checking too"},
+              %{
+                "ts" => "1793954220.000000",
+                "user" => "UMEMBER",
+                "text" => "",
+                "files" => [%{"mimetype" => "image/png"}]
+              },
+              %{
+                "ts" => "1793954210.000000",
+                "user" => "UASKER",
+                "text" => "can you see the doc?"
+              },
+              %{"ts" => "1793954205.000000", "user" => "UASKER", "text" => "the task you started"}
+            ]
+          })
+      end
+    end)
+
+    matter = %{
+      "url" => "https://acme.slack.com/archives/C1/p1793954200000000",
+      "recipient" => "UMEMBER",
+      "excerpt" => "<@UMEMBER> check comma"
+    }
+
+    assert [
+             %{
+               "kind" => "slack_channel_after",
+               "messages" => 7,
+               "owner_replied" => true,
+               "first" => first,
+               "owner_reply" => %{"from" => "UMEMBER", "text" => "Yes, I can see the doc"}
+             }
+           ] = CommaWeb.ProactiveEvidence.linked(ctx.workspace, "user", [source], matter)
+
+    assert length(first) == 5
+    assert Enum.at(first, 2)["text"] == "[shared image]"
+    assert Enum.at(first, 4)["text"] == "[shared attachment]"
+  end
+
   test "a reply the owner wrote before the thread message does not answer it", ctx do
     source = Map.put(slack_source(ctx), "enabled", true)
 

@@ -24,9 +24,9 @@ public struct TaskMention: Equatable, Hashable, Sendable {
     public var wireText: String { "[\(label)](comma:task/\(conversationID))" }
 
     /// `text` with each `@label` a ledger entry still matches replaced by its link. The `@` must start the text or
-    /// follow whitespace, and the label must end the text or be followed by neither a letter nor a digit. Longer
-    /// labels are tried first, so "@Fix login" is not read as "@Fix"; equal labels go in ledger order. Each entry
-    /// is used once, and an entry nothing matches is dropped.
+    /// follow a character allowed before `@` (`ComposerTrigger.canPrecedeMention`), and the label must end the text
+    /// or be followed by neither a letter nor a digit. Longer labels are tried first, so "@Fix login" is not read as
+    /// "@Fix"; equal labels go in ledger order. Each entry is used once, and an entry nothing matches is dropped.
     public static func serialize(_ text: String, mentions: [TaskMention]) -> String {
         var result = "", cursor = text.startIndex
         for link in links(in: text, mentions: mentions) {
@@ -44,15 +44,15 @@ public struct TaskMention: Equatable, Hashable, Sendable {
             a.element.label.count != b.element.label.count ? a.element.label.count > b.element.label.count : a.offset < b.offset
         }.map(\.element)
         var links: [(range: Range<String.Index>, mention: TaskMention)] = []
-        var index = text.startIndex, afterWhitespace = true
+        var index = text.startIndex, canStartMention = true
         while index < text.endIndex, !unused.isEmpty {
             let character = text[index], next = text.index(after: index)
-            if character == "@", afterWhitespace, let found = firstMatch(unused, at: next, in: text) {
+            if character == "@", canStartMention, let found = firstMatch(unused, at: next, in: text) {
                 links.append((index..<found.end, unused.remove(at: found.slot)))
-                index = found.end; afterWhitespace = false
+                index = found.end; canStartMention = false
                 continue
             }
-            index = next; afterWhitespace = character.isWhitespace
+            index = next; canStartMention = ComposerTrigger.canPrecedeMention(character)
         }
         return links
     }

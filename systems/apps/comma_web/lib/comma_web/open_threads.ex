@@ -65,6 +65,7 @@ defmodule CommaWeb.OpenThreads do
   @own_max_fetched 300
   @quote_chars 300
   @timeout_ms 60_000
+  @discover_budget_ms 150_000
   @github_issue_url ~r<https://github\.com/[\w.-]+/[\w.-]+/(?:pull|issues)/\d+>
 
   @doc "Queues the day's open thread refresh; later calls the same day join it."
@@ -72,7 +73,7 @@ defmodule CommaWeb.OpenThreads do
     do: %{"profile_id" => profile.id} |> new() |> then(&Oban.insert(Comma.Oban, &1))
 
   @impl Oban.Worker
-  def timeout(_job), do: 120_000
+  def timeout(_job), do: 300_000
 
   @impl Oban.Worker
   def backoff(job), do: ProactivePeriodicRetry.backoff(job)
@@ -149,13 +150,18 @@ defmodule CommaWeb.OpenThreads do
                  Comma.OpenThreads.list(profile.id),
                  &(&1.source_id == source_id and &1.status == "open")
                ),
-             {:ok, entries} <- discover(workspace, profile, fresh, open, subject["handle"]) do
+             discover_deadline = SystemsClock.monotonic_time(:millisecond) + @discover_budget_ms,
+             {:ok, entries, processed_until, paused?} <-
+               discover(workspace, profile, fresh, open, subject["handle"], discover_deadline) do
           {tracked, checked, closed} = track(workspace, profile, source, source_id)
           gap?(own, cursor) && Logger.info("open_threads skipped messages older than the read")
 
+          if paused?,
+            do: Logger.info("open_threads discover paused at time budget; advancing cursor")
+
           Comma.OpenThreads.record(profile.id, source_id, source["toolkit"] || "slack", entries,
             current?: &current?(&1, source_id, identity),
-            read_until: newest_ts([cursor | Enum.map(fresh, & &1["ts"])]),
+            read_until: newest_ts([cursor, processed_until]),
             tracked: tracked,
             checked: checked,
             closed: closed
@@ -205,16 +211,43 @@ defmodule CommaWeb.OpenThreads do
 
   defp ts_seconds(_ts), do: 0.0
 
-  # New messages in bounded batches, with the open threads followed.
-  defp discover(_workspace, _profile, [], _open, _handle), do: {:ok, []}
+  # New messages in chronological oldest-first bounded batches, with the open
+  # threads followed. Stops cleanly before exhausting the worker timeout so
+  # completed batches advance the cursor instead of losing progress.
+  defp discover(_workspace, _profile, [], _open, _handle, _deadline), do: {:ok, [], nil, false}
 
-  defp discover(workspace, profile, fresh, open, handle) do
+  defp discover(workspace, profile, fresh, open, handle, deadline) do
     fresh
+    |> Enum.sort_by(&ts_seconds(&1["ts"]), :asc)
     |> batches()
-    |> Enum.reduce_while({:ok, []}, fn batch, {:ok, found} ->
-      case extract(workspace, profile, input(batch, open, handle)) do
-        {:ok, entries} -> {:cont, {:ok, found ++ entries}}
-        error -> {:halt, error}
+    |> discover_batches(deadline, fn batch ->
+      extract(workspace, profile, input(batch, open, handle))
+    end)
+  end
+
+  @doc false
+  def discover_batches(
+        batches,
+        deadline_ms,
+        extract_fun,
+        now_fun \\ fn -> SystemsClock.monotonic_time(:millisecond) end
+      )
+      when is_list(batches) and is_integer(deadline_ms) and is_function(extract_fun, 1) and
+             is_function(now_fun, 0) do
+    batches
+    |> Enum.with_index()
+    |> Enum.reduce_while({:ok, [], nil, false}, fn {batch, idx}, {:ok, found, until_ts, _} ->
+      if idx > 0 and now_fun.() >= deadline_ms do
+        {:halt, {:ok, found, until_ts, true}}
+      else
+        case extract_fun.(batch) do
+          {:ok, entries} ->
+            next_until = newest_ts([until_ts | Enum.map(batch, & &1["ts"])])
+            {:cont, {:ok, found ++ entries, next_until, false}}
+
+          error ->
+            {:halt, error}
+        end
       end
     end)
   end
@@ -299,10 +332,16 @@ defmodule CommaWeb.OpenThreads do
     tracked = Map.new(Comma.OpenThreads.tracked(profile.id, source_id), &{&1.id, &1})
 
     github_settled =
-      for {id, thread} <- tracked,
-          github_closed?(workspace, profile, thread),
-          into: MapSet.new(),
-          do: id
+      tracked
+      |> Enum.to_list()
+      |> RecommendationMemberRead.map(
+        fn {id, thread} -> {id, github_closed?(workspace, profile, thread)} end,
+        4
+      )
+      |> Enum.reduce(MapSet.new(), fn
+        {id, true}, acc -> MapSet.put(acc, id)
+        _, acc -> acc
+      end)
 
     threads =
       Map.new(

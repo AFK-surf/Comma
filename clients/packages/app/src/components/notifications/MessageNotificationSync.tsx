@@ -15,7 +15,14 @@ export function MessageNotificationSync() {
   useEffect(() => {
     if (!isDesktop) return;
 
-    return bridge.messageNotifications.onEvent(() => {
+    return bridge.messageNotifications.onEvent((event) => {
+      if (event.type === "task-request-clicked") {
+        void navigate({
+          params: { requestId: event.requestId },
+          to: "/inbox/request/$requestId",
+        });
+        return;
+      }
       void navigate({ to: "/" });
     });
   }, [bridge, isDesktop, navigate]);

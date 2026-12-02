@@ -2239,20 +2239,20 @@ defmodule SalixWeb.ConnectorSocketTest do
   # of service, keeps its run, and ends when the credential it holds expires.
   test "a device connection that renews its credential serves across the old credential's expiry",
        %{group_id: group_id, agent_id: agent_id} do
-    {:ok, first} = desktop_credential(group_id, 600)
+    {:ok, first} = desktop_credential(group_id, 20)
     device_id = first["device_id"]
     {pid, run_id, connected} = connect_desktop(first["token"])
     target = %{device_id: device_id, environment_id: command_environment_id!(run_id)}
     assert_serving(agent_id, target, group_id, device_id, run_id)
 
-    {:ok, second} = desktop_credential(group_id, 1_200, device_id)
+    {:ok, second} = desktop_credential(group_id, 40, device_id)
     assert_serving(agent_id, target, group_id, device_id, run_id)
 
     assert connected["credential_renewal"] == true
     renew_credential(pid, "renew-1", second["token"])
     settle_receive({:connector_frame, %{"id" => "renew-1", "type" => "response"}})
 
-    SystemsClock.run_for(601_000)
+    SystemsClock.run_for(21_000)
     assert_serving(agent_id, target, group_id, device_id, run_id)
 
     # Electron revokes the replaced credential once it expired: the run holds the new one.
@@ -2261,7 +2261,7 @@ defmodule SalixWeb.ConnectorSocketTest do
 
     assert_serving(agent_id, target, group_id, device_id, run_id)
 
-    SystemsClock.run_for(600_000)
+    SystemsClock.run_for(22_000)
 
     assert eventually(fn ->
              match?(

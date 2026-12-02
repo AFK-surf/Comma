@@ -30,7 +30,9 @@ extension CommaStore {
         }
         // A list of another Workspace (the focus moving) shows nothing of this one.
         guard let workspace, list.workspaceID == nil || list.workspaceID == workspace.id else { return }
-        let next = list.items.filter { $0.isTask && $0.groupID == workspace.groupID }
+        let next = list.items.filter {
+            $0.isTask && ($0.groupID == workspace.groupID || (!$0.together.isEmpty && $0.workspaceID == workspace.id))
+        }
         if tasks != next { tasks = next }
         hasMoreTasks = list.hasMore
         tasksLoaded = list.read
@@ -121,8 +123,10 @@ extension CommaStore {
 
     /// Renames a Task from the list or its open sheet. Returns false and reports the error when refused.
     @discardableResult
-    func renameTask(id: String, title: String) async -> Bool {
-        await change(id, "tasks.rename", ["title": title])
+    func renameTask(id: String, title: String, group: String? = nil) async -> Bool {
+        let resolvedGroup = group.flatMap { $0.isEmpty ? nil : $0 }
+            ?? taskSummary(id: id).flatMap { $0.groupID.isEmpty ? nil : $0.groupID }
+        return await change(id, "tasks.rename", ["title": title], group: resolvedGroup)
     }
 
     /// Archives or restores a Task at the version the member saw; a stale one is refused and read again.
@@ -146,7 +150,8 @@ extension CommaStore {
     @discardableResult
     func acceptTaskReview(_ task: TaskSummary) async -> Bool {
         guard let version = task.reviewVersion, task.canAcceptReview else { return false }
-        let accepted = await change(task.id, "tasks.accept", ["reviewVersion": version])
+        let group = task.groupID.isEmpty ? nil : task.groupID
+        let accepted = await change(task.id, "tasks.accept", ["reviewVersion": version], group: group)
         if accepted { onWorkAccepted?() }
         return accepted
     }
@@ -156,11 +161,11 @@ extension CommaStore {
     }
 
     /// One change of a Task of the Workspace shown, by the core's call `name`; false and the error reported when refused.
-    private func change(_ id: String, _ name: String, _ params: [String: Any]) async -> Bool {
+    private func change(_ id: String, _ name: String, _ params: [String: Any], group: String? = nil) async -> Bool {
         guard let workspace else { return false }
         let current = boundary
         var all = params
-        all["group"] = workspace.groupID
+        all["group"] = group ?? workspace.groupID
         all["conversation"] = id
         do {
             _ = try await core.call(name, all)

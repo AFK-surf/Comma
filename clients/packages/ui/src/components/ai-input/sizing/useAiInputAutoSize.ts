@@ -20,6 +20,8 @@ import {
 export type { AiInputLayoutHeights };
 
 export interface AiInputAutoSizeOptions extends HeightReportTarget {
+  /** Hold the small composer in its expanded two-row layout (e.g. voice with draft or live transcript). */
+  forceExpanded?: boolean;
   hasValue: boolean;
   isSmall: boolean;
   maxHeightOverride: number | undefined;
@@ -43,13 +45,29 @@ export interface AiInputAutoSizeOptions extends HeightReportTarget {
  * writes it, so motion that follows sees the layout settled.
  */
 export function useAiInputAutoSize(options: AiInputAutoSizeOptions) {
-  const { isSmall, maxHeightOverride, measurementWidthMode, minHeightOverride } =
-    options;
+  const {
+    forceExpanded = false,
+    isSmall,
+    maxHeightOverride,
+    measurementWidthMode,
+    minHeightOverride,
+  } = options;
   const [smallUsesDefaultLayout, setSmallUsesDefaultLayout] = useState(false);
+  const [prevForceExpanded, setPrevForceExpanded] = useState(forceExpanded);
+  let nextSmallUsesDefaultLayout = smallUsesDefaultLayout;
+  if (prevForceExpanded !== forceExpanded) {
+    setPrevForceExpanded(forceExpanded);
+    if (isSmall && prevForceExpanded && !forceExpanded && options.hasValue) {
+      nextSmallUsesDefaultLayout = true;
+      setSmallUsesDefaultLayout(true);
+    }
+  }
+  const effectiveExpanded = isSmall && (nextSmallUsesDefaultLayout || forceExpanded);
+  const prevForceExpandedRef = useRef(forceExpanded);
   const textareaMinHeight =
     minHeightOverride ??
     (isSmall
-      ? smallUsesDefaultLayout
+      ? effectiveExpanded
         ? AI_INPUT_SMALL_EXPANDED_TEXTAREA_MIN_HEIGHT_PX
         : AI_INPUT_SMALL_TEXTAREA_MIN_HEIGHT_PX
       : AI_INPUT_TEXTAREA_MIN_HEIGHT_PX);
@@ -60,7 +78,7 @@ export function useAiInputAutoSize(options: AiInputAutoSizeOptions) {
 
   const inputs = {
     ...options,
-    smallUsesDefaultLayout,
+    smallUsesDefaultLayout: effectiveExpanded,
     textareaMaxHeight,
     textareaMinHeight,
   };
@@ -81,9 +99,20 @@ export function useAiInputAutoSize(options: AiInputAutoSizeOptions) {
     const layout = readPromptLayout(current, { compactBox, narrowestWidth });
     if (!layout) return undefined;
     if (layout.kind === "switch") {
+      if (current.forceExpanded && !layout.expanded) {
+        return undefined;
+      }
       return () => {
-        // The layout effect below measures again once the switch commits.
-        if (synced.current && layout.width > 0) pendingPromptLeft.current = layout.left;
+        // Skip the horizontal slide when exiting a voice-expanded layout so
+        // committed text never shifts sideways for one frame.
+        if (
+          synced.current &&
+          layout.width > 0 &&
+          !current.forceExpanded &&
+          !prevForceExpandedRef.current
+        ) {
+          pendingPromptLeft.current = layout.left;
+        }
         synced.current = true;
         setSmallUsesDefaultLayout(layout.expanded);
       };
@@ -120,7 +149,11 @@ export function useAiInputAutoSize(options: AiInputAutoSizeOptions) {
 
   // Layout inputs changed, or the small layout switched: measure the
   // committed layout before it paints.
-  useLayoutEffect(measureNow, [
+  useLayoutEffect(() => {
+    measureNow();
+    prevForceExpandedRef.current = forceExpanded;
+  }, [
+    forceExpanded,
     isSmall,
     maxHeightOverride,
     measureNow,
@@ -172,9 +205,9 @@ export function useAiInputAutoSize(options: AiInputAutoSizeOptions) {
     measureNow,
     promptHeight,
     requestMeasure,
-    smallUsesDefaultLayout,
+    smallUsesDefaultLayout: effectiveExpanded,
     textareaMaxHeight,
     textareaMinHeight,
-    usesCompactLayout: isSmall && !smallUsesDefaultLayout,
+    usesCompactLayout: isSmall && !effectiveExpanded,
   };
 }

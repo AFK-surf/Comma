@@ -306,6 +306,63 @@ defmodule BridgeForTeams.TeamWorkspaceAdminReadTest do
                false
     end
 
+    test "a prepaid balance is active without a seat window", %{org: org} do
+      assert {:ok, %{id: grant_id, billing_account_id: pool_id}} =
+               BillingCommerce.TeamWorkspacePool.issue_prepaid_topup_grant(%{
+                 org_id: org.id,
+                 credits: 250,
+                 idempotency_key: "example_topup"
+               })
+
+      billing_sql!(
+        "UPDATE credit_grants SET status = 'revoked' WHERE billing_account_id = $1 AND source_type = 'default_entitlement'",
+        [org.billing_account_id]
+      )
+
+      assert {:ok,
+              %{
+                pool_billing_account_id: ^pool_id,
+                current_credits: 250,
+                prepaid_credits: 250,
+                expiring_credits: 0,
+                cft_shares_pool: true,
+                active_grants: [%{id: ^grant_id, expires_at: nil}]
+              }} = BridgeForTeams.Billing.org_billing_summary(org.id)
+
+      assert %{"status" => "active", "remaining_credits" => 250, "period_start" => nil} =
+               overview!("cu_owner", "ws_owner")["usage"]["pool"]
+    end
+
+    test "only owners and admins see the expiring and prepaid parts of the pool balance", %{
+      org: org
+    } do
+      pool!(org, 500, [])
+
+      assert {:ok, _} =
+               BillingCommerce.TeamWorkspacePool.issue_prepaid_topup_grant(%{
+                 org_id: org.id,
+                 credits: 250,
+                 idempotency_key: "prepaid_balance_breakdown"
+               })
+
+      for user <- ["owner", "admin"] do
+        assert %{
+                 "remaining_credits" => remaining,
+                 "expiring_credits" => expiring,
+                 "prepaid_credits" => prepaid
+               } = overview!("cu_#{user}", "ws_#{user}")["usage"]["pool"]
+
+        assert expiring === 500
+        assert prepaid === 250
+        assert expiring + prepaid === remaining
+      end
+
+      member_pool = overview!("cu_member", "ws_member")["usage"]["pool"]
+      assert member_pool["status"] == "active"
+      refute Map.has_key?(member_pool, "expiring_credits")
+      refute Map.has_key?(member_pool, "prepaid_credits")
+    end
+
     test "seats reconcile directory members, bindings, and the billing tier", ctx do
       unmanaged = overview!("cu_owner", "ws_owner")
 

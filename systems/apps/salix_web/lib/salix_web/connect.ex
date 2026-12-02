@@ -60,8 +60,8 @@ defmodule SalixWeb.Connect do
         json_error(conn, 400, "group_id is required")
 
       true ->
-        with {:ok, scope} <- stillfail_workspace(scope, params),
-             {:ok, connector_scope} <- connector_reported_scope(params) do
+        with {:ok, connector_scope} <- connector_reported_scope(params),
+             {:ok, scope} <- stillfail_workspace(tenant_id, scope, params) do
           do_upgrade(
             conn,
             tenant_id,
@@ -78,30 +78,61 @@ defmodule SalixWeb.Connect do
   end
 
   # A still.fail station names the workspace its connect is of; another device
-  # of the Group already of it is refused, so its usage is not counted twice.
-  defp stillfail_workspace(%{meta: %{"device_kind" => "stillfail"} = meta} = scope, params) do
+  # of the Group already of it is refused atomically via the Postgres directory
+  # unique constraint, so its usage is not counted twice. Also ensures a row for
+  # devices minted before the directory rollout.
+  defp stillfail_workspace(
+         tenant_id,
+         %{meta: %{"device_kind" => "stillfail"} = meta} = scope,
+         params
+       ) do
+    device_id = meta["device_id"]
+
     case trimmed(params["stillfail_workspace"]) do
       "" ->
-        {:ok, scope}
+        case SalixEnv.StillfailDevices.ensure_registered(
+               tenant_id,
+               scope.group_id,
+               device_id
+             ) do
+          :ok ->
+            {:ok, scope}
+
+          {:error, :not_this_group} ->
+            {:error, {403, "still.fail device does not belong to this group"}}
+
+          {:error, _reason} ->
+            {:error, {503, "still.fail workspace directory unavailable; retry"}}
+        end
 
       workspace ->
-        case SalixEnv.StillfailDevices.workspace_held(
+        case SalixEnv.StillfailDevices.claim_workspace(
+               tenant_id,
                scope.group_id,
-               meta["device_id"],
+               device_id,
                workspace
              ) do
-          nil ->
-            {:ok, %{scope | meta: Map.put(meta, "stillfail_workspace", workspace)}}
+          {:ok, %{newly_claimed: newly_claimed}} ->
+            {:ok,
+             scope
+             |> Map.put(:meta, Map.put(meta, "stillfail_workspace", workspace))
+             |> Map.put(:stillfail_workspace_claim, if(newly_claimed, do: workspace))}
 
-          name ->
+          {:error, {:workspace_held, name}} ->
             {:error,
              {409,
               "this still.fail workspace is connected to this Comma workspace already, as #{name}; disconnect that one in Comma's still.fail plugin first"}}
+
+          {:error, :not_this_group} ->
+            {:error, {403, "still.fail device does not belong to this group"}}
+
+          {:error, _reason} ->
+            {:error, {503, "still.fail workspace directory unavailable; retry"}}
         end
     end
   end
 
-  defp stillfail_workspace(scope, _params), do: {:ok, scope}
+  defp stillfail_workspace(_tenant_id, scope, _params), do: {:ok, scope}
 
   defp do_upgrade(conn, tenant_id, params, name, group_id, scope) do
     process_instance_id = connector_process_instance_id(conn)
@@ -165,6 +196,16 @@ defmodule SalixWeb.Connect do
         )
 
       {:error, reason} ->
+        if ws = Map.get(scope, :stillfail_workspace_claim) do
+          _ =
+            SalixEnv.StillfailDevices.release_workspace_claim(
+              tenant_id,
+              group_id,
+              meta["device_id"],
+              ws
+            )
+        end
+
         json_error(
           conn,
           registry_error_status(reason),

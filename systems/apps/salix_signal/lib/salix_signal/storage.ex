@@ -482,6 +482,33 @@ defmodule SalixSignal.Storage do
     end
   end
 
+  @doc "Reads only the specified group IDs. A failed read or decryption fails the batch."
+  def groups_by_id(id, group_ids) do
+    with {:ok, keys} <- Cipher.keys(),
+         {:ok, uuid} <- cast(id) do
+      indexes = Map.new(group_ids, &{Cipher.index(keys, :signal_groups, id, &1), &1})
+
+      case Repo.query(
+             """
+             SELECT group_index, data FROM signal_groups
+             WHERE account_id = $1 AND group_index = ANY($2::bytea[])
+             """,
+             [uuid, Map.keys(indexes)]
+           ) do
+        {:ok, %{rows: rows}} ->
+          Enum.reduce_while(rows, {:ok, %{}}, fn [index, data], {:ok, groups} ->
+            case Cipher.open(keys, {:signal_groups, id, index}, data) do
+              {:ok, group} -> {:cont, {:ok, Map.put(groups, Map.fetch!(indexes, index), group)}}
+              {:error, _} = error -> {:halt, error}
+            end
+          end)
+
+        {:error, _} = error ->
+          error
+      end
+    end
+  end
+
   @doc """
   Deletes expired rows of the account (see the module documentation),
   fenced by `epoch`. Returns the number of deleted rows.

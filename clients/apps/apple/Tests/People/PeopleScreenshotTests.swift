@@ -63,7 +63,7 @@ import CommaCore
                                  updatedAt: Date.now.timeIntervalSince1970 * 1000 - 3_600_000, group: "g1")]
         h.store.tasksLoaded = true
         let navigation = AppNavigation(tab: .inbox)
-        try await shell(h, navigation: navigation, name: "people-06-inbox") { !h.core.topics("collaborations").isEmpty }
+        try await shell(h, navigation: navigation, name: "people-06-inbox") { !h.core.topics("collaborations").isEmpty && !h.core.topics("taskRequests").isEmpty }
     }
 
     func testInvitationSheetJoinsAndOpensTheHostsTask() async throws {

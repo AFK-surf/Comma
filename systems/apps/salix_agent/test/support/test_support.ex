@@ -46,6 +46,25 @@ defmodule SalixAgent.TestSupport do
   def new_tenant_id, do: SalixStore.Ids.new_tenant_id()
 
   @doc """
+  An enabled, signed-in subscription of `tenant` from `source` (such as
+  `"codex"`): the plan serves the catalog models its route lists, as a model
+  choice stored with `served: true` needs (`SalixAgent.ModelChoice.choose/3`).
+  """
+  def subscription!(tenant, source) do
+    {:ok, record} =
+      SalixAgent.SubscriptionStore.create(tenant, %{
+        "id" => SalixAgent.SubscriptionStore.id(),
+        "credential" => "subscription",
+        "source" => source,
+        "email" => "member@example.com",
+        "disabled" => false,
+        "status" => "ok"
+      })
+
+    record
+  end
+
+  @doc """
   The platform model's base URL in tests. A test that reaches the provider
   (no test LLM in place) gets a refused connection at once: nothing on the
   machine listens on port 1, and no name is resolved.

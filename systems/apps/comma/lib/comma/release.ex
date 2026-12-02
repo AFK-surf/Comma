@@ -48,6 +48,9 @@ defmodule Comma.Release do
         is_map(decoded) and decoded["stage"] == "tenant_directory" ->
           tenant_directory_page()
 
+        is_map(decoded) and decoded["stage"] == "stillfail_stations" ->
+          stillfail_stations_page()
+
         is_map(decoded) and decoded["stage"] == "workspace_provisioning" ->
           retry_workspace_provisioning_page(decoded["source"])
 
@@ -279,13 +282,37 @@ defmodule Comma.Release do
     if enabled?(:salix, enabled_subsystems()) and Code.ensure_loaded?(backfill) do
       case apply(backfill, :after_rollout_page, [&tenant_products/1]) do
         {:ok, %{processed: processed, done: true}} ->
-          {:ok, %{processed: processed, next_cursor: %{"stage" => "workspace_provisioning"}}}
+          {:ok, %{processed: processed, next_cursor: %{"stage" => "stillfail_stations"}}}
 
         {:ok, %{processed: processed, done: false}} ->
           {:ok, %{processed: processed, next_cursor: %{"stage" => "tenant_directory"}}}
 
         {:error, reason} ->
           {:error, {:tenant_directory, reason}}
+      end
+    else
+      {:ok, %{processed: 0, next_cursor: %{"stage" => "stillfail_stations"}}}
+    end
+  end
+
+  # The still.fail station directory backfill
+  # (`SalixWeb.Migrations.StillfailStationsBackfill`): core rollout has
+  # succeeded, so every Pod minting a still.fail connect line also writes its
+  # Postgres candidate directory row; this pass fills rows (and workspace_id)
+  # for devices made before across all Tenants and Groups (including CFT).
+  defp stillfail_stations_page do
+    backfill = Module.concat([SalixWeb, Migrations, StillfailStationsBackfill])
+
+    if enabled?(:salix, enabled_subsystems()) and Code.ensure_loaded?(backfill) do
+      case apply(backfill, :after_rollout_page, []) do
+        {:ok, %{processed: processed, done: true}} ->
+          {:ok, %{processed: processed, next_cursor: %{"stage" => "workspace_provisioning"}}}
+
+        {:ok, %{processed: processed, done: false}} ->
+          {:ok, %{processed: processed, next_cursor: %{"stage" => "stillfail_stations"}}}
+
+        {:error, reason} ->
+          {:error, {:stillfail_stations, reason}}
       end
     else
       {:ok, %{processed: 0, next_cursor: %{"stage" => "workspace_provisioning"}}}

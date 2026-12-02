@@ -323,7 +323,7 @@ defmodule BridgeForTeamsWeb.DashboardAPIModelAccountsTest do
       assert data["servable_status"] == "ok"
 
       assert %{"served_by" => "subscription", "plans" => ["codex"], "key_sources" => []} =
-               option.(data, "catalog:gpt-5.5")
+               option.(data, "catalog:gpt-5.6-sol")
 
       # This page uses the local catalog even if remote model discovery fails.
       assert %{"served_by" => "subscription"} = option.(data, "catalog:gpt-6.1-sol")
@@ -348,9 +348,9 @@ defmodule BridgeForTeamsWeb.DashboardAPIModelAccountsTest do
              } = option.(data, "catalog:claude-opus-4-8+paid")
 
       assert %{"served_by" => "subscription", "key_sources" => ["OpenRouter"]} =
-               option.(data, "catalog:gpt-5.5")
+               option.(data, "catalog:gpt-5.6-sol")
 
-      assert %{"served_by" => "api_key"} = option.(data, "catalog:gpt-5.5+paid")
+      assert %{"served_by" => "api_key"} = option.(data, "catalog:gpt-5.6-sol+paid")
 
       # Allowing it and making it the Worker default lets a Router choose it
       # pay-per-use, the way a Worker can run it.

@@ -26,6 +26,7 @@ defmodule Comma.Stations do
   alias Comma.Accounts.User
   alias Comma.Auth.OneTimeCredentials
   alias Comma.Data.{Workspace, WorkspaceMembership}
+  alias Comma.Ports.CmftControl
   alias Comma.Repo
   alias Comma.Stations.{Config, Signature, Window}
   alias SalixStore.StationMembers
@@ -180,11 +181,13 @@ defmodule Comma.Stations do
                signature,
                Signature.enroll_message(origin, token, station)
              ) || {:error, :invalid_signature},
-           {:ok, group, user_id, id, secret} <- parse_token(token),
+           {:ok, kind, group, user_id, id, secret} <- parse_token(token),
            :ok <- local_computers_allowed(group),
-           :ok <- admissible(group, user_id, station),
-           {:ok, grant} <- consume_enrollment(group, user_id, id, secret),
-           {:ok, row, moved_from} <- admit(group, grant, station, input["version"]) do
+           :ok <- admissible(kind, group, user_id, station),
+           {:ok, grant} <- consume_enrollment(kind, group, user_id, id, secret),
+           {:ok, row, moved_from} <- admit(kind, group, grant, station, input["version"]),
+           :ok <- maybe_unregister_moved_cmft_station(moved_from, row),
+           :ok <- maybe_register_cmft_station(kind, grant, row) do
         with {_tenant_id, left} <- moved_from, do: Events.roster_changed(left)
         Events.roster_changed(row.group_id)
         Events.station_changed(row.id)
@@ -202,11 +205,22 @@ defmodule Comma.Stations do
   def enroll(_input, origin) when not is_binary(origin), do: {:error, :stations_unavailable}
   def enroll(_input, _origin), do: {:error, :invalid_request}
 
+  defp parse_token("cmft." <> _ = token) do
+    case String.split(token, ".") do
+      ["cmft", tenant_id, group_id, id, secret]
+      when tenant_id != "" and group_id != "" and id != "" and secret != "" ->
+        {:ok, :cmft, {tenant_id, group_id}, nil, id, secret}
+
+      _ ->
+        {:error, :token_expired_or_used}
+    end
+  end
+
   defp parse_token(token) do
     case String.split(token, ".") do
       [tenant_id, group_id, user_id, id, secret]
       when tenant_id != "" and group_id != "" and user_id != "" ->
-        {:ok, {tenant_id, group_id}, user_id, id, secret}
+        {:ok, :standard, {tenant_id, group_id}, user_id, id, secret}
 
       _ ->
         {:error, :token_expired_or_used}
@@ -220,7 +234,13 @@ defmodule Comma.Stations do
   end
 
   # Admission as the token's enroller, read without consuming the token.
-  defp admissible({tenant_id, group_id}, user_id, station_id) do
+  defp admissible(:cmft, {tenant_id, group_id}, _user_id, station_id) do
+    :ok = Window.station(station_id)
+    :ok = Window.group(tenant_id, group_id)
+    Roster.room_for(tenant_id, group_id, station_id)
+  end
+
+  defp admissible(:standard, {tenant_id, group_id}, user_id, station_id) do
     :ok = Window.station(station_id)
     :ok = Window.group(tenant_id, group_id)
 
@@ -229,7 +249,11 @@ defmodule Comma.Stations do
       else: {:error, :token_expired_or_used}
   end
 
-  defp consume_enrollment({tenant_id, group_id}, user_id, id, secret) do
+  defp consume_enrollment(:cmft, {tenant_id, group_id}, _user_id, id, secret) do
+    CmftControl.consume_enroll_token(tenant_id, group_id, id, secret)
+  end
+
+  defp consume_enrollment(:standard, {tenant_id, group_id}, user_id, id, secret) do
     case OneTimeCredentials.consume(@enroll_purpose, id, secret) do
       {:ok, %{"tenant_id" => ^tenant_id, "group_id" => ^group_id, "user_id" => ^user_id} = grant} ->
         {:ok, grant}
@@ -243,7 +267,15 @@ defmodule Comma.Stations do
   end
 
   # The enroller must still be a member who may enroll when the token is redeemed.
-  defp admit({tenant_id, group_id}, grant, station_id, version) do
+  defp admit(:cmft, {tenant_id, group_id}, grant, station_id, version) do
+    Roster.admit(tenant_id, group_id, station_id, %{
+      name: grant["name"],
+      version: version,
+      enrolled_by: grant["user_id"]
+    })
+  end
+
+  defp admit(:standard, {tenant_id, group_id}, grant, station_id, version) do
     if enroller?(tenant_id, group_id, grant["user_id"]) do
       Roster.admit(tenant_id, group_id, station_id, %{
         name: grant["name"],
@@ -254,6 +286,34 @@ defmodule Comma.Stations do
       {:error, :token_expired_or_used}
     end
   end
+
+  # If a station moved from another Group, immediately revoke any stale CMFT
+  # sandbox binding belonging to its previous Group so the old Swarm can no
+  # longer push credentials or authorize MCP for this station.
+  defp maybe_unregister_moved_cmft_station({_old_tenant_id, old_group_id}, %Station{} = row)
+       when is_binary(old_group_id) and old_group_id != row.group_id do
+    _ = CmftControl.unregister_managed_station_outside_group(row.id, row.group_id)
+    :ok
+  end
+
+  defp maybe_unregister_moved_cmft_station(_moved_from, _row), do: :ok
+
+  defp maybe_register_cmft_station(:cmft, %{"sandbox_id" => sandbox_id}, %Station{} = row)
+       when is_binary(sandbox_id) and sandbox_id != "" do
+    case CmftControl.register_managed_station(sandbox_id, row.id) do
+      {:ok, _sandbox} ->
+        :ok
+
+      :ok ->
+        :ok
+
+      {:error, reason} ->
+        _ = Roster.remove(row.tenant_id, row.group_id, row.id)
+        {:error, reason}
+    end
+  end
+
+  defp maybe_register_cmft_station(_kind, _grant, _row), do: :ok
 
   # A computer has no Comma session to mint short-lived credentials with, so
   # its credential lasts until the device is removed. A station enrolled again
@@ -552,6 +612,7 @@ defmodule Comma.Stations do
   def remove(user, session, workspace_id, station_id) do
     with {:ok, workspace, _role} <- manager(user, session, workspace_id),
          :ok <- Roster.remove(workspace.salix_tenant_id, workspace.salix_group_id, station_id) do
+      _ = CmftControl.unregister_managed_station(station_id)
       Events.station_removed(station_id)
       Window.tell_removed(station_id)
       Events.roster_changed(workspace.salix_group_id)

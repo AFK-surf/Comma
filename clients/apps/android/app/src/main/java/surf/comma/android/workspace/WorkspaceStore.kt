@@ -135,10 +135,11 @@ class WorkspaceStore internal constructor(
     fun isCurrent(value: ConversationScope) = scope === value && auth.isCurrentGeneration(value.generation)
 
     /** Calls for the scope and Workspace shown now; null while signed out. They stop once either changes. */
-    fun workspaceCalls(): WorkspaceCalls? {
+    fun workspaceCalls(group: String? = null): WorkspaceCalls? {
         val scope = scope ?: return null
         val workspaceId = workspace?.id ?: scope.workspaceId.takeIf(String::isNotEmpty) ?: return null
-        return WorkspaceCalls(api, workspaceId, scope.groupId) {
+        val targetGroup = group?.takeIf(String::isNotEmpty) ?: scope.groupId
+        return WorkspaceCalls(api, workspaceId, targetGroup) {
             isCurrent(scope) && (workspace?.id ?: scope.workspaceId) == workspaceId
         }
     }
@@ -147,8 +148,15 @@ class WorkspaceStore internal constructor(
 
     fun openTask(id: String, group: String? = null) {
         val task = task(id)
-        mutableOpenTask.update { OpenTask(id, it.reveal + 1, group) }
+        val targetGroup = (group?.takeIf(String::isNotEmpty) ?: task?.groupId?.takeIf(String::isNotEmpty))
+            ?.takeIf { it != scope?.groupId }
+        mutableOpenTask.update { OpenTask(id, it.reveal + 1, targetGroup) }
         task?.let(::markSeen)
+    }
+
+    private fun taskScope(scope: ConversationScope, task: TaskSummary): ConversationScope {
+        val targetGroup = task.groupId?.takeIf { it.isNotEmpty() && it != scope.groupId } ?: return scope
+        return ConversationScope(scope.generation, scope.accountId, targetGroup, scope.conversationId, scope.workspaceId)
     }
 
     fun closeTask() {
@@ -158,7 +166,7 @@ class WorkspaceStore internal constructor(
     // MARK: Actions
 
     /** The desktop's Done: accepting the result of a Task in review. */
-    fun acceptReview(task: TaskSummary) = act { scope -> api.accept(scope, task.id, task.reviewVersion) }
+    fun acceptReview(task: TaskSummary) = act { scope -> api.accept(taskScope(scope, task), task.id, task.reviewVersion) }
 
     /** Ends the Task by hand with `completed` or `cancelled`. Only the open Task's chat can say it; [chat] is that. */
     fun setStatus(task: TaskSummary, status: String, chat: surf.comma.android.conversation.ChatView) = act {
@@ -168,11 +176,11 @@ class WorkspaceStore internal constructor(
     fun rename(task: TaskSummary, title: String) {
         val trimmed = title.trim()
         if (trimmed.isEmpty() || trimmed.length > 200) return
-        act { scope -> api.rename(scope, task.id, trimmed) }
+        act { scope -> api.rename(taskScope(scope, task), task.id, trimmed) }
     }
 
     fun setLabels(task: TaskSummary, labelIds: List<String>, done: () -> Unit = {}) = act(done) { scope ->
-        api.setLabels(scope, task.id, labelIds)
+        api.setLabels(taskScope(scope, task), task.id, labelIds)
     }
 
     /** Archives or restores; [done] runs once it succeeded. The core takes the Task off every list at once. */
@@ -185,7 +193,7 @@ class WorkspaceStore internal constructor(
                     TaskArchiveResult.CONFLICT -> throw CoreError("conflict", "Archive conflict", 409)
                     TaskArchiveResult.NOT_ALLOWED -> throw CoreError("forbidden", "Archive refused", 403)
                     else -> throw CoreError("unavailable", "Archive failed")
-                } else api.setArchived(scope, task.id, false, task.updatedAt)
+                } else api.setArchived(taskScope(scope, task), task.id, false, task.updatedAt)
                 if (!isCurrent(scope)) return@launch
                 // A refused restore (another archive change under way) would otherwise leave the tap unanswered.
                 if (accepted) done(task) else showToast(context.getString(R.string.task_restore_busy), error = true)
@@ -227,6 +235,14 @@ class WorkspaceStore internal constructor(
     suspend fun <T> call(block: suspend CommaApi.(ConversationScope) -> T): T {
         val scope = scope ?: throw CoreError("signed_out", "Signed out")
         val result = api.block(scope)
+        if (!isCurrent(scope)) throw CancellationException("Scope changed")
+        return result
+    }
+
+    /** Runs a [task]-scoped call in [task]'s own Group (e.g. an isolated Collaborative Task Group). */
+    suspend fun <T> callForTask(task: TaskSummary, block: suspend CommaApi.(ConversationScope) -> T): T {
+        val scope = scope ?: throw CoreError("signed_out", "Signed out")
+        val result = api.block(taskScope(scope, task))
         if (!isCurrent(scope)) throw CancellationException("Scope changed")
         return result
     }

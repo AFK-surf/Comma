@@ -817,10 +817,6 @@
    "context_tokens": 16385,
    "max_tokens": 4096,
    "routes": {
-    "openrouter": {
-     "model": "openai/gpt-3.5-turbo",
-     "protocol": "chat_completions"
-    },
     "vercel-ai-gateway": {
      "model": "openai/gpt-3.5-turbo",
      "protocol": "anthropic"
@@ -1742,10 +1738,6 @@
      "model": "gpt-5.3-codex-spark",
      "protocol": "responses"
     },
-    "codex": {
-     "model": "gpt-5.3-codex-spark",
-     "protocol": "responses"
-    },
     "azure-openai": {
      "model": "gpt-5.3-codex-spark",
      "protocol": "responses"
@@ -2008,10 +2000,6 @@
      "protocol": "responses"
     },
     "azure-openai": {
-     "model": "gpt-5.5",
-     "protocol": "responses"
-    },
-    "codex": {
      "model": "gpt-5.5",
      "protocol": "responses"
     },
@@ -3147,24 +3135,6 @@
    }
   },
   {
-   "id": "o3-mini-high",
-   "name": "o3 Mini High",
-   "family": "o Mini High",
-   "vendor": "openai",
-   "efforts": [
-    "high"
-   ],
-   "images": false,
-   "context_tokens": 200000,
-   "max_tokens": 100000,
-   "routes": {
-    "openrouter": {
-     "model": "openai/o3-mini-high",
-     "protocol": "chat_completions"
-    }
-   }
-  },
-  {
    "id": "o3-mini",
    "name": "o3-mini",
    "family": "o mini",
@@ -3239,24 +3209,6 @@
    "price": {
     "input": 20,
     "output": 80
-   }
-  },
-  {
-   "id": "o4-mini-high",
-   "name": "o4 Mini High",
-   "family": "o Mini High",
-   "vendor": "openai",
-   "efforts": [
-    "high"
-   ],
-   "images": true,
-   "context_tokens": 200000,
-   "max_tokens": 100000,
-   "routes": {
-    "openrouter": {
-     "model": "openai/o4-mini-high",
-     "protocol": "chat_completions"
-    }
    }
   },
   {
@@ -4454,10 +4406,6 @@
      "model": "gemini-2.5-flash",
      "protocol": "chat_completions"
     },
-    "openrouter": {
-     "model": "google/gemini-2.5-flash",
-     "protocol": "chat_completions"
-    },
     "vercel-ai-gateway": {
      "model": "google/gemini-2.5-flash",
      "protocol": "anthropic"
@@ -4526,10 +4474,6 @@
    "routes": {
     "google": {
      "model": "gemini-2.5-pro",
-     "protocol": "chat_completions"
-    },
-    "openrouter": {
-     "model": "google/gemini-2.5-pro",
      "protocol": "chat_completions"
     },
     "vercel-ai-gateway": {
@@ -6283,10 +6227,6 @@
      "model": "grok-build-0.1",
      "protocol": "responses"
     },
-    "openrouter": {
-     "model": "x-ai/grok-build-0.1",
-     "protocol": "chat_completions"
-    },
     "vercel-ai-gateway": {
      "model": "spacexai/grok-build-0.1",
      "protocol": "anthropic"
@@ -6673,10 +6613,6 @@
     },
     "huggingface": {
      "model": "deepseek-ai/DeepSeek-V4-Flash",
-     "protocol": "chat_completions"
-    },
-    "opencode-go": {
-     "model": "deepseek-v4-flash",
      "protocol": "chat_completions"
     }
    },
@@ -7409,26 +7345,6 @@
    ]
   },
   {
-   "id": "qwen-2.5-7b-instruct",
-   "name": "Qwen2.5 7B Instruct",
-   "family": "Qwen",
-   "vendor": "qwen",
-   "efforts": [],
-   "images": false,
-   "context_tokens": 32768,
-   "max_tokens": 29491,
-   "routes": {
-    "openrouter": {
-     "model": "qwen/qwen-2.5-7b-instruct",
-     "protocol": "chat_completions"
-    }
-   },
-   "price": {
-    "input": 0.1,
-    "output": 0.2
-   }
-  },
-  {
    "id": "qwen-2.5-72b-instruct",
    "name": "Qwen2.5 72B Instruct",
    "family": "Qwen",
@@ -7574,26 +7490,6 @@
    "price": {
     "input": 0.0509,
     "output": 0.335
-   }
-  },
-  {
-   "id": "qwen3-30b-a3b-thinking-2507",
-   "name": "Qwen3 30B A3B Thinking 2507",
-   "family": "Qwen",
-   "vendor": "qwen",
-   "efforts": [
-    "low",
-    "medium",
-    "high"
-   ],
-   "images": false,
-   "context_tokens": 81920,
-   "max_tokens": 32768,
-   "routes": {
-    "openrouter": {
-     "model": "qwen/qwen3-30b-a3b-thinking-2507",
-     "protocol": "chat_completions"
-    }
    }
   },
   {
@@ -7759,34 +7655,6 @@
    }
   },
   {
-   "id": "qwen3-235b-a22b-thinking-2507",
-   "name": "Qwen3 235B-A22B Thinking 2507",
-   "family": "Qwen",
-   "vendor": "qwen",
-   "efforts": [
-    "low",
-    "medium",
-    "high"
-   ],
-   "images": false,
-   "context_tokens": 128000,
-   "max_tokens": 16384,
-   "routes": {
-    "openrouter": {
-     "model": "qwen/qwen3-235b-a22b-thinking-2507",
-     "protocol": "chat_completions"
-    },
-    "huggingface": {
-     "model": "Qwen/Qwen3-235B-A22B-Thinking-2507",
-     "protocol": "chat_completions"
-    }
-   },
-   "price": {
-    "input": 0.45,
-    "output": 3.5
-   }
-  },
-  {
    "id": "qwen3-coder",
    "name": "Qwen3 Coder 480B A35B",
    "family": "Qwen Coder",
@@ -7938,10 +7806,6 @@
    "context_tokens": 1000000,
    "max_tokens": 65536,
    "routes": {
-    "openrouter": {
-     "model": "qwen/qwen3-coder-plus",
-     "protocol": "chat_completions"
-    },
     "vercel-ai-gateway": {
      "model": "alibaba/qwen3-coder-plus",
      "protocol": "anthropic"
@@ -7958,10 +7822,6 @@
    "context_tokens": 262144,
    "max_tokens": 65536,
    "routes": {
-    "openrouter": {
-     "model": "qwen/qwen3-max",
-     "protocol": "chat_completions"
-    },
     "vercel-ai-gateway": {
      "model": "alibaba/qwen3-max",
      "protocol": "anthropic"
@@ -8038,26 +7898,6 @@
    }
   },
   {
-   "id": "qwen3-vl-8b-thinking",
-   "name": "Qwen3 VL 8B Thinking",
-   "family": "Qwen VL",
-   "vendor": "qwen",
-   "efforts": [
-    "low",
-    "medium",
-    "high"
-   ],
-   "images": true,
-   "context_tokens": 131072,
-   "max_tokens": 32768,
-   "routes": {
-    "openrouter": {
-     "model": "qwen/qwen3-vl-8b-thinking",
-     "protocol": "chat_completions"
-    }
-   }
-  },
-  {
    "id": "qwen3-vl-30b-a3b-instruct",
    "name": "Qwen3 VL 30B A3B Instruct",
    "family": "Qwen VL",
@@ -8079,46 +7919,6 @@
    "price": {
     "input": 0.15,
     "output": 0.6
-   }
-  },
-  {
-   "id": "qwen3-vl-30b-a3b-thinking",
-   "name": "Qwen3 VL 30B A3B Thinking",
-   "family": "Qwen VL",
-   "vendor": "qwen",
-   "efforts": [
-    "low",
-    "medium",
-    "high"
-   ],
-   "images": true,
-   "context_tokens": 262144,
-   "max_tokens": 235929,
-   "routes": {
-    "openrouter": {
-     "model": "qwen/qwen3-vl-30b-a3b-thinking",
-     "protocol": "chat_completions"
-    }
-   },
-   "price": {
-    "input": 0.29,
-    "output": 1
-   }
-  },
-  {
-   "id": "qwen3-vl-32b-instruct",
-   "name": "Qwen3 VL 32B Instruct",
-   "family": "Qwen VL",
-   "vendor": "qwen",
-   "efforts": [],
-   "images": true,
-   "context_tokens": 131072,
-   "max_tokens": 32768,
-   "routes": {
-    "openrouter": {
-     "model": "qwen/qwen3-vl-32b-instruct",
-     "protocol": "chat_completions"
-    }
    }
   },
   {
@@ -8285,6 +8085,30 @@
    "price": {
     "input": 0.12,
     "output": 0.5
+   }
+  },
+  {
+   "id": "qwen3-235b-a22b-thinking-2507",
+   "name": "Qwen3-235B-A22B-Thinking-2507",
+   "family": "Qwen",
+   "vendor": "qwen",
+   "efforts": [
+    "low",
+    "medium",
+    "high"
+   ],
+   "images": false,
+   "context_tokens": 262144,
+   "max_tokens": 81920,
+   "routes": {
+    "huggingface": {
+     "model": "Qwen/Qwen3-235B-A22B-Thinking-2507",
+     "protocol": "chat_completions"
+    }
+   },
+   "price": {
+    "input": 0.3,
+    "output": 3
    }
   },
   {
@@ -8719,26 +8543,6 @@
      }
     }
    ]
-  },
-  {
-   "id": "qwen3.6-max-preview",
-   "name": "Qwen3.6 Max Preview",
-   "family": "Qwen Max",
-   "vendor": "qwen",
-   "efforts": [
-    "low",
-    "medium",
-    "high"
-   ],
-   "images": false,
-   "context_tokens": 262144,
-   "max_tokens": 65536,
-   "routes": {
-    "openrouter": {
-     "model": "qwen/qwen3.6-max-preview",
-     "protocol": "chat_completions"
-    }
-   }
   },
   {
    "id": "qwen3.6-plus",
@@ -9273,18 +9077,14 @@
   },
   {
    "id": "kimi-k2",
-   "name": "Kimi K2 0711",
+   "name": "Kimi K2 Instruct",
    "family": "Kimi",
    "vendor": "kimi",
    "efforts": [],
    "images": false,
    "context_tokens": 131072,
-   "max_tokens": 98304,
+   "max_tokens": 131072,
    "routes": {
-    "openrouter": {
-     "model": "moonshotai/kimi-k2",
-     "protocol": "chat_completions"
-    },
     "vercel-ai-gateway": {
      "model": "moonshotai/kimi-k2",
      "protocol": "anthropic"
@@ -9331,12 +9131,8 @@
    ],
    "images": false,
    "context_tokens": 262144,
-   "max_tokens": 98304,
+   "max_tokens": 262144,
    "routes": {
-    "openrouter": {
-     "model": "moonshotai/kimi-k2-thinking",
-     "protocol": "chat_completions"
-    },
     "opencode": {
      "model": "kimi-k2-thinking",
      "protocol": "chat_completions"
@@ -9347,9 +9143,9 @@
     }
    },
    "price": {
-    "input": 0.6,
+    "input": 0.4,
     "output": 2.5,
-    "cache_read": 0.15
+    "cache_read": 0.4
    }
   },
   {
@@ -11911,27 +11707,6 @@
    }
   },
   {
-   "id": "mistral-medium-3",
-   "name": "Mistral Medium 3",
-   "family": "Mistral Medium",
-   "vendor": "mistral",
-   "efforts": [],
-   "images": true,
-   "context_tokens": 131072,
-   "max_tokens": 104857,
-   "routes": {
-    "openrouter": {
-     "model": "mistralai/mistral-medium-3",
-     "protocol": "chat_completions"
-    }
-   },
-   "price": {
-    "input": 0.4,
-    "output": 2,
-    "cache_read": 0.04
-   }
-  },
-  {
    "id": "mistral-medium-2508",
    "name": "Mistral Medium 3.1",
    "family": "Mistral Medium",
@@ -11949,27 +11724,6 @@
    "price": {
     "input": 0.4,
     "output": 2
-   }
-  },
-  {
-   "id": "mistral-medium-3.1",
-   "name": "Mistral Medium 3.1",
-   "family": "Mistral Medium",
-   "vendor": "mistral",
-   "efforts": [],
-   "images": true,
-   "context_tokens": 131072,
-   "max_tokens": 104857,
-   "routes": {
-    "openrouter": {
-     "model": "mistralai/mistral-medium-3.1",
-     "protocol": "chat_completions"
-    }
-   },
-   "price": {
-    "input": 0.4,
-    "output": 2,
-    "cache_read": 0.04
    }
   },
   {
@@ -12420,10 +12174,6 @@
      "model": "mimo-v2.5",
      "protocol": "chat_completions"
     },
-    "openrouter": {
-     "model": "xiaomi/mimo-v2.5",
-     "protocol": "chat_completions"
-    },
     "opencode-go": {
      "model": "mimo-v2.5",
      "protocol": "chat_completions"
@@ -12455,10 +12205,6 @@
    "routes": {
     "xiaomi": {
      "model": "mimo-v2.5-pro",
-     "protocol": "chat_completions"
-    },
-    "openrouter": {
-     "model": "xiaomi/mimo-v2.5-pro",
      "protocol": "chat_completions"
     },
     "opencode-go": {
@@ -12750,31 +12496,6 @@
     "input": 0.06,
     "output": 0.18,
     "cache_read": 0.012
-   }
-  },
-  {
-   "id": "ling-3.0-tiny",
-   "name": "Ling 3.0 Tiny",
-   "family": "Ling Tiny",
-   "vendor": "ant-ling",
-   "efforts": [
-    "low",
-    "medium",
-    "high"
-   ],
-   "images": false,
-   "context_tokens": 262144,
-   "max_tokens": 250000,
-   "routes": {
-    "openrouter": {
-     "model": "inclusionai/ling-3.0-tiny",
-     "protocol": "chat_completions"
-    }
-   },
-   "price": {
-    "input": 0.015,
-    "output": 0.045,
-    "cache_read": 0.003
    }
   },
   {
@@ -14634,30 +14355,6 @@
    }
   },
   {
-   "id": "hy3-preview",
-   "name": "Hy3 preview",
-   "family": "Hy",
-   "vendor": "other",
-   "efforts": [
-    "low",
-    "high"
-   ],
-   "images": false,
-   "context_tokens": 262144,
-   "max_tokens": 235929,
-   "routes": {
-    "openrouter": {
-     "model": "tencent/hy3-preview",
-     "protocol": "chat_completions"
-    }
-   },
-   "price": {
-    "input": 0.18,
-    "output": 0.6,
-    "cache_read": 0.06
-   }
-  },
-  {
    "id": "hy4",
    "name": "Hy4",
    "family": "Hy",
@@ -14893,31 +14590,6 @@
    }
   },
   {
-   "id": "lfm-2.5-2.6b",
-   "name": "LFM2.5-2.6B",
-   "family": "LFM",
-   "vendor": "other",
-   "efforts": [
-    "low",
-    "medium",
-    "high"
-   ],
-   "images": false,
-   "context_tokens": 128000,
-   "max_tokens": 8192,
-   "routes": {
-    "openrouter": {
-     "model": "liquid/lfm-2.5-2.6b",
-     "protocol": "chat_completions"
-    }
-   },
-   "price": {
-    "input": 0.35,
-    "output": 0.5,
-    "cache_read": 0.04
-   }
-  },
-  {
    "id": "lfm-2.5-24b-a2b",
    "name": "LFM2.5-24B-A2B",
    "family": "LFM",
@@ -14972,22 +14644,6 @@
    }
   },
   {
-   "id": "l3.1-euryale-70b",
-   "name": "Llama 3.1 Euryale 70B v2.2",
-   "family": "Llama Euryale",
-   "vendor": "other",
-   "efforts": [],
-   "images": false,
-   "context_tokens": 131072,
-   "max_tokens": 16384,
-   "routes": {
-    "openrouter": {
-     "model": "sao10k/l3.1-euryale-70b",
-     "protocol": "chat_completions"
-    }
-   }
-  },
-  {
    "id": "longcat-2.5",
    "name": "LongCat 2.5",
    "family": "LongCat",
@@ -15023,13 +14679,9 @@
     "high"
    ],
    "images": false,
-   "context_tokens": 1048756,
-   "max_tokens": 262144,
+   "context_tokens": 1000000,
+   "max_tokens": 131072,
    "routes": {
-    "openrouter": {
-     "model": "meituan/longcat-2.0",
-     "protocol": "chat_completions"
-    },
     "opencode-go": {
      "model": "longcat-2.0",
      "protocol": "chat_completions"
@@ -15199,30 +14851,6 @@
    "price": {
     "input": 0.14,
     "output": 0
-   }
-  },
-  {
-   "id": "nex-n2.5-pro",
-   "name": "Nex-N2.5-Pro",
-   "family": "Nex N Pro",
-   "vendor": "other",
-   "efforts": [
-    "medium",
-    "high"
-   ],
-   "images": true,
-   "context_tokens": 262144,
-   "max_tokens": 235929,
-   "routes": {
-    "openrouter": {
-     "model": "nex-agi/nex-n2.5-pro",
-     "protocol": "chat_completions"
-    }
-   },
-   "price": {
-    "input": 0.075,
-    "output": 0.25,
-    "cache_read": 0.015
    }
   },
   {
@@ -15414,80 +15042,6 @@
    "price": {
     "input": 0.8,
     "output": 3.2
-   }
-  },
-  {
-   "id": "pareto",
-   "name": "Pareto",
-   "family": "Pareto",
-   "vendor": "other",
-   "efforts": [],
-   "images": true,
-   "context_tokens": 262144,
-   "max_tokens": 131072,
-   "routes": {
-    "openrouter": {
-     "model": "unbiased/pareto",
-     "protocol": "chat_completions"
-    }
-   }
-  },
-  {
-   "id": "pareto-26.9",
-   "name": "Pareto 26.9",
-   "family": "Pareto",
-   "vendor": "other",
-   "efforts": [],
-   "images": true,
-   "context_tokens": 262144,
-   "max_tokens": 131072,
-   "routes": {
-    "openrouter": {
-     "model": "unbiased/pareto-26.9",
-     "protocol": "chat_completions"
-    }
-   },
-   "price": {
-    "input": 2.5,
-    "output": 7.5,
-    "cache_read": 0.25
-   }
-  },
-  {
-   "id": "pareto-26.10",
-   "name": "Pareto 26.10",
-   "family": "Pareto",
-   "vendor": "other",
-   "efforts": [],
-   "images": true,
-   "context_tokens": 1048576,
-   "max_tokens": 131072,
-   "routes": {
-    "openrouter": {
-     "model": "unbiased/pareto-26.10",
-     "protocol": "chat_completions"
-    }
-   },
-   "price": {
-    "input": 0.8,
-    "output": 3.2,
-    "cache_read": 0.03
-   }
-  },
-  {
-   "id": "pareto-26.10-preview",
-   "name": "Pareto 26.10 Preview",
-   "family": "Pareto",
-   "vendor": "other",
-   "efforts": [],
-   "images": true,
-   "context_tokens": 1048576,
-   "max_tokens": 131072,
-   "routes": {
-    "openrouter": {
-     "model": "unbiased/pareto-26.10-preview",
-     "protocol": "chat_completions"
-    }
    }
   },
   {
@@ -15759,13 +15313,9 @@
     "high"
    ],
    "images": true,
-   "context_tokens": 262144,
-   "max_tokens": 32768,
+   "context_tokens": 256000,
+   "max_tokens": 32000,
    "routes": {
-    "openrouter": {
-     "model": "bytedance-seed/seed-1.6",
-     "protocol": "chat_completions"
-    },
     "vercel-ai-gateway": {
      "model": "bytedance/seed-1.6",
      "protocol": "anthropic"
@@ -15773,49 +15323,17 @@
    },
    "price": {
     "input": 0.25,
-    "output": 2
+    "output": 2,
+    "cache_read": 0.05
    },
    "price_tiers": [
     {
      "input": 0.5,
      "output": 4,
+     "cache_read": 0.05,
      "tier": {
       "type": "context",
-      "size": 128000
-     }
-    }
-   ]
-  },
-  {
-   "id": "seed-1.6-flash",
-   "name": "Seed 1.6 Flash",
-   "family": "Seed Flash",
-   "vendor": "other",
-   "efforts": [
-    "low",
-    "medium",
-    "high"
-   ],
-   "images": true,
-   "context_tokens": 262144,
-   "max_tokens": 32768,
-   "routes": {
-    "openrouter": {
-     "model": "bytedance-seed/seed-1.6-flash",
-     "protocol": "chat_completions"
-    }
-   },
-   "price": {
-    "input": 0.075,
-    "output": 0.3
-   },
-   "price_tiers": [
-    {
-     "input": 0.1,
-     "output": 0.8,
-     "tier": {
-      "type": "context",
-      "size": 128000
+      "size": 128001
      }
     }
    ]
@@ -15853,40 +15371,6 @@
      "tier": {
       "type": "context",
       "size": 128001
-     }
-    }
-   ]
-  },
-  {
-   "id": "seed-2.0-code",
-   "name": "Seed 2.0 Code",
-   "family": "Seed Code",
-   "vendor": "other",
-   "efforts": [
-    "low",
-    "medium",
-    "high"
-   ],
-   "images": true,
-   "context_tokens": 262144,
-   "max_tokens": 131072,
-   "routes": {
-    "openrouter": {
-     "model": "bytedance-seed/seed-2.0-code",
-     "protocol": "chat_completions"
-    }
-   },
-   "price": {
-    "input": 0.5,
-    "output": 3
-   },
-   "price_tiers": [
-    {
-     "input": 1,
-     "output": 6,
-     "tier": {
-      "type": "context",
-      "size": 128000
      }
     }
    ]
@@ -16018,27 +15502,6 @@
    }
   },
   {
-   "id": "solar-pro-3",
-   "name": "Solar Pro 3",
-   "family": "Solar Pro",
-   "vendor": "other",
-   "efforts": [
-    "minimal",
-    "low",
-    "medium",
-    "high"
-   ],
-   "images": false,
-   "context_tokens": 131072,
-   "max_tokens": 117964,
-   "routes": {
-    "openrouter": {
-     "model": "upstage/solar-pro-3",
-     "protocol": "chat_completions"
-    }
-   }
-  },
-  {
    "id": "solar-pro4",
    "name": "Solar Pro 4",
    "family": "Solar Pro",
@@ -16127,12 +15590,8 @@
    ],
    "images": false,
    "context_tokens": 262144,
-   "max_tokens": 65536,
+   "max_tokens": 256000,
    "routes": {
-    "openrouter": {
-     "model": "stepfun/step-3.5-flash",
-     "protocol": "chat_completions"
-    },
     "huggingface": {
      "model": "stepfun-ai/Step-3.5-Flash",
      "protocol": "chat_completions"

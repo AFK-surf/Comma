@@ -136,14 +136,27 @@ defmodule SalixAgent.SessionActivity do
       (is_map(funding) && bounded_text(funding["workspace_id"])) ||
         bounded_text(value(session, "workspace_id"))
 
+    billing_account_id =
+      (is_map(funding) && bounded_text(funding["billing_account_id"])) ||
+        bounded_text(value(session, "billing_account_id"))
+
+    settlement =
+      (is_map(funding) && normalized_settlement(funding["settlement"])) ||
+        normalized_settlement(value(session, "settlement"))
+
     %{
       "exhaustion_scope" => scope,
-      "workspace_id" => workspace_id
+      "workspace_id" => workspace_id,
+      "billing_account_id" => billing_account_id,
+      "settlement" => settlement
     }
     |> compact_detail()
   end
 
   defp issue_detail(_issue, _session), do: nil
+
+  defp normalized_settlement(value) when value in ["deduct", "record", "default"], do: value
+  defp normalized_settlement(_value), do: nil
 
   defp bounded_text(value) when is_binary(value) and byte_size(value) <= 200 do
     value = String.trim(value)

@@ -58,7 +58,7 @@ struct ConversationComposer: View {
                         .padding(.leading, 52)
                 }
                 .animation(CommaMotion.composerExpand, value: expanded)
-                if let taskActions, let task = store.taskSummary(id: pane.taskID ?? "") {
+                if let taskActions, let task = store.ownTaskSummary(for: pane) {
                     TaskDockMenu(store: store, task: task, actions: taskActions)
                 }
             }

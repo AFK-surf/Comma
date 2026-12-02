@@ -48,10 +48,15 @@ defmodule SalixWeb.StationLLMTest do
   defmodule Socket do
     use WebSockex
 
-    def start(token, owner) do
+    # `hold_profiles`: its profiles are told to `owner` and left unanswered, for
+    # the test to answer (`{:send, response}`).
+    def start(token, owner, opts \\ []) do
       url = String.replace(SalixWeb.Application.base_url(), "http://", "ws://")
 
-      WebSockex.start(url <> "/v1/connect?name=Coding", __MODULE__, owner,
+      WebSockex.start(
+        url <> "/v1/connect?name=Coding",
+        __MODULE__,
+        {owner, opts[:hold_profiles] == true},
         extra_headers: [
           {"authorization", "Bearer " <> token},
           {"x-salix-credential-kind", "workload"}
@@ -59,12 +64,17 @@ defmodule SalixWeb.StationLLMTest do
       )
     end
 
-    def handle_frame({:text, raw}, owner) do
+    def handle_frame({:text, raw}, {owner, hold?} = state) do
       frame = Jason.decode!(raw)
 
       case frame do
         %{"type" => "heartbeat"} ->
-          {:reply, {:text, Jason.encode!(%{"type" => "heartbeat"})}, owner}
+          {:reply, {:text, Jason.encode!(%{"type" => "heartbeat"})}, state}
+
+        %{"type" => "request", "id" => id, "method" => "station_profiles", "params" => params}
+        when hold? ->
+          send(owner, {:coding_profiles_held, id, params["profiles"]})
+          {:ok, state}
 
         %{"type" => "request", "id" => id, "method" => "station_profiles", "params" => params} ->
           send(owner, {:coding_profiles, params["profiles"]})
@@ -72,7 +82,7 @@ defmodule SalixWeb.StationLLMTest do
           {:reply,
            {:text,
             Jason.encode!(%{"type" => "response", "id" => id, "result" => %{"received" => true}})},
-           owner}
+           state}
 
         %{"type" => "request", "id" => id, "method" => method} ->
           send(owner, {:coding_command, method})
@@ -80,18 +90,18 @@ defmodule SalixWeb.StationLLMTest do
           {:reply,
            {:text,
             Jason.encode!(%{"type" => "response", "id" => id, "result" => %{"received" => true}})},
-           owner}
+           state}
 
         %{"type" => type, "id" => id} when type in ["response", "error"] ->
           send(owner, {:coding_answer, id, frame})
-          {:ok, owner}
+          {:ok, state}
 
         _ ->
-          {:ok, owner}
+          {:ok, state}
       end
     end
 
-    def handle_info({:send, frame}, owner), do: {:reply, {:text, Jason.encode!(frame)}, owner}
+    def handle_info({:send, frame}, state), do: {:reply, {:text, Jason.encode!(frame)}, state}
   end
 
   defmodule GitHub do
@@ -262,6 +272,72 @@ defmodule SalixWeb.StationLLMTest do
 
     assert ask(platform["profile"]["key"], %{"input" => []}).status == 200
     assert_received {:provider, _, _, _}
+  end
+
+  test "a starting sandbox is marked ready only once its station has answered its profiles", %{
+    connection: connection
+  } do
+    {socket, state} = starting_sandbox!(connection)
+
+    # Its station has this generation's profiles on their way: the Workload
+    # still starts, so its station is given nothing of its Task yet
+    # (`SalixWeb.StationTasks`).
+    settle_receive({:coding_profiles_held, id, [_ | _]})
+    assert state.() == "starting"
+
+    send(socket, {:send, %{"type" => "response", "id" => id, "result" => %{"received" => true}}})
+    settle()
+    assert state.() == "ready"
+  end
+
+  test "a starting sandbox's profiles its station did not take are sent again before it is marked ready",
+       %{connection: connection} do
+    {socket, state} = starting_sandbox!(connection)
+
+    settle_receive({:coding_profiles_held, first, [_ | _]})
+    refused = %{"type" => "error", "id" => first, "error" => "station_profiles: busy"}
+    send(socket, {:send, refused})
+
+    # Sent again: the Workload waits for them, still starting.
+    settle_receive({:coding_profiles_held, again, [_ | _]})
+    assert again != first
+    assert state.() == "starting"
+
+    taken = %{"type" => "response", "id" => again, "result" => %{"received" => true}}
+    send(socket, {:send, taken})
+    settle()
+    assert state.() == "ready"
+  end
+
+  # A coding sandbox's Workload, starting, and its station connected with its
+  # profiles held (`Socket`); with a reader of the Workload's state.
+  defp starting_sandbox!(connection) do
+    {selected, _share} = account(connection.tenant_id, "selected")
+
+    {:ok, workload} =
+      SalixStore.CodingSandboxes.create(%{
+        tenant_id: connection.tenant_id,
+        group_id: connection.group_id,
+        conversation_id: "coding-" <> SystemsRuntime.Proc.uuid(),
+        workspace: "comma:" <> connection.group_id,
+        repo: %{"owner" => "acme", "name" => "api"},
+        account_id: selected
+      })
+
+    {:ok, workload} =
+      SalixStore.CodingSandboxes.update(workload.id, fn w ->
+        {:ok, Map.put(w.spec, "invited", true)}
+      end)
+
+    on_exit(fn -> delete_workload(workload) end)
+    state = fn -> SalixStore.Repo.get!(SalixStore.Compute.Workload, workload.id).spec["state"] end
+
+    {:ok, token} =
+      SalixStore.Compute.WorkloadCredential.issue_connect(workload.id, workload.generation)
+
+    {:ok, socket} = Socket.start(token, self(), hold_profiles: true)
+    on_exit(fn -> if Process.alive?(socket), do: Process.exit(socket, :kill) end)
+    {socket, state}
   end
 
   defmodule Station do

@@ -82,6 +82,12 @@ internal class PeopleTab(private val settings: SettingsHost, val store: Workspac
         if (host.pages().size > 1) host.popToRoot() else root?.scrollToTop()
     }
 
+    /** Opens [personId] in the People tab stack (from an Inbox people-joined notice). */
+    fun openPerson(personId: String) {
+        host.popToRoot()
+        root?.openPerson(personId)
+    }
+
     override fun open(page: SettingsPage) {
         inset(page)
         host.push(page)
@@ -99,6 +105,9 @@ internal class PeopleTab(private val settings: SettingsHost, val store: Workspac
     override fun onRender(page: SettingsPage, render: () -> Unit) = host.onRender(page, render)
 
     override fun openTask(id: String) = store.openTask(id)
+
+    /** Opens a hosted Task (in the workspace home Group or an isolated Collaborative Task Group). */
+    fun openTask(id: String, group: String?) = store.openTask(id, group)
 
     /** Opens a Collaborative Task another person hosts, through the host's Group. */
     fun openMemberTask(id: String, group: String) = store.openTask(id, group)

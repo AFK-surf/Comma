@@ -22,6 +22,8 @@ defmodule CommaWeb.TrustedPrincipal do
   The wire form of a principal is `kind|part|…`, as the runtime encodes it.
   """
 
+  alias SalixStore.PrincipalRef
+
   @type t ::
           {:provider_user, binary, binary}
           | {:comma_user, binary}
@@ -41,14 +43,7 @@ defmodule CommaWeb.TrustedPrincipal do
 
     cond do
       is_map(ref) ->
-        connect = ref |> value("connect_id") |> text()
-        subject = ref |> value("subject_id") |> text()
-
-        cond do
-          connect != "" and subject != "" -> {:provider_user, connect, subject}
-          subject != "" -> {:comma_user, subject}
-          true -> nil
-        end
+        PrincipalRef.from_origin(trusted_origin, ref)
 
       # A schedule fire or a Loop: its principal was sealed onto the delivery
       # when it was created. Nothing at fire time knows who asked.

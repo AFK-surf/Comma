@@ -822,12 +822,17 @@ defmodule SalixIM.ControlCommand do
   # missing relevance gate makes unsafe.
   defp reply_call(metadata, text) do
     case trim(metadata["provider"]) do
-      "slack" -> slack_reply(metadata, text)
-      "feishu" -> feishu_reply(metadata, text)
-      "qq" -> qq_reply(metadata, text)
-      "lark" -> lark_reply(metadata, text)
-      "internal" -> internal_reply(metadata, text)
-      _ -> :unsupported
+      "internal" ->
+        internal_reply(metadata, text)
+
+      provider when provider in ["slack", "feishu", "qq", "lark"] ->
+        case SalixIM.ProviderReply.build_call(metadata, text, mode: :control_command) do
+          {:ok, provider, api, params} -> {:ok, provider, api, params}
+          {:error, _reason} -> :unsupported
+        end
+
+      _ ->
+        :unsupported
     end
   end
 
@@ -839,139 +844,6 @@ defmodule SalixIM.ControlCommand do
        "content" => [%{"type" => "text", "text" => text}],
        "delivery_filter" => %{"participant_ids" => []}
      }}
-  end
-
-  defp slack_reply(metadata, text) do
-    channel = trim(metadata["channel_id"])
-
-    if channel == "" do
-      :unsupported
-    else
-      params =
-        %{"channel" => channel, "text" => slack_escape(text)}
-        |> put_present("thread_ts", metadata["thread_ts"])
-
-      {:ok, "slack", "slack.post_message", params}
-    end
-  end
-
-  # `cat` puts file bytes Salix did not compose into a Slack message, and every
-  # Slack ping primitive (`<!channel>`, `<!here>`, `<@U…>`) is `<`-delimited —
-  # so a file containing one would make the bot mass-notify the channel. Slack
-  # escapes exactly these three entities and renders them back, so escaping the
-  # WHOLE reply here costs nothing on the composed commands and leaves no
-  # second path for a future one to forget. Feishu needs no counterpart: its
-  # provider already XML-escapes outbound text before splicing `<at>` tags in.
-  #
-  # `&` FIRST: escaping it after `<` would turn `&lt;` back into `&amp;lt;`.
-  defp slack_escape(text) do
-    text
-    |> String.replace("&", "&amp;")
-    |> String.replace("<", "&lt;")
-    |> String.replace(">", "&gt;")
-  end
-
-  # A reply to the source message keeps the answer beside the request; in a
-  # group it goes into that message's thread, as the Router's own answers do.
-  # Sent as literal text: `cat` echoes file bytes, and Markdown would turn
-  # them into links and mentions. A tap on the bot's menu in a private chat
-  # (`lark.bot_menu`) names no chat or message: the answer goes to the person.
-  defp lark_reply(metadata, text) do
-    case trim(metadata["chat_id"]) do
-      "" ->
-        case direct_sender(metadata) do
-          "" ->
-            :unsupported
-
-          sender ->
-            {:ok, "lark", "lark.send_message",
-             %{
-               "user_id" => sender,
-               "user_id_type" => "open_id",
-               "text" => text,
-               "format" => "text"
-             }}
-        end
-
-      chat_id ->
-        params = %{"chat_id" => chat_id, "text" => text, "format" => "text"}
-
-        case trim(metadata["message_id"]) do
-          "" ->
-            {:ok, "lark", "lark.send_message", params}
-
-          message_id ->
-            {:ok, "lark", "lark.send_message",
-             Map.merge(params, %{
-               "reply_to" => message_id,
-               "reply_in_thread" => trim(metadata["chat_type"]) != "p2p"
-             })}
-        end
-    end
-  end
-
-  # Sent as literal text: `cat` echoes file bytes, and QQ Markdown would turn
-  # them into links and images.
-  defp qq_reply(metadata, text) do
-    case trim(metadata["chat_id"]) do
-      "" ->
-        :unsupported
-
-      chat_id ->
-        {:ok, "qq", "qq.send_message",
-         %{"chat_id" => chat_id, "text" => text, "format" => "text"}}
-    end
-  end
-
-  # Replying to the source message keeps the answer attached to the request in
-  # Feishu's UI. `reply_in_thread` follows the SAME rule as every other Feishu
-  # reply in the repo (`SalixIM.ConversationDelivery`, the meeting bindings,
-  # both tool manuals): it keys off CHAT TYPE, not off whether this particular
-  # message already sits in a thread. A top-level group @mention is meant to
-  # open a topic, so that later replies continue without another mention —
-  # keying off thread presence would answer it flat and leave the command the
-  # only Router reply in the group that opens no thread. `chat_id` rides along
-  # so `Feishu.maybe_record_thread_participation/3` can mark the topic.
-  defp feishu_reply(metadata, text) do
-    message_id = trim(metadata["message_id"])
-    chat_id = trim(metadata["chat_id"])
-    group? = trim(metadata["chat_type"]) == "group"
-
-    cond do
-      message_id != "" ->
-        params =
-          %{"message_id" => message_id, "text" => text, "reply_in_thread" => group?}
-          |> put_present("chat_id", chat_id)
-          |> put_present("chat_type", metadata["chat_type"])
-
-        params =
-          if group?,
-            do: put_present(params, "thread_id", metadata["message_thread_id"]),
-            else: params
-
-        {:ok, "feishu", "feishu.reply_text", params}
-
-      chat_id != "" ->
-        {:ok, "feishu", "feishu.send_text",
-         %{"receive_id" => chat_id, "receive_id_type" => "chat_id", "text" => text}}
-
-      # A tap on the bot's menu in a private chat (`feishu.bot_menu`) names no
-      # chat or message: the answer goes to the person.
-      direct_sender(metadata) != "" ->
-        {:ok, "feishu", "feishu.send_text",
-         %{
-           "receive_id" => direct_sender(metadata),
-           "receive_id_type" => "open_id",
-           "text" => text
-         }}
-
-      true ->
-        :unsupported
-    end
-  end
-
-  defp direct_sender(metadata) do
-    if trim(metadata["chat_type"]) == "p2p", do: trim(metadata["sender_open_id"]), else: ""
   end
 
   # ---- routing ----
@@ -1116,15 +988,6 @@ defmodule SalixIM.ControlCommand do
   defp describe(reason) when is_atom(reason) and not is_nil(reason), do: to_string(reason)
   defp describe({reason, _detail}) when is_atom(reason), do: to_string(reason)
   defp describe(_reason), do: "unavailable"
-
-  defp put_present(params, _key, nil), do: params
-
-  defp put_present(params, key, value) do
-    case trim(value) do
-      "" -> params
-      trimmed -> Map.put(params, key, trimmed)
-    end
-  end
 
   defp blank_default(value, fallback) do
     case trim(value) do

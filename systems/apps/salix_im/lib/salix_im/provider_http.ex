@@ -94,6 +94,7 @@ defmodule SalixIM.ProviderHTTP do
             "bot_events" => [
               "app_mention",
               "channel_created",
+              "channel_id_changed",
               "member_joined_channel",
               "member_left_channel",
               "message_metadata_deleted",
@@ -586,6 +587,12 @@ defmodule SalixIM.ProviderHTTP do
              slack_ingress_stage("im_ingress_mirror", fn ->
                SlackMessageMirror.observe(connect, envelope)
              end),
+           :ok <-
+             SalixIM.ChatPresence.Slack.observe_event(
+               connect,
+               envelope,
+               slack_envelope_event_time_ms(envelope) * 1_000
+             ),
            {:ok, status} <- consume_slack_event(connect, envelope) do
         slack_event_status_result(status)
       else
@@ -1504,9 +1511,15 @@ defmodule SalixIM.ProviderHTTP do
 
   def handle_telegram_update(connect, update, opts \\ [])
       when is_map(connect) and is_map(update) do
-    case SalixIM.TelegramInteractions.handle_update(connect, update) do
-      :unhandled -> handle_telegram_message(connect, update, opts)
-      {:handled, result} -> result
+    case update do
+      %{"my_chat_member" => %{} = event} ->
+        SalixIM.ChatPresence.Observed.telegram_membership(connect, event, update["update_id"])
+
+      _ ->
+        case SalixIM.TelegramInteractions.handle_update(connect, update) do
+          :unhandled -> handle_telegram_message(connect, update, opts)
+          {:handled, result} -> result
+        end
     end
   end
 
@@ -1514,7 +1527,7 @@ defmodule SalixIM.ProviderHTTP do
     with :ok <- ensure_active_provider_connect(connect, "telegram"),
          {:ok, message} <- telegram_update_message(update),
          :ok <- ensure_managed_telegram_peer(connect, message),
-         :ok <- ensure_allowed_telegram_chat(connect, message),
+         :ok <- ensure_allowed_telegram_chat(connect, message, update["update_id"]),
          event_id <- trim(update["update_id"]),
          {:ok, status} <-
            with_event_receipt(
@@ -1524,6 +1537,12 @@ defmodule SalixIM.ProviderHTTP do
              &ProviderReceipts.delete_telegram/2,
              fn ->
                with :ok <- upsert_telegram_observed(connect, message),
+                    :ok <-
+                      SalixIM.ChatPresence.Observed.telegram_message(
+                        connect,
+                        message,
+                        update["update_id"]
+                      ),
                     false <- telegram_service_message?(message) && {:ok, :ignored},
                     metadata =
                       telegram_message_metadata(connect, update, message)
@@ -1537,6 +1556,7 @@ defmodule SalixIM.ProviderHTTP do
                         trusted_source_text: telegram_message_text(message),
                         attachments: SalixIM.TelegramFiles.attachments(connect, message)
                       ) do
+                 maybe_triage_telegram(connect, update, message)
                  {:ok, :queued}
                end
              end
@@ -1568,6 +1588,17 @@ defmodule SalixIM.ProviderHTTP do
 
   defp telegram_service_message?(message),
     do: Enum.any?(@telegram_service_message_keys, &Map.has_key?(message, &1))
+
+  # A group message that did not address the bot reached the Router as
+  # context only; a watched chat also gives it to group triage
+  # (`SalixIM.GroupTriage`), which may answer it.
+  # Only a new message: an edit is not a new question.
+  defp maybe_triage_telegram(connect, update, message) do
+    if is_map(update["message"]) and not telegram_addressed_to_bot?(connect, message),
+      do: SalixIM.GroupTriage.Telegram.observe_telegram(connect, message)
+
+    :ok
+  end
 
   defp enqueue_telegram_message(connect, content, metadata, source_id, opts) do
     case SalixIM.TelegramTaskTopics.append(connect, content, metadata, source_id, opts) do
@@ -1866,7 +1897,8 @@ defmodule SalixIM.ProviderHTTP do
         # Feishu callback goes through. A card press carries no message id, so
         # it must be taken before the message path.
         cond do
-          trim(get_in(envelope, ["header", "event_type"])) == "im.chat.member.bot.deleted_v1" ->
+          trim(get_in(envelope, ["header", "event_type"])) in SalixIM.ChatPresence.LarkSuite.leave_events() ->
+            SalixIM.ChatPresence.LarkSuite.observe_event(connect, envelope)
             {:ok, %{ok: true, status: "bot_left_chat"}}
 
           not feishu_from_owner?(connect, envelope) ->
@@ -1965,6 +1997,8 @@ defmodule SalixIM.ProviderHTTP do
   # The bot was added to a group chat: the Router may introduce itself there,
   # as a Lark connect's does (`SalixIM.LarkChatJoin`).
   defp dispatch_feishu_chat_join(connect, envelope) do
+    SalixIM.ChatPresence.LarkSuite.observe_event(connect, envelope)
+
     case SalixIM.LarkChatJoin.enqueue("feishu", connect, envelope) do
       {:ok, :queued} -> {:ok, %{ok: true, status: "queued"}}
       {:ignored, reason} -> {:error, {:ignored, reason}}
@@ -4077,7 +4111,7 @@ defmodule SalixIM.ProviderHTTP do
   # A message from a chat the connect does not serve never reaches the Router.
   # A group or channel is noted so an admin can allow it; a stranger's private
   # chat leaves nothing behind.
-  defp ensure_allowed_telegram_chat(connect, message) do
+  defp ensure_allowed_telegram_chat(connect, message, update_id) do
     chat = message["chat"] || %{}
 
     cond do
@@ -4096,6 +4130,9 @@ defmodule SalixIM.ProviderHTTP do
             "username" => trim(chat["username"]),
             "last_message_at" => message["date"]
           })
+
+        if message["migrate_to_chat_id"] || message["migrate_from_chat_id"],
+          do: SalixIM.ChatPresence.Observed.telegram_message(connect, message, update_id)
 
         {:error, :ignored}
     end
@@ -4321,7 +4358,7 @@ defmodule SalixIM.ProviderHTTP do
 
       LarkSuiteAddressee.directed_elsewhere?(connect, message) ->
         unless feishu_thread_owned?(connect, message, sender) do
-          SalixIM.LarkSuiteTriage.observe_ambient("feishu", connect, message, sender)
+          SalixIM.GroupTriage.LarkSuite.observe_ambient("feishu", connect, message, sender)
         end
 
         if trim(connect["bot_open_id"]) == "" do
@@ -4340,8 +4377,8 @@ defmodule SalixIM.ProviderHTTP do
               :ok
             else
               # Not for the Router, but maybe for the Group's triage
-              # (`SalixIM.LarkSuiteTriage`); the callback answer is unchanged.
-              SalixIM.LarkSuiteTriage.observe_ambient("feishu", connect, message, sender)
+              # (`SalixIM.GroupTriage`); the callback answer is unchanged.
+              SalixIM.GroupTriage.LarkSuite.observe_ambient("feishu", connect, message, sender)
               {:ignored, reason}
             end
         end

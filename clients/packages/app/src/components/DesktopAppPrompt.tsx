@@ -45,7 +45,10 @@ function publish(next: typeof prompt) {
 
 function subscribe(listener: () => void) {
   listeners.add(listener);
-  return () => listeners.delete(listener);
+  return () => {
+    listeners.delete(listener);
+    if (listeners.size === 0) prompt = undefined;
+  };
 }
 
 const read = () => prompt;

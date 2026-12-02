@@ -136,6 +136,7 @@ defmodule SalixIM.Provider.Lark.Registration do
                      "im.message.recalled_v1",
                      "im.chat.member.bot.added_v1",
                      "im.chat.member.bot.deleted_v1",
+                     "im.chat.disbanded_v1",
                      "vc.bot.meeting_invited_v1",
                      "vc.bot.meeting_ended_v1"
                    ]

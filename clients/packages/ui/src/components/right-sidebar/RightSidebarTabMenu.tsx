@@ -72,7 +72,7 @@ export function RightSidebarTabMenu({
 
   return (
     <MenuPopover
-      className="min-w-52 motion-reduce:animate-none"
+      className="comma-native-surface-popover min-w-52 motion-reduce:animate-none"
       crossOffset={pointerOffsets?.crossOffset ?? 0}
       dismissControlledNonModalOnInteractOutside
       isNonModal

@@ -83,11 +83,15 @@ defmodule SalixIM.RouterConversationInput do
     end
   end
 
-  @spec append_user_message(String.t(), map()) :: {:ok, map()} | {:error, term()}
-  def append_user_message(group_id, attrs) when is_map(attrs) do
+  @spec append_user_message(String.t(), map(), keyword()) :: {:ok, map()} | {:error, term()}
+  def append_user_message(group_id, attrs, opts \\ []) when is_map(attrs) do
     SalixStore.ReadScope.run(fn ->
       with {:ok, conversation} <- ensure(group_id) do
-        attrs = stringify(attrs)
+        attrs =
+          attrs
+          |> stringify()
+          |> Map.put(:comma_owner_interaction, opts[:comma_owner_interaction] == true)
+
         command_text = command_text(attrs["content"])
         command? = ControlCommand.parse(command_text) != :none
 

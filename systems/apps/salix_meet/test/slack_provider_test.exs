@@ -1297,6 +1297,41 @@ defmodule SalixMeet.SlackProviderTest do
     assert meeting_ids() == [meeting_id]
   end
 
+  test "Slack provider strips trailing sentence punctuation from Google Meet URLs with query parameters",
+       %{tenant_id: tenant_id, group_id: group_id} do
+    connect =
+      seed_slack_connect(group_id, %{
+        "tenant_id" => tenant_id,
+        "connect_id" => "slack-meeting-punct",
+        "app_id" => "A-meeting",
+        "signing_secret" => "slack-secret",
+        "workspace_id" => "T-meeting",
+        "bot_token" => "xoxb-meeting",
+        "oauth_completed_at" => 1
+      })
+
+    envelope =
+      slack_envelope(
+        "Ev-meeting-punct",
+        "please join https://meet.google.com/abc-defg-hij?authuser=0."
+      )
+
+    raw = Jason.encode!(envelope)
+
+    assert {:ok, :accepted} =
+             SalixIM.ProviderHTTP.handle_slack_event(
+               connect,
+               envelope,
+               sign_slack_body(raw, "slack-secret"),
+               raw
+             )
+
+    assert eventually(fn -> length(meeting_ids()) == 1 end)
+    [meeting_id] = meeting_ids()
+    assert [%{"id" => ^meeting_id, "state" => join_state}] = RuntimeDriver.calls()
+    assert join_state["meet_url"] == "https://meet.google.com/abc-defg-hij?authuser=0"
+  end
+
   test "Slack provider requires explicit current-message join intent before parsing Meet URLs",
        %{tenant_id: tenant_id, group_id: group_id} do
     connect =

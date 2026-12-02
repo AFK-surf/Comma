@@ -25,6 +25,7 @@ defmodule CommaWeb.ProactiveEvidence do
   @limit 3
   @web_limit 2
   @thread_tail 3
+  @channel_after_tail 5
   @thread_participants_limit 6
   @text_bytes 200
   @web_title_chars 160
@@ -47,6 +48,7 @@ defmodule CommaWeb.ProactiveEvidence do
   @token_segment_re ~r/\/(?:[a-f0-9]{24,}|(?=[A-Za-z0-9_-]*[A-Z])(?=[A-Za-z0-9_-]*[0-9])[A-Za-z0-9_-]{24,})(?:\/|$)/
   @asset_ext_re ~r/\.(png|jpe?g|gif|webp|svg|ico|css|js|woff2?|ttf|eot|pdf|zip|tar|gz|mp4|mov|mp3|wav)$/i
   @https_url_re ~r/https:\/\/[^\s<>\]\)"'）】，。；、|]+/u
+  @trailing_url_punct ~r/[.,;:!?)\]\}'"]+$/
 
   @doc "Public HTTPS content URLs found in `text`, normalized and filtered by `sanitize_public_fetch_url/1`."
   def external_urls(text) when is_binary(text) do
@@ -65,7 +67,7 @@ defmodule CommaWeb.ProactiveEvidence do
   def external_urls(_text), do: []
 
   defp clean_url(url) do
-    String.trim_trailing(url, ".,;:!?)]}'\"")
+    Regex.replace(@trailing_url_punct, url, "")
   end
 
   @doc """
@@ -403,14 +405,26 @@ defmodule CommaWeb.ProactiveEvidence do
   defp summarize({:channel_after, owner, %{} = ctx}, %{"ok" => true, "messages" => messages})
        when is_list(messages) do
     after_it = Enum.reverse(messages)
+    owner = owner || Map.get(ctx, :user_id)
+    first_raw = Enum.take(after_it, @channel_after_tail)
+    owner_replied? = owner_spoke?(after_it, owner)
+
+    owner_reply =
+      if owner_replied? and not owner_has_text_in?(first_raw, owner) do
+        case find_owner_reply(after_it, first_raw, owner) do
+          nil -> nil
+          msg -> brief(msg, ctx)
+        end
+      end
 
     %{
       "kind" => "slack_channel_after",
       "window_seconds" => @channel_window,
       "messages" => length(after_it),
-      "owner_replied" => owner_spoke?(after_it, owner),
-      "first" => after_it |> Enum.take(@thread_tail) |> Enum.map(&brief(&1, ctx))
+      "owner_replied" => owner_replied?,
+      "first" => Enum.map(first_raw, &brief(&1, ctx))
     }
+    |> maybe_put("owner_reply", owner_reply)
     |> maybe_put_channel(resolve_channel_name(ctx))
   end
 
@@ -457,6 +471,31 @@ defmodule CommaWeb.ProactiveEvidence do
   defp owner_spoke?(_messages, nil), do: nil
   defp owner_spoke?(_messages, ""), do: nil
   defp owner_spoke?(messages, owner), do: Enum.any?(messages, &(&1["user"] == owner))
+
+  defp owner_has_text_in?(messages, owner) when is_binary(owner) and owner != "" do
+    Enum.any?(messages, fn msg ->
+      msg["user"] == owner and is_binary(msg["text"]) and String.trim(msg["text"]) != ""
+    end)
+  end
+
+  defp owner_has_text_in?(_messages, _owner), do: false
+
+  defp find_owner_reply(messages, first_raw, owner) when is_binary(owner) and owner != "" do
+    owner_msgs = Enum.filter(messages, &(&1["user"] == owner))
+
+    text_reply =
+      Enum.find(owner_msgs, fn msg ->
+        is_binary(msg["text"]) and String.trim(msg["text"]) != ""
+      end)
+
+    cond do
+      text_reply != nil -> text_reply
+      owner_spoke?(first_raw, owner) -> nil
+      true -> List.first(owner_msgs)
+    end
+  end
+
+  defp find_owner_reply(_messages, _first_raw, _owner), do: nil
 
   defp owner_in_thread(_messages, owner, _truncated?)
        when not is_binary(owner) or owner == "",
@@ -584,7 +623,11 @@ defmodule CommaWeb.ProactiveEvidence do
     text =
       raw_text
       |> Comma.ProviderDisplay.humanize_text(resolved_users, resolved_channels)
-      |> String.slice(0, @text_bytes)
+      |> String.trim()
+      |> case do
+        "" -> attachment_placeholder(message)
+        non_empty -> String.slice(non_empty, 0, @text_bytes)
+      end
 
     %{
       "from" => from,
@@ -592,6 +635,32 @@ defmodule CommaWeb.ProactiveEvidence do
       "text" => text
     }
   end
+
+  defp attachment_placeholder(message) when is_map(message) do
+    files = List.wrap(message["files"])
+    attachments = List.wrap(message["attachments"])
+
+    cond do
+      Enum.any?(files, &image_file?/1) or Enum.any?(attachments, &image_attachment?/1) ->
+        "[shared image]"
+
+      files != [] or attachments != [] ->
+        "[shared attachment]"
+
+      true ->
+        ""
+    end
+  end
+
+  defp attachment_placeholder(_message), do: ""
+
+  defp image_file?(%{"mimetype" => mime}) when is_binary(mime),
+    do: String.starts_with?(String.downcase(mime), "image/")
+
+  defp image_file?(_), do: false
+
+  defp image_attachment?(%{"image_url" => url}) when is_binary(url) and url != "", do: true
+  defp image_attachment?(_), do: false
 
   defp resolve_user_name(user_id, team_id, user_names)
        when is_binary(user_id) and user_id != "" do

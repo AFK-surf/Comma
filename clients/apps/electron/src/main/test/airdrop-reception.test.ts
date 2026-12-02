@@ -154,13 +154,12 @@ describe("AirDrop reception presentation", () => {
       { workspaceKind: "team", workspaceLabel: "Acme" },
     ]);
     expect(h.notchTransfer()).toMatchObject({
-      subtitle: "Adds to “Acme · Design review”",
+      subtitle: "Adds to “Design review” in Acme",
     });
     h.reception.fail(requestId, "workspace");
     expect(h.notchTransfer()).toMatchObject({
       phase: "failed",
-      subtitle:
-        "The destination workspace changed or is no longer available, so the files were not received.",
+      subtitle: "Workspace changed. Files not received.",
     });
   });
 

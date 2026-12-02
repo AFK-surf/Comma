@@ -32,6 +32,20 @@ defmodule SalixAgent.Loops.Capabilities do
       place of the Group's Cloud VM that `env.exec` reached. The Task of the
       Loop is the new Task's parent, and the Group's Router takes its result
       (`SalixIM.Provider.Internal`).
+    * the provider message reads whose manual marks them `"loop_read" => true`
+      (`SalixAgent.Tools.ImRouter.loop_read_tool_names/0`): the Feishu and
+      Lark history, thread, single-message and search reads. A call is
+      disclosed only when the Agent's own provider manual still lists that one
+      operation for it (role, Task scope, plugins, purpose), and it runs with
+      the Loop's sealed creator origin, so a signed-in `account` is the
+      creator's or none. Other provider operations, reads that stage files
+      included, stay out.
+
+  Every conversation or provider message read is admitted by the Loop's
+  read budget first (`SalixAgent.Loops.admit_im_read/2`). A tool reply is
+  one JSON value of at most 16 KiB encoded: a larger reply keeps a valid
+  UTF-8 prefix of its content that fits and gains `"truncated": true`
+  (`SalixAgent.ScriptRun.bounded_envelope/4`).
 
   Environment tools, SSH tools, `composio.execute`, and `web.http_request` are the Loop's hands on the
   outside world: a Loop can run a command on a connected device, tail or
@@ -49,6 +63,7 @@ defmodule SalixAgent.Loops.Capabilities do
   require Logger
 
   alias SalixAgent.{Loops, Principal, SessionToolDispatch, ToolDisclosure, Tools}
+  alias SalixAgent.Tools.ImRouter
   alias SalixAgent.Loops.{Reconciler, TaskOwner}
 
   # `arguments` was the exact-equality pin spinfoam applied per capability;
@@ -61,6 +76,7 @@ defmodule SalixAgent.Loops.Capabilities do
   @ack "loop.ack"
   @log "loop.log"
   @next_run "loop.next_run"
+  @store_builtins [@state_put, @state_get, @ack, @next_run]
   @builtin [@notify, @state_put, @state_get, @ack, @log, @next_run]
 
   # The external environment surface (`SalixAgent.Tools.Peers`): every tool
@@ -74,6 +90,9 @@ defmodule SalixAgent.Loops.Capabilities do
   # Generalized Dynamic Island / Live Activity controls so background Loops can
   # update live status directly without waking the LLM on every poll.
   @live_activity_tools ~w(live_activity.upsert live_activity.end live_activity.list)
+
+  @read_conversation "im_api.internal.read_conversation"
+  @internal_operations [@read_conversation, "im_api.internal.task.create"]
 
   @max_notify_bytes 8 * 1024
   @max_dedup_bytes 128
@@ -96,6 +115,14 @@ defmodule SalixAgent.Loops.Capabilities do
   @doc "The built-in capability names."
   @spec builtin() :: [String.t()]
   def builtin, do: @builtin
+
+  @doc false
+  @spec transient_store_error?(map() | nil) :: boolean()
+  def transient_store_error?(%{"capability" => capability, "message" => message})
+      when capability in @store_builtins and is_binary(message),
+      do: String.ends_with?(message, "unavailable: :unavailable")
+
+  def transient_store_error?(_other), do: false
 
   @doc "Every registry tool a Loop may call as a read."
   @spec read_tool_names() :: [String.t()]
@@ -144,7 +171,7 @@ defmodule SalixAgent.Loops.Capabilities do
           environment_tool_names() ++
           external_request_tool_names() ++
           live_activity_tool_names() ++
-          ["im_api.internal.read_conversation", "im_api.internal.task.create"]
+          @internal_operations ++ ImRouter.loop_read_tool_names()
       )
 
   @doc """
@@ -359,8 +386,48 @@ defmodule SalixAgent.Loops.Capabilities do
 
   defp execute(loop, tool_name, arguments, max_result_bytes) do
     with :ok <- check_tool_destination(tool_name, arguments),
-         :ok <- authorize_source(loop.loop_id, tool_name, arguments) do
+         :ok <- authorize_source(loop.loop_id, tool_name, arguments),
+         :ok <- admit_im_read(loop, tool_name) do
       execute_tool(loop, tool_name, arguments, max_result_bytes)
+    end
+  end
+
+  # Every conversation or provider message read a Loop makes counts against
+  # the Loop's read budget (`Loops.admit_im_read/2`) before it is dispatched,
+  # so a program that polls in a tight loop cannot spend its tenant's
+  # provider quota.
+  defp admit_im_read(loop, tool_name) do
+    if tool_name == @read_conversation or loop_read?(tool_name) do
+      case Loops.admit_im_read(loop.loop_id, loop.incarnation) do
+        :ok -> :ok
+        {:error, :rate_limited} -> {:error, "rate_limited"}
+        {:error, :budget_paused} -> {:error, "read budget exhausted; loop paused"}
+        {:error, :ended} -> {:error, "the loop ended at its end time"}
+        {:error, :stale_incarnation} -> {:error, "stale incarnation"}
+        {:error, reason} -> {:error, "read refused: #{inspect(reason)}"}
+      end
+    else
+      :ok
+    end
+  end
+
+  # Only an `im_api.*` name can be a provider read: other calls skip building
+  # the provider manuals.
+  defp loop_read?("im_api." <> _ = tool_name), do: tool_name in ImRouter.loop_read_tool_names()
+  defp loop_read?(_tool_name), do: false
+
+  # A provider read revoked while it ran (the Agent's role, Task scope,
+  # plugin or purpose no longer discloses it) returns nothing to the guest.
+  defp still_disclosed(loop, tool_name) do
+    if loop_read?(tool_name) do
+      disclosed = loop |> tool_ctx(tool_name) |> Map.get(:tool_disclosure, %{})
+      tools = disclosed["tools"] || []
+
+      if Enum.any?(tools, &(&1["name"] == tool_name and &1["callable"] != false)),
+        do: :ok,
+        else: {:error, "tool not available to this loop: " <> tool_name}
+    else
+      :ok
     end
   end
 
@@ -390,36 +457,31 @@ defmodule SalixAgent.Loops.Capabilities do
     case SessionToolDispatch.execute([call], ctx) do
       [result] ->
         content = to_string(result[:content] || result["content"] || "")
-        error? = result[:error] == true or result["error"] == true
-        content = if error?, do: content, else: project_result(loop, tool_name, content)
 
-        # A Loop owns no Session revision, so journal events the tool
-        # returned are dropped here, deliberately.
-        content =
-          cond do
-            tool_name != "decide" ->
-              bounded_content(content, max_result_bytes)
+        cond do
+          result[:error] == true or result["error"] == true ->
+            {:error, "tool failed: " <> String.slice(content, 0, 512)}
 
-            byte_size(
-              Jason.encode!(%{"tool" => tool_name, "error" => error?, "content" => content})
-            ) > max_result_bytes ->
-              Jason.encode!(%{"error" => %{"code" => "result_too_large"}})
+          # The Agent's disclosure no longer lists the tool (a revoked role,
+          # scope, plugin or purpose): the call did not run, and a guest
+          # cannot act on the help a model round gets in its place.
+          refused_guidance?(result, content) ->
+            {:error, "tool not available to this loop: " <> tool_name}
 
-            true ->
-              content
-          end
+          true ->
+            # A Loop owns no Session revision, so journal events the tool
+            # returned are dropped here, deliberately.
+            payload =
+              bounded_payload(
+                tool_name,
+                project_result(loop, tool_name, content),
+                max_result_bytes
+              )
 
-        payload = %{
-          "tool" => tool_name,
-          "error" => error?,
-          "content" => content
-        }
-
-        if error? do
-          {:error, "tool failed: " <> String.slice(content, 0, 512)}
-        else
-          # Revocation during a read must not return its result to a product Loop.
-          with :ok <- authorize_source(loop.loop_id, tool_name, arguments), do: {:ok, payload}
+            # Revocation during a read must not return its result to the guest.
+            with :ok <- authorize_source(loop.loop_id, tool_name, arguments),
+                 :ok <- still_disclosed(loop, tool_name),
+                 do: {:ok, payload}
         end
 
       other ->
@@ -431,43 +493,39 @@ defmodule SalixAgent.Loops.Capabilities do
     kind, value -> {:error, "tool #{kind}: #{inspect(value) |> String.slice(0, 256)}"}
   end
 
-  # Result bodies are bounded by spinfoam (16 KiB encoded); leave headroom
-  # for the envelope keys. The cut lands on a UTF-8 character boundary: a
-  # byte cut inside a multi-byte character makes the reply unencodable, and
-  # the Host encodes every reply before it reaches the guest.
-  defp bounded_content(content, max_result_bytes) do
-    budget = max(max_result_bytes - 256, 256)
+  defp refused_guidance?(result, content) do
+    reason =
+      result[:guidance_reason] ||
+        with true <- result[:status] == "guidance",
+             {:ok, %{"guidance_reason" => reason}} <- Jason.decode(content),
+             do: reason,
+             else: (_ -> nil)
 
-    if byte_size(content) <= budget do
-      content
-    else
-      kept = binary_part(content, 0, utf8_boundary(content, budget))
-      kept <> "\n…[truncated #{byte_size(content) - byte_size(kept)} bytes]"
-    end
+    reason in ["not_callable", "not_disclosed"]
   end
 
-  # The largest `n <= limit` such that the first `n` bytes of `content` do not
-  # end inside a multi-byte UTF-8 character. Content that was already invalid
-  # is left as it is beyond the last complete character at the cut.
-  defp utf8_boundary(content, limit) do
-    start = char_start(content, limit - 1, 3)
+  # spinfoam hands the guest one JSON value of at most 16 KiB. The bound is
+  # the whole encoded reply: tool text full of quotes or escapes grows when
+  # it is encoded again as the `content` string. A reply over it keeps a
+  # valid UTF-8 prefix of the content that fits and says
+  # `"truncated": true`; a reply that fits is unchanged. A typed decision is
+  # all or nothing: a cut decision is no decision.
+  defp bounded_payload("decide", content, max_result_bytes) do
+    payload = %{"tool" => "decide", "error" => false, "content" => content}
 
-    case binary_part(content, start, limit - start) do
-      <<_::utf8>> -> limit
-      _ -> start
-    end
+    if byte_size(Jason.encode!(payload)) > max_result_bytes,
+      do: %{payload | "content" => Jason.encode!(%{"error" => %{"code" => "result_too_large"}})},
+      else: payload
   end
 
-  # Walk back over at most `steps` continuation bytes (10xxxxxx) to the byte
-  # that starts the character containing byte `index`.
-  defp char_start(content, index, steps) when index > 0 and steps > 0 do
-    case :binary.at(content, index) do
-      byte when byte >= 0x80 and byte < 0xC0 -> char_start(content, index - 1, steps - 1)
-      _ -> index
-    end
+  defp bounded_payload(tool_name, content, max_result_bytes) do
+    SalixAgent.ScriptRun.bounded_envelope(
+      %{"tool" => tool_name, "error" => false},
+      "content",
+      content,
+      min(max_result_bytes, @default_result_bytes)
+    )
   end
-
-  defp char_start(_content, index, _steps), do: index
 
   defp tool_ctx(loop, tool_name) do
     origin = origin(loop)
@@ -507,7 +565,8 @@ defmodule SalixAgent.Loops.Capabilities do
         role,
         :internal,
         base,
-        SalixAgent.Tools.ImRouter.internal_task_disclosure_entries(base),
+        ImRouter.internal_task_disclosure_entries(base) ++
+          ImRouter.loop_read_disclosure_entries(base, tool_name),
         pinned_mcp_entries(loop, tool_name, base)
       )
     )

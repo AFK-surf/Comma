@@ -246,4 +246,346 @@ defmodule SalixLlm.AnthropicThinkingReplayTest do
       assert assistant["content"] == resp["content"]
     end
   end
+
+  describe "vertex thinking signature 400 recovery" do
+    @vertex_base "https://gateway.ai.cloudflare.com/v1/acct/gw/google-vertex-ai/v1/projects/p/locations/global"
+
+    defp sig_400_body do
+      JSON.encode!(%{
+        "type" => "error",
+        "error" => %{
+          "type" => "invalid_request_error",
+          "message" =>
+            "messages.1.content.0: Invalid `signature` in `thinking` block: Content before this block differs from when it was created."
+        }
+      })
+    end
+
+    defp sse_stream_reply(text, thinking_sig \\ "fresh-sig") do
+      [
+        ~s(data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}\n\n),
+        ~s(data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"fresh"}}\n\n),
+        ~s(data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"#{thinking_sig}"}}\n\n),
+        ~s(data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}\n\n),
+        ~s(data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"#{text}"}}\n\n),
+        ~s(data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}\n\n)
+      ]
+    end
+
+    defp fake_stream_transport(responses) do
+      {:ok, agent} = Agent.start_link(fn -> %{requests: [], responses: responses} end)
+
+      transport = fn url, opts ->
+        {status, chunks} =
+          Agent.get_and_update(agent, fn state ->
+            body = JSON.decode!(opts[:body])
+            [next | rest] = state.responses
+            {next, %{requests: state.requests ++ [{url, body}], responses: rest}}
+          end)
+
+        into = opts[:into]
+        resp = %Req.Response{status: status, headers: %{}, body: ""}
+
+        final_resp =
+          Enum.reduce(chunks, resp, fn chunk, acc ->
+            {:cont, {nil, next_resp}} = into.({:data, chunk}, {nil, acc})
+            next_resp
+          end)
+
+        {:ok, final_resp}
+      end
+
+      {agent, transport}
+    end
+
+    defp vertex_history do
+      [
+        %{id: 1, role: "system", content: "updated system prompt"},
+        %{id: 2, role: "user", content: "hello"},
+        %{
+          id: 3,
+          role: "assistant",
+          content: "calling tool",
+          tool_calls: [%{"id" => "t1", "name" => "echo", "args" => %{"text" => "hi"}}],
+          provider_meta: %{
+            "anthropic_thinking" => [
+              thinking_block("stale", "stale-sig"),
+              %{"type" => "redacted_thinking", "data" => "stale-enc"}
+            ],
+            "anthropic_thinking_model" => "claude-sonnet-5-5"
+          }
+        },
+        %{id: 4, role: "tool", tool_call_id: "t1", content: "ok"},
+        %{id: 5, role: "user", content: "continue"}
+      ]
+    end
+
+    test "Vertex AI streaming recovers once by stripping stale thinking and notifies boundary" do
+      {agent, transport} =
+        fake_stream_transport([
+          {400, [sig_400_body()]},
+          {200, sse_stream_reply("recovered answer")}
+        ])
+
+      test_pid = self()
+      deltas = Agent.start_link(fn -> [] end) |> elem(1)
+
+      opts = %{
+        "protocol" => "anthropic",
+        "model" => "claude-sonnet-5-5",
+        "base_url" => @vertex_base,
+        "api_key" => "cf-key",
+        "thinking" => %{"type" => "adaptive"},
+        "transport" => transport,
+        "on_thinking_replay_invalidated" => fn boundary ->
+          send(test_pid, {:invalidated, boundary})
+        end
+      }
+
+      assert {:final, "recovered answer", provider_meta, _trace} =
+               SalixLlm.Http.complete_stream(
+                 "anthropic",
+                 vertex_history(),
+                 [
+                   %{
+                     "name" => "echo",
+                     "description" => "echo",
+                     "input_schema" => %{"type" => "object"}
+                   }
+                 ],
+                 fn chunk -> Agent.update(deltas, &(&1 ++ [chunk])) end,
+                 opts
+               )
+
+      assert_received {:invalidated, 3}
+      assert Agent.get(deltas, & &1) == ["recovered answer"]
+
+      assert [%{"type" => "thinking", "signature" => "fresh-sig"}] =
+               provider_meta["anthropic_thinking"]
+
+      [{url1, body1}, {url2, body2}] = Agent.get(agent, & &1.requests)
+      assert url1 == url2
+      assert body1["system"] == body2["system"]
+      assert body1["tools"] == body2["tools"]
+
+      # First attempt carried replayed thinking + redacted_thinking; retry stripped both while keeping text/tool_use.
+      [_, asst1 | _] = body1["messages"]
+
+      assert [
+               %{"type" => "thinking"},
+               %{"type" => "redacted_thinking"},
+               %{"type" => "text"},
+               %{"type" => "tool_use"}
+             ] = asst1["content"]
+
+      [_, asst2 | _] = body2["messages"]
+
+      assert [
+               %{"type" => "text", "text" => "calling tool"},
+               %{"type" => "tool_use", "id" => "t1"}
+             ] = asst2["content"]
+    end
+
+    test "pre-encoded Vertex AI request also strips replayed thinking once and notifies :all" do
+      {agent, transport} =
+        fake_stream_transport([
+          {400, [sig_400_body()]},
+          {200, sse_stream_reply("pre-encoded ok")}
+        ])
+
+      test_pid = self()
+
+      opts = %{
+        "protocol" => "anthropic",
+        "model" => "claude-sonnet-5-5",
+        "base_url" => @vertex_base,
+        "api_key" => "cf-key",
+        "transport" => transport,
+        "on_thinking_replay_invalidated" => fn boundary ->
+          send(test_pid, {:invalidated, boundary})
+        end
+      }
+
+      cfg = SalixLlm.ProviderConfig.resolve(opts)
+      raw = SalixVerifiedKernel.Provider.body("anthropic", cfg, vertex_history(), [], "stream")
+
+      assert {:final, "pre-encoded ok", _pm, _trace} =
+               SalixLlm.Http.complete_stream(
+                 "anthropic",
+                 {:encoded_provider_request, "anthropic", raw},
+                 [],
+                 fn _ -> :ok end,
+                 opts
+               )
+
+      assert_received {:invalidated, :all}
+      [{_, body1}, {_, body2}] = Agent.get(agent, & &1.requests)
+      assert body1["system"] == body2["system"]
+      [_, asst2 | _] = body2["messages"]
+
+      assert [
+               %{"type" => "text", "text" => "calling tool"},
+               %{"type" => "tool_use", "id" => "t1"}
+             ] = asst2["content"]
+    end
+
+    test "ordinary 400, second 400, non-Vertex, and no-thinking requests do not retry" do
+      # 1. Ordinary 400
+      ordinary_400 =
+        JSON.encode!(%{
+          "type" => "error",
+          "error" => %{"type" => "invalid_request_error", "message" => "invalid max_tokens"}
+        })
+
+      {agent1, t1} = fake_stream_transport([{400, [ordinary_400]}])
+
+      assert {:error, %{"status" => 400, "retryable" => false}} =
+               SalixLlm.Http.complete_stream(
+                 "anthropic",
+                 vertex_history(),
+                 [],
+                 fn _ -> :ok end,
+                 %{
+                   "protocol" => "anthropic",
+                   "model" => "claude-sonnet-5-5",
+                   "base_url" => @vertex_base,
+                   "transport" => t1
+                 }
+               )
+
+      assert length(Agent.get(agent1, & &1.requests)) == 1
+
+      # 2. Second consecutive thinking_signature_invalid 400 stops after 1 retry
+      {agent2, t2} = fake_stream_transport([{400, [sig_400_body()]}, {400, [sig_400_body()]}])
+
+      assert {:error, %{"status" => 400, "reason" => "thinking_signature_invalid"}} =
+               SalixLlm.Http.complete_stream(
+                 "anthropic",
+                 vertex_history(),
+                 [],
+                 fn _ -> :ok end,
+                 %{
+                   "protocol" => "anthropic",
+                   "model" => "claude-sonnet-5-5",
+                   "base_url" => @vertex_base,
+                   "transport" => t2
+                 }
+               )
+
+      assert length(Agent.get(agent2, & &1.requests)) == 2
+
+      # 3. Request with no replayed thinking does not retry
+      {agent3, t3} = fake_stream_transport([{400, [sig_400_body()]}])
+
+      assert {:error, %{"status" => 400, "reason" => "thinking_signature_invalid"}} =
+               SalixLlm.Http.complete_stream(
+                 "anthropic",
+                 [%{id: 1, role: "user", content: "hi"}],
+                 [],
+                 fn _ -> :ok end,
+                 %{
+                   "protocol" => "anthropic",
+                   "model" => "claude-sonnet-5-5",
+                   "base_url" => @vertex_base,
+                   "transport" => t3
+                 }
+               )
+
+      assert length(Agent.get(agent3, & &1.requests)) == 1
+
+      # 4. Off Vertex AI does not retry
+      {agent4, t4} = fake_stream_transport([{400, [sig_400_body()]}])
+
+      assert {:error, %{"status" => 400, "reason" => "thinking_signature_invalid"}} =
+               SalixLlm.Http.complete_stream(
+                 "anthropic",
+                 vertex_history(),
+                 [],
+                 fn _ -> :ok end,
+                 %{
+                   "protocol" => "anthropic",
+                   "model" => "claude-sonnet-5-5",
+                   "base_url" => "https://api.anthropic.com",
+                   "transport" => t4
+                 }
+               )
+
+      assert length(Agent.get(agent4, & &1.requests)) == 1
+
+      # 5. Pre-encoded Vertex AI body with no thinking blocks does not retry on 400
+      {agent5, t5} = fake_stream_transport([{400, [sig_400_body()]}])
+
+      opts5 = %{
+        "protocol" => "anthropic",
+        "model" => "claude-sonnet-5-5",
+        "base_url" => @vertex_base,
+        "transport" => t5
+      }
+
+      plain_raw =
+        SalixVerifiedKernel.Provider.body(
+          "anthropic",
+          SalixLlm.ProviderConfig.resolve(opts5),
+          [%{id: 1, role: "user", content: "hi"}],
+          [],
+          "stream"
+        )
+
+      assert {:error, %{"status" => 400, "reason" => "thinking_signature_invalid"}} =
+               SalixLlm.Http.complete_stream(
+                 "anthropic",
+                 {:encoded_provider_request, "anthropic", plain_raw},
+                 [],
+                 fn _ -> :ok end,
+                 opts5
+               )
+
+      assert length(Agent.get(agent5, & &1.requests)) == 1
+    end
+
+    test "Vertex AI blocking complete also recovers once on thinking signature 400" do
+      {:ok, agent} = Agent.start_link(fn -> [] end)
+
+      transport = fn _url, opts ->
+        count =
+          Agent.get_and_update(agent, fn reqs ->
+            {length(reqs), reqs ++ [JSON.decode!(opts[:body])]}
+          end)
+
+        if count == 0 do
+          {:ok, %Req.Response{status: 400, headers: %{}, body: sig_400_body()}}
+        else
+          {:ok,
+           %Req.Response{
+             status: 200,
+             headers: %{},
+             body:
+               JSON.encode!(%{
+                 "content" => [%{"type" => "text", "text" => "blocking ok"}],
+                 "stop_reason" => "end_turn"
+               })
+           }}
+        end
+      end
+
+      assert {:final, "blocking ok"} =
+               SalixLlm.Http.complete(
+                 "anthropic",
+                 vertex_history(),
+                 [],
+                 %{
+                   "protocol" => "anthropic",
+                   "model" => "claude-sonnet-5-5",
+                   "base_url" => @vertex_base,
+                   "transport" => transport
+                 }
+               )
+
+      [body1, body2] = Agent.get(agent, & &1)
+      [_, asst1 | _] = body1["messages"]
+      [_, asst2 | _] = body2["messages"]
+      assert Enum.any?(asst1["content"], &(&1["type"] == "thinking"))
+      refute Enum.any?(asst2["content"], &(&1["type"] in ["thinking", "redacted_thinking"]))
+    end
+  end
 end

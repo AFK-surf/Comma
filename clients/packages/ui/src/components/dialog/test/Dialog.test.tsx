@@ -30,7 +30,7 @@ describe("Dialog", () => {
     expect(
       screen.queryByRole("button", { name: "Close dialog" })
     ).not.toBeInTheDocument();
-    expect(document.querySelector(".bg-overlay-scrim")).toBeTruthy();
+    expect(document.querySelector(".comma-dialog-scrim")).toBeTruthy();
   });
 
   it("uses instance-safe title and description relationships", () => {

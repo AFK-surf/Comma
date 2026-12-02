@@ -8041,6 +8041,148 @@ defmodule SalixIM.ProviderTest do
       refute opts[:chat_id]
     end
 
+    test "a compact Feishu read gives metadata only, at most 30 a page, and claims no edits from the mirror",
+         %{agent_id: agent_id, group_id: group_id, feishu_connect_id: connect_id} do
+      SalixStore.Repo.query!("TRUNCATE feishu_mirror_outbox, feishu_mirror_containers")
+
+      {:ok, connect} =
+        SalixIM.ProviderConnects.get_active_connect_by_id(group_id, connect_id, "feishu")
+
+      listed = fn id ->
+        %{
+          "message_id" => id,
+          "chat_id" => "oc_team",
+          "thread_id" => "omt_watch",
+          "msg_type" => "file",
+          "create_time" => "1784000000000",
+          "update_time" => "1784000060000",
+          "updated" => id == "om_1",
+          "deleted" => false,
+          "sender" => %{"id" => "ou_peer", "id_type" => "open_id", "sender_type" => "user"},
+          "body" => %{
+            "content" =>
+              Jason.encode!(%{"file_key" => "file_v2_#{id}", "file_name" => "plan.pdf"})
+          }
+        }
+      end
+
+      MockProviderRuntime.feishu_messages(Enum.map(1..3, &listed.("om_#{&1}")))
+      test = SystemsRuntime.Proc.self()
+
+      MockProviderRuntime.feishu_message_responder(fn query ->
+        SystemsRuntime.Proc.send(test, {:feishu_history_query, query})
+
+        %{
+          "items" => Enum.map(1..30, &listed.("om_#{&1}")),
+          "has_more" => true,
+          "page_token" => "next-feishu-page"
+        }
+      end)
+
+      params = %{"thread_id" => "omt_watch", "compact" => true, "page_size" => 50}
+
+      assert {:ok, page} =
+               call(agent_id, "feishu", "feishu.get_thread_replies", connect_id, params)
+
+      assert {:ok, ^page} =
+               call(agent_id, "feishu", "feishu.get_thread_replies", connect_id, params)
+
+      assert_received {:feishu_history_query, %{"page_size" => "30"}}
+      assert Map.keys(page) |> Enum.sort() == ~w(has_more messages next_page_token)
+      assert %{"has_more" => true, "next_page_token" => "next-feishu-page"} = page
+      assert length(page["messages"]) == 30
+      assert byte_size(Jason.encode!(page)) < 12 * 1024
+
+      assert hd(page["messages"]) == %{
+               "message_id" => "om_1",
+               "thread_id" => "omt_watch",
+               "chat_id" => "oc_team",
+               "create_time" => "1784000000000",
+               "update_time" => "1784000060000",
+               "updated" => true,
+               "deleted" => false,
+               "message_type" => "file",
+               "sender" => %{"id" => "ou_peer", "sender_type" => "user"},
+               "has_attachments" => true
+             }
+
+      assert {:ok, %{"message" => message} = single} =
+               call(agent_id, "feishu", "feishu.get_message", connect_id, %{
+                 "message_id" => "om_2",
+                 "compact" => true
+               })
+
+      assert Map.keys(single) == ["message"]
+      assert message["updated"] == false and not Map.has_key?(message, "text")
+
+      # A page that would not fit a Loop's reply whole is refused, never cut.
+      MockProviderRuntime.feishu_message_responder(fn _query ->
+        %{
+          "items" => Enum.map(1..30, &listed.("om_#{&1}")),
+          "has_more" => true,
+          "page_token" => String.duplicate("t", 9_000)
+        }
+      end)
+
+      assert {:error, "compact page too large; retry with a smaller page_size"} =
+               call(agent_id, "feishu", "feishu.get_thread_replies", connect_id, params)
+
+      assert {:error, "compact must be a boolean"} =
+               call(agent_id, "feishu", "feishu.get_chat_history", connect_id, %{
+                 "chat_id" => "oc_team",
+                 "compact" => "yes"
+               })
+
+      # A chat Feishu refuses to read comes from the mirror, which does not
+      # record edits or deletions: the compact page leaves them out.
+      MockProviderRuntime.feishu_message_responder(fn _query ->
+        {:refused, 230_027,
+         "Lack of necessary permissions, ext=no permission to operate external chats"}
+      end)
+
+      for {app, env, value} <- [
+            {:salix_im, :feishu_message_mirror_mod, FeishuMirrorFake},
+            {:salix_im, :feishu_mirror_reader_mod, FeishuMirrorFake}
+          ] do
+        previous = SystemsRuntime.get_env(app, env)
+        SystemsRuntime.put_env(app, env, value)
+        on_exit(fn -> restore(app, env, previous) end)
+      end
+
+      FeishuMirrorFake.setup(SystemsRuntime.Proc.self(), [
+        %{
+          "tenant_id" => connect["tenant_id"],
+          "app_id" => "cli_media",
+          "chat_id" => "oc_team",
+          "message_id" => "om_external",
+          "create_time_us" => 1_784_000_000_000_000,
+          "root_id" => "",
+          "parent_id" => "",
+          "thread_id" => "omt_external",
+          "message_type" => "text",
+          "actor_kind" => "user",
+          "actor_id" => "ou_peer",
+          "actor_label" => "Peer",
+          "text" => "the launch moved",
+          "content" => ~s({"text":"the launch moved"})
+        }
+      ])
+
+      assert {:ok, %{"source" => "local_index", "messages" => [mirrored]} = indexed} =
+               call(agent_id, "feishu", "feishu.get_thread_replies", connect_id, %{
+                 "thread_id" => "omt_external",
+                 "compact" => true
+               })
+
+      refute Map.has_key?(indexed, "note")
+      assert_received {:feishu_mirror_search, _scope, opts}
+      assert opts[:limit] == 30
+      assert mirrored["message_id"] == "om_external"
+
+      for key <- ~w(update_time updated deleted text),
+          do: refute(Map.has_key?(mirrored, key), "#{key} must be left out")
+    end
+
     test "feishu.search_messages searches the app-scoped mirror with stale and coverage marks", %{
       agent_id: agent_id,
       group_id: group_id,
@@ -18667,6 +18809,62 @@ defmodule SalixIM.ProviderTest do
       refute reply_opts[:no_wake]
     end
 
+    test "a watched group gives chatter that does not address the bot to group triage",
+         %{tenant: tenant, group_id: group_id, agent_id: agent_id} do
+      connect = allowed_telegram_connect(tenant, group_id, ["-1001", "-1003"])
+      watched = %{"id" => -1001, "type" => "supergroup", "title" => "Ours"}
+      unwatched = %{"id" => -1003, "type" => "supergroup", "title" => "Other"}
+
+      {:ok, _source} =
+        SalixStore.GroupTriage.upsert_source(%{
+          tenant_id: tenant,
+          provider: "telegram",
+          connect_id: "tg-allowed",
+          group_id: group_id,
+          router_agent_id: agent_id,
+          enabled: true
+        })
+
+      {:ok, _chat} =
+        SalixStore.GroupTriage.add_or_enable_chat(%{
+          tenant_id: tenant,
+          provider: "telegram",
+          connect_id: "tg-allowed",
+          group_id: group_id,
+          chat_id: "-1001",
+          chat_name: "Ours"
+        })
+
+      with_text = fn update, text -> put_in(update, ["message", "text"], text) end
+
+      for update <- [
+            with_text.(telegram_update(451, watched), "中转站 gpt-5 现在什么价？"),
+            telegram_update(452, watched),
+            with_text.(telegram_update(453, unwatched), "别的群的闲聊")
+          ] do
+        assert {:ok, :queued} = SalixIM.ProviderHTTP.handle_telegram_update(connect, update)
+      end
+
+      # An edit is not a new question (a distinct id, so dedupe cannot hide it).
+      edited = %{
+        "update_id" => 454,
+        "edited_message" =>
+          with_text.(telegram_update(455, watched), "中转站 gpt-5 现在什么价？改")["message"]
+      }
+
+      _ = SalixIM.ProviderHTTP.handle_telegram_update(connect, edited)
+
+      assert %{rows: [["-1001", ["451"], messages]]} =
+               SalixStore.Repo.query!(
+                 "SELECT chat_id, message_ids, messages_json FROM lark_suite_triage_batches " <>
+                   "WHERE tenant_id = $1 AND connect_id = 'tg-allowed' AND provider = 'telegram'",
+                 [tenant]
+               )
+
+      assert [%{"sender_id" => "42", "sender_name" => "alice", "text" => "中转站 gpt-5 现在什么价？"}] =
+               messages
+    end
+
     test "a service message updates the observed chat but never reaches the Router",
          %{tenant: tenant, group_id: group_id, agent_id: agent_id} do
       connect = allowed_telegram_connect(tenant, group_id, ["-1001"])
@@ -18908,7 +19106,7 @@ defmodule SalixIM.ProviderTest do
     end
   end
 
-  test "Telegram runtime polls getUpdates, advances offset, and delivers to group router session",
+  test "Telegram runtime advances offset and delivers messages after a coverage write fails",
        %{tenant: tenant, group_id: group_id, agent_id: agent_id} do
     SalixAgent.LLM.Mock.script([{:final, "ack"}])
     start_supervised!(MockProviderRuntime)
@@ -18916,6 +19114,23 @@ defmodule SalixIM.ProviderTest do
     prev = SystemsRuntime.get_env(:salix_im, :telegram_api_base_url)
     SystemsRuntime.put_env(:salix_im, :telegram_api_base_url, "#{base_url}")
     on_exit(fn -> restore(:salix_im, :telegram_api_base_url, prev) end)
+
+    assert {:ok, _tenant} =
+             SalixStore.CasRecord.create(Keys.ctl_tenant(tenant), %{"product" => "cft"})
+
+    Repo.query!("""
+    ALTER TABLE im_chat_presence ADD CONSTRAINT telegram_presence_test_rejects_chat
+    CHECK (chat_id <> '-10099') NOT VALID
+    """)
+
+    on_exit(fn ->
+      Repo.query!(
+        "ALTER TABLE im_chat_presence DROP CONSTRAINT telegram_presence_test_rejects_chat"
+      )
+
+      Repo.query!("DELETE FROM im_chat_presence WHERE tenant_id = $1", [tenant])
+      Repo.query!("DELETE FROM im_chat_presence_connects WHERE tenant_id = $1", [tenant])
+    end)
 
     connect =
       seed_connect(group_id, "tg-runtime", "telegram", %{
@@ -18927,9 +19142,19 @@ defmodule SalixIM.ProviderTest do
         "updates_offset" => 301
       })
 
+    assert {:ok, _} = SalixIM.ChatPresence.cft_scope(connect)
+
     MockProviderRuntime.telegram_updates([
       %{
         "update_id" => 301,
+        "my_chat_member" => %{
+          "chat" => %{"id" => -10099, "type" => "supergroup"},
+          "date" => 1_700_000_010,
+          "new_chat_member" => %{"user" => %{"id" => 900}, "status" => "member"}
+        }
+      },
+      %{
+        "update_id" => 302,
         "message" => %{
           "message_id" => 8,
           "date" => 1_700_000_010,
@@ -18944,17 +19169,27 @@ defmodule SalixIM.ProviderTest do
 
     [req] = MockProviderRuntime.requests(:telegram)
     assert req.params["offset"] == "301"
+    assert "my_chat_member" in Jason.decode!(req.params["allowed_updates"])
 
     assert {:ok, updated} =
              SalixIM.ProviderConnects.get_active_connect_by_id(group_id, "tg-runtime", "telegram")
 
-    assert updated["updates_offset"] == 302
+    assert updated["updates_offset"] == 303
+
+    assert {:ok, %{"title" => "Bot Arena"}} =
+             SalixIM.ProviderObservations.get_telegram_chat("tg-runtime", "-1002")
+
+    assert [["-1002"]] =
+             Repo.query!(
+               "SELECT chat_id FROM im_chat_presence WHERE tenant_id = $1 AND present",
+               [tenant]
+             ).rows
 
     assert_router_session_delivery(
       tenant,
       group_id,
       agent_id,
-      "im_provider:telegram:tg-runtime:301",
+      "im_provider:telegram:tg-runtime:302",
       "runtime telegram"
     )
   end

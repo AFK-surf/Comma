@@ -31,8 +31,9 @@ defmodule SalixIM.RequestMention do
 
   @doc """
   The people a message names, in order and each once (by grant), their names
-  as written, the text without the request mentions and how many files the
-  message carries. `:none` when it names nobody.
+  as written, the text with leading request mentions stripped and in-sentence
+  request mentions rewritten as `@name`, and how many files the message
+  carries. `:none` when it names nobody.
   """
   @spec parse(String.t(), term()) :: {:ok, mention()} | :none
   def parse(text, content \\ nil)
@@ -43,7 +44,14 @@ defmodule SalixIM.RequestMention do
         :none
 
       found ->
-        rest = text |> String.replace(@mention, "") |> String.trim()
+        rest =
+          text
+          |> strip_leading_mentions()
+          |> then(fn body ->
+            Regex.replace(@mention, body, fn _whole, name, _grant -> "@" <> String.trim(name) end)
+          end)
+          |> String.trim()
+
         uploads = length(Regex.scan(@upload, rest))
 
         {:ok,
@@ -143,6 +151,20 @@ defmodule SalixIM.RequestMention do
             "This is context only, not a request."
 
     {reply, context}
+  end
+
+  defp strip_leading_mentions(text) do
+    trimmed = String.trim_leading(text)
+
+    case Regex.run(@mention, trimmed, return: :index) do
+      [{0, len} | _] ->
+        trimmed
+        |> binary_part(len, byte_size(trimmed) - len)
+        |> strip_leading_mentions()
+
+      _ ->
+        trimmed
+    end
   end
 
   # One request per message and person, whatever their ids look like.

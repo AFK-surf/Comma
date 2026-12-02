@@ -37,6 +37,7 @@ defmodule Comma.Collaborations do
   @invite_ttl_seconds 7 * 86_400
   @max_daily_email_invites 20
   @daily_window_seconds 86_400
+  @closed_invite_statuses ~w(cancelled archived deleted)
   @request_id_pattern ~r/\A[A-Za-z0-9_-]{1,128}\z/
 
   ## Host
@@ -130,8 +131,13 @@ defmodule Comma.Collaborations do
             end
 
           if email_sends != [], do: Repo.insert_all(CollaborationInviteSend, email_sends)
-          # Each person hears of it by email too, not only when they open Comma.
+          # Each person hears of it by email and native push too, not only when they open Comma.
           Comma.Workers.CollaborationInvite.enqueue(Enum.map(rows, & &1.id))
+
+          rows
+          |> Enum.filter(&is_binary(&1[:user_id]))
+          |> Enum.map(& &1.id)
+          |> Comma.Workers.CollaborationPush.enqueue_collaboration_invites()
 
         MapSet.new(existing, fn {id, email} -> email || id end) ==
             MapSet.new(people ++ emails) ->
@@ -384,8 +390,54 @@ defmodule Comma.Collaborations do
           where(base, [_c, w], w.kind != "team")
       end
 
-    rows = Repo.all(query)
+    rows =
+      query
+      |> Repo.all()
+      |> filter_open_invites()
+
     list_view(rows)
+  end
+
+  # An unanswered invite whose Task was cancelled, archived or deleted stays out
+  # of the invitee's list; already-active members keep their Task history.
+  defp filter_open_invites([]), do: []
+
+  defp filter_open_invites(rows) do
+    invited = Enum.filter(rows, &(&1.status == "invited"))
+
+    if invited == [] do
+      rows
+    else
+      group_ids = invited |> Enum.map(& &1.group_id) |> Enum.uniq()
+      conversation_ids = invited |> Enum.map(& &1.conversation_id) |> Enum.uniq()
+
+      case Comma.Salix.Client.list_groups_conversations(
+             %{},
+             group_ids,
+             kind: "agent_task",
+             archive: "include",
+             limit: length(conversation_ids),
+             conversation_ids: conversation_ids
+           ) do
+        {:ok, %{"data" => conversations}} when is_list(conversations) ->
+          closed =
+            conversations
+            |> Enum.filter(&(&1["status"] in @closed_invite_statuses))
+            |> MapSet.new(&{&1["group_id"], &1["conversation_id"]})
+
+          if MapSet.size(closed) == 0 do
+            rows
+          else
+            Enum.reject(rows, fn row ->
+              row.status == "invited" and
+                MapSet.member?(closed, {row.group_id, row.conversation_id})
+            end)
+          end
+
+        _ ->
+          rows
+      end
+    end
   end
 
   defp list_view([]), do: []
@@ -428,7 +480,40 @@ defmodule Comma.Collaborations do
   end
 
   @doc "An invited person joins the Task."
-  def accept(user, session, id), do: decide(user, session, id, ~w(invited), "active")
+  def accept(user, session, id) do
+    with :ok <- full_session(session),
+         %TaskCollaborator{} = row <-
+           (is_binary(id) && Repo.get_by(TaskCollaborator, id: id, user_id: user["id"])) ||
+             {:error, :not_found},
+         :ok <- ensure_invite_task_open(row),
+         {:ok, row} <- settle(row, ~w(invited), "active") do
+      {:ok, %{"id" => row.id, "status" => row.status}}
+    end
+  end
+
+  defp ensure_invite_task_open(%TaskCollaborator{status: "invited"} = row) do
+    with {:ok, workspace} <- Workspaces.collaboration_host(row.workspace_id),
+         scoped = Workspaces.scope_collaboration_group(workspace, row.group_id),
+         {:ok, resolved} <- Comma.Salix.Client.impl().resolve_workspace_scope(scoped),
+         {:ok, task} <-
+           Comma.Salix.Client.impl().get_group_conversation(resolved, row.conversation_id) do
+      if task["status"] in @closed_invite_statuses do
+        changed(row.user_id)
+        {:error, :conflict}
+      else
+        :ok
+      end
+    else
+      {:error, reason} when reason in [:not_found, :workspace_not_found] ->
+        changed(row.user_id)
+        {:error, :not_found}
+
+      _ ->
+        :ok
+    end
+  end
+
+  defp ensure_invite_task_open(_row), do: :ok
 
   @doc "An invited person declines: they never join this Task."
   def decline(user, session, id), do: decide(user, session, id, ~w(invited), "declined")
@@ -462,10 +547,7 @@ defmodule Comma.Collaborations do
              user_id: user["id"]
            ),
          {:ok, workspace} <- Workspaces.collaboration_host(workspace_id) do
-      {:ok,
-       workspace
-       |> Map.put("default_group_id", group_id)
-       |> Map.put("home_group_id", workspace["default_group_id"])}
+      {:ok, Workspaces.scope_collaboration_group(workspace, group_id)}
     else
       {:error, :forbidden} = error -> error
       _ -> {:error, :not_found}
@@ -512,6 +594,22 @@ defmodule Comma.Collaborations do
 
   @doc false
   def broadcast_changed(user_id), do: changed(user_id)
+
+  @doc "Notifies users with unanswered invites to `conversation_id` that their invite list changed."
+  def notify_invited_changed(conversation_id) when is_binary(conversation_id) do
+    from(c in TaskCollaborator,
+      where:
+        c.conversation_id == ^conversation_id and c.status == "invited" and
+          not is_nil(c.user_id),
+      select: c.user_id
+    )
+    |> Repo.all()
+    |> Enum.each(&changed/1)
+
+    :ok
+  end
+
+  def notify_invited_changed(_conversation_id), do: :ok
 
   defp changed(nil), do: :ok
 

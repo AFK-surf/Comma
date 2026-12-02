@@ -107,6 +107,7 @@ Linear agent sessions map to Tasks. See [Linear agent installation](architecture
 Message-search visibility is checked after ranking and before content return. See [Storage](storage-search.md).
 Routers and Workers read and edit Feishu and Lark cloud documents, and read Minutes, as the connect's bot. See [Feishu cloud documents](architecture/DOMAIN_CONCEPTS.md#feishu-cloud-documents).
 `feishu.search_messages` reads a ClickHouse mirror, not Feishu search. Verified callbacks enter a PostgreSQL outbox before Router filtering. A failed insert fails the callback. Backfill walks each chat and thread. Search is scoped to the connect's tenant and app. Hits can be `stale` or `incomplete`.
+Feishu and Lark history, thread and message reads take `compact: true`: metadata only, <= 30 per page; `local_index` pages omit `update_time`, `updated` and `deleted`.
 
 ## Agent browser use
 
@@ -126,7 +127,7 @@ Interrupted WeChat replies may repeat.
 `web.http_request` sends one request to a public HTTP JSON API with the caller's method, headers, query and body. Model rounds, `script.run` and background Loops share it through session tool dispatch as public egress.
 Tokens never enter arguments: `credential_env` references fill `${NAME}` placeholders in header and query values.
 It refuses loopback, private, link-local and other special addresses and internal names, and pins the connection to the checked address.
-No redirects or retries. A non-2xx status is a result.
+No redirects or retries. A non-2xx status is a result. `max_response_bytes` (256..262144, default 262144) caps the body read; a cut body returns as `body_text` with `truncated: true`.
 
 ### Outbound SSH
 

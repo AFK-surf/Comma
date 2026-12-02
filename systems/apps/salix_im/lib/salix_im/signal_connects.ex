@@ -359,7 +359,9 @@ defmodule SalixIM.SignalConnects do
     case reserve(identity, tenant_id, group_id, connect_id, &stale_peer?(&1, account_id, peer)) do
       :ok ->
         case add_binding(group_id, connect_id, binding, also) do
-          {:ok, rec, entry} ->
+          {:ok, rec, entry, added?} ->
+            if added?, do: SalixIM.ChatPresence.Signal.binding_added(rec, entry)
+
             {:ok,
              %{
                "tenant_id" => tenant_id,
@@ -399,26 +401,34 @@ defmodule SalixIM.SignalConnects do
           cond do
             existing != [] ->
               entry = hd(existing)
-              Process.put(entry_key, entry)
+              Process.put(entry_key, {entry, false})
               Map.put(rec, "signal_bindings", others ++ [entry])
 
             length(bindings) >= @max_bindings ->
               {:error, {:bad_request, "a Signal connect holds at most #{@max_bindings} bindings"}}
 
             true ->
-              Process.put(entry_key, binding)
-              Map.put(rec, "signal_bindings", bindings ++ [binding])
+              Process.put(entry_key, {binding, true})
+
+              rec
+              |> Map.put("signal_bindings", bindings ++ [binding])
+              |> bump_group_config(binding)
           end
         end
       end)
 
-    entry = Process.delete(entry_key)
+    outcome = Process.delete(entry_key)
 
-    case result do
-      {:ok, rec} -> {:ok, rec, entry}
-      other -> other
+    case {result, outcome} do
+      {{:ok, rec}, {entry, added?}} -> {:ok, rec, entry, added?}
+      {other, _} -> other
     end
   end
+
+  defp bump_group_config(rec, %{"kind" => "group"}),
+    do: SalixIM.ChatPresence.bump_config_version(rec)
+
+  defp bump_group_config(rec, _binding), do: rec
 
   @doc """
   Removes one binding and releases its reservation. Returns
@@ -431,11 +441,15 @@ defmodule SalixIM.SignalConnects do
          %{} = binding <- Enum.find(bindings(current), &(&1["binding_id"] == binding_id)),
          {:ok, rec} <-
            update_live(group_id, current["connect_id"], fn rec ->
-             Map.put(
-               rec,
-               "signal_bindings",
-               Enum.reject(bindings(rec), &(&1["binding_id"] == binding_id))
-             )
+             case Enum.split_with(bindings(rec), &(&1["binding_id"] == binding_id)) do
+               {[removed], remaining} ->
+                 rec
+                 |> Map.put("signal_bindings", remaining)
+                 |> bump_group_config(removed)
+
+               {[], _} ->
+                 {:error, :not_found}
+             end
            end) do
       # A failed release leaves a reservation whose holder no longer lists
       # the peer; the next binding takes it over as stale.
@@ -445,6 +459,8 @@ defmodule SalixIM.SignalConnects do
           ProviderIdentity.signal_peer_identity(binding["account_id"], binding["peer"]),
           rec["connect_id"]
         )
+
+      SalixIM.ChatPresence.Signal.binding_removed(rec, binding, rec["updated_at"] * 1_000)
 
       {:ok, public(rec), binding_public(binding)}
     else
@@ -604,7 +620,7 @@ defmodule SalixIM.SignalConnects do
 
     rec
     |> Map.take(~w(connect_id tenant_id group_id provider status last_error connected_at
-      disabled_at created_at updated_at))
+      disabled_at created_at updated_at coverage_config_version))
     |> Map.put("bindings", Enum.map(bindings(rec), &binding_public/1))
     |> Map.put(
       "pending_claims",

@@ -167,9 +167,9 @@ it("offers no call in a team workspace, and a personal call keeps its own worksp
   expect(screen.queryByTestId("voice-call-start")).toBeNull();
   document.body.replaceChildren();
 
-  // Home of the person's own workspace: the button says where the call goes before it starts.
+  // Home of the person's own workspace: the button is named for its action alone.
   const t = open({ workspaces: { ...workspaces, activeWorkspaceId: workspace } });
-  await t.user.click(await screen.findByRole("button", { name: "Personal · Call" }));
+  await t.user.click(await screen.findByRole("button", { name: "Call" }));
   expect(t.called("voiceCall.start")).toEqual([{ workspace }]);
   expect(await screen.findByTestId("voice-call-workspace")).toHaveTextContent(
     "Personal"

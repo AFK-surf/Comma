@@ -189,4 +189,31 @@ class ServerTaskRepositoryTest {
         repository.closeDetail()
         assertEquals(null, repository.detail.first { it.taskId == null }.taskId)
     }
+
+    @Test fun `hosted isolated-group collaborative tasks stay in the list and archive against their own group`() = runBlocking {
+        val collabItem = item("collab-1")
+            .put("groupId", "g-collab-iso")
+            .put("workspaceId", "ws-1")
+            .put("together", JSONArray().put("u-guest"))
+            .put("archiveVersion", 3_200L)
+            .put("archiveAvailability", JSONObject().put("allowed", true))
+        val ws = JSONArray().put(JSONObject().put("id", "ws-1").put("group_id", GROUP).put("name", "Home"))
+        core.topics.getValue("tasks").value = list(item("task-a"), collabItem).put("workspaces", ws)
+        core.summaries.value = mapOf(
+            "collab-1" to summary("collab-1", allowed = true)
+                .put("group_id", "g-collab-iso")
+                .put("together", JSONArray().put("u-guest"))
+                .put("updated_at", 3_200L)
+        )
+        start()
+        val state = await { it.snapshot.tasks.size == 2 }
+        val collab = state.snapshot.tasks.single { it.id == "collab-1" }
+        assertEquals("g-collab-iso", collab.groupId)
+        assertEquals(listOf("u-guest"), collab.together)
+
+        assertEquals(TaskArchiveResult.ARCHIVED, repository.archive("collab-1"))
+        val params = core.calls.single { it.first == "tasks.archive" }.second
+        assertEquals("g-collab-iso", params.getString("group"))
+        assertEquals("collab-1", params.getString("conversation"))
+    }
 }

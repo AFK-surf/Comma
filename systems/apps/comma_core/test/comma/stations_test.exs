@@ -685,8 +685,21 @@ defmodule Comma.StationsTest do
       assert {:error, :requester_required} =
                SalixStore.StationMembers.requester(tenant, group, slack_connect, "U_SLACK_1")
 
-      {:ok, pending} = Comma.ProviderUserLinks.start("slack", "imc_slack_1", "U_SLACK_1", "Peng")
-      {:ok, _link} = Comma.ProviderUserLinks.accept(ctx.user, ctx.session, pending["token"])
+      {:ok, pending} =
+        sent_link(
+          "slack",
+          "imc_slack_1",
+          "U_SLACK_1",
+          "Peng",
+          %{},
+          private_link()
+        )
+
+      {:ok, _link, _facts} =
+        Comma.ProviderUserLinks.accept(ctx.user, ctx.session, pending["token"], fn _facts,
+                                                                                   _user ->
+          :ok
+        end)
 
       assert {:ok, ^owner_id} =
                SalixStore.StationMembers.requester(tenant, group, slack_connect, "U_SLACK_1")
@@ -702,9 +715,20 @@ defmodule Comma.StationsTest do
       })
 
       {:ok, pending_v} =
-        Comma.ProviderUserLinks.start("slack", "imc_slack_1", "U_VIEWER", "Viewer")
+        sent_link(
+          "slack",
+          "imc_slack_1",
+          "U_VIEWER",
+          "Viewer",
+          %{},
+          private_link()
+        )
 
-      {:ok, _} = Comma.ProviderUserLinks.accept(viewer, viewer_session, pending_v["token"])
+      {:ok, _, _facts} =
+        Comma.ProviderUserLinks.accept(viewer, viewer_session, pending_v["token"], fn _facts,
+                                                                                      _user ->
+          :ok
+        end)
 
       assert {:error, :requester_required} =
                SalixStore.StationMembers.requester(tenant, group, slack_connect, "U_VIEWER")
@@ -718,5 +742,17 @@ defmodule Comma.StationsTest do
       "signature" => sign(station, "comma-station-enroll-v1:#{@origin}:#{token}:#{station.id}"),
       "version" => "0.1.7"
     })
+  end
+
+  # A chat link as a Router makes it: asked from a Group, then sent privately.
+  defp private_link,
+    do: [group_id: SalixStore.Ids.new_group_id(SalixStore.Ids.new_tenant_id())]
+
+  defp sent_link(provider, connect, subject, name, about, opts) do
+    with {:ok, pending} <-
+           Comma.ProviderUserLinks.start(provider, connect, subject, name, about, opts) do
+      :ok = Comma.ProviderUserLinks.delivered(pending["id"], "direct_message")
+      {:ok, pending}
+    end
   end
 end

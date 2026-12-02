@@ -84,6 +84,17 @@ defmodule SalixIM.ConversationServer do
     end
   end
 
+  @doc false
+  def get_dynamic_title_context(group_id, conversation_id) do
+    call(group_id, conversation_id, :get_dynamic_title_context)
+  end
+
+  @doc false
+  def record_dynamic_title_attempt(group_id, conversation_id, last_seq)
+      when is_integer(last_seq) and last_seq >= 0 do
+    call(group_id, conversation_id, {:record_dynamic_title_attempt, last_seq})
+  end
+
   def finish_meeting_plan(group_id, conversation_id, plan_id, status)
       when is_binary(plan_id) and status in ~w(completed failed cancelled),
       do: call(group_id, conversation_id, {:finish_meeting_plan, plan_id, status})
@@ -670,6 +681,24 @@ defmodule SalixIM.ConversationServer do
   """
   def lookup_task_create_request(group_id, request_identity)
       when is_binary(request_identity) and byte_size(request_identity) in 1..512 do
+    lookup_create_request(group_id, request_identity, &lookup_reserved_task/2)
+  end
+
+  def lookup_task_create_request(_group_id, _request_identity),
+    do: {:error, :invalid_conversation_create_request}
+
+  @doc "Read the bound Swarm Task identity only. This path never creates a Task or reads its messages."
+  def lookup_swarm_request_task_conversation(group_id, "srq_" <> _ = id)
+      when byte_size(id) in 5..64 do
+    lookup_create_request(group_id, "swarm-request:" <> id, fn group, conversation ->
+      lookup_reserved_swarm_task(group, conversation, id)
+    end)
+  end
+
+  def lookup_swarm_request_task_conversation(_group_id, _request_id),
+    do: {:error, :invalid_conversation_create_request}
+
+  defp lookup_create_request(group_id, request_identity, lookup) do
     with {:ok, group_id} <- require_group_id(group_id),
          {:ok, _group} <- SalixIM.GroupDirectory.get_group(group_id) do
       case ConversationCreateRequests.read(group_id, request_identity) do
@@ -679,7 +708,7 @@ defmodule SalixIM.ConversationServer do
            "request_identity" => ^request_identity,
            "conversation_id" => conversation_id
          }} ->
-          lookup_reserved_task(group_id, conversation_id)
+          lookup.(group_id, conversation_id)
 
         {:error, :not_found} ->
           {:ok, %{"disposition" => "not_created"}}
@@ -693,8 +722,27 @@ defmodule SalixIM.ConversationServer do
     end
   end
 
-  def lookup_task_create_request(_group_id, _request_identity),
-    do: {:error, :invalid_conversation_create_request}
+  defp lookup_reserved_swarm_task(group_id, conversation_id, id) do
+    if Ids.valid_conversation_id?(conversation_id) do
+      case SalixIM.ConversationPGStore.read(
+             SalixIM.ConversationPGStore.new(group_id, conversation_id)
+           ) do
+        {:ok, %{"kind" => "agent_task", "source_refs" => %{"task_request_id" => ^id}}, _revision} ->
+          {:ok, %{"disposition" => "created", "conversation_id" => conversation_id}}
+
+        {:error, :not_found} ->
+          {:ok, %{"disposition" => "reserved_task_unavailable"}}
+
+        {:error, _reason} = error ->
+          error
+
+        _ ->
+          {:error, :invalid_conversation_create_request}
+      end
+    else
+      {:error, :invalid_conversation_create_request}
+    end
+  end
 
   @doc "The automatic target already reserved by this exact creation request, if any."
   def task_request_placement(group_id, request_identity)
@@ -756,6 +804,22 @@ defmodule SalixIM.ConversationServer do
   """
   def task_loop_wake(group_id, conversation_id, loop, payload, source_id),
     do: call(group_id, conversation_id, {:task_loop_wake, loop, payload, source_id})
+
+  @doc """
+  The Task's Worker `agent_id` in `session_id` settled the Loop wakes
+  `source_ids` with `end_turn(outcome: "done", no_reply: true)`
+  (`SalixIM.TaskWorkerWatch`). `{:ok, seq}` with the latest settled wake's
+  `seq`, or an error when a source is no run wake of this Task given to that
+  Worker. A Conversation API request: an owner from before it refuses it as
+  from an unknown caller, without failing.
+  """
+  def task_loop_quiet(group_id, conversation_id, agent_id, session_id, source_ids),
+    do:
+      call(
+        group_id,
+        conversation_id,
+        {:conversation_api, {:task_loop_quiet, agent_id, session_id, source_ids}}
+      )
 
   @doc """
   Appends a child Task's report (`SalixIM.ChildTaskReport`) to Task

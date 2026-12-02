@@ -1,5 +1,6 @@
-import type { HTMLAttributes } from "react";
+import type { HTMLAttributes, RefObject } from "react";
 import type { AiInputMenuRegistration, AiInputRichValue } from "../richText";
+import type { AiInputCaretHandle } from "../types";
 
 export interface AiInputRichEditorProps {
   value: string;
@@ -25,4 +26,5 @@ export interface AiInputRichEditorProps {
   onEditorChange: (value: AiInputRichValue, element: HTMLDivElement) => void;
   onEditorLayoutChange: (element: HTMLDivElement) => void;
   onSubmitRequest: () => void;
+  caretHandleRef?: RefObject<AiInputCaretHandle | null> | undefined;
 }

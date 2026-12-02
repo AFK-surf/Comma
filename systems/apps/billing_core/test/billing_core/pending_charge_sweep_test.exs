@@ -1,6 +1,8 @@
 defmodule BillingCore.Metering.PendingChargeSweepTest do
   use SystemsClock.Case, async: false
 
+  import SystemsClock.Assertions, only: [settle_receive: 1]
+
   alias BillingCore.Metering.PricingBackfill
 
   @repo BillingCore.Repo
@@ -43,6 +45,23 @@ defmodule BillingCore.Metering.PendingChargeSweepTest do
     end
   end
 
+  # Typed analytics sink of ResourceMetering, which these tests do not read.
+  defmodule NullSink do
+    def insert(rows), do: {:ok, length(rows)}
+  end
+
+  defmodule CaptureSink do
+    def insert(rows) do
+      SystemsRuntime.Proc.send(SystemsRuntime.Proc.self(), {:charge_rows, rows})
+      {:ok, length(rows)}
+    end
+  end
+
+  def capture_org_alert(payload) do
+    test_pid = SystemsRuntime.fetch_env!(:billing_core, :sweep_alert_test_pid)
+    SystemsRuntime.Proc.send(test_pid, {:org_billing_alert, payload})
+  end
+
   setup_all do
     # Supervised by ExUnit, the Repo stops before the next module starts. A
     # linked Repo stopped asynchronously after the module, while the next
@@ -56,6 +75,8 @@ defmodule BillingCore.Metering.PendingChargeSweepTest do
 
   setup do
     :ok = Ecto.Adapters.SQL.Sandbox.checkout(@repo)
+    # ResourceMetering's shadow fee control queries from its own task.
+    Ecto.Adapters.SQL.Sandbox.mode(@repo, {:shared, self()})
   end
 
   test "SQL catalog and pending replay charge retained usage once with the correct context tier" do
@@ -287,6 +308,407 @@ defmodule BillingCore.Metering.PendingChargeSweepTest do
     assert summary.failed_reasons == %{"billing_account_surface_mismatch" => 1}
   end
 
+  test "an L4ES SKU's first price waives earlier usage and charges only the time after it" do
+    account_id = ensure_account("example-ba-charging-start")
+    start = ~U[2026-07-09 12:00:00Z]
+    sku = "sandbox-charging-start"
+
+    for {id, kind, provider, sku, component, unit, effective_at} <- [
+          {"charging-start-v1", "vm", "l4es", sku, "runtime", "second", start},
+          {"charging-start-v2", "vm", "l4es", sku, "runtime", "second", ~U[2026-07-09 12:10:00Z]},
+          {"charging-start-storage", "storage", "l4es", "storage-charging-start", "byte_second",
+           "byte_second", start},
+          # Another provider's first price: earlier usage stays pending, as before.
+          {"charging-start-other", "vm", "other-cloud", sku, "runtime", "second", start}
+        ] do
+      Ecto.Adapters.SQL.query!(
+        @repo,
+        """
+        INSERT INTO meter_pricing_catalog (
+          id, resource_kind, provider, sku, component, meter_unit,
+          usd_micros_per_unit, effective_at, version
+        ) VALUES ($1, $2, $3, $4, $5, $6, 1, $7, $1)
+        """,
+        [id, kind, provider, sku, component, unit, effective_at]
+      )
+    end
+
+    runtime = %{"component" => "runtime", "meter_unit" => "second"}
+
+    for {key, ended, opts} <- [
+          # Ended before the charging start.
+          {"before", ~U[2026-07-09 11:00:00Z],
+           interval(~U[2026-07-09 10:00:00Z], 3_600, runtime)},
+          # Ended before it too; retried live below before the sweep.
+          {"retried", ~U[2026-07-09 11:59:59Z], interval(~U[2026-07-09 11:59:00Z], 59, runtime)},
+          # 1,800 s across it, priced by v2 at its end: the 1,200 s after it.
+          {"across", ~U[2026-07-09 12:20:00Z],
+           interval(~U[2026-07-09 11:50:00Z], 1_800, runtime)},
+          # 2.999 s metered as 2 s, with no unit of its own: the price's second
+          # meter charges the 2 whole seconds after it.
+          {"subsecond", ~U[2026-07-09 12:00:02.000Z],
+           interval(~U[2026-07-09 11:59:59.001Z], 2, %{
+             "component" => "runtime",
+             "meter_unit" => nil
+           })},
+          # 2 us across it: no whole second after it, and no division by zero.
+          {"microsecond", ~U[2026-07-09 12:00:00.000001Z],
+           Map.merge(runtime, %{
+             "quantity" => 1,
+             "interval_start" => "2026-07-09T11:59:59.999999Z"
+           })},
+          # A 60 s storage sample of 2 bytes, centred on it: half its 120 byte-seconds.
+          {"storage", ~U[2026-07-09 12:00:30Z],
+           %{
+             "resource_kind" => "storage",
+             "sku" => "storage-charging-start",
+             "component" => "byte_second",
+             "meter_unit" => "byte_second",
+             "quantity" => 120,
+             "sample_window_seconds" => 60
+           }},
+          {"other", ~U[2026-07-09 11:00:00Z],
+           interval(~U[2026-07-09 10:00:00Z], 3_600, Map.put(runtime, "provider", "other-cloud"))}
+        ] do
+      seed_pending(account_id, key,
+        metered_at: ended,
+        resource_kind: opts["resource_kind"] || "vm",
+        provider: opts["provider"] || "l4es",
+        sku: opts["sku"] || sku,
+        snapshot: opts
+      )
+    end
+
+    live = %{
+      billing_account_id: account_id,
+      surface: "comma",
+      product_owner_type: "workspace",
+      product_owner_id: account_id,
+      typed_sink: false,
+      resource_kind: "vm",
+      provider: "l4es",
+      sku: sku,
+      component: :runtime,
+      meter_unit: :second
+    }
+
+    # Retried live, before the sweep, with a later end: charged on the facts
+    # first saved, so waived.
+    assert {:ok, %{status: "waived_pre_pricing", charged_credits: 0}} =
+             BillingCore.RepoCharges.charge_meter_event(
+               Map.merge(live, %{
+                 source_key: "retried",
+                 quantity: 65,
+                 interval_start_ms: DateTime.to_unix(~U[2026-07-09 11:59:00Z], :millisecond),
+                 metered_at: ~U[2026-07-09 12:00:05Z]
+               })
+             )
+
+    now = ~U[2026-07-09 13:00:00Z]
+
+    assert %{
+             selected_count: 6,
+             charged_count: 3,
+             waived_count: 2,
+             backed_off_count: 1,
+             unpriced: %{"other-cloud/sandbox-charging-start" => 1}
+           } = PricingBackfill.run(%{repo: @repo, now: now, limit: 100})
+
+    assert %{"across" => 1_200, "subsecond" => 2, "storage" => 60} = ledger(account_id)
+
+    for key <- ["before", "retried", "microsecond"] do
+      assert %{status: "waived_pre_pricing", attempts: 0} = pending_row(account_id, key)
+    end
+
+    assert %{status: "pending", attempts: 1} = pending_row(account_id, "other")
+
+    # Final: a later sweep selects nothing, and a live retry after the sweep
+    # stays waived.
+    assert %{selected_count: 0} = PricingBackfill.run(%{repo: @repo, now: now, limit: 100})
+
+    assert {:ok, %{status: "waived_pre_pricing", charged_credits: 0, idempotent: true}} =
+             BillingCore.RepoCharges.charge_meter_event(
+               Map.merge(live, %{source_key: "before", quantity: 60, metered_at: now})
+             )
+
+    # Metered live before the start, then retried with the same source key after it.
+    assert {:ok, %{status: "waived_pre_pricing", charged_credits: 0, idempotent: false}} =
+             BillingCore.RepoCharges.charge_meter_event(
+               Map.merge(live, %{
+                 source_key: "live-retry",
+                 quantity: 60,
+                 metered_at: ~U[2026-07-09 11:59:59Z]
+               })
+             )
+
+    assert {:ok, %{status: "waived_pre_pricing", charged_credits: 0, idempotent: true}} =
+             BillingCore.RepoCharges.charge_meter_event(
+               Map.merge(live, %{
+                 source_key: "live-retry",
+                 quantity: 65,
+                 metered_at: ~U[2026-07-09 12:00:05Z]
+               })
+             )
+
+    # ResourceMetering's own interval fields bound the usage.
+    vm = fn key, attrs ->
+      assert {:ok, _charge} =
+               BillingCore.ResourceMetering.meter_vm_interval(
+                 Map.merge(
+                   %{
+                     repo: @repo,
+                     typed_sink: NullSink,
+                     billing_account_id: account_id,
+                     surface: "comma",
+                     product_owner_type: "workspace",
+                     product_owner_id: account_id,
+                     source_key: key,
+                     provider: "l4es",
+                     sku: sku,
+                     metered_at: ~U[2026-07-09 12:00:05Z]
+                   },
+                   attrs
+                 )
+               )
+    end
+
+    vm.("vm-started-ended", %{
+      quantity: 605,
+      started_at: ~U[2026-07-09 11:50:00Z],
+      ended_at: ~U[2026-07-09 12:00:05Z]
+    })
+
+    vm.("vm-ended-early", %{
+      quantity: 65,
+      interval_start_ms: DateTime.to_unix(~U[2026-07-09 11:59:00Z], :millisecond),
+      interval_end_ms: DateTime.to_unix(~U[2026-07-09 11:59:59Z], :millisecond)
+    })
+
+    ledger = ledger(account_id)
+    assert ledger["vm-started-ended"] == 5
+
+    for key <- ["before", "retried", "microsecond", "live-retry", "vm-ended-early"] do
+      refute Map.has_key?(ledger, key)
+    end
+  end
+
+  test "an expired L4ES source key stays expired after pricing starts" do
+    account_id = ensure_account("example-ba-expired-l4es")
+    source_key = "expired-sandbox"
+    sku = "sandbox-expired-retry"
+    metered_at = ~U[2026-07-01 00:00:00Z]
+
+    event = %{
+      repo: @repo,
+      billing_account_id: account_id,
+      source_key: source_key,
+      surface: "comma",
+      product_owner_type: "workspace",
+      product_owner_id: account_id,
+      entrypoint: "sandbox",
+      tenant_id: "example-tenant",
+      group_id: "example-group",
+      actor_type: "system",
+      resource_kind: "vm",
+      provider: "l4es",
+      sku: sku,
+      quantity: 60,
+      metered_at: metered_at
+    }
+
+    assert {:pending, _} = BillingCore.RepoCharges.charge_meter_event(event)
+    start = DateTime.add(metered_at, 31, :day)
+    later = DateTime.add(start, 1, :second)
+    assert %{expired_count: 1} = PricingBackfill.run(%{repo: @repo, now: later})
+    seed_sandbox_price(sku, start)
+
+    assert {:ok,
+            %{
+              status: "expired_unpriced",
+              charged_credits: 0,
+              balance_after: nil,
+              idempotent: true
+            }} =
+             BillingCore.RepoCharges.charge_meter_event(
+               %{event | metered_at: later}
+               |> Map.put(:typed_sink, CaptureSink)
+             )
+
+    assert %{status: "expired_unpriced", attempts: 0} = pending_row(account_id, source_key)
+    assert ledger(account_id) == %{}
+    refute_received {:charge_rows, _}
+  end
+
+  test "waiving pre-pricing usage accepts a runtime sink tuple" do
+    account_id = ensure_account("example-ba-waiver-runtime")
+    sku = "sandbox-waiver-runtime"
+    start = ~U[2026-07-09 12:00:00Z]
+    seed_sandbox_price(sku, start)
+    source_key = "waiver-runtime"
+
+    event = %{
+      repo: @repo,
+      billing_account_id: account_id,
+      source_key: source_key,
+      surface: "comma",
+      product_owner_type: "workspace",
+      product_owner_id: account_id,
+      resource_kind: "vm",
+      provider: "l4es",
+      sku: sku,
+      metered_at: DateTime.add(start, -1, :second),
+      quantity: 1,
+      typed_sink: {CaptureSink, []}
+    }
+
+    assert {:ok, %{status: "waived_pre_pricing", charged_credits: 0, idempotent: false}} =
+             BillingCore.RepoCharges.charge_meter_event(event)
+
+    assert {:ok, %{status: "waived_pre_pricing", charged_credits: 0, idempotent: true}} =
+             BillingCore.RepoCharges.charge_meter_event(
+               Map.take(event, [:repo, :billing_account_id, :source_key])
+             )
+
+    assert %{status: "waived_pre_pricing"} = pending_row(account_id, source_key)
+    assert ledger(account_id) == %{}
+    refute_received {:charge_rows, _}
+  end
+
+  test "live settlement, analytics, and budget alerts use the same saved L4ES usage facts" do
+    org_id = "example-org-live-meter-facts"
+    account_id = "ba_teams_" <> org_id
+    supervisor = start_supervised!(SystemsRuntime.TaskSupervisor)
+    SystemsRuntime.Test.put_env(:billing_core, :sweep_alert_test_pid, self())
+
+    SystemsRuntime.Test.put_env(
+      :billing_core,
+      :org_billing_alert_callback,
+      {supervisor, __MODULE__, :capture_org_alert}
+    )
+
+    start = ~U[2026-07-09 23:59:50Z]
+    metered_at = ~U[2026-07-09 23:59:52.000000Z]
+
+    SystemsClock.manual(epoch: ~U[2026-07-10 00:00:05Z], scope: ["Elixir.BillingCore"])
+    on_exit(&SystemsClock.reset/0)
+
+    event = %{
+      repo: @repo,
+      billing_account_id: account_id,
+      surface: "bridge",
+      product_owner_type: "organization",
+      product_owner_id: org_id,
+      entrypoint: "sandbox",
+      tenant_id: "example-tenant",
+      group_id: "example-group",
+      actor_type: "system",
+      typed_sink: false,
+      resource_kind: "vm",
+      provider: "l4es",
+      sku: "sandbox-live-meter-facts",
+      source_key: "live-charged",
+      quantity: 2,
+      component: nil,
+      meter_components: [%{component: "runtime", quantity: 2, meter_unit: nil}],
+      interval_start_ms: DateTime.to_unix(~U[2026-07-09 23:59:49.001Z], :millisecond),
+      metered_at: metered_at
+    }
+
+    pre_price = %{
+      event
+      | source_key: "live-waived",
+        metered_at: ~U[2026-07-09 23:59:49Z],
+        meter_components: [%{component: "runtime", quantity: 1, meter_unit: "second"}]
+    }
+
+    assert {:pending, _} = BillingCore.RepoCharges.charge_meter_event(event)
+    assert {:pending, _} = BillingCore.RepoCharges.charge_meter_event(pre_price)
+
+    assert {:ok, _pool} =
+             BillingCore.TeamWorkspacePools.ensure_pool(org_id, account_id, repo: @repo)
+
+    seed_sandbox_price(event.sku, start)
+    seed_sandbox_price("sandbox-other-size", ~U[2026-07-09 00:00:00Z])
+
+    later = ~U[2026-07-10 00:00:05Z]
+
+    assert {:ok, %{status: "waived_pre_pricing", sku: sku, charged_credits: 0}} =
+             BillingCore.RepoCharges.charge_meter_event(
+               Map.merge(pre_price, %{
+                 sku: "sandbox-other-size",
+                 metered_at: later,
+                 interval_end_ms: DateTime.to_unix(later, :millisecond)
+               })
+             )
+
+    assert sku == event.sku
+
+    assert {:ok, %{charged_credits: 2}} =
+             BillingCore.RepoCharges.charge_meter_event(%{
+               repo: @repo,
+               billing_account_id: account_id,
+               source_key: event.source_key,
+               provider: "other-cloud",
+               sku: "sandbox-other-size",
+               metered_at: later,
+               quantity: 99,
+               typed_sink: CaptureSink
+             })
+
+    assert %{rows: [[^metered_at, ^sku, 2]]} =
+             Ecto.Adapters.SQL.query!(
+               @repo,
+               """
+               SELECT inserted_at, sku, charged_credits FROM credit_ledger
+               WHERE billing_account_id = $1
+               """,
+               [account_id]
+             )
+
+    assert_received {:charge_rows,
+                     [
+                       %{
+                         "event_date" => "2026-07-09",
+                         "metered_at" => "2026-07-09T23:59:52.000000Z",
+                         "provider" => "l4es",
+                         "sku" => ^sku,
+                         "quantity" => 2,
+                         "charged_credits" => 2
+                       }
+                     ]}
+
+    settle_receive({:org_billing_alert, %{org_id: ^org_id, metered_at: ^metered_at}})
+  end
+
+  defp seed_sandbox_price(sku, effective_at) do
+    Ecto.Adapters.SQL.query!(
+      @repo,
+      """
+      INSERT INTO meter_pricing_catalog (
+        id, resource_kind, provider, sku, component, meter_unit,
+        usd_micros_per_unit, effective_at, version
+      ) VALUES ($1, 'vm', 'l4es', $1, 'runtime', 'second', 1, $2, $1)
+      """,
+      [sku, effective_at]
+    )
+  end
+
+  defp ledger(account_id) do
+    Ecto.Adapters.SQL.query!(
+      @repo,
+      "SELECT source_key, calculated_credits FROM credit_ledger WHERE billing_account_id = $1",
+      [account_id]
+    ).rows
+    |> Map.new(fn [key, credits] -> {key, credits} end)
+  end
+
+  defp interval(started, quantity, snapshot) do
+    Map.merge(snapshot, %{
+      "quantity" => quantity,
+      "interval_start_ms" => DateTime.to_unix(started, :millisecond)
+    })
+  end
+
   defp ensure_account(account_id) do
     :ok =
       BillingCore.Accounts.ensure_account(%{
@@ -318,9 +740,9 @@ defmodule BillingCore.Metering.PendingChargeSweepTest do
     snapshot = %{
       "billing_account_id" => account_id,
       "source_key" => source_key,
-      "resource_kind" => "llm",
-      "provider" => "unpriced_provider",
-      "sku" => "unpriced_sku",
+      "resource_kind" => Keyword.get(opts, :resource_kind, "llm"),
+      "provider" => Keyword.get(opts, :provider, "unpriced_provider"),
+      "sku" => Keyword.get(opts, :sku, "unpriced_sku"),
       "component" => "runtime",
       "meter_unit" => "token",
       "quantity" => 10,
@@ -339,7 +761,7 @@ defmodule BillingCore.Metering.PendingChargeSweepTest do
         id, billing_account_id, source_key, resource_kind, provider, sku,
         meter_snapshot, status, metered_at, expires_at, inserted_at,
         attempts, next_attempt_at
-      ) VALUES ($1, $2, $3, 'llm', 'unpriced_provider', 'unpriced_sku', $4,
+      ) VALUES ($1, $2, $3, $9, $10, $11, $4,
                 'pending', $5, $6, now(), $7, $8)
       """,
       [
@@ -350,7 +772,10 @@ defmodule BillingCore.Metering.PendingChargeSweepTest do
         metered_at,
         expires_at,
         attempts,
-        next_attempt_at
+        next_attempt_at,
+        snapshot["resource_kind"],
+        snapshot["provider"],
+        snapshot["sku"]
       ]
     )
 

@@ -153,7 +153,11 @@ export function SkillDetailPage({
             isDisabled={markdown === undefined}
             size="sm"
           />
-          <MenuPopover offset={spacing.xs} placement="bottom end">
+          <MenuPopover
+            className="comma-native-surface-popover"
+            offset={spacing.xs}
+            placement="bottom end"
+          >
             <NativeSurfaceSuppressor />
             <Menu
               aria-label={messages.plugins_skills_actions()}

@@ -20,6 +20,8 @@ defmodule SalixAgent.Principal do
       :system
   """
 
+  alias SalixStore.PrincipalRef
+
   @type t ::
           {:provider_user, binary, binary}
           | {:comma_user, binary}
@@ -255,14 +257,7 @@ defmodule SalixAgent.Principal do
 
     cond do
       is_map(ref) ->
-        connect = ref |> value("connect_id") |> text()
-        subject = ref |> value("subject_id") |> text()
-
-        cond do
-          connect != "" and subject != "" -> {:provider_user, connect, subject}
-          subject != "" -> {:comma_user, subject}
-          true -> nil
-        end
+        PrincipalRef.from_origin(trusted_origin, ref)
 
       # A schedule fire or a Loop. Its principal was sealed onto the delivery
       # from what the creating activation established, so it is read back

@@ -1,0 +1,37 @@
+.comma-chat-route[data-variant="rail"] .comma-chat-header {
+  display: none;
+}
+
+.comma-chat-route[data-variant="rail"] .comma-chat-thread {
+  --comma-chat-thread-top-inset: 20px;
+
+  padding: 20px 16px 0;
+}
+
+.comma-chat-route[data-variant="rail"] .comma-chat-composer-zone {
+  padding: 8px 16px 14px;
+}
+
+.comma-chat-title {
+  min-width: min(80px, 40%);
+  flex: 1 1 auto;
+  overflow: hidden;
+  margin: 0;
+  color: var(--color-text-primary);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  line-height: var(--text-sm--line-height);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+[data-task-header="true"] .comma-chat-title {
+  min-width: 0;
+  flex: 0 1 auto;
+  font-weight: var(--font-weight-normal);
+}
+
+.comma-chat-task-meta {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}

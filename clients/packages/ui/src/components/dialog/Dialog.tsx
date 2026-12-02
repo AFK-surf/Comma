@@ -214,6 +214,7 @@ const DialogOverlay = ({
     className={(state) =>
       cx(
         dialogOverlay,
+        "comma-native-surface-overlay",
         state.isEntering && dialogOverlayMotion.enter,
         state.isExiting && dialogOverlayMotion.exit
       )
@@ -223,6 +224,7 @@ const DialogOverlay = ({
       className={(state) =>
         cx(
           dialogModal,
+          "comma-native-surface-modal",
           state.isEntering && dialogModalMotion.enter,
           state.isExiting && dialogModalMotion.exit
         )

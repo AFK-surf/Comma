@@ -13,6 +13,11 @@ def config (overrides apiKey authToken : Term) : KernelM Term := do
   let reasoning := get overrides "reasoning"
   let effort := get overrides "reasoning_effort"
   let cacheKey := get overrides "prompt_cache_key"
+  let replayAfter := match get overrides "thinking_replay_after" with
+    | .integer n => .integer n
+    | .atom "all" => a "all"
+    | .binary raw => if raw == "all".toUTF8 then a "all" else nil
+    | _ => nil
   return host [("protocol", coalesce [get overrides "protocol", b ""]),
     ("model", coalesce [get overrides "model", b ""]), ("api_key", apiKey), ("auth_token", authToken),
     ("base_url", coalesce [get overrides "base_url", b ""]), ("max_tokens", get overrides "max_tokens"),
@@ -21,6 +26,7 @@ def config (overrides apiKey authToken : Term) : KernelM Term := do
     ("reasoning", if reasoning.isMap then reasoning else if nonempty effort then obj [("effort", effort)] else nil),
     ("thinking", ← objectValue "thinking"), ("response_format", ← objectValue "response_format"),
     ("prompt_cache_key", if nonempty cacheKey then cacheKey else nil),
+    ("thinking_replay_after", replayAfter),
     ("default_headers", coalesce [get overrides "default_headers", empty])]
 
 private def text (v : Term) : String := (String.fromUTF8? (bytes v)).getD ""
@@ -220,23 +226,107 @@ def siteAnthropic (cfg messages system temperature topP : Term) (mode : String) 
   if mode == "stream" then value := value.put (b "stream") (a "true")
   return .tuple [url, value, headers]
 
-/-- An acknowledged assistant message (`Session.Attachments.acknowledged`) without its replayed
-Claude thinking. -/
-def withoutThinking (m : Term) : Term :=
+/-- Drop replayed Claude thinking from a message's `provider_meta`, leaving every other field
+(text, tool calls, tool results, order) intact. -/
+def stripThinking (m : Term) : Term :=
   let key := if m.has (a "provider_meta") then a "provider_meta" else b "provider_meta"
   let pm := m.get key
-  if field m "acknowledged" != a "true" || !pm.isMap then m
+  if !pm.isMap then m
   else m.put key (removeKey (removeKey pm (a "anthropic_thinking")) (b "anthropic_thinking"))
+
+/-- Whether `m`'s replayed Claude thinking is dropped at `boundary`. Acknowledged turns are always
+dropped on Vertex AI; after a Vertex thinking-signature 400, `thinking_replay_after` drops stale
+thinking up to that boundary (`id ≤ boundary`, or all messages for `"all"`), while newly generated
+thinking after the boundary (`id > boundary`) is still replayed. -/
+def dropThinkingAt (boundary m : Term) : Bool :=
+  if field m "acknowledged" == a "true" then true
+  else match boundary with
+    | .atom "all" => true
+    | .integer n =>
+      let id := field m "id"
+      id.isInteger && integerValue id ≤ n
+    | _ => false
+
+/-- An assistant message at or below the acknowledgement or thinking-replay boundary without its
+replayed Claude thinking. -/
+def withoutThinking (m : Term) (boundary : Term := nil) : Term :=
+  if dropThinkingAt boundary m then stripThinking m else m
 
 /-- The messages whose Claude thinking a request replays. Vertex AI binds replayed thinking to
 its conversation prefix and has no `drop_block`, so a prefix that changed after acknowledgement
-fails every later request. There the thinking of acknowledged turns is not replayed. The
-current turn keeps its thinking: its prefix is read at one watermark. -/
+or mid-turn (e.g. a system prompt or prefix change across a deploy) fails requests that replay
+stale thinking. There the thinking of acknowledged turns and messages at or before
+`thinking_replay_after` is not replayed. New assistant turns after `thinking_replay_after` still
+replay their thinking normally. -/
 def thinkingReplay (protocol : String) (cfg : Term) (messages : List Term) : List Term :=
-  if protocol == "anthropic" && vertex cfg then messages.map withoutThinking else messages
+  if protocol == "anthropic" && vertex cfg then
+    let boundary := cfg.get (a "thinking_replay_after")
+    messages.map (withoutThinking · boundary)
+  else messages
+
+/-- Whether `m` carries non-empty replayed Claude thinking for `model` after `thinkingReplay`. -/
+def hasReplayedThinking (m model : Term) : Bool :=
+  if Messages.openaiRole m != b "assistant" then false
+  else
+    let text := coalesce [field m "content", b ""]
+    let hasText := !missing text
+    let hasCalls := !(items (field m "tool_calls")).isEmpty
+    if !hasText && !hasCalls then false
+    else
+      let metadata := field m "provider_meta"
+      let recorded := coalesce [get metadata "anthropic_thinking_model", metadata.get (a "anthropic_thinking_model")]
+      if recorded.isBinary && model.isBinary && recorded != model then false
+      else !(Messages.thinking (wrap (coalesce [get metadata "anthropic_thinking", metadata.get (a "anthropic_thinking")]))).isEmpty
+
+/-- The thinking replay boundary invalidated when Vertex AI rejects replayed thinking signatures:
+`nil` if this request is not Vertex AI Anthropic or replayed no thinking blocks; `.integer maxId`
+when every replayed thinking message carries an integer `id`; or `.atom "all"` otherwise. -/
+def invalidatedThinkingBoundary (protocol : String) (cfg : Term) (messages : List Term) : Term :=
+  if protocol != "anthropic" || !vertex cfg then nil
+  else
+    let model := cfg.get (a "model")
+    let replayed := (thinkingReplay protocol cfg
+      (Messages.settledTurns false (Messages.replyOrder messages))).filter (hasReplayedThinking · model)
+    if replayed.isEmpty then nil
+    else
+      let ids := replayed.map (field · "id")
+      if ids.all Term.isInteger then
+        .integer (ids.foldl (fun acc id => max acc (integerValue id)) 0)
+      else a "all"
+
+private def isThinkingBlock (block : Term) : Bool :=
+  block.isMap && member (get block "type") ["thinking", "redacted_thinking"]
+
+/-- Strip replayed `thinking` and `redacted_thinking` blocks from an already-encoded Vertex AI
+Anthropic JSON body. Returns `nil` if `cfg` is not Vertex AI, no assistant thinking block was
+present, or stripping would leave an assistant message with empty content. Preserves `system`,
+`tools`, `cache_control`, text, tool calls/results, and message order. -/
+def stripEncodedAnthropicThinking (cfg body : Term) : KernelM Term := do
+  if !vertex cfg then return nil
+  let some decoded := decode body | return nil
+  if !decoded.isMap then return nil
+  let msgsTerm := get decoded "messages"
+  if !msgsTerm.isList then return nil
+  let mut removed := false
+  let mut out := []
+  for m in items msgsTerm do
+    if m.isMap && get m "role" == b "assistant" && (get m "content").isList then
+      let blocks := items (get m "content")
+      let kept := blocks.filter (fun blk => !isThinkingBlock blk)
+      if kept.length < blocks.length then
+        if kept.isEmpty then return nil
+        removed := true
+        out := m.put (b "content") (list kept) :: out
+      else
+        out := m :: out
+    else
+      out := m :: out
+  if !removed then return nil
+  encode (decoded.put (b "messages") (list out.reverse))
 
 def encodedBody (protocol : String) (cfg : Term) (messages tools : List Term) (mode : String) : KernelM Term := do
-  let messages := thinkingReplay protocol cfg (Messages.settledTurns (protocol == "responses") (Messages.replyOrder messages))
+  let messages := (thinkingReplay protocol cfg
+    (Messages.settledTurns (protocol == "responses") (Messages.replyOrder messages))).map Messages.boundedCallIds
   let messages := if protocol == "anthropic" then messages else messages.map scrub
   let tools := if protocol == "anthropic" then tools else tools.map scrub
   encode (scrub (← body protocol cfg messages tools mode))

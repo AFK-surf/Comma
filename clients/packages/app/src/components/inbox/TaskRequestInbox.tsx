@@ -43,6 +43,7 @@ import {
 import { usePeopleEnabled, useWorkspacePreference } from "../activeWorkspace";
 import { CommaAuthContext } from "../auth-context";
 import { useOptionalCommaClientSettings } from "../commaClientSettings";
+import { getNativeBridge } from "@comma/native-bridge";
 import { playRequestSound } from "../notifications/notificationSound";
 import { UserAvatar } from "../UserAvatar";
 import { useAvatarUrl } from "../useProfileAvatarUrl";
@@ -241,6 +242,35 @@ export function useRequestArrivalToasts() {
   // Read when a toast shows, so turning the sound on or off does not read the requests again.
   const requestSound = useRef(true);
   requestSound.current = useOptionalCommaClientSettings()?.requestSound ?? true;
+  // On Electron, Main plays request.wav on the OS banner when the window is unfocused
+  // and system notifications are enabled; avoid double-playing it in the renderer.
+  const desktopSystemNotifications = useRef(false);
+  useEffect(() => {
+    const bridge = getNativeBridge();
+    if (bridge.platform !== "electron") return;
+    let active = true;
+    const apply = (prefs: {
+      systemNotifications?: boolean | undefined;
+      systemNotificationsStatus?: string | undefined;
+    }) => {
+      if (!active) return;
+      const blocked =
+        prefs.systemNotificationsStatus === "denied" ||
+        prefs.systemNotificationsStatus === "unsupported";
+      desktopSystemNotifications.current = Boolean(
+        prefs.systemNotifications && !blocked
+      );
+    };
+    void bridge.appPreferences.state
+      .get()
+      .then(apply)
+      .catch(() => undefined);
+    const unsubscribe = bridge.appPreferences.state.subscribe(apply);
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, []);
   const auth = useContext(CommaAuthContext);
   // Scoped by workspace (from the same `taskRequests` snapshot as `sent`) with an
   // account fallback when a user has no workspace yet, so switching accounts never
@@ -440,7 +470,13 @@ export function useRequestArrivalToasts() {
           return;
         }
         raised.current.set(request.id, avatarUrl);
-        if (!sounded && requestSound.current) playRequestSound();
+        const handledByDesktopNotification =
+          desktopSystemNotifications.current &&
+          typeof document !== "undefined" &&
+          !document.hasFocus();
+        if (!sounded && requestSound.current && !handledByDesktopNotification) {
+          playRequestSound();
+        }
         sounded = true;
         const words = request.content.trim();
         toast(messages.task_requests_arrived({ name: senderName(request) }), {

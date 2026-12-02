@@ -208,7 +208,12 @@ internal class UsagePage(ctx: SettingsContext) : WorkspacePage(ctx, R.string.ds_
                 }
             }
             UsageModel.date(usage.string("resetsAt"))?.let { date ->
-                rows += activity.infoRow(activity.getString(if (usage.optBoolean("ends")) R.string.ds_usage_expire else R.string.ds_usage_reset),
+                val label = when {
+                    usage.isNull("ends") -> R.string.ds_usage_expire
+                    usage.optBoolean("ends") -> R.string.ds_usage_end
+                    else -> R.string.ds_usage_reset
+                }
+                rows += activity.infoRow(activity.getString(label),
                     DateUtils.formatDateTime(activity, date.toEpochMilli(), DateUtils.FORMAT_SHOW_DATE or DateUtils.FORMAT_SHOW_YEAR))
             }
             usage.optLong("otherCredits", 0L).takeIf { it > 0L }?.let {

@@ -53,6 +53,7 @@ defmodule SalixLlm.ProviderConfig do
           thinking: map() | nil,
           response_format: map() | nil,
           prompt_cache_key: String.t() | nil,
+          thinking_replay_after: integer() | :all | nil,
           default_headers: %{optional(String.t()) => String.t()}
         }
 
@@ -62,7 +63,7 @@ defmodule SalixLlm.ProviderConfig do
 
     data = Map.take(o, ~w(protocol model base_url max_tokens prompt_caching store include
       context_management reasoning reasoning_effort thinking response_format prompt_cache_key
-      default_headers))
+      thinking_replay_after default_headers))
 
     SalixVerifiedKernel.Provider.call(:config, {data, resolve_key(o), resolve_auth_token(o)})
     |> Map.put(:transport, if(is_function(o["transport"], 2), do: o["transport"]))
@@ -112,6 +113,26 @@ defmodule SalixLlm.ProviderConfig do
     do: Map.get(opts, :before_send) || Map.get(opts, "before_send")
 
   def before_send(_), do: nil
+
+  @doc """
+  Optional 1-arg or 2-arg callback notified when Vertex AI rejects replayed
+  Anthropic thinking signatures (`thinking_signature_invalid`) and the
+  transport strips replayed thinking up to the returned boundary
+  (`integer() | :all`) for its single recovery retry. A 2-arg callback also
+  receives the rebuilt JSON body so a round's outer retry loop can reuse it on
+  a pre-encoded request.
+  """
+  @spec thinking_replay_invalidated(map() | keyword() | nil) ::
+          (integer() | :all -> any()) | (integer() | :all, binary() -> any()) | nil
+  def thinking_replay_invalidated(opts) when is_list(opts),
+    do: Keyword.get(opts, :on_thinking_replay_invalidated)
+
+  def thinking_replay_invalidated(opts) when is_map(opts),
+    do:
+      Map.get(opts, :on_thinking_replay_invalidated) ||
+        Map.get(opts, "on_thinking_replay_invalidated")
+
+  def thinking_replay_invalidated(_), do: nil
 
   @doc """
   Request-scoped Req retry policy for blocking provider calls.

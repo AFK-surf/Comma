@@ -817,7 +817,7 @@ export function OnboardingOverlay({
 
   return (
     <ModalOverlay
-      className="comma-onboarding"
+      className="comma-onboarding comma-native-surface-overlay"
       data-keyboard={keyboardNavigating ? "true" : "false"}
       data-closed={closed || undefined}
       data-phase={phase}
@@ -827,7 +827,7 @@ export function OnboardingOverlay({
       isKeyboardDismissDisabled
       isOpen
     >
-      <Modal className="comma-onboarding__modal">
+      <Modal className="comma-onboarding__modal comma-native-surface-modal">
         <NativeSurfaceSuppressor />
         <OnboardingLightField
           depth={onboardingLightDepth(thread)}

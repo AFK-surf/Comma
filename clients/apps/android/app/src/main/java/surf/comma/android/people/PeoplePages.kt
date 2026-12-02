@@ -97,6 +97,11 @@ internal class PeopleListPage(private val tab: PeopleTab) : SettingsPage {
 
     fun scrollToTop() = layout.list.smoothScrollToPosition(0)
 
+    fun openPerson(personId: String) {
+        val current = model ?: return
+        tab.openFromList(PersonPage(tab, current, personId))
+    }
+
     override fun onRemoved() {
         setFollowing(false)
         scope?.close()
@@ -273,7 +278,7 @@ internal class PersonPage(private val tab: PeopleTab, private val model: PeopleM
             val stack = activity.avatarStack(faces, 20, R.color.token_bg_tertiary, core = model.scope.core, max = 3)
             val glyph = statusGlyph(task.listBucket)
             rows += task.changedAt to activity.personRow(glyph, task.title, activity.getString(surf.comma.android.tasks.ui.statusLabelRes(task.listBucket))) {
-                tab.openTask(task.id)
+                tab.openTask(task.id, task.groupId)
             }.apply { addView(stack) }
         }
         for (item in joined) {

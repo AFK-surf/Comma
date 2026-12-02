@@ -143,11 +143,32 @@ defmodule SalixAgent.SubscriptionWorkerTest do
       end
     end
 
+    # Codex refusals before any output. The first shape is the pinned SDK's
+    # model_not_found fixture; the second has no known code.
+    @refusals %{
+      "refuse_model_not_found" =>
+        ~s({"error":{"type":"invalid_request_error","code":"model_not_found","message":"PRIVATE_PROVIDER_DETAIL"}}),
+      "refuse_unknown" =>
+        ~s({"error":{"code":"PRIVATE_PROVIDER_CODE","message":"PRIVATE_PROVIDER_DETAIL"}})
+    }
+
     def call(conn, owner) do
       {:ok, body, conn} = Plug.Conn.read_body(conn)
       data = Jason.decode!(body)
       SystemsRuntime.Proc.send(owner, {:upstream, conn.request_path, data})
 
+      case @refusals[data["model"]] do
+        nil ->
+          respond(conn, data, owner)
+
+        refusal ->
+          conn
+          |> Plug.Conn.put_resp_content_type("application/json")
+          |> Plug.Conn.send_resp(400, refusal)
+      end
+    end
+
+    defp respond(conn, data, owner) do
       if data["model"] in ["fail_reasoning", "fail_tool", "fail_before_output"] do
         events =
           case data["model"] do
@@ -500,7 +521,7 @@ defmodule SalixAgent.SubscriptionWorkerTest do
                          credentials("codex")
                        )
 
-              assert {:error, 400, "model_required", ""} =
+              assert {:error, 400, "model_required", "", nil} =
                        SubscriptionWorker.request("/v1/responses", [], credentials("codex"))
             end
           )
@@ -532,6 +553,61 @@ defmodule SalixAgent.SubscriptionWorkerTest do
         do: refute(log =~ secret)
 
     assert Logger.metadata() == previous
+  end
+
+  test "a refused call stores its closed failure class and no provider text" do
+    SystemsRuntime.Test.put_env(:salix_agent, :llm, SalixLlm.OpenAIResponses)
+    previous_level = Logger.level()
+    Logger.configure(level: :info)
+    on_exit(fn -> Logger.configure(level: previous_level) end)
+    tenant = SalixStore.Ids.new_tenant_id()
+    id = SubscriptionStore.id()
+    {:ok, sealed} = SubscriptionStore.seal(tenant, id, credentials("codex")["credentials"])
+
+    {:ok, _} =
+      SubscriptionStore.create(tenant, %{
+        "id" => id,
+        "credential" => "subscription",
+        "source" => "codex",
+        "credentials" => sealed,
+        "prepared" => true,
+        "status" => "ok",
+        "disabled" => false
+      })
+
+    for {model, class} <- [
+          {"refuse_model_not_found", "model_not_found"},
+          {"refuse_unknown", "unclassified"}
+        ] do
+      {:ok, config} =
+        AccountPool.resolve_config(%{"account_pool" => "codex", "model" => model}, tenant)
+
+      log =
+        ExUnit.CaptureLog.capture_log(
+          [level: :info, format: {CommaLog.Formatter, :format}, metadata: :all],
+          fn ->
+            # The kernel stores this error map as the llm_call_failed event.
+            assert {:error, %{"status" => 400, "body" => body}} =
+                     SalixAgent.LLM.complete([%{"role" => "user", "content" => "hi"}], [], config)
+
+            refute body =~ "PRIVATE_"
+
+            assert %{"code" => "subscription_request_failed", "failure_class" => ^class} =
+                     Jason.decode!(body)["error"]
+          end
+        )
+
+      refute log =~ "PRIVATE_"
+
+      assert [finish] =
+               log
+               |> String.split("\n", trim: true)
+               |> Enum.map(&Jason.decode!/1)
+               |> Enum.filter(&(&1["msg"] == "subscription_worker_call_finish"))
+
+      assert finish["error_code"] == "subscription_request_failed"
+      assert finish["failure_class"] == class
+    end
   end
 
   test "partial non-text streams never replay on another account" do

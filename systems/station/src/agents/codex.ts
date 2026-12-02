@@ -88,10 +88,12 @@ export function hostSkillsOff(root: string): { path: string; enabled: false }[] 
 }
 
 /// What a failed Codex turn says. A ChatGPT login refused before any request (its workspace routing discovery answered
-/// 401) carries no `unauthorized` code, only its message.
+/// 401) carries no `unauthorized` code, only its message. Nor does a key its model endpoint refused (`unexpected status
+/// 401 …`). That one is auth too, so its session is reopened once on the profile as it is now: a woken sandbox's
+/// app-server starts on the platform model's key of the generation before when a turn comes before Salix's profiles.
 export function classifyCodexError(info: unknown, message = ""): FailureReason {
   const code = typeof info === "string" ? info : info && typeof info === "object" && !Array.isArray(info) ? Object.keys(info)[0] : undefined;
-  if (code === "unauthorized" || /\bunauthorized \(401\)/i.test(message)) return "auth";
+  if (code === "unauthorized" || /\bunauthorized \(401\)/i.test(message) || /\bunexpected status 401\b/i.test(message)) return "auth";
   if (code === "usageLimitExceeded" || code === "rateLimitExceeded" || code === "serverOverloaded") return "rate_limit";
   return "model";
 }

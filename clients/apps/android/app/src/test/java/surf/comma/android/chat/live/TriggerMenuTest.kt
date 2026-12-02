@@ -59,6 +59,23 @@ class TriggerMenuTest {
         )
         // Typed by hand, without a pick, it stays text.
         assertEquals("ask @GPT 5.5", ComposerMention.serialize("ask @GPT 5.5", listOf(task)))
+        // Mentions right after CJK text or non-email punctuation serialize too; ASCII word chars still block @.
+        assertEquals("帮我看下[Fix login](comma:task/cnv1_a) ", ComposerMention.serialize("帮我看下@Fix login ", listOf(task)))
+        assertEquals("你好，[Fix login](comma:task/cnv1_a) ", ComposerMention.serialize("你好，@Fix login ", listOf(task)))
+        assertEquals("a@Fix login", ComposerMention.serialize("a@Fix login", listOf(task)))
+    }
+
+    @Test fun `trigger matching allows CJK text and punctuation before @ while keeping emails and slashes quiet`() {
+        assertEquals(TriggerMatch(ComposerTrigger.MENTION, 2, 4, "任"), TriggerMatch.find("你好@任", 4))
+        assertEquals(TriggerMatch(ComposerTrigger.MENTION, 2, 4, "任"), TriggerMatch.find("你好＠任", 4))
+        assertEquals(TriggerMatch(ComposerTrigger.MENTION, 3, 5, "任"), TriggerMatch.find("你好，@任", 5))
+        assertEquals(TriggerMatch(ComposerTrigger.MENTION, 1, 4, "gp"), TriggerMatch.find("(@gp", 4))
+        assertNull(TriggerMatch.find("email@comma.ai", 14))
+        assertNull(TriggerMatch.find("user.@comma.ai", 14))
+        assertNull(TriggerMatch.find("https://medium.com/@user", 24))
+        assertNull(TriggerMatch.find("@@", 2))
+        assertNull(TriggerMatch.find("是/否", 3))
+        assertNull(TriggerMatch.find("是／否", 3))
     }
 
     @Test fun `the models topic lists only the models some profile serves`() {

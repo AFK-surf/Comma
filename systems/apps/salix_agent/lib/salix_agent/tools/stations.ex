@@ -12,6 +12,8 @@ defmodule SalixAgent.Tools.Stations do
   never supplies either.
   """
 
+  require Logger
+
   alias SalixAgent.Stations
   alias SalixAgent.Tools.AsyncPolicy
 
@@ -84,7 +86,9 @@ defmodule SalixAgent.Tools.Stations do
       # roster is not theirs to use.
       {:error, reason} ->
         case put_stillfail(%{}, ctx) do
-          %{"stillfail_stations" => _} = result ->
+          result
+          when is_map_key(result, "stillfail_stations") or
+                 is_map_key(result, "stillfail_stations_unavailable") ->
             result
             |> Map.put("stations", [])
             |> Map.put("stations_unavailable", Stations.describe_error(reason))
@@ -97,8 +101,8 @@ defmodule SalixAgent.Tools.Stations do
   end
 
   # The Group's still.fail stations, which are Devices, not Stations of the
-  # roster. A workspace without one gets neither key; a failed read of them
-  # leaves the roster's answer as it is.
+  # roster. A workspace with genuinely none gets neither key; a store/directory
+  # failure is surfaced explicitly so the model does not report none connected.
   defp put_stillfail(result, ctx) do
     case Stations.stillfail_stations(ctx) do
       {:ok, [_ | _] = stillfail} ->
@@ -122,8 +126,28 @@ defmodule SalixAgent.Tools.Stations do
         )
         |> Map.put("stillfail_note", @stillfail_note)
 
-      _none ->
+      {:ok, []} ->
         result
+
+      {:error, reason}
+      when reason in [
+             :not_configured,
+             :missing_agent_runtime_context,
+             :not_found,
+             :invalid_group_id
+           ] ->
+        result
+
+      {:error, reason} ->
+        Logger.warning(
+          "stillfail stations unavailable during station.list: reason=#{inspect(reason)}"
+        )
+
+        Map.put(
+          result,
+          "stillfail_stations_unavailable",
+          "connected Monoid (still.fail) workspaces could not be checked right now; retry later rather than assuming none are connected"
+        )
     end
   end
 
@@ -237,12 +261,7 @@ defmodule SalixAgent.Tools.Stations do
     end
   end
 
-  defp stillfail_station?(ctx, device_id) do
-    case Stations.stillfail_stations(ctx) do
-      {:ok, stations} -> Enum.any?(stations, &(&1["id"] == device_id))
-      _ -> false
-    end
-  end
+  defp stillfail_station?(ctx, device_id), do: Stations.stillfail_station?(ctx, device_id)
 
   # Accepts the bare station id or its `station:<id>` device id.
   defp station_id!(args) do

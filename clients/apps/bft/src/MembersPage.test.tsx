@@ -157,6 +157,9 @@ describe("MembersPage team workspace contract A", () => {
     const strip = screen.getByTestId("bft-team-pool-strip");
     expect(within(strip).getByText(/\$480/)).toBeInTheDocument();
     expect(within(strip).getByText(/\$62\.50/)).toBeInTheDocument();
+    expect(
+      within(strip).getByText(/CFT group chat usage is billed separately/)
+    ).toBeInTheDocument();
 
     // Active row has Adjust + Rebind + Unbind; pending_acceptance has Rebind + Unbind but NO Adjust; unbound has Bind only.
     expect(screen.getAllByRole("button", { name: "Adjust" })).toHaveLength(1);
@@ -164,7 +167,34 @@ describe("MembersPage team workspace contract A", () => {
     expect(screen.getAllByRole("button", { name: "Bind" })).toHaveLength(1);
   });
 
-  it("offers resend and withdraw for a pending invitation instead of unbind", async () => {
+  it("shows shared pool note when cft_billed_separately is false", () => {
+    const data: BftMembers = membersSchema.parse({
+      ...t3AdminFixtureRaw,
+      team_workspace_pool: {
+        ...t3AdminFixtureRaw.team_workspace_pool,
+        cft_billed_separately: false,
+      },
+    });
+    render(
+      <MembersPage
+        members={{ state: "ready", data }}
+        onRetry={vi.fn()}
+        org="acme"
+        orgName="Acme Robotics"
+        writes={makeWrites()}
+      />
+    );
+
+    const strip = screen.getByTestId("bft-team-pool-strip");
+    expect(
+      within(strip).getByText("Shared across Comma for Teams and team workspaces.")
+    ).toBeInTheDocument();
+    expect(
+      within(strip).queryByText(/CFT group chat usage is billed separately/)
+    ).not.toBeInTheDocument();
+  });
+
+  it("offers only resend and withdraw for a pending invitation", async () => {
     const user = userEvent.setup();
     const parsed = membersSchema.parse(t3AdminFixtureRaw);
     const resendCommaInvite = vi.fn().mockResolvedValue(parsed);
@@ -180,15 +210,13 @@ describe("MembersPage team workspace contract A", () => {
     );
 
     expect(screen.getByText("Invited by Maya Chen")).toBeInTheDocument();
-    // Only the active row keeps Unbind; the pending row withdraws instead.
+    // Only the active row keeps Rebind and Unbind; the pending row only resends or withdraws.
     expect(screen.getAllByRole("button", { name: "Unbind" })).toHaveLength(1);
+    expect(screen.getAllByRole("button", { name: "Rebind" })).toHaveLength(1);
 
     await user.click(screen.getByRole("button", { name: "Resend" }));
     const resend = screen.getByRole("dialog", { name: "Resend invitation" });
-    expect(
-      within(resend).getByText(/never the member's personal workspace/)
-    ).toBeInTheDocument();
-    await user.click(within(resend).getByRole("button", { name: "Send again" }));
+    await user.click(within(resend).getByRole("button", { name: "Resend invitation" }));
     expect(resendCommaInvite).toHaveBeenCalledWith("usr_pending");
 
     await user.click(screen.getByRole("button", { name: "Withdraw" }));

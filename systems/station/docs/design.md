@@ -77,6 +77,7 @@ Comma 直接提供 HTTP MCP，不为每个会话另起进程。工具的名字�
 - 声明了 `waiting` 的，到预计时间还没有东西唤醒它（任务结束、有人回复），就再问它一次。
 - 失败的 turn：
   - Claude 或 Codex 认证失败：重开进程一次，用续写提示接着做，不重放原请求。Codex 借来的登录被拒（`unauthorized (401)`）时，等这个 app-server 上的 turn 都结束后重启它，并带上 `rejected` 重新借（`station-share.md`）。
+  - Codex 的模型端点对 key 回 401（turn 报 `unexpected status 401`）也算认证失败：app-server 启动时拿的 key 已经不是 profile 现在的 key，重开后用现在的。被唤醒的沙箱在 Salix 发来这一代的平台模型 key 之前，磁盘上是上一代的。
   - 限流：station 管账号时换到另一个 profile 接着做。没有可换的就在 thread 里说明，等设置变化。
   - 其他失败：分类后在 thread 里说明，不自动重试。
 

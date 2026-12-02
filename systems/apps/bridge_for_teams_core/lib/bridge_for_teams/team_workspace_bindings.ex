@@ -8,8 +8,25 @@ defmodule BridgeForTeams.TeamWorkspaceBindings do
   import Ecto.Query
 
   alias BillingCore.TeamWorkspacePools
-  alias BridgeForTeams.{Memberships, Observability, Outbox, Repo, TeamWorkspaceInvites}
-  alias BridgeForTeams.Schema.{AuditLog, Organization, OrgMemberCommaBinding, ReconcileOutbox}
+
+  alias BridgeForTeams.{
+    Memberships,
+    Observability,
+    OrgCommaAccounts,
+    Outbox,
+    Repo,
+    TeamWorkspaceInvites
+  }
+
+  alias BridgeForTeams.Schema.{
+    AuditLog,
+    Organization,
+    OrgMemberCommaBinding,
+    OrgMembership,
+    ReconcileOutbox,
+    User
+  }
+
   alias BridgeForTeams.Workers.TeamWorkspaceSync
 
   @email_pattern ~r/^[^\s@]+@[^\s@]+$/
@@ -61,6 +78,9 @@ defmodule BridgeForTeams.TeamWorkspaceBindings do
   windows (keyed by `(org_id, bft_user_id, window_id)`), and synchronously
   suspends the old workspace after commit.
 
+  A binding never takes a Comma account another member holds
+  (`BridgeForTeams.OrgCommaAccounts`): `{:error, :comma_account_in_use}`.
+
   Every new or changed binding enqueues an invitation email in the same
   transaction (`BridgeForTeams.TeamWorkspaceInvites`). The org and inviting
   admin send limits apply first: over the limit, nothing is written and the
@@ -75,18 +95,25 @@ defmodule BridgeForTeams.TeamWorkspaceBindings do
     comma_user_id = trim_or_nil(Keyword.get(opts, :comma_user_id))
     now = Keyword.get(opts, :at) || SystemsClock.utc_now()
 
-    with :ok <- validate_email(normalized_email),
-         {:ok, _role} <- require_org_member(org.id, user_id) do
+    with :ok <- validate_email(normalized_email) do
       tx_result =
         Repo.transaction(fn ->
-          existing =
-            from(b in OrgMemberCommaBinding,
-              where: b.org_id == ^org.id and b.user_id == ^user_id,
-              lock: "FOR UPDATE"
-            )
-            |> Repo.one()
+          # The org row lock first (`OrgCommaAccounts`), then the member and the
+          # binding: a removal that took the lock first is seen here.
+          with :ok <- OrgCommaAccounts.lock_org(org.id),
+               {:ok, _role} <- require_bindable_member(org.id, user_id),
+               :ok <- claim_account(org.id, user_id, comma_user_id) do
+            existing =
+              from(b in OrgMemberCommaBinding,
+                where: b.org_id == ^org.id and b.user_id == ^user_id,
+                lock: "FOR UPDATE"
+              )
+              |> Repo.one()
 
-          do_bind_in_tx(org, user_id, existing, normalized_email, comma_user_id, now, opts)
+            do_bind_in_tx(org, user_id, existing, normalized_email, comma_user_id, now, opts)
+          else
+            {:error, reason} -> Repo.rollback(reason)
+          end
         end)
 
       case tx_result do
@@ -1065,6 +1092,11 @@ defmodule BridgeForTeams.TeamWorkspaceBindings do
 
   # ---- internal ----
 
+  defp claim_account(_org_id, _user_id, nil), do: :ok
+
+  defp claim_account(org_id, user_id, comma_user_id),
+    do: OrgCommaAccounts.claim(org_id, user_id, comma_user_id)
+
   defp do_bind_in_tx(org, user_id, nil, normalized_email, comma_user_id, now, opts) do
     check_invite_limits_in_tx(org.id, opts)
     initial_status = initial_bind_status(comma_user_id, opts)
@@ -1283,6 +1315,26 @@ defmodule BridgeForTeams.TeamWorkspaceBindings do
     case Memberships.org_role(org_id, user_id) do
       {:ok, role} -> {:ok, role}
       {:error, :not_found} -> {:error, :member_not_found}
+    end
+  end
+
+  # Read under the org row lock: an active organization, a member of it, and
+  # an active user.
+  defp require_bindable_member(org_id, user_id) do
+    from(m in OrgMembership,
+      join: o in Organization,
+      on: o.id == m.org_id,
+      join: u in User,
+      on: u.id == m.user_id,
+      where: m.org_id == ^org_id and m.user_id == ^user_id,
+      select: {m.role, o.status, u.status}
+    )
+    |> Repo.one()
+    |> case do
+      {role, "active", "active"} -> {:ok, role}
+      {_role, "active", _user_status} -> {:error, :member_inactive}
+      {_role, _org_status, _user_status} -> {:error, :org_inactive}
+      nil -> {:error, :member_not_found}
     end
   end
 

@@ -57,86 +57,88 @@ export const AiInputToolbar = (props: AiInputToolbarProps) => {
   } = props;
   const messages = useCommaMessages();
   const { attachTooltipSuppressed } = attachTooltip;
-  const { isVoiceRecording } = voice;
+  const { isVoiceBusy, voicePhase } = voice;
 
   return (
     <div
       className={cx(
-        isVoiceRecording ? "flex h-9 w-full items-center gap-md" : aiInputToolbar,
+        isVoiceBusy ? "flex h-9 w-full items-center" : aiInputToolbar,
         isSmall && aiInputSmallToolbar
       )}
       data-slot="ai-input-toolbar"
     >
-      <div
-        className={cx(
-          "flex min-w-0 items-center gap-xxs",
-          isVoiceRecording ? "shrink-0" : "flex-1"
-        )}
-        data-slot="ai-input-toolbar-leading"
-      >
-        {toolbarLeading}
-        {showAttachButton ? (
-          <Tooltip
-            content={messages.ui_ai_add_files_and_more()}
-            isDisabled={attachTooltipSuppressed}
-            placement="top"
-            shortcut="@"
-          >
-            <AriaButton
-              aria-label={attachLabel ?? messages.ui_ai_add_attachment()}
-              data-attach-tooltip-suppressed={
-                attachTooltipSuppressed ? "true" : "false"
-              }
-              className={cx(
-                aiInputIconButton,
-                aiInputControlSmallSize,
-                isSmall && "pointer-events-auto",
-                "bg-quaternary hover:bg-fg-senary"
-              )}
-              isDisabled={disabled || dropActive || !onAttachPress}
-              onBlur={attachTooltip.handleAttachButtonBlur}
-              onFocus={attachTooltip.handleAttachButtonFocus}
-              ref={attachTooltip.attachButtonRef}
-              {...(onAttachPress
-                ? { onPress: attachTooltip.handleAttachButtonPress }
-                : {})}
-            >
-              <PlusIcon className="size-4" />
-            </AriaButton>
-          </Tooltip>
-        ) : null}
-        {showAccessButton && !isVoiceRecording ? (
-          <AriaButton
-            className={aiInputAccessButton}
-            isDisabled={disabled || dropActive || !onAccessPress}
-            {...(onAccessPress ? { onPress: onAccessPress } : {})}
-          >
-            <ShieldCheckIcon className="size-5 text-ai-input-panel-icon-warning" />
-            <span className="shrink-0 whitespace-nowrap px-xxs">
-              {accessLabel ?? messages.ui_ai_full_access()}
-            </span>
-            <ChevronDownIcon className="size-5" />
-          </AriaButton>
-        ) : null}
-      </div>
-      {isVoiceRecording ? (
+      {isVoiceBusy ? (
         <AiInputVoiceRecording
           cancelLabel={messages.ui_ai_cancel_voice_recording()}
-          {...(isSmall ? { className: "pointer-events-auto" } : {})}
+          {...(isSmall ? { className: "pointer-events-auto pl-2.5" } : {})}
           confirmLabel={messages.ui_ai_confirm_voice_recording()}
           durationSeconds={voice.voiceDuration}
           {...(voiceLevel === undefined ? {} : { level: voiceLevel })}
+          pending={voice.isVoicePending}
+          phase={voicePhase === "transcribing" ? "transcribing" : "recording"}
           recordingLabel={messages.ui_ai_voice_recording()}
+          transcribingLabel={messages.ui_ai_transcribing()}
           onCancel={voice.cancelVoiceRecording}
           onConfirm={voice.confirmVoiceRecording}
         />
       ) : (
-        <div
-          className="flex shrink-0 items-center gap-md"
-          data-slot="ai-input-toolbar-trailing"
-        >
-          <ToolbarSendControls {...props} />
-        </div>
+        <>
+          <div
+            className="flex min-w-0 flex-1 items-center gap-xxs"
+            data-slot="ai-input-toolbar-leading"
+          >
+            {toolbarLeading}
+            {showAttachButton ? (
+              <Tooltip
+                content={messages.ui_ai_add_files_and_more()}
+                isDisabled={attachTooltipSuppressed}
+                placement="top"
+                shortcut="@"
+              >
+                <AriaButton
+                  aria-label={attachLabel ?? messages.ui_ai_add_attachment()}
+                  data-attach-tooltip-suppressed={
+                    attachTooltipSuppressed ? "true" : "false"
+                  }
+                  className={cx(
+                    aiInputIconButton,
+                    aiInputControlSmallSize,
+                    isSmall && "pointer-events-auto",
+                    "bg-quaternary hover:bg-fg-senary"
+                  )}
+                  isDisabled={disabled || dropActive || !onAttachPress}
+                  onBlur={attachTooltip.handleAttachButtonBlur}
+                  onFocus={attachTooltip.handleAttachButtonFocus}
+                  ref={attachTooltip.attachButtonRef}
+                  {...(onAttachPress
+                    ? { onPress: attachTooltip.handleAttachButtonPress }
+                    : {})}
+                >
+                  <PlusIcon className="size-4" />
+                </AriaButton>
+              </Tooltip>
+            ) : null}
+            {showAccessButton ? (
+              <AriaButton
+                className={aiInputAccessButton}
+                isDisabled={disabled || dropActive || !onAccessPress}
+                {...(onAccessPress ? { onPress: onAccessPress } : {})}
+              >
+                <ShieldCheckIcon className="size-5 text-ai-input-panel-icon-warning" />
+                <span className="shrink-0 whitespace-nowrap px-xxs">
+                  {accessLabel ?? messages.ui_ai_full_access()}
+                </span>
+                <ChevronDownIcon className="size-5" />
+              </AriaButton>
+            ) : null}
+          </div>
+          <div
+            className="flex shrink-0 items-center gap-md"
+            data-slot="ai-input-toolbar-trailing"
+          >
+            <ToolbarSendControls {...props} />
+          </div>
+        </>
       )}
     </div>
   );

@@ -1,4 +1,5 @@
-import { forwardRef, useCallback } from "react";
+import { forwardRef, useCallback, useLayoutEffect } from "react";
+import { placeRichCaretAtPlainOffset, readRichSelectionRange } from "./dom/caret";
 import { useTextEditContextMenuState } from "../../menu";
 import { AiInputEditMenu } from "../AiInputEditMenu";
 import { createPlainAiInputRichValue } from "../richText";
@@ -43,6 +44,7 @@ export const AiInputRichEditor = forwardRef<HTMLDivElement, AiInputRichEditorPro
       onEditorChange,
       onEditorLayoutChange,
       onSubmitRequest,
+      caretHandleRef,
     },
     forwardedRef
   ) {
@@ -53,7 +55,26 @@ export const AiInputRichEditor = forwardRef<HTMLDivElement, AiInputRichEditorPro
     const editMenuState = useTextEditContextMenuState({ isEnabled: !immutable });
     const effectiveMaxLength =
       maxLength === undefined ? undefined : Math.max(0, maxLength);
-    const { editorRef } = state;
+    const { editorRef, tokenMapRef } = state;
+
+    useLayoutEffect(() => {
+      if (!caretHandleRef) return;
+      caretHandleRef.current = {
+        readSelection: () => {
+          const editor = editorRef.current;
+          if (!editor) return null;
+          return readRichSelectionRange(editor, tokenMapRef.current);
+        },
+        placeCaret: (plainOffset: number) => {
+          const editor = editorRef.current;
+          if (!editor) return;
+          placeRichCaretAtPlainOffset(editor, tokenMapRef.current, plainOffset);
+        },
+      };
+      return () => {
+        caretHandleRef.current = null;
+      };
+    }, [caretHandleRef, editorRef, tokenMapRef]);
 
     const setEditorRef = useCallback(
       (node: HTMLDivElement | null) => {

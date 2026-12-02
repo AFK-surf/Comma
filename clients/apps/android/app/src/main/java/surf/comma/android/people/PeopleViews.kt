@@ -159,8 +159,9 @@ internal fun Context.avatarStack(faces: List<Pair<String, JSONObject?>>, sizeDp:
     contentDescription = faces.joinToString(", ") { it.first }
 }
 
-/** One row of a list of people or Tasks: a leading view, a title over a detail line, and a dot while it waits. */
+/** One row of a list of people or Tasks: a leading view, a title over a detail line, optional trailing text, and a dot while it waits. */
 internal fun Context.personRow(leading: View?, title: CharSequence, detail: CharSequence?, waiting: Boolean = false,
+                               trailing: CharSequence? = null,
                                onClick: () -> Unit): LinearLayout = LinearLayout(this).apply {
     orientation = LinearLayout.HORIZONTAL
     gravity = Gravity.CENTER_VERTICAL
@@ -185,7 +186,16 @@ internal fun Context.personRow(leading: View?, title: CharSequence, detail: Char
         ellipsize = TextUtils.TruncateAt.END
     }, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(2) })
     addView(texts, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-    contentDescription = listOfNotNull(title, detail).joinToString(", ")
+    if (!trailing.isNullOrEmpty()) {
+        addView(text(Level.SMALL, R.color.token_text_tertiary).apply {
+            text = trailing
+            fontFeatureSettings = "tnum"
+            maxLines = 1
+        }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            marginStart = dp(10)
+        })
+    }
+    contentDescription = listOfNotNull(title, detail, trailing).joinToString(", ")
 }
 
 /**

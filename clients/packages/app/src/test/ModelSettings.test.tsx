@@ -402,7 +402,12 @@ it("says no model matches a search", async () => {
       "utf8"
     )
   ) as ModelCatalog;
-  const t = await openModels({ catalog: released, profiles: [structuredClone(codex)] });
+  // An OpenRouter key serves far more models than the picker lists before it offers a search,
+  // however many the ChatGPT plan routes.
+  const t = await openModels({
+    catalog: released,
+    profiles: [structuredClone(codex), structuredClone(openrouterKey)],
+  });
   await t.user.click(taskPicker());
   await t.user.type(
     panel(TASK_MODEL).getByRole("textbox", { name: "Search models" }),
@@ -820,11 +825,12 @@ it("lets Tasks run a model only a Custom endpoint lists", async () => {
       { name: "llama3.2:3b" }
     )
   );
+  // Only its endpoint's key serves it, so choosing it allows pay-per-use.
   expect(lastSelection(t.called)).toEqual({
     kind: "catalog",
     model: "llama3.2:3b",
     reasoning_effort: null,
-    allow_paid: false,
+    allow_paid: true,
     profile_id: null,
   });
 });
@@ -998,6 +1004,8 @@ it("chooses the default Task model by family, waits for its effort, and gates pa
   );
   expect(t.called("models.setTaskModel")).toEqual([]);
   await t.user.click(panel(TASK_MODEL).getByRole("button", { name: "high" }));
+  // Only an API key serves Opus 5 here, so choosing it allows pay-per-use:
+  // subscriptions-only could not run it.
   expect(t.called("models.setTaskModel")).toEqual([
     {
       workspace,
@@ -1005,39 +1013,46 @@ it("chooses the default Task model by family, waits for its effort, and gates pa
         kind: "catalog",
         model: "claude-opus-5",
         reasoning_effort: "high",
-        allow_paid: false,
+        allow_paid: true,
         profile_id: null,
       },
     },
   ]);
   // The Router keeps its own model.
   expect(t.called("models.setAgentModel")).toEqual([]);
-  // Only an API key serves Opus 5 here, so subscriptions-only cannot run it.
-  await flush();
-  expect(
-    within(row("task-model")).getByText(
-      /Only your own API keys serve this model \(Team router\)/
-    )
-  ).toBeInTheDocument();
-
-  // The account: automatic with pay-per-use allowed, then kept to one key.
-  await t.user.click(panel(TASK_MODEL).getByRole("button", { name: "Account" }));
-  await t.user.click(
-    panel("Account").getByRole("switch", { name: "Allow pay-per-use (API keys)" })
-  );
-  expect(lastSelection(t.called)).toMatchObject({ allow_paid: true, profile_id: null });
   await flush();
   expect(
     within(row("task-model")).queryByText(
       /Only your own API keys serve this model \(Team router\)/
     )
   ).toBeNull();
+
+  // The account: automatic with pay-per-use on, which the member may turn
+  // off (and is then warned), then kept to one key.
+  await t.user.click(panel(TASK_MODEL).getByRole("button", { name: "Account" }));
+  const paid = panel("Account").getByRole("switch", {
+    name: "Allow pay-per-use (API keys)",
+  });
+  expect(paid).toBeChecked();
+  await t.user.click(paid);
+  expect(lastSelection(t.called)).toMatchObject({
+    allow_paid: false,
+    profile_id: null,
+  });
+  await flush();
+  expect(
+    within(row("task-model")).getByText(
+      /Only your own API keys serve this model \(Team router\)/
+    )
+  ).toBeInTheDocument();
+  // Keeping to the key is choosing to pay for it: the core stores the
+  // choice with pay-per-use, whatever the switch said.
   await t.user.click(panel("Account").getByRole("button", { name: /Team router/ }));
   expect(lastSelection(t.called)).toEqual({
     kind: "catalog",
     model: "claude-opus-5",
     reasoning_effort: "high",
-    allow_paid: true,
+    allow_paid: false,
     profile_id: "profile-key",
   });
   await advance(frameMs);
@@ -1050,6 +1065,32 @@ it("chooses the default Task model by family, waits for its effort, and gates pa
   await t.user.click(taskPicker());
   await t.user.click(panel(TASK_MODEL).getByRole("button", { name: /Comma built-in/ }));
   expect(lastSelection(t.called)).toEqual({ kind: "builtin" });
+});
+
+it("drops the pay-per-use it turned on when the member picks another model", async () => {
+  const t = await openModels(familyState());
+  await t.user.click(taskPicker());
+  // Only an API key serves Opus 5: the picker turns pay-per-use on for it.
+  await t.user.click(panel(TASK_MODEL).getByRole("button", { name: "Opus 5" }));
+  const hint =
+    "Pay-per-use is now on, because only API keys serve this model. You can turn it off in Account.";
+  expect(panel(TASK_MODEL).getByRole("status")).toHaveTextContent(hint);
+  // A subscription serves GPT-5.5, which the member never let pay per use.
+  await t.user.click(panel(TASK_MODEL).getByRole("button", { name: "GPT-5.5" }));
+  expect(panel(TASK_MODEL).queryByText(hint)).toBeNull();
+  await t.user.click(panel(TASK_MODEL).getByRole("button", { name: "high" }));
+  expect(t.called("models.setTaskModel")).toEqual([
+    {
+      workspace,
+      selection: {
+        kind: "catalog",
+        model: "gpt-5.5",
+        reasoning_effort: "high",
+        allow_paid: false,
+        profile_id: null,
+      },
+    },
+  ]);
 });
 
 it("saves a new model at its default effort when the picker closes before an effort is chosen", async () => {
@@ -1066,16 +1107,16 @@ it("saves a new model at its default effort when the picker closes before an eff
         kind: "catalog",
         model: "claude-opus-5",
         reasoning_effort: null,
-        allow_paid: false,
+        allow_paid: true,
         profile_id: null,
       },
     },
   ]);
   await flush();
   expect(picker("router", "Router")).toHaveAccessibleDescription(/Opus 5/);
-  // Only an API key serves Opus 5 here: the warning names it and the switch.
-  expect(row("router")).toHaveTextContent(
-    "Only your own API keys serve this model (Team router). To use one, open Account and turn on Allow pay-per-use (API keys), or choose the key there."
+  // Only an API key serves Opus 5 here, and pay-per-use lets it: no warning.
+  expect(row("router")).not.toHaveTextContent(
+    "Only your own API keys serve this model"
   );
 });
 
@@ -1109,6 +1150,35 @@ it("keeps the default Task model on what the core holds when a choice is refused
   expect(
     within(row("task-model")).queryByText("Something went wrong. Try again.")
   ).toBeNull();
+});
+
+it("says why the core refuses a model no account can run as chosen", async () => {
+  let code = "model_not_served";
+  const t = await openModels(familyState(), {
+    "models.setTaskModel": () => {
+      throw Object.assign(new Error(code), { code, status: 400 });
+    },
+  });
+  await t.user.click(taskPicker());
+  await t.user.click(panel(TASK_MODEL).getByRole("button", { name: "Sonnet 4.5" }));
+  await t.user.click(panel(TASK_MODEL).getByRole("button", { name: "high" }));
+  await closePicker(t.user, TASK_MODEL);
+  expect(
+    await within(row("task-model")).findByText(
+      "No enabled profile serves this model, so it cannot run."
+    )
+  ).toBeInTheDocument();
+
+  code = "pay_per_use_required";
+  await t.user.click(taskPicker());
+  await t.user.click(panel(TASK_MODEL).getByRole("button", { name: "Sonnet 4.5" }));
+  await t.user.click(panel(TASK_MODEL).getByRole("button", { name: "low" }));
+  await closePicker(t.user, TASK_MODEL);
+  expect(
+    await within(row("task-model")).findByText(
+      "Only API keys serve this model. To use it, turn on Allow pay-per-use (API keys)."
+    )
+  ).toBeInTheDocument();
 });
 
 it("shows a choice kept to a removed profile as it is", async () => {

@@ -131,7 +131,7 @@ enum ChatPart: Sendable, Equatable {
     case markdown(String)
     /// An inline Task chip; `conversationID` is nil when it is unavailable.
     /// `section` is the core's `statusBucket`.
-    case task(conversationID: String?, title: String?, section: String?, unavailable: Bool)
+    case task(conversationID: String?, groupID: String? = nil, title: String?, section: String?, unavailable: Bool)
     /// Interactive content, shown as its summary.
     case interactive(PhoneDynamicUI)
     /// An Agent's question card. Its Markdown tree leaves it out: the card follows the message's bubbles.
@@ -239,9 +239,18 @@ struct ChatAttachment: Sendable, Equatable {
 
 struct ChatRef: Sendable, Equatable {
     let conversationID: String
+    let groupID: String?
     let kind: String?
     let title: String?
     let status: String?
+
+    init(conversationID: String, groupID: String? = nil, kind: String?, title: String?, status: String?) {
+        self.conversationID = conversationID
+        self.groupID = groupID
+        self.kind = kind
+        self.title = title
+        self.status = status
+    }
 }
 
 struct ChatFile: Sendable, Equatable {
@@ -528,7 +537,8 @@ final class ChatViewReader: @unchecked Sendable {
             case "inline-task":
                 let task = part.object("task")
                 let unavailable = task?.bool("unavailable") == true || task?.string("conversationId") == nil
-                return .task(conversationID: unavailable ? nil : task?.string("conversationId"), title: task?.string("title"),
+                return .task(conversationID: unavailable ? nil : task?.string("conversationId"),
+                             groupID: task?.string("groupId"), title: task?.string("title"),
                              section: task?.string("statusBucket"), unavailable: unavailable)
             case "dynamic-ui": return PhoneDynamicUI(part).map { .interactive($0) } ?? .other
             case "mini-app": return MiniAppCardValue(part).map { .miniApp($0) } ?? .other
@@ -544,7 +554,10 @@ final class ChatViewReader: @unchecked Sendable {
                            blob: item.object("blobRef").map { CoreJSON(value: $0) }, agentID: item.string("agentId"))
         }
         let refs = json.objects("refs").compactMap { ref -> ChatRef? in
-            ref.string("conversationId").map { ChatRef(conversationID: $0, kind: ref.string("kind"), title: ref.string("title"), status: ref.string("status")) }
+            ref.string("conversationId").map {
+                ChatRef(conversationID: $0, groupID: ref.string("groupId"), kind: ref.string("kind"),
+                        title: ref.string("title"), status: ref.string("status"))
+            }
         }
         let files = files(display)
         let attachedTexts = attachedTexts(display)

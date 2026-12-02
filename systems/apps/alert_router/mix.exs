@@ -53,8 +53,9 @@ defmodule AlertRouter.MixProject do
     ]
   end
 
-  defp prepare_test_database(_args) do
-    Mix.Task.run("ecto.create", ["--quiet"])
-    Mix.Task.run("ecto.migrate", ["--quiet"])
+  defp prepare_test_database(args) do
+    compile_opts = if "--no-compile" in args, do: ["--no-compile"], else: []
+    Mix.Task.run("ecto.create", ["--quiet" | compile_opts])
+    Mix.Task.run("ecto.migrate", ["--quiet" | compile_opts])
   end
 end

@@ -1,0 +1,311 @@
+defmodule SalixIM.Provider.LarkSuite.MessageSearch do
+  @moduledoc """
+  `im_api.feishu.search_messages`: keyword search over the Feishu and Lark mirror.
+
+  The Feishu counterpart of `slack.search` (`SalixIM.Provider.Slack.MessageRead`).
+  It reads the local index (`SalixIM.FeishuMessageMirror`), never a Feishu
+  search API, and is scoped to the caller's connect: its tenant and its app.
+  The query grammar is `SalixIM.Provider.Slack.SearchQuery`'s `:feishu`
+  dialect.
+
+  Mirror-only facts ride on the response: `stale` on a hit that has a newer
+  undrained observation, and `incomplete` when part of the searched range is
+  not walked by the history backfill yet.
+  """
+
+  import SalixIM.Provider.Util
+
+  alias SalixIM.Provider.Slack.SearchQuery
+
+  @params ~w(query count cursor sort sort_dir thread_id)
+  @default_count 30
+  @max_count 200
+  @container_page_size 50
+
+  def search(connect, params, normalize, region) when is_map(connect) and is_map(params) do
+    params = Map.reject(params, fn {key, _value} -> String.starts_with?(to_string(key), "__") end)
+
+    with :ok <- reject_unknown(params),
+         {:ok, parsed} <- SearchQuery.parse(params["query"], :feishu),
+         {:ok, count} <- count(params["count"]),
+         {:ok, sort_dir} <- sort(params["sort"], params["sort_dir"]),
+         {:ok, cursor} <- decode_cursor(params["cursor"], sort_dir),
+         {:ok, thread_id} <- thread_id(params["thread_id"]),
+         {:ok, reader} <- reader(region),
+         scope = scope(connect),
+         {:ok, page} <-
+           reader.search(scope, reader_opts(parsed, thread_id, count, sort_dir, cursor)) do
+      messages = Enum.map(page.messages, &message(&1, normalize))
+
+      result =
+        %{
+          "query" => params["query"],
+          "messages" => mark_stale(scope, messages, region),
+          "has_more" => page.has_more? == true,
+          "response_metadata" => %{"next_cursor" => encode_cursor(page.next_cursor, sort_dir)}
+        }
+        |> put_incomplete(scope, parsed, region)
+
+      {:ok, result}
+    else
+      {:error, reason} when is_binary(reason) -> {:error, reason}
+      {:error, reason} -> {:error, error(reason, region)}
+    end
+  end
+
+  def container_page(connect, container_type, container_id, params, normalize, region) do
+    sort_dir = if params["sort_type"] == "ByCreateTimeAsc", do: :asc, else: :desc
+
+    with {:ok, reader} <- reader(region),
+         {:ok, cursor} <- decode_cursor(params["page_token"], sort_dir),
+         scope = scope(connect),
+         {:ok, page} <-
+           reader.search(
+             scope,
+             container_opts(container_type, container_id, params, sort_dir, cursor)
+           ) do
+      messages = Enum.map(page.messages, &message(&1, normalize))
+      chat_id = if container_type == "chat", do: container_id, else: first_chat(messages)
+
+      {:ok,
+       %{
+         "messages" => mark_stale(scope, messages, region),
+         "has_more" => page.has_more? == true,
+         "next_page_token" => encode_cursor(page.next_cursor, sort_dir),
+         "source" => "local_index",
+         "note" =>
+           "#{region.product} refused this read because the chat has members of another organization. These are the messages #{region.product} delivered to the bot, thread replies included; older ones may be missing. A member who signed in can read all of it: pass account (#{region.provider}.list_accounts)."
+       }
+       |> put_incomplete(scope, %{channel_id: chat_id, after_date: nil}, region)}
+    end
+  end
+
+  defp container_opts(container_type, container_id, params, sort_dir, cursor) do
+    [
+      limit: min(positive_or(params["page_size"], @container_page_size), @container_page_size),
+      chat_id: if(container_type == "chat", do: container_id),
+      thread_id: if(container_type == "thread", do: container_id),
+      after_us: seconds_us(params["start_time"]),
+      before_us: seconds_us(params["end_time"]),
+      sort_dir: sort_dir,
+      cursor_ts_us: cursor && elem(cursor, 0),
+      cursor_message_id: cursor && elem(cursor, 1)
+    ]
+    |> Enum.reject(fn {_key, value} -> is_nil(value) end)
+  end
+
+  defp positive_or(value, default) do
+    case int_or(value, 0) do
+      n when n > 0 -> n
+      _none -> default
+    end
+  end
+
+  defp seconds_us(value) do
+    case int_or(value, 0) do
+      seconds when seconds > 0 -> seconds * 1_000_000
+      _none -> nil
+    end
+  end
+
+  defp first_chat([%{"chat_id" => chat_id} | _rest]) when is_binary(chat_id), do: chat_id
+  defp first_chat(_messages), do: nil
+
+  # The reader returns mirror rows. They are put back into the Feishu message
+  # object shape so attachments get the same resource refs as history pages;
+  # the stored text already has mentions resolved, so it replaces the
+  # re-derived one.
+  defp message(row, normalize) do
+    %{
+      "message_id" => row["message_id"],
+      "chat_id" => row["chat_id"],
+      "root_id" => row["root_id"],
+      "parent_id" => row["parent_id"],
+      "thread_id" => row["thread_id"],
+      "msg_type" => row["message_type"],
+      "create_time" => Integer.to_string(div(row["create_time_us"], 1_000)),
+      "body" => %{"content" => row["content"]},
+      "sender" => %{
+        "id" => row["actor_id"],
+        "sender_type" => row["actor_kind"],
+        "sender_name" => row["actor_label"]
+      }
+    }
+    |> normalize.()
+    |> Map.put("text", row["text"])
+  end
+
+  defp reader(%{provider: "lark", message_store: record}) do
+    case record.reader() do
+      nil -> {:error, :search_unavailable}
+      reader -> {:ok, reader}
+    end
+  end
+
+  defp reader(region) do
+    reader = SystemsRuntime.get_env(:salix_im, region.mirror_reader_env)
+
+    if region.message_store.enabled?() and is_atom(reader) and not is_nil(reader),
+      do: {:ok, reader},
+      else: {:error, :search_unavailable}
+  end
+
+  defp scope(connect),
+    do: %{"tenant_id" => str(connect["tenant_id"]), "app_id" => str(connect["app_id"])}
+
+  defp reader_opts(parsed, thread_id, count, sort_dir, cursor) do
+    [
+      limit: count,
+      patterns: patterns(parsed.clauses),
+      exclude_patterns: Enum.map(parsed.exclude_terms, &like/1),
+      actor_id: parsed.actor_id,
+      chat_id: parsed.channel_id,
+      thread_id: thread_id,
+      after_us: date_us(parsed.after_date),
+      before_us: date_us(parsed.before_date),
+      has_file: parsed.has_file,
+      sort_dir: sort_dir,
+      cursor_ts_us: cursor && elem(cursor, 0),
+      cursor_message_id: cursor && elem(cursor, 1)
+    ]
+    |> Enum.reject(fn {_key, value} -> value in [nil, false, ""] end)
+  end
+
+  defp patterns([terms]), do: Enum.map(terms, &like/1)
+  defp patterns(clauses), do: Enum.map(clauses, fn terms -> Enum.map(terms, &like/1) end)
+
+  defp like(term) do
+    "%" <>
+      (term
+       |> String.replace("\\", "\\\\")
+       |> String.replace("%", "\\%")
+       |> String.replace("_", "\\_")) <> "%"
+  end
+
+  defp mark_stale(_scope, [], _region), do: []
+
+  defp mark_stale(scope, messages, region) do
+    pairs = Enum.map(messages, &{&1["chat_id"], &1["message_id"]})
+
+    case outbox(region).pending_message_keys(scope, pairs) do
+      {:ok, []} ->
+        messages
+
+      {:ok, pending} ->
+        pending = MapSet.new(pending)
+
+        Enum.map(messages, fn message ->
+          if MapSet.member?(pending, {message["chat_id"], message["message_id"]}),
+            do: Map.put(message, "stale", true),
+            else: message
+        end)
+
+      {:error, _reason} ->
+        messages
+    end
+  end
+
+  defp outbox(%{provider: "lark", message_store: record}), do: record.outbox()
+  defp outbox(_region), do: SalixStore.FeishuMirrorOutbox
+
+  defp put_incomplete(result, scope, parsed, region) do
+    case region.ledger.coverage(
+           scope,
+           parsed.channel_id,
+           date_us(parsed.after_date) || 0
+         ) do
+      {:ok, :complete} ->
+        result
+
+      {:ok, {:incomplete, older_than_us}} when is_integer(older_than_us) ->
+        Map.put(result, "incomplete", %{
+          "reason" => "not_synced",
+          "older_than" => Integer.to_string(div(older_than_us, 1_000))
+        })
+
+      {:ok, _not_synced_or_unstarted} ->
+        Map.put(result, "incomplete", %{"reason" => "not_synced"})
+
+      {:error, _reason} ->
+        result
+    end
+  end
+
+  defp reject_unknown(params) do
+    if Enum.all?(Map.keys(params), &(to_string(&1) in @params)),
+      do: :ok,
+      else: {:error, "invalid_arguments"}
+  end
+
+  defp count(value) do
+    case int_or(value, 0) do
+      n when n <= 0 -> {:ok, @default_count}
+      n -> {:ok, min(n, @max_count)}
+    end
+  end
+
+  defp sort(sort, sort_dir) do
+    case {String.downcase(str(sort)), String.downcase(str(sort_dir))} do
+      {"score", _dir} -> {:error, "sort=score is not supported; sort is timestamp only"}
+      {sort, _dir} when sort not in ["", "timestamp"] -> {:error, "invalid_arguments"}
+      {_sort, "asc"} -> {:ok, :asc}
+      {_sort, dir} when dir in ["", "desc"] -> {:ok, :desc}
+      _invalid -> {:error, "invalid_arguments"}
+    end
+  end
+
+  defp thread_id(nil), do: {:ok, nil}
+
+  defp thread_id(value) when is_binary(value) do
+    case String.trim(value) do
+      "" -> {:ok, nil}
+      id when byte_size(id) <= 128 -> {:ok, id}
+      _long -> {:error, "invalid_arguments"}
+    end
+  end
+
+  defp thread_id(_value), do: {:error, "invalid_arguments"}
+
+  defp decode_cursor(value, _sort_dir) when value in [nil, ""], do: {:ok, nil}
+
+  defp decode_cursor(value, sort_dir) when is_binary(value) do
+    dir = if(sort_dir == :asc, do: "a", else: "d")
+
+    with {:ok, decoded} <- Base.url_decode64(value, padding: false),
+         true <- String.valid?(decoded),
+         [^dir, ts, message_id] <- String.split(decoded, ":", parts: 3),
+         {ts_us, ""} when ts_us >= 0 <- Integer.parse(ts),
+         true <- message_id != "" and message_id == String.trim(message_id) do
+      {:ok, {ts_us, message_id}}
+    else
+      _invalid -> {:error, "invalid_arguments"}
+    end
+  end
+
+  defp decode_cursor(_value, _sort_dir), do: {:error, "invalid_arguments"}
+
+  defp encode_cursor({ts_us, message_id}, sort_dir) do
+    dir = if(sort_dir == :asc, do: "a", else: "d")
+    Base.url_encode64("#{dir}:#{ts_us}:#{message_id}", padding: false)
+  end
+
+  defp encode_cursor(_cursor, _sort_dir), do: ""
+
+  defp date_us(nil), do: nil
+
+  defp date_us(%Date{} = date),
+    do: (Date.to_gregorian_days(date) - Date.to_gregorian_days(~D[1970-01-01])) * 86_400_000_000
+
+  defp error(:search_unavailable, region),
+    do: "#{region.product} search is unavailable (message index is not configured)"
+
+  defp error({:read_over_budget, _detail}, region),
+    do:
+      "#{region.product} search is unavailable; narrow with in:, from:, after:, or a longer keyword"
+
+  defp error(reason, region)
+       when reason == region.invalid_read or reason == region.invalid_scope,
+       do: "#{region.product} search is invalid"
+
+  defp error(reason, region), do: "#{region.product} search is unavailable (#{inspect(reason)})"
+end

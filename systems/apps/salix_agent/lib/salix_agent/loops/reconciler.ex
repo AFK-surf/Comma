@@ -18,8 +18,10 @@ defmodule SalixAgent.Loops.Reconciler do
       stops and unloads the Agent's objects.
     * `object_terminal/3` settles an object that exited or faulted: exit
       pauses the Loop (with the object's last failed host call, which the
-      Host adds to the status), a fault reloads it from its checkpoint
-      within the restart budget or marks it failed.
+      Host adds to the status), while a fault — or a non-zero exit whose
+      last failed host call was a transient store `:unavailable` on a Loop
+      built-in — reloads it from its checkpoint within the restart budget
+      or marks it failed.
     * a periodic sweep re-checks ownership for every resident Agent and
       adopts every locally served Agent, so a lost notification cannot leave
       a Loop stranded or a superseded node running a Loop.
@@ -116,9 +118,18 @@ defmodule SalixAgent.Loops.Reconciler do
   @spec object_terminal(map(), String.t(), map()) :: :ok
   def object_terminal(loop, _object_id, %{"state" => "exited"} = status) do
     code = get_in(status, ["outcome", "exit_code"])
-    Loops.record_exit(loop.loop_id, loop.incarnation, code, status["last_host_error"])
-    emit("loop_reconcile", "ok")
-    :ok
+    last_host_error = status["last_host_error"]
+
+    if is_integer(code) and code != 0 and Capabilities.transient_store_error?(last_host_error) do
+      diagnostic =
+        "exited with code #{code}; last failed host call #{last_host_error["capability"]}: #{last_host_error["message"]}"
+
+      record_terminal_failure(loop, diagnostic)
+    else
+      Loops.record_exit(loop.loop_id, loop.incarnation, code, last_host_error)
+      emit("loop_reconcile", "ok")
+      :ok
+    end
   end
 
   def object_terminal(loop, _object_id, %{"state" => "failed"} = status) do
@@ -128,6 +139,12 @@ defmodule SalixAgent.Loops.Reconciler do
         other -> inspect(other)
       end
 
+    record_terminal_failure(loop, diagnostic)
+  end
+
+  def object_terminal(_loop, _object_id, _status), do: :ok
+
+  defp record_terminal_failure(loop, diagnostic) do
     case Loops.record_failure(loop.loop_id, loop.incarnation, diagnostic) do
       {:ok, :restart} ->
         emit("loop_reconcile", "retained")
@@ -142,8 +159,6 @@ defmodule SalixAgent.Loops.Reconciler do
 
     :ok
   end
-
-  def object_terminal(_loop, _object_id, _status), do: :ok
 
   # ---- GenServer ---------------------------------------------------------------
 

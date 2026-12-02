@@ -348,6 +348,9 @@ class LiveChatScreen(
             tasks.onOpenCard = value
         }
 
+    /** The Group id carried on a task chip or ref in the transcript, when present. */
+    fun referencedTaskGroup(taskId: String): String? = tasks.referencedGroup(taskId)
+
     init {
         // The top chrome floats over the list the way the composer floats over its bottom, with
         // the list reaching up behind the status bar. Its height is the list's top inset, so a

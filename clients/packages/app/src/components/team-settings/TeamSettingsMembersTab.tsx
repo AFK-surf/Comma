@@ -1,6 +1,8 @@
-// Settings › Team Workspace › Members: seat accounting against what the org bought, and the member directory with
-// search and pages. An owner or admin (`view: "admin"`, `can_manage_members`) also invites and manages members; the
-// row menu offers only the writes the server would take from the viewer's role (`memberActions`).
+// Settings › Team Workspace › Members: the member directory with search and pages, and how many of the bought seats
+// are taken (the full seat accounting is on Usage). An owner or admin (`view: "admin"`, `can_manage_members`) also
+// invites and manages members; the row menu offers only the writes the server would take from the viewer's role
+// (`memberActions`).
+import { settingsCompactButtonClassName } from "@comma/ui/components/settings-panel";
 import {
   useCall,
   useTopic,
@@ -9,9 +11,8 @@ import {
 } from "@comma/core-client";
 import { uiClock } from "@comma/ui/clock";
 import { Button } from "@comma/ui/components/Button";
-import { Dropdown } from "@comma/ui/components/dropdown";
 import {
-  ArrowUpRightIcon,
+  ExclamationTriangleIcon,
   PlusSmallIcon,
   SearchIcon,
 } from "@comma/ui/components/icons";
@@ -25,18 +26,15 @@ import {
   TeamMemberExitDialog,
   TeamRoleDialog,
 } from "./TeamMemberDialogs";
-import { TeamMembersDirectory, type MemberStatusFilter } from "./TeamMembersDirectory";
-import { TeamMembersSeats } from "./TeamMembersSeats";
+import { TeamMembersDirectory } from "./TeamMembersDirectory";
 import {
-  bindingBadge,
   memberName,
   memberWriteError,
   pendingSync,
-  writeCode,
   type MemberAction,
-  type MemberBindingState,
 } from "./teamMembers";
 import {
+  codeOf,
   formatCount,
   openExternal,
   roleLabel,
@@ -56,13 +54,6 @@ type Dialog =
   | { kind: "role"; member: TeamAdminMember; role: "owner" | "admin" | "member" }
   | { kind: "pause" | "remove"; member: TeamAdminMember };
 
-const bindingStates: readonly MemberBindingState[] = [
-  "active",
-  "pending",
-  "paused",
-  "none",
-];
-
 export function useTeamSettingsMembersTab(
   ctx: TeamSettingsContext,
   shown: boolean
@@ -72,7 +63,6 @@ export function useTeamSettingsMembersTab(
   const [search, setSearch] = useState("");
   const [query, setQuery] = useState("");
   const [offset, setOffset] = useState(0);
-  const [filter, setFilter] = useState<MemberStatusFilter>("all");
   const [dialog, setDialog] = useState<Dialog | null>(null);
 
   // One directory read per pause in typing; a new search starts on its first page.
@@ -104,6 +94,7 @@ export function useTeamSettingsMembersTab(
     members?.page ?? (members?.status === "loading" ? lastPage.current : null);
 
   const base = {
+    compact: true,
     id: teamCategoryIds.members,
     icon: "team-members" as const,
     label: m.team_settings_members(),
@@ -118,6 +109,13 @@ export function useTeamSettingsMembersTab(
   const admin = myRole !== "member";
   const manage = admin && permissions.capabilities.can_manage_members;
   const count = (n: number) => formatCount(locale, n);
+  const seatFact =
+    seats.purchased_seats === null
+      ? null
+      : m.team_settings_member_seats_fact({
+          used: count(seats.occupied_seats),
+          total: count(seats.purchased_seats),
+        });
   const defaultCap = usage.pool?.default_member_cap_credits ?? null;
   const consoleUrl = general.cft_dashboard_url;
 
@@ -128,7 +126,7 @@ export function useTeamSettingsMembersTab(
         if (pendingSync(answer)) toast.info(m.team_settings_member_pending_sync());
         done();
       },
-      (failure) => toast.error(memberWriteError(m, writeCode(failure)))
+      (failure) => toast.error(memberWriteError(m, codeOf(failure)))
     );
   };
   const onAction = (member: TeamAdminMember, action: MemberAction) => {
@@ -173,44 +171,33 @@ export function useTeamSettingsMembersTab(
 
   const searchLabel = m.team_settings_member_search_name_email();
   const content = (
-    <div className="@container/members mx-auto flex w-[640px] max-w-full min-w-0 flex-col gap-xl px-4xl py-3xl @max-[640px]/comma-window:px-xl">
+    <div className="@container/members mx-auto flex w-[640px] max-w-full min-w-0 flex-col gap-xl px-xl py-3xl">
       <header className="flex flex-col gap-lg">
-        <h1 className="m-0 text-xl font-medium text-primary">{base.label}</h1>
+        <h1 className="m-0 px-xl text-xl font-medium text-primary">{base.label}</h1>
         <div className="flex min-w-0 flex-wrap items-center gap-md">
-          <div className="w-full @min-[32rem]/members:w-64">
-            <InputField
-              aria-label={searchLabel}
-              fieldSize="sm"
-              leadingIcon={<SearchIcon className="size-4" />}
-              maxLength={100}
-              onChange={(event) => setSearch(event.target.value)}
-              placeholder={searchLabel}
-              type="search"
-              value={search}
-              wrapperClassName="[&>input::placeholder]:text-tertiary [&>span]:text-tertiary"
-            />
-          </div>
-          {adminView ? (
-            <Dropdown
-              ariaLabel={m.team_settings_member_filter_label()}
-              items={[
-                { id: "all", label: m.team_settings_member_filter_all() },
-                ...bindingStates.map((id) => ({
-                  id,
-                  label: bindingBadge(m, id).label,
-                })),
-              ]}
-              onChange={(value) => {
-                setFilter(bindingStates.find((binding) => binding === value) ?? "all");
-              }}
-              size="sm"
-              value={filter}
-              width="content"
-            />
+          <InputField
+            aria-label={searchLabel}
+            className="min-w-0 max-w-80 flex-1"
+            fieldSize="sm"
+            leadingIcon={<SearchIcon className="size-4" />}
+            maxLength={100}
+            onChange={(event) => setSearch(event.target.value)}
+            placeholder={searchLabel}
+            type="search"
+            value={search}
+          />
+          {seatFact ? (
+            <span className="ms-auto text-sm text-tertiary tabular-nums">
+              {seatFact}
+            </span>
           ) : null}
           {manage ? (
             <Button
-              className="ms-auto"
+              className={
+                seatFact
+                  ? settingsCompactButtonClassName
+                  : `ms-auto ${settingsCompactButtonClassName}`
+              }
               hierarchy="primary"
               iconLeading={<PlusSmallIcon className="size-4" />}
               onPress={() => setDialog({ kind: "invite" })}
@@ -222,27 +209,26 @@ export function useTeamSettingsMembersTab(
         </div>
       </header>
 
-      <TeamMembersSeats
-        admin={admin}
-        consoleUrl={consoleUrl}
-        count={count}
-        m={m}
-        seats={seats}
-      />
+      {admin && seats.over_purchased_seats ? (
+        <output className="flex flex-wrap items-center gap-x-sm gap-y-xs px-xl text-sm text-utility-warning-700">
+          <ExclamationTriangleIcon aria-hidden className="size-4 shrink-0" />
+          <span>{m.team_settings_seats_over()}</span>
+          {consoleUrl ? (
+            <Button
+              hierarchy="link-color"
+              onPress={() => openExternal(consoleUrl)}
+              size="xs"
+            >
+              {m.team_settings_open_console()}
+            </Button>
+          ) : null}
+        </output>
+      ) : null}
 
-      <div
-        aria-busy={members?.status === "loading"}
-        className="flex min-w-0 flex-col gap-md"
-      >
-        {!manage ? (
-          <p className="m-0 text-xs text-tertiary">
-            {m.team_settings_member_directory_hint()}
-          </p>
-        ) : null}
+      <div aria-busy={members?.status === "loading"} className="min-w-0">
         {page ? (
           <TeamMembersDirectory
             adminView={adminView}
-            filter={filter}
             locale={locale}
             m={m}
             managerRole={adminView && manage ? myRole : null}
@@ -250,44 +236,28 @@ export function useTeamSettingsMembersTab(
             onPageChange={setOffset}
             page={page}
           />
+        ) : members?.status === "error" ? (
+          <div className="flex flex-wrap items-center gap-md px-xl py-lg text-sm text-tertiary">
+            <span>{m.team_settings_member_list_failed()}</span>
+            <Button
+              className={settingsCompactButtonClassName}
+              hierarchy="secondary-gray"
+              onPress={ctx.refresh}
+              size="sm"
+            >
+              {m.team_settings_member_list_retry()}
+            </Button>
+          </div>
         ) : (
-          <output className="block py-xl text-center text-sm text-tertiary">
-            {members?.status === "error"
-              ? m.team_settings_member_list_failed()
-              : m.team_settings_member_list_loading()}
+          <output className="block px-xl py-lg text-sm text-tertiary">
+            {m.team_settings_member_list_loading()}
           </output>
         )}
       </div>
-
-      {consoleUrl ? (
-        <footer className="flex flex-wrap items-baseline justify-between gap-x-lg gap-y-xs border-t border-secondary pt-lg text-xs text-tertiary">
-          <span>{m.team_settings_console_title()}</span>
-          <Button
-            className="text-xs"
-            hierarchy="link-gray"
-            iconTrailing={<ArrowUpRightIcon className="size-3" />}
-            onPress={() => openExternal(consoleUrl)}
-            size="xs"
-          >
-            {m.team_settings_open_console()}
-          </Button>
-        </footer>
-      ) : null}
     </div>
   );
 
   const sections = [
-    {
-      id: "team.members.seats",
-      title: m.team_settings_seats(),
-      items: [
-        {
-          id: "team.members.seats.used",
-          title: m.team_settings_seats_used(),
-          description: m.team_settings_seats_rule(),
-        },
-      ],
-    },
     {
       id: "team.members.list",
       title: m.team_settings_member_list(),
@@ -299,23 +269,6 @@ export function useTeamSettingsMembersTab(
         },
       ],
     },
-    ...(consoleUrl
-      ? [
-          {
-            id: "team.members.console",
-            title: "",
-            items: [
-              {
-                id: "team.members.console.open",
-                title: m.team_settings_console_title(),
-                description: admin
-                  ? m.team_settings_console_description()
-                  : m.team_settings_console_member_description(),
-              },
-            ],
-          },
-        ]
-      : []),
   ];
 
   const orgName = general.name;

@@ -35,7 +35,7 @@ const sourceLabel = (source: BftLarkTriageSource) =>
   source.app_name ?? t.providers[source.provider];
 
 /**
- * Feishu / Lark triage: the pages of one Agent Swarm's Router, chosen in the
+ * Group chat triage (Feishu, Lark and Telegram): the pages of one Agent Swarm's Router, chosen in the
  * header and kept in `?agent=`. A write reads the roster again while the
  * page keeps showing what it had.
  */
@@ -197,6 +197,11 @@ function Overview({
                 value={source.connect_id}
               />
             ) : null}
+            {source.reads_all_messages === false ? (
+              <p className="bft-notice" data-kind="info">
+                {t.telegramPrivacy}
+              </p>
+            ) : null}
           </FormSection>
         </div>
         <div>
@@ -292,7 +297,11 @@ function Overview({
 }
 
 const maxNewChats = 20;
-const chatIdPattern = /^oc_[A-Za-z0-9_-]{2,125}$/;
+const chatIdPatterns: Record<BftLarkTriageSource["provider"], RegExp> = {
+  feishu: /^oc_[A-Za-z0-9_-]{2,125}$/,
+  lark: /^oc_[A-Za-z0-9_-]{2,125}$/,
+  telegram: /^-[0-9]{1,20}$/,
+};
 
 interface Pending {
   id: string;
@@ -300,8 +309,9 @@ interface Pending {
 }
 
 /**
- * Adds group chats from the bot's list, searched by name. A pasted `oc_` ID
- * is offered as an option and resolved to its name before it is added.
+ * Adds group chats from the bot's list, searched by name. A pasted chat ID
+ * (`oc_…`, or a Telegram group's negative ID) is offered as an option and
+ * resolved to its name before it is added.
  */
 function AddChats({
   org,
@@ -343,7 +353,7 @@ function AddChats({
     const needle = query.trim();
     const matches = (text: string) => text.toLowerCase().includes(needle.toLowerCase());
     const pasted =
-      chatIdPattern.test(needle) &&
+      chatIdPatterns[source.provider].test(needle) &&
       !listed.some((chat) => chat.id === needle) &&
       !taken.has(needle)
         ? needle
@@ -391,7 +401,11 @@ function AddChats({
 
   return (
     <FormDialog
-      description={t.addChatsDescription}
+      description={
+        source.provider === "telegram"
+          ? t.addTelegramChatsDescription
+          : t.addChatsDescription
+      }
       onClose={onClose}
       onSubmit={() =>
         pending.length > 0 &&
@@ -421,7 +435,9 @@ function AddChats({
         label={t.chatPicker}
         muted
         onChange={pick}
-        searchPlaceholder={t.chatSearch}
+        searchPlaceholder={
+          source.provider === "telegram" ? t.telegramChatSearch : t.chatSearch
+        }
         value=""
         {...(hint ? { hint } : {})}
       />

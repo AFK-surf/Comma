@@ -70,6 +70,7 @@ export const FollowingTaskWorkers: Story = {
       tasks: [
         {
           conversationId: "task_report",
+          groupId: "preview",
           title: "Weekly report",
           statusBucket: "in_progress",
           worker: {
@@ -82,6 +83,7 @@ export const FollowingTaskWorkers: Story = {
         },
         {
           conversationId: "task_billing",
+          groupId: "preview",
           title: "Q3 billing",
           statusBucket: "in_progress",
           worker: {

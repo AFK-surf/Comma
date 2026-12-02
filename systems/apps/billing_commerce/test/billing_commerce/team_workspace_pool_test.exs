@@ -12,12 +12,113 @@ defmodule BillingCommerce.TeamWorkspacePoolTest do
   }
 
   alias BillingCommerce.TeamWorkspacePool.MonthlyWindows
-  alias BillingCore.{Accounts, TeamWorkspacePools}
+  alias BillingCore.{Accounts, Credits, TeamWorkspacePools}
 
   setup do
     :ok = Ecto.Adapters.SQL.Sandbox.checkout(BillingCore.Repo)
     seed_teams_package!()
     :ok
+  end
+
+  test "a prepaid top-up provisions a windowless pool and payment rights revoke only unspent credits" do
+    repo = BillingCore.Repo
+
+    Ecto.Adapters.SQL.query!(
+      repo,
+      """
+      INSERT INTO meter_pricing_catalog (
+        id, resource_kind, provider, sku, component, meter_unit,
+        usd_micros_per_unit, version, effective_at, inserted_at
+      ) VALUES ('price_topup_test', 'llm', 'test', 'topup', 'input', 'token', 1, 1,
+                '2026-01-01T00:00:00Z', now())
+      """,
+      []
+    )
+
+    for {suffix, action} <- [
+          {"refund", %{type: :refund, full: true}},
+          {"dispute", %{type: :dispute, id: "dp_example", status: "lost"}}
+        ] do
+      org_id = "org_prepaid_" <> suffix
+      org_account = TeamWorkspacePools.org_billing_account_id(org_id)
+      pool_id = TeamWorkspacePools.pool_billing_account_id(org_id)
+      attrs = %{repo: repo, org_id: org_id, credits: 100, idempotency_key: "example_payment"}
+
+      assert :ok =
+               Accounts.ensure_teams_self_serve_account(%{
+                 repo: repo,
+                 billing_account_id: org_account,
+                 surface: "bridge",
+                 product_owner_type: "organization",
+                 product_owner_id: org_id
+               })
+
+      assert {:ok,
+              %{
+                id: grant_id,
+                billing_account_id: ^pool_id,
+                remaining_credits: 100,
+                idempotent: false
+              }} =
+               TeamWorkspacePool.issue_prepaid_topup_grant(attrs)
+
+      assert {:ok, %{id: ^grant_id, remaining_credits: 100, idempotent: true}} =
+               TeamWorkspacePool.issue_prepaid_topup_grant(attrs)
+
+      assert {:ok, %{pool_window_id: nil, pool_debit: 60, grant_debits: [%{grant_id: ^grant_id}]}} =
+               BillingCore.RepoCharges.charge_meter_event(%{
+                 repo: repo,
+                 billing_account_id: org_account,
+                 surface: "bridge",
+                 product_owner_type: "organization",
+                 product_owner_id: org_id,
+                 resource_kind: "llm",
+                 provider: "test",
+                 sku: "topup",
+                 source_key: "example_charge",
+                 metered_at: SystemsClock.utc_now(),
+                 meter_components: [%{component: :input, meter_unit: :token, quantity: 60}]
+               })
+
+      assert {:ok, %{id: other_grant}} =
+               TeamWorkspacePool.issue_prepaid_topup_grant(%{
+                 attrs
+                 | idempotency_key: "unrelated_payment",
+                   credits: 25
+               })
+
+      compensation = %{
+        repo: repo,
+        billing_account_id: pool_id,
+        credit_grant_id: grant_id,
+        payment_action: action,
+        source_event_id: "example_" <> suffix
+      }
+
+      assert {:ok, %{applied_credits: 40, unapplied_credits: 60, remaining_credits: 0}} =
+               Credits.payment_rights(compensation)
+
+      assert {:ok, %{applied_credits: 0, idempotent: true}} = Credits.payment_rights(compensation)
+
+      assert {:ok, %{id: ^grant_id, remaining_credits: 0, status: "revoked", idempotent: true}} =
+               TeamWorkspacePool.issue_prepaid_topup_grant(attrs)
+
+      assert {:ok,
+              %{
+                pool: %{
+                  window_id: nil,
+                  remaining_credits: 25,
+                  active_grants: [%{"id" => ^other_grant, "expires_at" => nil}]
+                }
+              }} = TeamWorkspacePools.get_org_usage_snapshot(org_id, SystemsClock.utc_now())
+
+      assert %{rows: [[25]]} =
+               Ecto.Adapters.SQL.query!(
+                 repo,
+                 "SELECT balance_credits FROM credit_balances WHERE billing_account_id = $1",
+                 [pool_id]
+               )
+    end
   end
 
   test "MonthlyWindows.slice/2 handles leap day, 31st clamping, and truncated end with zero gaps" do
@@ -258,6 +359,11 @@ defmodule BillingCommerce.TeamWorkspacePoolTest do
   end
 
   test "overlapping windows (manual+signup, M2Square reversal+repurchase, Stripe refund+resubscribe), manual/paid isolation, exhausted dispute restore, and production M2Square shape" do
+    # Pin a non-clamping date so shifting `q2_start = q_start + 2d` by 3 months
+    # always leaves a full 2-day tail gap (e.g. Nov 29 + 3 months clamps to Feb 28).
+    SystemsClock.manual(epoch: ~U[2026-06-15 12:00:00Z])
+    on_exit(&SystemsClock.reset/0)
+
     now = SystemsClock.utc_now() |> DateTime.truncate(:second)
     q_start = DateTime.add(now, -5 * 86_400, :second)
     q_end = DateTime.shift(q_start, month: 3)

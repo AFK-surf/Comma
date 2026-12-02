@@ -52,6 +52,17 @@ export type MemberAction =
   | { kind: "reinvite" }
   | { kind: "remove" };
 
+/** The menu group of an action: role changes, then the workspace, then removal on its own. */
+export function memberActionGroup(
+  action: MemberAction
+): "role" | "workspace" | "remove" {
+  return action.kind === "role"
+    ? "role"
+    : action.kind === "remove"
+      ? "remove"
+      : "workspace";
+}
+
 /** The writes `viewer` may make on `member`, in menu order. */
 export function memberActions(
   viewer: TeamOrgRole,
@@ -109,11 +120,6 @@ export function validEmail(text: string): boolean {
   const email = text.trim();
   return email.length <= 320 && emailPattern.test(email);
 }
-
-export const writeCode = (error: unknown): string | undefined =>
-  typeof error === "object" && error !== null && "code" in error
-    ? String((error as { code: unknown }).code)
-    : undefined;
 
 /** What a refused member write says, by the server's code. */
 export function memberWriteError(m: Messages, code: string | undefined): string {

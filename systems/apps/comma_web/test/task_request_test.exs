@@ -8,7 +8,22 @@ defmodule CommaWeb.TaskRequestTest do
   alias SalixAgent.LLM.Mock
 
   defmodule NonCftBridge do
-    def resolve_member_binding(_params), do: {:error, :not_cft_org}
+    def resolve_verified_member_binding(_params), do: {:error, :not_cft_org}
+    def verify_provider_link(_params), do: {:error, :not_cft_org}
+  end
+
+  # What the connect's bot would send a chat user privately, to this test.
+  defmodule PrivateInbox do
+    def send_private(target, message) do
+      case CommaWeb.ProviderLinkDelivery.plan(target, :unread) do
+        [{mode, _how} | _rest] ->
+          send(SystemsRuntime.get_env(:comma_web, :private_inbox), {:private, target, message})
+          {:ok, mode}
+
+        [] ->
+          {:error, :unsupported}
+      end
+    end
   end
 
   @admin_token "test-token"
@@ -31,7 +46,9 @@ defmodule CommaWeb.TaskRequestTest do
             {:salix_agent, :llm},
             {:comma_core, :salix_client},
             {:comma_core, :cft_bridge_mod},
-            {:comma_web, :api_token}
+            {:comma_web, :api_token},
+            {:comma_web, :provider_link_deliverer},
+            {:comma_web, :private_inbox}
           ],
           do: {app, key, SystemsRuntime.get_env(app, key)}
 
@@ -39,6 +56,8 @@ defmodule CommaWeb.TaskRequestTest do
     SystemsRuntime.put_env(:comma_web, :api_token, @admin_token)
     SystemsRuntime.put_env(:comma_core, :salix_client, CommaWeb.SalixClient)
     SystemsRuntime.put_env(:comma_core, :cft_bridge_mod, NonCftBridge)
+    SystemsRuntime.put_env(:comma_web, :provider_link_deliverer, PrivateInbox)
+    SystemsRuntime.put_env(:comma_web, :private_inbox, SystemsRuntime.Proc.self())
     SystemsRuntime.put_env(:salix_agent, :im_provider_mod, Salix.Bindings.AgentIMProvider)
     start_supervised!(Mock)
     SystemsRuntime.put_env(:salix_agent, :llm, Mock)
@@ -550,15 +569,25 @@ defmodule CommaWeb.TaskRequestTest do
       }
     }
 
-    # Not linked yet: the call answers with the link to post, and stays open.
+    # Not linked yet: the link goes to the Slack user privately, never to the
+    # Router, which is told so and waits.
     assert {content, [%{"type" => "async_tool_call_started", "status" => "running"} | _]} =
              SalixAgent.Tools.TaskRequests.targets(%{}, ctx)
 
-    assert %{"status" => "link_required", "link_url" => url} = Jason.decode!(content)
-    assert "http://127.0.0.1:5174/#/settings?category=task-requests&link=" <> token = url
+    assert_received {:private, %{"provider" => "slack", "subject_id" => "U123"},
+                     %{
+                       url:
+                         "http://127.0.0.1:5174/#/settings?category=task-requests&link=" <> token
+                     }}
+
+    assert %{"status" => "link_required", "delivery" => "private_message"} =
+             Jason.decode!(content)
+
+    refute content =~ token
+    refute content =~ "link="
 
     # The same Slack user asks again in another conversation before linking:
-    # the same link, a second waiting call.
+    # the same link, sent to them again, and a second waiting call.
     other_conversation = %{
       ctx
       | session_id: SalixStore.Ids.new_session_id(),
@@ -566,15 +595,33 @@ defmodule CommaWeb.TaskRequestTest do
     }
 
     assert {again, _} = SalixAgent.Tools.TaskRequests.targets(%{}, other_conversation)
-    assert Jason.decode!(again)["link_url"] == url
+    assert %{"status" => "link_required"} = Jason.decode!(again)
+    refute again =~ token
+
+    assert_received {:private, %{"subject_id" => "U123", "redeliver" => true},
+                     %{
+                       url:
+                         "http://127.0.0.1:5174/#/settings?category=task-requests&link=" <> ^token
+                     }}
 
     {:ok, waiting} = SalixAgent.CapabilityRequests.list_group(group, tenant, status: "pending")
     assert [%{"request_type" => "account_link"}, %{"request_type" => "account_link"}] = waiting
+    refute Jason.encode!(waiting) =~ token
 
     assert %{"provider" => "slack", "name" => "Sam"} =
              req(sender, :get, "/v1/comma/provider-link-requests/#{token}") |> expect_status(200)
 
     req(sender, :post, "/v1/comma/provider-link-requests/#{token}/accept") |> expect_status(200)
+
+    # The Slack user is told privately which account they are now.
+    sender_email = sender.user["email"]
+    assert_received {:private, %{"subject_id" => "U123"}, %{text: notice}}
+    assert notice =~ sender_email
+
+    assert %Comma.Data.ProviderUserLink{
+             delivery_mode: "direct_message",
+             confirmed_privately_at: %DateTime{}
+           } = Comma.Repo.get_by!(Comma.Data.ProviderUserLink, subject_id: "U123")
 
     # Linking ends both waits: each Router call returns linked and goes on.
     for request <- waiting do
@@ -595,7 +642,7 @@ defmodule CommaWeb.TaskRequestTest do
         "source_session_id" => SalixStore.Ids.new_session_id(),
         "tool_call_id" => "call-link-3",
         "request_type" => "account_link",
-        "request_payload" => %{"account_link" => %{"link_url" => url, "tool_name" => "x"}},
+        "request_payload" => %{"account_link" => %{"tool_name" => "x"}},
         "expires_at" => SystemsClock.system_time(:second) + 600
       })
 
@@ -633,8 +680,10 @@ defmodule CommaWeb.TaskRequestTest do
     # Another chat user is not the linked one.
     other = put_in(ctx, [:trusted_origin, "principal_ref", "subject_id"], "U999")
 
-    assert {:link_required, %{"link_url" => _}} =
+    assert {:link_required, %{"link_id" => _}} =
              CommaWeb.TaskRequestTools.send_request(args, other)
+
+    assert_received {:private, %{"subject_id" => "U999"}, %{url: _}}
 
     # A Comma user is the requester only in their own Workspace.
     stranger = %{
@@ -643,6 +692,275 @@ defmodule CommaWeb.TaskRequestTest do
     }
 
     assert {:error, :requester_unknown} = CommaWeb.TaskRequestTools.targets(stranger)
+  end
+
+  # A Comma for Teams organization that knows the Slack user U_ORG as a member
+  # whose own Comma account is `:org_member_account`.
+  defmodule OrgBridge do
+    defp inbox, do: SystemsRuntime.get_env(:comma_web, :private_inbox)
+
+    def resolve_verified_member_binding(params) do
+      send(inbox(), {:resolved, params})
+      {:error, :link_required}
+    end
+
+    def verify_provider_link(%{subject: "U_ORG", comma_user_id: account}) do
+      if account == SystemsRuntime.get_env(:comma_web, :org_member_account),
+        do: {:ok, %{org_id: "org_1", member_user_id: "member_1"}},
+        else: {:error, :identity_conflict}
+    end
+
+    def verify_provider_link(params) do
+      send(inbox(), {:verified, params})
+      {:ok, %{org_id: "org_1", member_user_id: nil}}
+    end
+
+    def record_provider_link_confirmed(params) do
+      send(inbox(), {:audited, params})
+      :ok
+    end
+  end
+
+  test "in an organization's Group an older link is confirmed again privately, and only by the member's own account" do
+    me = person("org-member")
+    other = person("org-other")
+    SystemsRuntime.put_env(:comma_core, :cft_bridge_mod, OrgBridge)
+    SystemsRuntime.put_env(:comma_web, :org_member_account, me.user["id"])
+    on_exit(fn -> SystemsRuntime.delete_env(:comma_web, :org_member_account) end)
+
+    # A link from before private links: active, never confirmed privately,
+    # naming another person's account.
+    Comma.Repo.insert!(%Comma.Data.ProviderUserLink{
+      id: "pul_older_org",
+      provider: "slack",
+      connect_id: "con_org",
+      subject_id: "U_ORG",
+      user_id: other.user["id"],
+      status: "active",
+      linked_at: SystemsClock.utc_now()
+    })
+
+    group = SalixStore.Ids.new_group_id(SalixAgent.TestSupport.new_tenant_id())
+
+    ctx = %{
+      group_id: group,
+      tenant_id: SalixStore.Ids.tenant_id_from_group!(group),
+      trusted_origin: %{
+        "provider" => "slack",
+        "agent_group_id" => group,
+        "source_message_id" => "msg_org_1",
+        "principal_ref" => %{"connect_id" => "con_org", "subject_id" => "U_ORG"},
+        "provider_context" => %{"connect_id" => "con_org", "channel_id" => "C_TEAM"}
+      }
+    }
+
+    # The organization is asked with the link marked unconfirmed, and wants
+    # a confirmed one: a link goes to the Slack user privately.
+    other_id = other.user["id"]
+    assert {:link_required, _waiting} = CommaWeb.TaskRequestTools.targets(ctx)
+    # Slack cannot be read here (no connect): the organization is told so.
+    assert_received {:resolved,
+                     %{
+                       comma_user_id: ^other_id,
+                       link_confirmed: false,
+                       identity_unavailable: true
+                     }}
+
+    token = sent_link_token!()
+
+    # Another account cannot take the member's chat account.
+    assert %{"error" => "identity_conflict"} =
+             req(other, :post, "/v1/comma/provider-link-requests/#{token}/accept")
+             |> expect_status(409)
+
+    refute_received {:audited, _}
+
+    assert %Comma.Data.ProviderUserLink{user_id: ^other_id, confirmed_privately_at: nil} =
+             Comma.Repo.get!(Comma.Data.ProviderUserLink, "pul_older_org")
+
+    # The member's own account confirms it; the organization audits it.
+    req(me, :post, "/v1/comma/provider-link-requests/#{token}/accept") |> expect_status(200)
+
+    assert_received {:audited,
+                     %{org_id: "org_1", member_user_id: "member_1", replaced_user_id: ^other_id}}
+
+    assert_received {:private, %{"subject_id" => "U_ORG"}, %{text: notice}}
+    assert notice =~ me.user["email"]
+    assert {:ok, %{"confirmed" => true}} = Comma.ProviderUserLinks.lookup("con_org", "U_ORG")
+    assert {:ok, me_id} = Comma.ProviderUserLinks.resolve("con_org", "U_ORG")
+    assert me_id == me.user["id"]
+  end
+
+  test "a link goes only where the chat user alone sees it, and keeps the id kind the server sealed" do
+    SystemsRuntime.put_env(:comma_core, :cft_bridge_mod, OrgBridge)
+    group = SalixStore.Ids.new_group_id(SalixAgent.TestSupport.new_tenant_id())
+
+    ctx = fn provider, connect, subject, context ->
+      %{
+        group_id: group,
+        tenant_id: SalixStore.Ids.tenant_id_from_group!(group),
+        trusted_origin: %{
+          "provider" => provider,
+          "agent_group_id" => group,
+          "source_message_id" => "msg_" <> subject,
+          "principal_ref" => %{"connect_id" => connect, "subject_id" => subject},
+          "provider_context" => Map.put(context, "connect_id", connect)
+        }
+      }
+    end
+
+    link = fn subject -> Comma.Repo.get_by(Comma.Data.ProviderUserLink, subject_id: subject) end
+
+    # A Telegram group chat has no private way: plain guidance, no link made.
+    assert {:ok, %{"status" => "link_required", "delivery" => "unavailable"} = guidance} =
+             CommaWeb.TaskRequestTools.targets(
+               ctx.("telegram", "con_tg", "777", %{"chat_id" => "-1001", "chat_type" => "group"})
+             )
+
+    refute Jason.encode!(guidance) =~ "link="
+    refute_received {:private, _target, _message}
+    assert link.("777") == nil
+
+    # The person's own private chat with the bot is one.
+    assert {:link_required, _waiting} =
+             CommaWeb.TaskRequestTools.targets(
+               ctx.("telegram", "con_tg", "777", %{"chat_id" => "777", "chat_type" => "private"})
+             )
+
+    assert_received {:private, %{"subject_id" => "777"}, %{url: _}}
+    assert %{delivery_mode: "verified_direct_chat", delivered_at: %DateTime{}} = link.("777")
+
+    # Asked again there, the link already waits in that private chat.
+    assert {:link_required, _waiting} =
+             CommaWeb.TaskRequestTools.targets(
+               ctx.("telegram", "con_tg", "777", %{"chat_id" => "777", "chat_type" => "private"})
+             )
+
+    refute_received {:private, _target, _message}
+
+    # Slack, asked in a channel: a message only they see there.
+    assert {:link_required, _waiting} =
+             CommaWeb.TaskRequestTools.targets(
+               ctx.("slack", "con_sl", "U_CHANNEL", %{
+                 "channel_id" => "C1",
+                 "channel_type" => "channel",
+                 "thread_ts" => "1.2"
+               })
+             )
+
+    assert_received {:private, %{"subject_id" => "U_CHANNEL"}, %{url: channel_url}}
+    assert %{delivery_mode: "ephemeral"} = link.("U_CHANNEL")
+
+    # Asked again while it is valid: the same link again, as a direct message
+    # that stays (an ephemeral one is gone on reload).
+    assert {:link_required, _waiting} =
+             CommaWeb.TaskRequestTools.targets(
+               ctx.("slack", "con_sl", "U_CHANNEL", %{
+                 "channel_id" => "C1",
+                 "channel_type" => "channel",
+                 "thread_ts" => "1.2"
+               })
+             )
+
+    assert_received {:private, %{"subject_id" => "U_CHANNEL", "redeliver" => true},
+                     %{url: ^channel_url}}
+
+    assert %{delivery_mode: "direct_message"} = link.("U_CHANNEL")
+
+    # Slack shows an ephemeral message in a thread only when the request was
+    # a reply in it; a top-level message gets one in the channel.
+    top = %{
+      "provider" => "slack",
+      "context" => %{
+        "channel_id" => "C1",
+        "channel_type" => "channel",
+        "thread_ts" => "1.5",
+        "message_ts" => "1.5"
+      }
+    }
+
+    assert [{"ephemeral", {"C1", nil}}, {"direct_message", :dm}] =
+             CommaWeb.ProviderLinkDelivery.plan(top, :unread)
+
+    assert [{"ephemeral", {"C1", "1.5"}} | _dm] =
+             CommaWeb.ProviderLinkDelivery.plan(
+               put_in(top, ["context", "message_ts"], "1.9"),
+               :unread
+             )
+
+    # A Feishu user_id without a prefix keeps its kind to the organization's check.
+    assert {:link_required, _waiting} =
+             CommaWeb.TaskRequestTools.targets(
+               ctx.("feishu", "con_fs", "a1b2c3", %{
+                 "chat_id" => "oc_team",
+                 "chat_type" => "group",
+                 "sender_user_id" => "a1b2c3"
+               })
+             )
+
+    assert_received {:resolved, %{subject: "a1b2c3", provider_subject_type: "user_id"}}
+    assert %{subject_type: "user_id"} = link.("a1b2c3")
+    token = sent_link_token!()
+    me = person("feishu-user-id")
+    req(me, :post, "/v1/comma/provider-link-requests/#{token}/accept") |> expect_status(200)
+
+    assert_received {:verified,
+                     %{
+                       subject: "a1b2c3",
+                       provider_subject_type: "user_id",
+                       identity_unavailable: false
+                     }}
+
+    # What Slack says of a person that cannot be read is no answer at all.
+    assert {:error, :identity_unavailable} =
+             CommaWeb.PrivateProviderLinks.chat_identity(group, "con_gone", "slack", "U_GONE")
+
+    assert {:ok, %{verified_email: nil}} =
+             CommaWeb.PrivateProviderLinks.chat_identity(group, "con_fs", "feishu", "a1b2c3")
+  end
+
+  # A BridgeForTeams from before: only the name that took the link as identity.
+  defmodule BridgeFromBefore do
+    def resolve_member_binding(_params), do: raise("a Comma of this release never asks this")
+  end
+
+  test "against a BridgeForTeams from before, an organization's Group fails closed" do
+    SystemsRuntime.put_env(:comma_core, :cft_bridge_mod, BridgeFromBefore)
+    group = SalixStore.Ids.new_group_id(SalixAgent.TestSupport.new_tenant_id())
+
+    ctx = %{
+      group_id: group,
+      tenant_id: SalixStore.Ids.tenant_id_from_group!(group),
+      trusted_origin: %{
+        "provider" => "feishu",
+        "agent_group_id" => group,
+        "source_message_id" => "msg_before",
+        "principal_ref" => %{"connect_id" => "con_fs", "subject_id" => "ou_before"},
+        "provider_context" => %{"connect_id" => "con_fs", "chat_id" => "oc_team"}
+      }
+    }
+
+    assert {:error, :bft_subsystem_unavailable} = CommaWeb.TaskRequestTools.targets(ctx)
+    refute_received {:private, _target, _message}
+  end
+
+  test "a pending link from before private links opens nothing" do
+    me = person("old-pending")
+    token = Base.url_encode64(SystemsRuntime.Proc.random_bytes(32), padding: false)
+
+    Comma.Repo.insert!(%Comma.Data.ProviderUserLink{
+      id: "pul_old_pending",
+      provider: "slack",
+      connect_id: "con_slack",
+      subject_id: "U_OLD_PENDING",
+      status: "pending",
+      link_token: token,
+      link_expires_at: DateTime.add(SystemsClock.utc_now(), 600, :second)
+    })
+
+    req(me, :get, "/v1/comma/provider-link-requests/#{token}") |> expect_status(404)
+    req(me, :post, "/v1/comma/provider-link-requests/#{token}/accept") |> expect_status(404)
+    assert :none = Comma.ProviderUserLinks.resolve("con_slack", "U_OLD_PENDING")
   end
 
   test "a linked Slack user sends requests to their own Comma, which waits for them in its Inbox" do
@@ -659,8 +977,8 @@ defmodule CommaWeb.TaskRequestTest do
       }
     }
 
-    assert {:link_required, %{"link_url" => url}} = CommaWeb.TaskRequestTools.targets(ctx)
-    [_, token] = String.split(url, "&link=")
+    assert {:link_required, _waiting} = CommaWeb.TaskRequestTools.targets(ctx)
+    token = sent_link_token!()
     req(me, :post, "/v1/comma/provider-link-requests/#{token}/accept") |> expect_status(200)
 
     # Their own Workspace is a target without any invite.
@@ -739,8 +1057,8 @@ defmodule CommaWeb.TaskRequestTest do
       }
 
       # With no connect to ask, the link still works; it only says less.
-      assert {:link_required, %{"link_url" => url}} = CommaWeb.TaskRequestTools.targets(ctx)
-      [_, token] = String.split(url, "&link=")
+      assert {:link_required, _waiting} = CommaWeb.TaskRequestTools.targets(ctx)
+      token = sent_link_token!()
 
       assert %{"provider" => ^provider} =
                req(me, :get, "/v1/comma/provider-link-requests/#{token}") |> expect_status(200)
@@ -851,8 +1169,8 @@ defmodule CommaWeb.TaskRequestTest do
         }
       }
 
-      {:link_required, %{"link_url" => url}} = CommaWeb.TaskRequestTools.targets(ctx)
-      [_, token] = String.split(url, "&link=")
+      {:link_required, _waiting} = CommaWeb.TaskRequestTools.targets(ctx)
+      token = sent_link_token!()
       req(me, :post, "/v1/comma/provider-link-requests/#{token}/accept") |> expect_status(200)
 
       assert {:ok, %{"status" => "sent"}} =
@@ -1220,7 +1538,7 @@ defmodule CommaWeb.TaskRequestTest do
 
     link = fn who, provider, connect, subject, about ->
       {:ok, pending} =
-        Comma.ProviderUserLinks.start(provider, connect, subject, "Me", about)
+        sent_link(provider, connect, subject, "Me", about)
 
       req(who, :post, "/v1/comma/provider-link-requests/#{pending["token"]}/accept")
       |> expect_status(200)
@@ -1270,7 +1588,9 @@ defmodule CommaWeb.TaskRequestTest do
 
   test "a link from before learns its bot and its name at its next use" do
     me = person("old-link", workspace: true)
-    {:ok, older} = Comma.ProviderUserLinks.start("feishu", "con_old", "ou_old", nil)
+
+    {:ok, older} =
+      sent_link("feishu", "con_old", "ou_old", nil, %{})
 
     req(me, :post, "/v1/comma/provider-link-requests/#{older["token"]}/accept")
     |> expect_status(200)
@@ -1318,8 +1638,8 @@ defmodule CommaWeb.TaskRequestTest do
       }
     }
 
-    assert {:link_required, %{"link_url" => url}} = CommaWeb.TaskRequestTools.targets(ctx)
-    [_, token] = String.split(url, "&link=")
+    assert {:link_required, _waiting} = CommaWeb.TaskRequestTools.targets(ctx)
+    token = sent_link_token!()
     req(me, :post, "/v1/comma/provider-link-requests/#{token}/accept") |> expect_status(200)
 
     assert {:ok, %{"status" => "sent"}} =
@@ -1427,11 +1747,13 @@ defmodule CommaWeb.TaskRequestTest do
 
     # The chat app says which account the chat user is: shown with the link.
     {:ok, pending} =
-      Comma.ProviderUserLinks.start("slack", "con_slack", "U_AUTO", "Me", %{
-        "email" => "me@acme.test",
-        "workspace" => "Acme",
-        "bot" => "acme-bot"
-      })
+      sent_link(
+        "slack",
+        "con_slack",
+        "U_AUTO",
+        "Me",
+        %{"email" => "me@acme.test", "workspace" => "Acme", "bot" => "acme-bot"}
+      )
 
     req(me, :post, "/v1/comma/provider-link-requests/#{pending["token"]}/accept")
     |> expect_status(200)
@@ -1458,7 +1780,8 @@ defmodule CommaWeb.TaskRequestTest do
     assert [%{"requested_by" => "chat-auto"}] = tasks(me)
 
     # A link from before says which account it is once the chat app tells it.
-    {:ok, older} = Comma.ProviderUserLinks.start("slack", "con_slack", "U_OLD", "Old")
+    {:ok, older} =
+      sent_link("slack", "con_slack", "U_OLD", "Old", %{})
 
     req(me, :post, "/v1/comma/provider-link-requests/#{older["token"]}/accept")
     |> expect_status(200)
@@ -2087,11 +2410,1068 @@ defmodule CommaWeb.TaskRequestTest do
     refute_received {:sent_task_requests_changed, ^sender_id}
   end
 
+  # A Comma for Teams organization whose member asks in its Agent Swarm's
+  # Group for their own personal Comma; the member has no Team binding. What
+  # the organization says now is `:cft_personal` (live, read at every call).
+  defmodule PersonalOrgBridge do
+    def state, do: SystemsRuntime.get_env(:comma_web, :cft_personal)
+
+    def resolve_verified_member_binding(_params), do: {:error, :not_bound}
+
+    def resolve_personal_sender(_params) do
+      s = state()
+      # The chat user's link changes while the organization answers.
+      if rebind = s[:rebind_while_resolving], do: rebind.()
+      if s.member?, do: sender(s), else: {:error, :not_member}
+    end
+
+    defp sender(s) do
+      {:ok,
+       %{
+         org_id: "org_home",
+         org_name: "Acme",
+         org_slug: "acme",
+         bft_user_id: "bft_alice",
+         membership_id: "mem_alice",
+         personal_comma_user_id: s.account,
+         personal_link_version: s.version,
+         allow_cft_to_personal: s.allow,
+         project_id: "prj_home",
+         swarm_name: "Home Swarm",
+         project_role: s.role,
+         identity_source: s.identity,
+         audience_scope: s.audience,
+         team_binding: nil
+       }}
+    end
+
+    def verify_personal_recipient(%{
+          org_id: "org_home",
+          membership_id: "mem_alice",
+          personal_link_version: version,
+          comma_user_id: account
+        }) do
+      s = state()
+
+      if s.member? and version == s.version and account == s.account,
+        do: {:ok, %{allow_cft_to_personal: s.allow, bft_user_id: "bft_alice"}},
+        else: {:error, :stale_personal_link}
+    end
+
+    def personal_project_role("org_home", "prj_home", "bft_alice") do
+      case state().role do
+        nil -> {:error, :forbidden}
+        role -> {:ok, role}
+      end
+    end
+
+    def personal_conversation_audience("org_home", %{group_id: _group, connect_id: connect})
+        when is_binary(connect),
+        do: state().audience
+  end
+
+  # A BridgeForTeams from before personal handoff: it knows no member's
+  # personal Comma.
+  defmodule TeamOnlyBridge do
+    def resolve_verified_member_binding(_params), do: {:error, :not_bound}
+  end
+
+  # The Lark bot's writes to the chat, to this test (`:lark_thread`
+  # `:lost_answer`: posted, the answer lost).
+  defmodule LarkThread do
+    def post_text(connect, target, text, mentions, operation_ref) do
+      send(
+        SystemsRuntime.get_env(:comma_web, :private_inbox),
+        {:thread_post, connect["connect_id"], target, text, mentions, operation_ref}
+      )
+
+      case SystemsRuntime.get_env(:comma_web, :lark_thread) do
+        :lost_answer -> {:error, :timeout}
+        _ok -> {:ok, %{"message_id" => "om_reply"}}
+      end
+    end
+  end
+
+  # A long Slack thread: what was posted in it (`:slack_thread`), and how the
+  # next post's answer goes (`post`: `:ok`; `:lost_answer`, posted and the
+  # answer lost; `:raise`, posted and then the connection broke). Reading it
+  # back would not fit one page, and is never needed.
+  defmodule SlackThread do
+    defp state, do: SystemsRuntime.get_env(:comma_web, :slack_thread)
+
+    defp put(change),
+      do: SystemsRuntime.put_env(:comma_web, :slack_thread, Map.merge(state(), change))
+
+    def find_message(_tenant, _connect, _channel, _thread, _operation_ref),
+      do: {:error, :verification_window_incomplete}
+
+    def post_message(_tenant, _connect, params, nil) do
+      s = state()
+      ref = get_in(params, ["metadata", "event_payload", "operation_ref"])
+      put(%{posted: s.posted ++ [{params["channel"], params["thread_ts"], params["text"], ref}]})
+
+      case s.post do
+        # The answer waits until the test lets it come.
+        :block ->
+          send(SystemsRuntime.get_env(:comma_web, :private_inbox), {:posting, self()})
+
+          receive do
+            :release -> {:ok, %{"ts" => "1700.9"}}
+          end
+
+        :raise ->
+          raise "socket closed"
+
+        :lost_answer ->
+          {:error, :timeout}
+
+        :ok ->
+          {:ok, %{"ts" => "1700.9"}}
+      end
+    end
+
+    def upload_files(_agent, _tenant, _connect, _files, _params, _ref), do: {:error, :unused}
+  end
+
+  describe "a request from an organization's chat to the member's own personal Comma" do
+    setup do
+      SalixAgent.TestSupport.configure_platform_models!()
+      me = person("cft-personal", workspace: true)
+      grant_credits!(me.workspace)
+
+      # The Agent Swarm's Group: a Salix Group with a Router, no Comma Workspace's.
+      swarm = person("cft-personal-swarm", workspace: true)
+      {:ok, cft} = CommaWeb.SalixClient.resolve_workspace_scope(swarm.workspace)
+      group = cft["default_group_id"]
+
+      Comma.Repo.update_all(
+        from(w in Comma.Data.Workspace, where: w.id == ^swarm.workspace["id"]),
+        set: [salix_group_id: "grp_moved_" <> swarm.workspace["id"]]
+      )
+
+      for {id, provider} <- [{"con_home", "lark"}, {"con_slack", "slack"}] do
+        {:ok, _} =
+          SalixStore.CasRecord.create(SalixStore.Keys.ctl_im_connect(group, id), %{
+            "connect_id" => id,
+            "group_id" => group,
+            "provider" => provider,
+            "tenant_id" => SalixStore.Ids.tenant_id_from_group!(group)
+          })
+      end
+
+      # Even an owner who accepts their own requests automatically reviews
+      # one from the organization.
+      Comma.Repo.update_all(
+        from(w in Comma.Data.Workspace, where: w.id == ^me.workspace["id"]),
+        set: [own_request_mode: "auto_accept"]
+      )
+
+      for {app, key} <- [
+            {:comma_web, :cft_personal},
+            {:comma_web, :slack_thread},
+            {:comma_web, :lark_thread},
+            {:comma_core, :cft_to_personal_handoff_enabled},
+            {:salix_im, :lark_direct_delivery_mod},
+            {:salix_im, :slack_conversation_delivery_mod}
+          ] do
+        previous = SystemsRuntime.get_env(app, key)
+
+        on_exit(fn ->
+          if is_nil(previous),
+            do: SystemsRuntime.delete_env(app, key),
+            else: SystemsRuntime.put_env(app, key, previous)
+        end)
+      end
+
+      SystemsRuntime.put_env(:comma_core, :cft_bridge_mod, PersonalOrgBridge)
+      SystemsRuntime.put_env(:comma_core, :cft_to_personal_handoff_enabled, true)
+      SystemsRuntime.put_env(:salix_im, :lark_direct_delivery_mod, LarkThread)
+      SystemsRuntime.put_env(:salix_im, :slack_conversation_delivery_mod, SlackThread)
+      SystemsRuntime.put_env(:comma_web, :slack_thread, %{posted: [], post: :ok})
+
+      SystemsRuntime.put_env(:comma_web, :cft_personal, %{
+        account: me.user["id"],
+        version: 3,
+        member?: true,
+        allow: true,
+        role: "user",
+        identity: :organization,
+        audience: :internal_only
+      })
+
+      origin = fn provider, connect, subject, context ->
+        %{
+          group_id: group,
+          tenant_id: SalixStore.Ids.tenant_id_from_group!(group),
+          trusted_origin: %{
+            "provider" => provider,
+            "agent_group_id" => group,
+            "source_message_id" => "msg_" <> subject,
+            "principal_ref" => %{"connect_id" => connect, "subject_id" => subject},
+            "provider_context" => Map.put(context, "connect_id", connect)
+          }
+        }
+      end
+
+      %{
+        me: me,
+        ctx:
+          origin.("lark", "con_home", "ou_alice", %{
+            "chat_id" => "oc_home",
+            "chat_type" => "group",
+            "message_id" => "om_ask",
+            "tenant_key" => "tenant_home"
+          }),
+        slack_ctx:
+          origin.("slack", "con_slack", "U_ALICE", %{
+            "channel_id" => "C_HOME",
+            "message_ts" => "1700.1"
+          }),
+        origin: origin,
+        cft: group,
+        cft_router: cft["router_conversation_id"],
+        incoming: "/v1/comma/workspaces/#{me.workspace["id"]}/task-requests"
+      }
+    end
+
+    defp org_says(change),
+      do:
+        SystemsRuntime.put_env(
+          :comma_web,
+          :cft_personal,
+          Map.merge(SystemsRuntime.get_env(:comma_web, :cft_personal), change)
+        )
+
+    defp slack_says(change),
+      do:
+        SystemsRuntime.put_env(
+          :comma_web,
+          :slack_thread,
+          Map.merge(SystemsRuntime.get_env(:comma_web, :slack_thread), change)
+        )
+
+    defp home_ref(c), do: "personal_link:" <> c.me.workspace["id"]
+
+    defp send_home!(c, content, ctx \\ nil) do
+      ctx = ctx || c.ctx
+
+      assert {:ok, %{"targets" => [%{"kind" => "personal_link", "target_ref" => ref} = target]}} =
+               CommaWeb.TaskRequestTools.targets(ctx)
+
+      assert %{"pays" => "personal", "workspace" => "Personal Comma"} = target
+
+      assert {:ok, %{"status" => "sent", "request_status" => "pending"}} =
+               CommaWeb.TaskRequestTools.send_request(
+                 %{"target_ref" => ref, "kind" => "personal_link", "content" => content},
+                 ctx
+               )
+
+      Comma.Repo.get_by!(Comma.Data.TaskRequest, content: content)
+    end
+
+    # The request accepted as a Task, and its Router's report kept as a draft.
+    defp drafted!(c, content, draft, ctx \\ nil) do
+      request = send_home!(c, content, ctx)
+
+      assert %{"task" => %{"id" => task_id}} =
+               req(c.me, :post, "#{c.incoming}/#{request.id}/accept") |> expect_status(200)
+
+      settle()
+
+      assert {:ok, _drafted} =
+               CommaWeb.TaskRequestReceipts.report(
+                 request.id,
+                 c.me.workspace["default_group_id"],
+                 %{"conversation_id" => task_id, "status" => "ready_for_review"},
+                 draft
+               )
+
+      Comma.Repo.get!(Comma.Data.TaskRequest, request.id)
+    end
+
+    defp publish!(c, request, body \\ %{}) do
+      req(c.me, :post, "#{c.incoming}/#{request.id}/cft-reply/publish", json: body)
+      |> expect_status(200)
+    end
+
+    # Runs each queued delivery as Oban would, and leaves its job as Oban
+    # would: done, cancelled, or (an error) queued again until the last
+    # attempt.
+    defp run_replies(opts \\ []) do
+      for job <- all_enqueued(worker: CommaWeb.CftPersonalReplies) do
+        state =
+          case perform_job(CommaWeb.CftPersonalReplies, job.args, opts) do
+            :ok ->
+              "completed"
+
+            {:cancel, _reason} ->
+              "cancelled"
+
+            {:error, _reason} ->
+              if Keyword.get(opts, :attempt, 1) >= 5, do: "discarded", else: "available"
+          end
+
+        Comma.Repo.update_all(from(j in Oban.Job, where: j.id == ^job.id), set: [state: state])
+      end
+    end
+
+    defp reply_status(request),
+      do: Comma.Repo.get!(Comma.Data.TaskRequest, request.id).cft_reply_status
+
+    test "it waits for the member's review, and only the reply they publish goes back to the thread",
+         c do
+      # A personal account known by its email alone: neither that email nor
+      # the Workspace's name may reach the organization's chat.
+      Comma.Repo.update_all(
+        from(u in Comma.Accounts.User, where: u.id == ^c.me.user["id"]),
+        set: [name: nil]
+      )
+
+      email = c.me.user["email"]
+      assert {:ok, listed} = CommaWeb.TaskRequestTools.targets(c.ctx)
+      refute Jason.encode!(listed) =~ email
+      refute Jason.encode!(listed) =~ c.me.workspace["name"]
+
+      request = send_home!(c, "Summarise the incident for the channel")
+
+      # Their personal Comma, never the organization's, and never accepted
+      # automatically.
+      assert %{org_id: nil, status: "pending", grant_id: nil} = request
+      assert request.workspace_id == c.me.workspace["id"]
+
+      assert %{"cft_origin" => true, "cft_kind" => "personal_link", "cft_org_id" => "org_home"} =
+               request.source
+
+      assert %{"cft_recipient_membership_id" => "mem_alice"} = request.source
+      assert %{"cft_recipient_personal_link_version" => 3} = request.source
+      assert %{"cft_provider_link_id" => nil} = request.source
+
+      assert %{"data" => [%{"id" => id, "cft" => cft}]} =
+               req(c.me, :get, c.incoming) |> expect_status(200)
+
+      assert id == request.id
+
+      assert %{
+               "org_name" => "Acme",
+               "swarm_name" => "Home Swarm",
+               "reply" => nil,
+               "destination" => %{
+                 "provider" => "lark",
+                 "chat_id" => "oc_home",
+                 "thread_id" => "om_ask"
+               }
+             } = cft
+
+      assert %{"task" => %{"id" => task_id}} =
+               req(c.me, :post, "#{c.incoming}/#{id}/accept") |> expect_status(200)
+
+      settle()
+      task = %{"conversation_id" => task_id, "status" => "ready_for_review"}
+      group = c.me.workspace["default_group_id"]
+
+      # The Router's report is a draft: no task_reply, nothing told to anyone.
+      assert {:ok, _} = CommaWeb.TaskRequestReceipts.report(id, group, task, "Draft: DB failover")
+      assert {:ok, _} = CommaWeb.TaskRequestReceipts.report(id, group, task, "Draft: DB failover")
+
+      assert {:error, :already_reported} =
+               CommaWeb.TaskRequestReceipts.report(id, group, task, "Another draft")
+
+      assert all_enqueued(worker: CommaWeb.TaskRequestReceipts, args: %{"tell" => true}) == []
+
+      # Nor would the path that answers other requests in the chat.
+      assert :ok =
+               perform_job(CommaWeb.TaskRequestReceipts, %{"request_id" => id, "tell" => true})
+
+      assert chat_results(c.cft, c.cft_router) == []
+      refute_received {:thread_post, _, _, _, _, _}
+
+      assert %{task_reply: nil, cft_reply_status: "pending_review"} =
+               Comma.Repo.get!(Comma.Data.TaskRequest, id)
+
+      assert %{"reply" => nil} =
+               req(c.me, :get, "/v1/comma/sent-task-requests/#{id}") |> expect_status(200)
+
+      assert %{
+               "cft" => %{
+                 "reply" => %{"status" => "pending_review", "draft" => "Draft: DB failover"}
+               }
+             } =
+               req(c.me, :get, "#{c.incoming}?status=all")
+               |> expect_status(200)
+               |> Map.fetch!("data")
+               |> Enum.find(&(&1["id"] == id))
+
+      # The member edits it and publishes: the words alone go to the thread.
+      assert %{"cft" => %{"reply" => %{"status" => "publishing"}}} =
+               publish!(c, request, %{"content" => "The DB failed over at 09:12; no data lost."})
+
+      run_replies()
+
+      operation_ref = "cft-personal-reply:" <> id
+
+      assert_received {:thread_post, "con_home", target,
+                       "The DB failed over at 09:12; no data lost.", _mentions, ^operation_ref}
+
+      assert %{"chat_id" => "oc_home", "root_message_id" => "om_ask"} = target
+
+      assert %{
+               task_reply: nil,
+               cft_reply_status: "published",
+               cft_reply_published_content: "The DB failed over at 09:12; no data lost."
+             } = Comma.Repo.get!(Comma.Data.TaskRequest, id)
+
+      # The Agent Swarm's Router has it as context, without a round, and
+      # nothing of the personal account.
+      settle()
+
+      assert {:ok, messages} =
+               SalixIM.Conversations.list_group_conversation_messages(c.cft, c.cft_router,
+                 limit: 50
+               )
+
+      assert [context] =
+               Enum.filter(messages, &(get_in(&1, ["metadata", "event_type"]) == "task_request"))
+
+      assert Jason.encode!(context["content"]) =~ "no data lost"
+      refute Jason.encode!(context) =~ email
+
+      # Publishing again sends nothing more.
+      publish!(c, request)
+      run_replies()
+      refute_received {:thread_post, _, _, _, _, _}
+
+      # Nor does a later draft replace it.
+      assert {:error, :already_reported} =
+               CommaWeb.TaskRequestReceipts.report(id, group, task, "Draft: DB failover")
+    end
+
+    test "a suppressed reply goes nowhere and its words reach no sent view", c do
+      request = drafted!(c, "Check the on-call rota", "Private notes about the rota")
+
+      assert %{"cft" => %{"reply" => %{"status" => "suppressed"}}} =
+               req(c.me, :post, "#{c.incoming}/#{request.id}/cft-reply/suppress")
+               |> expect_status(200)
+
+      assert %{"error" => "cft_reply_not_pending"} =
+               req(c.me, :post, "#{c.incoming}/#{request.id}/cft-reply/publish")
+               |> expect_status(409)
+
+      run_replies()
+      refute_received {:thread_post, _, _, _, _, _}
+
+      assert %{task_reply: nil, cft_reply_published_content: nil} =
+               Comma.Repo.get!(Comma.Data.TaskRequest, request.id)
+
+      assert %{"reply" => nil} =
+               req(c.me, :get, "/v1/comma/sent-task-requests/#{request.id}")
+               |> expect_status(200)
+
+      refute req(c.me, :get, "/v1/comma/sent-task-requests")
+             |> expect_status(200)
+             |> Jason.encode!() =~ "Private notes"
+
+      # A suppressed or published reply is never drafted over.
+      assert {:error, :already_reported} =
+               Comma.TaskRequests.record_cft_draft(
+                 Comma.Repo.get!(Comma.Data.TaskRequest, request.id),
+                 c.me.workspace["default_group_id"],
+                 %{"conversation_id" => request.task_id, "status" => "completed"},
+                 "New words"
+               )
+    end
+
+    test "each live check refuses sending, accepting and publishing; a decision suppresses a queued reply, an unread audience retries it",
+         c do
+      # What changed, the refusal, whether a new request is refused too (a
+      # new personal link is a new snapshot), and whether a later read may
+      # lift it.
+      refusals = [
+        {%{allow: false}, "cft_to_personal_disabled", true, false},
+        {%{version: 4}, "stale_personal_link", false, false},
+        {%{member?: false}, "stale_personal_link", true, false},
+        {%{role: nil}, "swarm_access_revoked", true, false},
+        {%{audience: :external_or_mixed}, "external_audience_forbidden", true, false},
+        {%{audience: :unknown}, "audience_unknown", true, true}
+      ]
+
+      allowed = SystemsRuntime.get_env(:comma_web, :cft_personal)
+
+      for {{change, error, new_refused?, transient?}, n} <- Enum.with_index(refusals) do
+        # Accepting.
+        pending = send_home!(c, "Pending #{n}")
+        org_says(change)
+
+        assert %{"error" => ^error} =
+                 req(c.me, :post, "#{c.incoming}/#{pending.id}/accept") |> expect_status(403)
+
+        assert %{status: "pending", task_id: nil} =
+                 Comma.Repo.get!(Comma.Data.TaskRequest, pending.id)
+
+        # Sending: no target, and a send by an earlier target_ref is refused.
+        if new_refused? do
+          assert {:ok, %{"targets" => []}} =
+                   CommaWeb.TaskRequestTools.targets(c.ctx) |> no_team()
+
+          assert {:error, _refused} =
+                   CommaWeb.TaskRequestTools.send_request(
+                     %{"target_ref" => home_ref(c), "content" => "Refused #{n}"},
+                     c.ctx
+                   )
+
+          refute Comma.Repo.get_by(Comma.Data.TaskRequest, content: "Refused #{n}")
+        end
+
+        # Publishing.
+        SystemsRuntime.put_env(:comma_web, :cft_personal, allowed)
+        drafted = drafted!(c, "Drafted #{n}", "Draft #{n}")
+        org_says(change)
+
+        assert %{"error" => ^error} =
+                 req(c.me, :post, "#{c.incoming}/#{drafted.id}/cft-reply/publish")
+                 |> expect_status(403)
+
+        assert reply_status(drafted) == "pending_review"
+
+        # A reply queued before the change: nothing goes out.
+        SystemsRuntime.put_env(:comma_web, :cft_personal, allowed)
+        publish!(c, drafted)
+        org_says(change)
+        run_replies()
+        refute_received {:thread_post, _, _, _, _, _}
+
+        if transient? do
+          # Read again later; after the last attempt the owner decides again.
+          assert reply_status(drafted) == "publishing"
+          run_replies(attempt: 5)
+          assert reply_status(drafted) == "pending_review"
+          SystemsRuntime.put_env(:comma_web, :cft_personal, allowed)
+          publish!(c, drafted)
+          run_replies()
+          assert_received {:thread_post, _, _, "Draft " <> _, _, _}
+          assert reply_status(drafted) == "published"
+        else
+          assert reply_status(drafted) == "suppressed"
+        end
+
+        assert %{task_reply: nil} = Comma.Repo.get!(Comma.Data.TaskRequest, drafted.id)
+        SystemsRuntime.put_env(:comma_web, :cft_personal, allowed)
+      end
+
+      # The Comma account stopped in Comma: refused before anything reaches it.
+      drafted = drafted!(c, "Before stop", "Draft before stop")
+      publish!(c, drafted)
+
+      Comma.Repo.update_all(
+        from(u in Comma.Accounts.User, where: u.id == ^c.me.user["id"]),
+        set: [status: "disabled"]
+      )
+
+      assert {:error, :recipient_inactive} =
+               CommaWeb.TaskRequestTools.send_request(
+                 %{"target_ref" => home_ref(c), "content" => "Late"},
+                 c.ctx
+               )
+
+      run_replies()
+      refute_received {:thread_post, _, _, _, _, _}
+      assert reply_status(drafted) == "suppressed"
+    end
+
+    test "known only by a privately confirmed chat link, the request stands only while the link does",
+         c do
+      org_says(%{identity: :chat_link})
+
+      Comma.Repo.insert!(%Comma.Data.ProviderUserLink{
+        id: "pul_home",
+        provider: "lark",
+        connect_id: "con_home",
+        subject_id: "ou_alice",
+        user_id: c.me.user["id"],
+        status: "active",
+        linked_at: SystemsClock.utc_now(),
+        confirmed_privately_at: SystemsClock.utc_now()
+      })
+
+      pending = send_home!(c, "Asked through the link")
+      assert %{"cft_provider_link_id" => "pul_home"} = pending.source
+      drafted = drafted!(c, "Drafted through the link", "Its draft")
+      publish!(c, drafted)
+
+      # The chat user ends the link.
+      Comma.Repo.delete!(Comma.Repo.get!(Comma.Data.ProviderUserLink, "pul_home"))
+
+      assert %{"error" => "chat_link_revoked"} =
+               req(c.me, :post, "#{c.incoming}/#{pending.id}/accept") |> expect_status(403)
+
+      run_replies()
+      refute_received {:thread_post, _, _, _, _, _}
+      assert reply_status(drafted) == "suppressed"
+
+      assert {:error, :chat_link_revoked} =
+               CommaWeb.TaskRequestTools.send_request(
+                 %{"target_ref" => home_ref(c), "content" => "After the link"},
+                 c.ctx
+               )
+    end
+
+    test "a link changed while the organization answers: the request never takes the new link for the one it asked about",
+         c do
+      link = fn id, account ->
+        Comma.Repo.insert!(%Comma.Data.ProviderUserLink{
+          id: id,
+          provider: "lark",
+          connect_id: "con_home",
+          subject_id: "ou_alice",
+          user_id: account,
+          status: "active",
+          linked_at: SystemsClock.utc_now(),
+          confirmed_privately_at: SystemsClock.utc_now()
+        })
+      end
+
+      link.("pul_first", c.me.user["id"])
+      other = person("cft-personal-other")
+
+      org_says(%{
+        identity: :chat_link,
+        rebind_while_resolving: fn ->
+          case Comma.Repo.get(Comma.Data.ProviderUserLink, "pul_first") do
+            nil ->
+              :ok
+
+            first ->
+              Comma.Repo.delete!(first)
+              link.("pul_second", other.user["id"])
+          end
+        end
+      })
+
+      # The organization was asked about the first link; the second never
+      # stands in for it, so nothing is sent.
+      assert {:error, :chat_link_revoked} =
+               CommaWeb.TaskRequestTools.send_request(
+                 %{"target_ref" => home_ref(c), "content" => "Asked while relinking"},
+                 c.ctx
+               )
+
+      refute Comma.Repo.get_by(Comma.Data.TaskRequest, content: "Asked while relinking")
+      assert Comma.Repo.get(Comma.Data.ProviderUserLink, "pul_second")
+    end
+
+    test "a reply answers only in the thread it was asked in, never at a channel's top level",
+         c do
+      # Asked where no thread can be told: nothing is sent.
+      top_level = c.origin.("slack", "con_slack", "U_TOP", %{"channel_id" => "C_HOME"})
+
+      assert {:error, :origin_thread_unknown} =
+               CommaWeb.TaskRequestTools.send_request(
+                 %{"target_ref" => home_ref(c), "content" => "Top level"},
+                 top_level
+               )
+
+      refute Comma.Repo.get_by(Comma.Data.TaskRequest, content: "Top level")
+
+      # A request whose thread is lost meanwhile: refused, and a queued reply
+      # is suppressed without a word to the channel.
+      drafted = drafted!(c, "Asked in a thread", "Thread draft", c.slack_ctx)
+      queued = drafted!(c, "Queued in a thread", "Queued draft", c.slack_ctx)
+      publish!(c, queued)
+
+      for request <- [drafted, queued] do
+        Comma.Repo.update_all(
+          from(r in Comma.Data.TaskRequest, where: r.id == ^request.id),
+          set: [
+            source:
+              put_in(request.source, ["context"], %{
+                "connect_id" => "con_slack",
+                "channel_id" => "C_HOME"
+              })
+          ]
+        )
+      end
+
+      assert %{"error" => "origin_thread_unknown"} =
+               req(c.me, :post, "#{c.incoming}/#{drafted.id}/cft-reply/publish")
+               |> expect_status(403)
+
+      run_replies()
+      assert reply_status(queued) == "suppressed"
+      assert SystemsRuntime.get_env(:comma_web, :slack_thread).posted == []
+    end
+
+    test "a write goes out at most once: a lost answer or a raise leaves it uncertain, never sent again",
+         c do
+      ref = fn request -> "cft-personal-reply:" <> request.id end
+
+      # A first post in a long thread goes straight out: nothing reads the
+      # thread back.
+      first = drafted!(c, "First in a long thread", "First words", c.slack_ctx)
+      publish!(c, first)
+      run_replies()
+      assert reply_status(first) == "published"
+      first_ref = ref.(first)
+
+      assert [{"C_HOME", "1700.1", "First words", ^first_ref}] =
+               SystemsRuntime.get_env(:comma_web, :slack_thread).posted
+
+      # Posted, but the answer was lost; or posted, then the connection
+      # broke. Either may be in the chat: no attempt sends it again, a later
+      # refusal changes nothing, and the owner cannot call it private.
+      for {mode, n} <- [{:lost_answer, 1}, {:raise, 2}] do
+        slack_says(%{post: mode})
+        request = drafted!(c, "Uncertain #{n}", "Uncertain words #{n}", c.slack_ctx)
+        publish!(c, request)
+        run_replies()
+        assert reply_status(request) == "publish_uncertain"
+
+        org_says(%{allow: false})
+        run_replies(attempt: 2)
+        run_replies(attempt: 5)
+        org_says(%{allow: true})
+        assert reply_status(request) == "publish_uncertain"
+
+        assert 1 ==
+                 Enum.count(
+                   SystemsRuntime.get_env(:comma_web, :slack_thread).posted,
+                   &(elem(&1, 3) == ref.(request))
+                 )
+
+        assert %{"error" => "cft_reply_not_pending"} =
+                 req(c.me, :post, "#{c.incoming}/#{request.id}/cft-reply/suppress")
+                 |> expect_status(409)
+
+        assert %{"error" => "cft_reply_uncertain"} =
+                 req(c.me, :post, "#{c.incoming}/#{request.id}/cft-reply/publish")
+                 |> expect_status(409)
+
+        # Other words never: the first may be in the chat.
+        assert %{"error" => "cft_reply_frozen"} =
+                 req(c.me, :post, "#{c.incoming}/#{request.id}/cft-reply/publish",
+                   json: %{"content" => "Other words", "confirm_posted" => true}
+                 )
+                 |> expect_status(409)
+
+        # Nor again: no way to ask Comma to send it a second time.
+        assert %{"error" => _never_again} =
+                 req(c.me, :post, "#{c.incoming}/#{request.id}/cft-reply/publish",
+                   json: %{"confirm_not_posted" => true}
+                 )
+                 |> expect_status(400)
+
+        run_replies()
+
+        assert 1 ==
+                 Enum.count(
+                   SystemsRuntime.get_env(:comma_web, :slack_thread).posted,
+                   &(elem(&1, 3) == ref.(request))
+                 )
+      end
+    end
+
+    test "while a write may still be going out, the owner settles nothing; then it is published once",
+         c do
+      request = drafted!(c, "In flight", "In flight words", c.slack_ctx)
+      publish!(c, request)
+
+      # Frozen words, in every state after the first publish.
+      assert %{"error" => "cft_reply_frozen"} =
+               req(c.me, :post, "#{c.incoming}/#{request.id}/cft-reply/publish",
+                 json: %{"content" => "Other words"}
+               )
+               |> expect_status(409)
+
+      slack_says(%{post: :block})
+
+      [job] =
+        all_enqueued(worker: CommaWeb.CftPersonalReplies, args: %{"request_id" => request.id})
+
+      writer = Task.async(fn -> perform_job(CommaWeb.CftPersonalReplies, job.args) end)
+
+      posting =
+        receive do
+          {:posting, pid} -> pid
+        end
+
+      assert reply_status(request) == "publish_uncertain"
+
+      assert %{"error" => "cft_reply_in_flight"} =
+               req(c.me, :post, "#{c.incoming}/#{request.id}/cft-reply/publish",
+                 json: %{"confirm_posted" => true}
+               )
+               |> expect_status(409)
+
+      assert reply_status(request) == "publish_uncertain"
+      send(posting, :release)
+      assert :ok = Task.await(writer, :infinity)
+      assert reply_status(request) == "published"
+
+      assert 1 ==
+               Enum.count(
+                 SystemsRuntime.get_env(:comma_web, :slack_thread).posted,
+                 &(elem(&1, 3) == "cft-personal-reply:" <> request.id)
+               )
+    end
+
+    test "the owner closes an uncertain reply as posted: nothing sent or told, and it never holds a rollback",
+         c do
+      # Only an uncertain reply is closed so, and the ask is read first.
+      pending = drafted!(c, "Still in review", "Review words", c.slack_ctx)
+
+      for {body, status} <- [
+            {%{"confirm_posted" => true}, 409},
+            {%{"confirm_posted" => true, "confirm_not_posted" => true}, 400},
+            {%{"confirm_posted" => "yes"}, 400},
+            {%{"confirm_posted" => nil}, 400}
+          ] do
+        req(c.me, :post, "#{c.incoming}/#{pending.id}/cft-reply/publish", json: body)
+        |> expect_status(status)
+      end
+
+      assert reply_status(pending) == "pending_review"
+      assert all_enqueued(worker: CommaWeb.CftPersonalReplies) == []
+
+      req(c.me, :post, "#{c.incoming}/#{pending.id}/cft-reply/suppress") |> expect_status(200)
+
+      slack_says(%{post: :lost_answer})
+      request = drafted!(c, "Seen in the chat", "Seen words", c.slack_ctx)
+      publish!(c, request)
+      [job] = all_enqueued(worker: CommaWeb.CftPersonalReplies)
+
+      # A rollback waits while the reply waits to go out; a reply left
+      # uncertain once its delivery is done does not hold one (nothing sends
+      # it again).
+      SystemsRuntime.put_env(:comma_core, :cft_to_personal_handoff_enabled, false)
+      assert {:error, {:unfinished_requests, 1}} = Comma.CftPersonalHandoff.rollback_check()
+      run_replies()
+      assert reply_status(request) == "publish_uncertain"
+      org_says(%{allow: false})
+      assert :ok = Comma.CftPersonalHandoff.rollback_check()
+
+      assert %{cft_reply_published_at: nil} =
+               Comma.Repo.get!(Comma.Data.TaskRequest, request.id)
+
+      # The organization ended it meanwhile; the owner can still close it.
+
+      # A job that was left `executing` holds the owner back only while it
+      # may still be writing.
+      for {ago, status, rollback} <- [
+            {60_000, 409, {:error, {:in_flight_replies, 1}}},
+            {10 * 60_000, 200, :ok}
+          ] do
+        Comma.Repo.update_all(from(j in Oban.Job, where: j.id == ^job.id),
+          set: [
+            state: "executing",
+            attempted_at: DateTime.add(SystemsClock.utc_now(), -ago, :millisecond)
+          ]
+        )
+
+        assert rollback == Comma.CftPersonalHandoff.rollback_check()
+
+        req(c.me, :post, "#{c.incoming}/#{request.id}/cft-reply/publish",
+          json: %{"confirm_posted" => true}
+        )
+        |> expect_status(status)
+      end
+
+      assert reply_status(request) == "published_confirmed"
+
+      assert %{cft_reply_published_at: %DateTime{}} =
+               Comma.Repo.get!(Comma.Data.TaskRequest, request.id)
+
+      run_replies()
+
+      assert [{"C_HOME", "1700.1", "Seen words", _ref}] =
+               SystemsRuntime.get_env(:comma_web, :slack_thread).posted
+
+      # Nothing of it goes to the organization's Router.
+      settle()
+
+      case SalixIM.Conversations.list_group_conversation_messages(c.cft, c.cft_router, limit: 50) do
+        {:ok, messages} -> refute Jason.encode!(messages) =~ "Seen words"
+        {:error, :not_found} -> :ok
+      end
+
+      assert :ok = Comma.CftPersonalHandoff.rollback_check()
+    end
+
+    test "Lark forgets a uuid after an hour: an uncertain reply is not sent again a day later",
+         c do
+      SystemsRuntime.put_env(:comma_web, :lark_thread, :lost_answer)
+      request = drafted!(c, "Lark uncertain", "Lark words")
+      publish!(c, request)
+      run_replies()
+      assert_received {:thread_post, "con_home", _, "Lark words", _, _}
+      assert reply_status(request) == "publish_uncertain"
+
+      SystemsClock.advance(24 * 3_600_000)
+      SystemsRuntime.put_env(:comma_web, :lark_thread, :ok)
+      run_replies(attempt: 3)
+      refute_received {:thread_post, _, _, _, _, _}
+      assert reply_status(request) == "publish_uncertain"
+    end
+
+    test "the words freeze in the database: a stale publish of other words is refused", c do
+      request = drafted!(c, "Frozen by another", "Router words")
+
+      # Another publish froze other words meanwhile, then went back.
+      Comma.Repo.update_all(
+        from(r in Comma.Data.TaskRequest, where: r.id == ^request.id),
+        set: [cft_reply_published_content: "Words frozen first"]
+      )
+
+      assert {:error, :cft_reply_frozen} =
+               Comma.TaskRequests.claim_cft_reply(
+                 request,
+                 c.me.workspace["id"],
+                 "Stale words",
+                 "pending_review",
+                 fn _ -> flunk("nothing is queued") end
+               )
+
+      assert %{
+               cft_reply_status: "pending_review",
+               cft_reply_published_content: "Words frozen first"
+             } = Comma.Repo.get!(Comma.Data.TaskRequest, request.id)
+
+      assert {:ok, %{"cft" => %{"reply" => %{"status" => "publishing"}}}} =
+               Comma.TaskRequests.claim_cft_reply(
+                 request,
+                 c.me.workspace["id"],
+                 "Words frozen first",
+                 "pending_review",
+                 fn claimed ->
+                   %{"request_id" => claimed.id}
+                   |> CommaWeb.CftPersonalReplies.new()
+                   |> then(&Oban.insert(Comma.Oban, &1))
+                 end
+               )
+    end
+
+    test "a target is named one way only: mixed or mismatched names send nothing", c do
+      for args <- [
+            %{"target_ref" => home_ref(c), "workspace_id" => c.me.workspace["id"]},
+            %{"target_ref" => home_ref(c), "grant_id" => "trg_x"},
+            %{"target_ref" => home_ref(c), "kind" => "team_workspace"},
+            %{"kind" => "personal_link", "workspace_id" => c.me.workspace["id"]},
+            %{
+              "target_ref" => "team_workspace:" <> c.me.workspace["id"],
+              "kind" => "personal_link"
+            },
+            %{"target_ref" => "elsewhere:" <> c.me.workspace["id"]},
+            %{"workspace_id" => c.me.workspace["id"], "grant_id" => "trg_x"}
+          ] do
+        assert {:error, :invalid_task_request} =
+                 CommaWeb.TaskRequestTools.send_request(
+                   Map.put(args, "content", "Mixed target"),
+                   c.ctx
+                 )
+      end
+
+      # No Team binding here: a Team target_ref never falls back to the
+      # person's own personal Workspace.
+      for kind <- [nil, "team_workspace"] do
+        assert {:error, _not_a_team_target} =
+                 CommaWeb.TaskRequestTools.send_request(
+                   %{
+                     "target_ref" => "team_workspace:" <> c.me.workspace["id"],
+                     "content" => "Mixed target"
+                   }
+                   |> then(&if(kind, do: Map.put(&1, "kind", kind), else: &1)),
+                   c.ctx
+                 )
+      end
+
+      refute Comma.Repo.get_by(Comma.Data.TaskRequest, content: "Mixed target")
+    end
+
+    test "a BridgeForTeams from before fails closed for personal Comma and keeps the Team path",
+         c do
+      pending = send_home!(c, "Before the rollback")
+      SystemsRuntime.put_env(:comma_core, :cft_bridge_mod, TeamOnlyBridge)
+
+      # No personal target: the Team path answers as it did.
+      assert {:error, :not_bound} = CommaWeb.TaskRequestTools.targets(c.ctx)
+
+      assert {:error, :bft_subsystem_unavailable} =
+               CommaWeb.TaskRequestTools.send_request(
+                 %{"target_ref" => home_ref(c), "content" => "During the rollback"},
+                 c.ctx
+               )
+
+      req(c.me, :post, "#{c.incoming}/#{pending.id}/accept") |> expect_status(503)
+
+      assert %{status: "pending"} = Comma.Repo.get!(Comma.Data.TaskRequest, pending.id)
+    end
+
+    test "the release switch gates new requests, and a rollback waits for it and for every open request",
+         c do
+      pending = send_home!(c, "Open when the switch goes off")
+      drafted = drafted!(c, "Drafted before the rollback", "Draft before the rollback")
+
+      # A release from before reports through task_reply: a drafted request
+      # gives it nothing to write.
+      assert {:error, :already_reported} =
+               Comma.TaskRequests.record_report(
+                 drafted,
+                 c.me.workspace["default_group_id"],
+                 %{"conversation_id" => drafted.task_id, "status" => "completed"},
+                 "Old path report"
+               )
+
+      assert %{task_reply: nil} = Comma.Repo.get!(Comma.Data.TaskRequest, drafted.id)
+
+      assert {:error, :cft_to_personal_handoff_enabled} =
+               Comma.CftPersonalHandoff.rollback_check()
+
+      SystemsRuntime.put_env(:comma_core, :cft_to_personal_handoff_enabled, false)
+
+      assert {:ok, %{"targets" => []}} = CommaWeb.TaskRequestTools.targets(c.ctx) |> no_team()
+
+      assert {:error, :cft_to_personal_unavailable} =
+               CommaWeb.TaskRequestTools.send_request(
+                 %{"target_ref" => home_ref(c), "content" => "Switch off"},
+                 c.ctx
+               )
+
+      refute Comma.Repo.get_by(Comma.Data.TaskRequest, content: "Switch off")
+      assert {:error, {:unfinished_requests, 2}} = Comma.CftPersonalHandoff.rollback_check()
+
+      req(c.me, :post, "#{c.incoming}/#{pending.id}/decline") |> expect_status(200)
+
+      req(c.me, :post, "#{c.incoming}/#{drafted.id}/cft-reply/suppress")
+      |> expect_status(200)
+
+      assert :ok = Comma.CftPersonalHandoff.rollback_check()
+    end
+  end
+
+  # A member with no Team binding has no Team target to add.
+  defp no_team({:error, :not_bound}), do: {:ok, %{"targets" => []}}
+  defp no_team(other), do: other
+
   defp run_tell do
     for job <- all_enqueued(worker: CommaWeb.TaskRequestReceipts, args: %{"tell" => true}),
         do: assert(:ok = perform_job(CommaWeb.TaskRequestReceipts, job.args))
 
     settle()
+  end
+
+  # The token of the link last sent to a chat user privately.
+  defp sent_link_token! do
+    assert_received {:private, _target, %{url: url}}
+    [_, token] = String.split(url, "&link=")
+    token
+  end
+
+  # A link made as a Router's would be: asked from a Group, then sent privately.
+  defp sent_link(provider, connect, subject, name, about) do
+    group = SalixStore.Ids.new_group_id(SalixAgent.TestSupport.new_tenant_id())
+
+    with {:ok, pending} <-
+           Comma.ProviderUserLinks.start(provider, connect, subject, name, about, group_id: group) do
+      :ok = Comma.ProviderUserLinks.delivered(pending["id"], "direct_message")
+      {:ok, pending}
+    end
   end
 
   defp grant!(owner, sender, settings) do

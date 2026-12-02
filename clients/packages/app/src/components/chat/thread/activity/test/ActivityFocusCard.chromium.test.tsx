@@ -102,6 +102,7 @@ const workingFocus: ActivityFocus = {
   tasks: [
     {
       conversationId: "task",
+      groupId: "group",
       statusBucket: "in_progress",
       title: "Make remote previews faster",
       worker: {

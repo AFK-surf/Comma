@@ -80,7 +80,7 @@ defmodule Comma.ReleaseTenantDirectoryTest do
              )
 
     assert is_binary(next)
-    assert run_stage(stage_cursor("tenant_directory"), 0) == "workspace_provisioning"
+    assert run_stage(stage_cursor("tenant_directory"), 0) == "stillfail_stations"
 
     assert record(workspace_tenant)["product"] == "comma"
     assert record(legacy_team_tenant)["product"] == "comma"
@@ -104,7 +104,7 @@ defmodule Comma.ReleaseTenantDirectoryTest do
       end)
 
     assert %{"processed" => 0, "next_cursor" => next_cursor} = result(output)
-    assert %{"stage" => "workspace_provisioning"} = decode(next_cursor)
+    assert %{"stage" => "stillfail_stations"} = decode(next_cursor)
   end
 
   defp insert_workspace!(tenant, attrs \\ []) do

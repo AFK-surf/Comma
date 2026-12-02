@@ -54,10 +54,11 @@ defmodule SalixIM.ShareMention do
 
   @doc """
   The people a message names for a shared task, in order and each once, their
-  names as written, the text without the mentions (request mentions and sender
-  local-path blocks too), how many files on the person's computer the message
-  carries and how many request mentions it has. `:none` when it names nobody
-  for a shared task.
+  names as written, the text with leading share mentions stripped and
+  in-sentence share mentions rewritten as `@name` (request mentions and sender
+  local-path blocks stripped), how many files on the person's computer the
+  message carries and how many request mentions it has. `:none` when it names
+  nobody for a shared task.
   """
   @spec parse(String.t(), term()) :: {:ok, mention()} | :none
   def parse(text, content \\ nil)
@@ -70,7 +71,10 @@ defmodule SalixIM.ShareMention do
       found ->
         rest =
           text
-          |> String.replace(@mention, "")
+          |> strip_leading_mentions()
+          |> then(fn body ->
+            Regex.replace(@mention, body, fn _whole, name, _id -> "@" <> String.trim(name) end)
+          end)
           |> String.replace(@request, "")
           |> String.trim()
 
@@ -228,6 +232,20 @@ defmodule SalixIM.ShareMention do
     case Regex.run(~r/\A\/uploads\/[A-Za-z0-9_-]{22}-(.+)\z/, path) do
       [_path, name] -> name
       nil -> path
+    end
+  end
+
+  defp strip_leading_mentions(text) do
+    trimmed = String.trim_leading(text)
+
+    case Regex.run(@mention, trimmed, return: :index) do
+      [{0, len} | _] ->
+        trimmed
+        |> binary_part(len, byte_size(trimmed) - len)
+        |> strip_leading_mentions()
+
+      _ ->
+        trimmed
     end
   end
 

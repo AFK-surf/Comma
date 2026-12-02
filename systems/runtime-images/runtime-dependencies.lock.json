@@ -102,5 +102,25 @@
     "version": "0.12.22",
     "image": "ghcr.io/astral-sh/uv:0.12.22@sha256:f513a91fc62fe7c17567eee97230dd198e43edb8a9fbecca843714a4358fe1bc",
     "license": "MIT OR Apache-2.0"
+  },
+  "juicefs": {
+    "repository": "https://github.com/juicedata/juicefs",
+    "version": "1.4.2",
+    "license": "Apache-2.0",
+    "amd64": {
+      "tarball": "https://github.com/juicedata/juicefs/releases/download/v1.4.2/juicefs-1.4.2-linux-amd64.tar.gz",
+      "sha256": "79648a0a67145bf42ca4e8336578c13a5bbc9a0bd34df340b3b93dac1e975247",
+      "binarySha256": "6d450d3c151b6affede364d9a198d2505111b0612a5fb4d31613444c635174cc"
+    },
+    "arm64": {
+      "tarball": "https://github.com/juicedata/juicefs/releases/download/v1.4.2/juicefs-1.4.2-linux-arm64.tar.gz",
+      "sha256": "19f72a30d3642a2f7971c8c4a31d2647de62f19520716e85c3a777de5f4c9036",
+      "binarySha256": "3c1d7c2d15b4d65949cc809552401e6a01ddb6f5ef313f9df96b8989435b2bd8"
+    }
+  },
+  "stillfailStation": {
+    "version": "0.1.12481",
+    "tarball": "https://github.com/AFK-surf/monoid/releases/download/station-v0.1.12481/stillfail-station-0.1.12481-linux-x64.tar.gz",
+    "sha256": "efd40c3a35bc60a23278745d21d98e5f7fe8e93e2b5fcdf05a338e986f4f84c1"
   }
 }

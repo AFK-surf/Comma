@@ -1,4 +1,4 @@
-import type { MouseEvent, RefObject } from "react";
+import { useLayoutEffect, type MouseEvent, type RefObject } from "react";
 import { useCommaMessages } from "@comma/i18n/react";
 import { cx } from "../../utils";
 import { AiInputEditMenu } from "../AiInputEditMenu";
@@ -28,7 +28,7 @@ export type AiInputPromptNativeProps = AiInputNativeAttributes &
   Pick<AiInputProps, "richEditorClassName" | "textareaClassName">;
 
 export interface AiInputPromptProps extends ForwardedAiInputProps<
-  "maxLength" | "richValue" | "richValueFromText"
+  "caretHandleRef" | "maxLength" | "richValue" | "richValueFromText"
 > {
   clipboard: AiInputClipboard;
   currentValue: string;
@@ -51,6 +51,7 @@ export interface AiInputPromptProps extends ForwardedAiInputProps<
  * composer's edit menu in place of the native one.
  */
 export const AiInputPrompt = ({
+  caretHandleRef,
   clipboard,
   currentValue,
   disabled,
@@ -109,9 +110,33 @@ export const AiInputPrompt = ({
     });
   };
 
+  useLayoutEffect(() => {
+    if (usesRichText || !caretHandleRef) return;
+    caretHandleRef.current = {
+      readSelection: () => {
+        const element = promptRef.current;
+        if (!(element instanceof HTMLTextAreaElement)) return null;
+        return {
+          start: element.selectionStart ?? element.value.length,
+          end: element.selectionEnd ?? element.value.length,
+        };
+      },
+      placeCaret: (plainOffset: number) => {
+        const element = promptRef.current;
+        if (!(element instanceof HTMLTextAreaElement)) return;
+        const clamped = Math.min(element.value.length, Math.max(0, plainOffset));
+        element.setSelectionRange(clamped, clamped);
+      },
+    };
+    return () => {
+      caretHandleRef.current = null;
+    };
+  }, [caretHandleRef, promptRef, usesRichText]);
+
   if (usesRichText) {
     return (
       <AiInputRichEditor
+        caretHandleRef={caretHandleRef}
         ariaLabel={promptLabel}
         className={cx(promptClassName, richEditorClassName)}
         clipboard={clipboard}

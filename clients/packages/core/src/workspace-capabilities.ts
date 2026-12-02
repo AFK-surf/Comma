@@ -13,12 +13,18 @@ const personalCapabilities = [
 
 const standardCapabilities = [
   ...personalCapabilities,
+  "cftSwarmRequests",
   "inheritLocationSharing",
   "localDrive",
   "preferredRecoveryWorkspace",
 ] as const;
 
+const legacyStandardGrants = new Set(
+  standardCapabilities.filter((capability) => capability !== "cftSwarmRequests")
+);
+
 const teamCapabilities = [
+  "cftSwarmRequests",
   "orgSettings",
   "orgPeople",
   "orgPlugins",
@@ -41,7 +47,8 @@ export function getWorkspaceCapabilities(
   workspace: { kind?: string | null | undefined } | null | undefined
 ): ReadonlySet<WorkspaceCapability> {
   if (!workspace) return noGrants;
-  const kind = workspace.kind ?? "standard"; // Older servers omit kind on personal workspaces.
+  const { kind } = workspace;
+  if (kind == null) return legacyStandardGrants; // Older servers omit kind on personal workspaces.
   switch (kind) {
     case "standard":
     case "guest":

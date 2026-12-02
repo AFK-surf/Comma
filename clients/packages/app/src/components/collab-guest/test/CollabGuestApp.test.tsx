@@ -387,6 +387,30 @@ describe("CollabGuestApp & error mappings", () => {
     );
   });
 
+  it("recognizes @Comma immediately following CJK text in guest messages", async () => {
+    window.sessionStorage.setItem(
+      "comma:collab-guest:v1:tok_cjk",
+      JSON.stringify({ token: "cgs_cjk_token" })
+    );
+    const base = makeMockClient();
+    const task = await base.getTask("cgs_cjk_token");
+    const cjkLine = {
+      id: "m_cjk",
+      role: "user",
+      sender_name: "Alex",
+      is_guest: true,
+      is_self: true,
+      content: [{ type: "text", text: "帮我看看@Comma总结一下" }],
+    };
+    const client = makeMockClient({
+      getTask: vi.fn(async () => ({ ...task, messages: [...task.messages, cjkLine] })),
+    });
+    render(<CollabGuestApp client={client} inviteToken="tok_cjk" />);
+
+    await screen.findByText("帮我看看@Comma总结一下");
+    expect(screen.queryByTestId("chat-suggestion-ask-comma")).toBeNull();
+  });
+
   it("maps invite_daily_limit_reached in startFailure", () => {
     expect(
       startFailure({ status: 429, code: "invite_daily_limit_reached" }, messages)

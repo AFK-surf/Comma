@@ -555,3 +555,209 @@ export const GuestModePolicy = Schema.Struct({
   telegram_daily_budget_credits: Schema.optional(WholeNonNegative),
   telegram_verified_daily_budget_credits: Schema.optional(WholeNonNegative),
 });
+
+export const CmftExecutionMode = Schema.Literals(["cloud", "cmft"]);
+
+/** An L4ES long-lived sandbox hosting one managed station of a CFT Project (Swarm). */
+export const CmftSandbox = passthrough({
+  id: Schema.String,
+  org_id: Schema.String,
+  project_id: Schema.String,
+  salix_group_id: nullish(Schema.String),
+  sandbox_name: Schema.String,
+  image: nullish(Schema.String),
+  size: nullish(Schema.String),
+  state: Schema.String,
+  desired_state: Schema.String,
+  station_id: Schema.NullOr(Schema.String),
+  station_online: Schema.Boolean,
+  enabled_accounts_count: WholeNonNegative,
+  eligible: Schema.Boolean,
+  profile_revision: WholeNonNegative,
+  applied_profile_revision: Schema.NullOr(WholeNonNegative),
+  profile_sync_error: Schema.NullOr(Schema.String),
+  last_l4es_state: nullish(Schema.String),
+  last_error: Schema.NullOr(Schema.String),
+  last_synced_at: nullish(Schema.String),
+  created_at: nullish(Schema.String),
+  updated_at: nullish(Schema.String),
+});
+
+/** What a bound Monoid workspace runs for its Swarm: everything, or only Workers while the Router stays in the cloud. */
+export const CmftWorkspaceMode = Schema.Literals(["full", "workers_only"]);
+
+/** The Monoid (still.fail) workspace bound to a Swarm as its CMFT runtime; `ready` means connected with CMFT v2 and session-scoped MCP. */
+export const CmftBoundWorkspace = passthrough({
+  device_id: Schema.String,
+  mode: nullish(CmftWorkspaceMode),
+  connected: Schema.Boolean,
+  cmft_v2: Schema.Boolean,
+  session_scoped_mcp: Schema.Boolean,
+  name: nullish(Schema.String),
+  ready: Schema.Boolean,
+});
+
+/** A CFT Organization's Project (Swarm) and where its work executes. */
+export const CmftProject = passthrough({
+  project_id: Schema.String,
+  project_name: Schema.String,
+  project_slug: nullish(Schema.String),
+  org_id: Schema.String,
+  org_name: Schema.String,
+  org_slug: nullish(Schema.String),
+  salix_group_id: nullish(Schema.String),
+  execution_mode: CmftExecutionMode,
+  cmft_config: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
+  mcp_revision: Schema.optional(WholeNonNegative),
+  eligible_station_ids: Schema.Array(Schema.String),
+  ready_for_cmft: Schema.Boolean,
+  cmft_workspace: nullish(CmftBoundWorkspace),
+  sandboxes: Schema.Array(CmftSandbox),
+});
+
+/** What a still.fail workspace said of itself as it connected. */
+export const CmftWorkspaceIdentity = passthrough({
+  name: Schema.String,
+  emoji: nullish(Schema.String),
+  station: nullish(Schema.String),
+  station_count: nullish(WholeNonNegative),
+});
+
+/** One still.fail workspace connected to a Swarm's group; `name` is null until it first connects. */
+export const CmftWorkspaceDevice = passthrough({
+  id: Schema.String,
+  name: nullish(Schema.String),
+  workspace_id: nullish(Schema.String),
+  connected: Schema.Boolean,
+  connected_at: nullish(Schema.Union([Schema.String, Schema.Finite])),
+  workspace: nullish(CmftWorkspaceIdentity),
+  cmft_v2: Schema.Boolean,
+  bound: Schema.Boolean,
+});
+
+/** The Swarm's still.fail workspaces and the one bound as its runtime. */
+export const CmftWorkspaceList = passthrough({
+  project_id: Schema.String,
+  bound: nullish(CmftBoundWorkspace),
+  workspaces: Schema.Array(CmftWorkspaceDevice),
+});
+
+/** A one-time `comma <server> <token>` line a workspace pastes to join the Swarm. */
+export const CmftConnectLine = passthrough({ command: Schema.String });
+
+/** One page of CFT Projects; `has_more` says another page starts at `offset + projects.length`. */
+export const CmftProjectList = passthrough({
+  projects: Schema.Array(CmftProject),
+  total: Schema.optional(WholeNonNegative),
+  limit: Schema.optional(WholeNonNegative),
+  offset: Schema.optional(WholeNonNegative),
+  has_more: Schema.optional(Schema.Boolean),
+});
+
+export const CmftQuotaCredits = passthrough({
+  hasCredits: Schema.optional(Schema.Boolean),
+  unlimited: Schema.optional(Schema.Boolean),
+  balance: nullish(Schema.String),
+});
+
+export const CmftQuotaWindow = passthrough({
+  label: Schema.String,
+  usedPercent: Schema.Finite,
+  resetsAt: nullish(Schema.Finite),
+  windowMinutes: nullish(Schema.Finite),
+  scope: nullish(Schema.String),
+  mark: nullish(Schema.String),
+  left: nullish(Schema.Finite),
+  level: nullish(Schema.Literals(["ok", "amber", "red"])),
+  refillShort: nullish(Schema.String),
+});
+
+/** Monoid's native `Quota`, as the managed station reports it. */
+export const CmftAccountQuota = passthrough({
+  state: Schema.optional(Schema.String),
+  plan: nullish(Schema.String),
+  // Monoid reports credits as a structured balance or a bare number.
+  credits: nullish(Schema.Union([CmftQuotaCredits, Schema.Finite])),
+  creditsText: nullish(Schema.String),
+  detail: nullish(Schema.String),
+  checkedAt: nullish(Schema.Finite),
+  windows: Schema.optional(Schema.Array(CmftQuotaWindow)),
+});
+
+const cmftAccountFields = {
+  id: Schema.String,
+  pool_id: Schema.String,
+  sandbox_id: Schema.NullOr(Schema.String),
+  sandbox_name: nullish(Schema.String),
+  project_id: nullish(Schema.String),
+  station_id: nullish(Schema.String),
+  label: Schema.String,
+  provider: Schema.String,
+  auth_kind: Schema.String,
+  credential_fingerprint: nullish(Schema.String),
+  enabled: Schema.Boolean,
+  last_error: Schema.NullOr(Schema.String),
+  rate_limit_until_ms: Schema.NullOr(Schema.Finite),
+  last_reported_at: Schema.NullOr(Schema.String),
+  handed_off_at: nullish(Schema.String),
+  handed_off_sandbox_id: nullish(Schema.String),
+  metadata: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
+  created_at: nullish(Schema.String),
+  updated_at: nullish(Schema.String),
+};
+
+/**
+ * A hosted subscription account as the wire carries it. Its `quota` is decoded on its own (adminApi.ts) so one
+ * station's malformed report leaves the other accounts readable.
+ */
+export const CmftSubscriptionAccount = passthrough({
+  ...cmftAccountFields,
+  quota: Schema.optional(Schema.Unknown),
+});
+
+/** A hosted subscription account with its quota decoded (absent when unreported, empty, or unreadable). */
+export const CmftSubscriptionAccountView = Schema.Struct({
+  ...cmftAccountFields,
+  quota: Schema.optional(CmftAccountQuota),
+});
+
+const cmftPoolFields = {
+  id: Schema.String,
+  name: Schema.String,
+  provider: Schema.String,
+  description: nullish(Schema.String),
+  metadata: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
+  account_count: Schema.optional(WholeNonNegative),
+  assigned_count: Schema.optional(WholeNonNegative),
+  created_at: nullish(Schema.String),
+  updated_at: nullish(Schema.String),
+};
+
+export const CmftSubscriptionPool = passthrough(cmftPoolFields);
+
+/** A subscription pool without the accounts the list carries inline. */
+export const CmftSubscriptionPoolView = Schema.Struct(cmftPoolFields);
+
+const CmftPoolWithAccounts = passthrough({
+  ...cmftPoolFields,
+  accounts: Schema.optional(Schema.Array(CmftSubscriptionAccount)),
+});
+
+/** One page of subscription pools, paged like `CmftProjectList`. */
+export const CmftPoolList = passthrough({
+  pools: Schema.Array(CmftPoolWithAccounts),
+  total: Schema.optional(WholeNonNegative),
+  limit: Schema.optional(WholeNonNegative),
+  offset: Schema.optional(WholeNonNegative),
+  has_more: Schema.optional(Schema.Boolean),
+});
+
+export const CmftOkResult = passthrough({
+  ok: Schema.Literal(true),
+});
+
+export const CmftRefreshAccountResult = passthrough({
+  account_id: Schema.String,
+  station_id: Schema.String,
+  requested: Schema.Boolean,
+});

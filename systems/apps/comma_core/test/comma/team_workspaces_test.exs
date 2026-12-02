@@ -670,6 +670,54 @@ defmodule Comma.TeamWorkspacesTest do
              BillingCore.TeamWorkspacePools.get_member_summary(member_ba_id)
   end
 
+  test "a deleted account's personal links to organizations are erased through CFT, retried while it is away" do
+    user = create_user!("del_personal_link")
+    prev_bridge = SystemsRuntime.get_env(:comma_core, :cft_bridge_mod)
+
+    on_exit(fn ->
+      if prev_bridge,
+        do: SystemsRuntime.put_env(:comma_core, :cft_bridge_mod, prev_bridge),
+        else: SystemsRuntime.delete_env(:comma_core, :cft_bridge_mod)
+    end)
+
+    defmodule FakeEraseBridge do
+      def erase_personal_links(comma_user_id) do
+        SystemsRuntime.Proc.send(SystemsRuntime.Proc.self(), {:erased, comma_user_id})
+        {:ok, %{cleared: 2}}
+      end
+    end
+
+    # A CFT without the function (an older peer) is unavailable: try later.
+    defmodule OldBridge do
+    end
+
+    SystemsRuntime.put_env(:comma_core, :cft_bridge_mod, FakeEraseBridge)
+
+    past = DateTime.add(SystemsClock.timestamp(:utc_datetime_usec), -60, :second)
+
+    from(u in Comma.Accounts.User, where: u.id == ^user["id"])
+    |> Repo.update_all(set: [deletion_scheduled_at: past])
+
+    AccountDeletion.delete_due(SystemsClock.timestamp(:utc_datetime_usec))
+
+    assert [%Oban.Job{} = job] =
+             Repo.all(
+               from(j in Oban.Job,
+                 where:
+                   j.worker == "Comma.Workers.EraseCftPersonalLinks" and
+                     fragment("?->>'comma_user_id'", j.args) == ^user["id"]
+               )
+             )
+
+    SystemsRuntime.put_env(:comma_core, :cft_bridge_mod, OldBridge)
+    assert {:snooze, 30} = Comma.Workers.EraseCftPersonalLinks.perform(job)
+
+    SystemsRuntime.put_env(:comma_core, :cft_bridge_mod, FakeEraseBridge)
+    assert :ok = Comma.Workers.EraseCftPersonalLinks.perform(job)
+    assert_received {:erased, erased}
+    assert erased == user["id"]
+  end
+
   test "team workspace forbids external email collaborations, org grant auto_accept, and cross-domain withdraw" do
     alice = create_user!("iso_a")
     bob = create_user!("iso_b")

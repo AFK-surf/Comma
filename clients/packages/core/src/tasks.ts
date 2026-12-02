@@ -237,7 +237,7 @@ export class Tasks {
 
   /** A Task together of the list is noted as one the account hosts, so its files go in its own folder. */
   #noted(item: ProductInboxItem): ProductInboxItem {
-    if (item.together?.length) noteHostedTogether(this.#ctx, item.conversationId);
+    if (item.together?.length) noteHostedTogether(this.#ctx, item);
     return item;
   }
   readonly #workspaces: Workspaces;

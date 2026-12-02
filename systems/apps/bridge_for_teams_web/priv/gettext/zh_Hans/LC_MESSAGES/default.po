@@ -2461,6 +2461,11 @@ msgstr "已断开这个 still.fail station。"
 
 #: lib/bridge_for_teams_web/controllers/dashboard_swarm_stillfail.ex
 #, elixir-autogen, elixir-format
+msgid "This Agent Swarm already has the maximum number of still.fail connections."
+msgstr "这个 Agent Swarm 的 still.fail 连接数已达上限。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_stillfail.ex
+#, elixir-autogen, elixir-format
 msgid "This Agent Swarm has no such still.fail station."
 msgstr "这个 Agent Swarm 没有这个 still.fail station。"
 
@@ -2471,13 +2476,13 @@ msgstr "device_id 必须是一个 station 的 id。"
 
 #: lib/bridge_for_teams_web/controllers/dashboard_lark_suite_triage.ex
 #, elixir-autogen, elixir-format
-msgid "Feishu / Lark triage enabled for this connection."
-msgstr "已为这个连接开启飞书 / Lark 分诊。"
+msgid "Group chat triage enabled for this connection."
+msgstr "已为这个连接开启群聊分诊。"
 
 #: lib/bridge_for_teams_web/controllers/dashboard_lark_suite_triage.ex
 #, elixir-autogen, elixir-format
-msgid "Feishu / Lark triage paused for this connection."
-msgstr "已暂停这个连接的飞书 / Lark 分诊。"
+msgid "Group chat triage paused for this connection."
+msgstr "已暂停这个连接的群聊分诊。"
 
 #: lib/bridge_for_teams_web/controllers/dashboard_lark_suite_triage.ex
 #, elixir-autogen, elixir-format
@@ -2516,8 +2521,8 @@ msgstr "这个组织仍在初始化。"
 
 #: lib/bridge_for_teams_web/controllers/dashboard_lark_suite_triage.ex
 #, elixir-autogen, elixir-format
-msgid "Feishu / Lark triage"
-msgstr "飞书 / Lark 分诊"
+msgid "Group chat triage"
+msgstr "群聊分诊"
 
 #: lib/bridge_for_teams_web/controllers/dashboard_lark_suite_triage.ex
 #, elixir-autogen, elixir-format
@@ -2975,3 +2980,27 @@ msgstr "额度上限必须是非负数。"
 #: lib/bridge_for_teams_web/controllers/dashboard_members.ex
 msgid "Couldn't update credit cap."
 msgstr "无法更新额度上限。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_personal_links.ex
+msgid "This link request is no longer valid. Start again from Comma."
+msgstr "此关联请求已失效，请从 Comma 重新开始。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_personal_links.ex
+msgid "No personal Comma account is linked here."
+msgstr "此处没有关联的个人 Comma 账号。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_personal_links.ex
+msgid "This Comma account belongs to another member of the organization."
+msgstr "此 Comma 账号属于本组织的另一名成员。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_personal_links.ex
+msgid "Each switch is on or off."
+msgstr "每个开关只能为开或关。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_personal_links.ex
+msgid "This could not be done just now. Nothing has changed."
+msgstr "暂时无法完成，未做任何更改。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_personal_links.ex
+msgid "Linking a personal Comma account is not available yet."
+msgstr "暂不支持关联个人 Comma 账号。"

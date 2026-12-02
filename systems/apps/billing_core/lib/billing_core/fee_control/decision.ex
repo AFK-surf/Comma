@@ -21,6 +21,9 @@ defmodule BillingCore.FeeControl.Decision do
             query_duration_ms: 0,
             checked_at: nil,
             exhaustion_scope: nil,
+            cap_period: nil,
+            cap_remaining_credits: nil,
             authorized_at: nil,
-            binding_version: nil
+            binding_version: nil,
+            settlement: nil
 end

@@ -428,6 +428,199 @@ defmodule SalixWeb.EnvGetTest do
              EnvDispatch.get_device(ctx.agent["agent_id"], binding["device_id"])
   end
 
+  test "public lists, owned lists, and sweep_devices skip >100 disconnected dev-sbx-* records with zero sandbox GETs",
+       ctx do
+    now = SystemsClock.system_time(:millisecond)
+
+    # Seed 105 disconnected coding sandboxes (`dev-sbx-*` sorts before `dev_*`).
+    for idx <- 1..105 do
+      sbx_id =
+        SalixStore.CodingSandboxes.device_id(
+          "cnv1_#{String.pad_leading(Integer.to_string(idx), 4, "0")}"
+        )
+
+      {:ok, _} =
+        S3.put(
+          Keys.ctl_group_device(ctx.tenant_id, ctx.group_id, sbx_id),
+          Jason.encode!(%{
+            "device_id" => sbx_id,
+            "tenant_id" => ctx.tenant_id,
+            "group_id" => ctx.group_id,
+            "status" => "disconnected",
+            "meta" => %{"kind" => "coding_sandbox"}
+          })
+        )
+    end
+
+    # Seed one Cloud VM (sorts before dev-sbx-*), one live coding sandbox, and one owner computer (dev_*).
+    cloud_vm_id = RuntimeIds.cloud_vm_device_id(ctx.group_id)
+
+    {:ok, _vm_run, _vm} =
+      Registry.connect("vm-node", %{
+        "tenant_id" => ctx.tenant_id,
+        "group_id" => ctx.group_id,
+        "device_id" => cloud_vm_id,
+        "connector_id" => "conn-vm",
+        "name" => "Cloud VM"
+      })
+
+    live_sbx_id = SalixStore.CodingSandboxes.device_id("cnv1_live_0050")
+
+    {:ok, _, live_sbx} =
+      Registry.connect("sandbox-node", %{
+        "tenant_id" => ctx.tenant_id,
+        "group_id" => ctx.group_id,
+        "device_id" => live_sbx_id,
+        "connector_id" => "conn-sbx-live",
+        "name" => "Live sandbox"
+      })
+
+    # Reconnect the live sandbox and verify the previous run marker is cleaned up while the new one stays.
+    {:ok, _, live_sbx_2} =
+      Registry.connect("sandbox-node-2", %{
+        "tenant_id" => ctx.tenant_id,
+        "group_id" => ctx.group_id,
+        "device_id" => live_sbx_id,
+        "connector_id" => "conn-sbx-live",
+        "name" => "Live sandbox"
+      })
+
+    assert live_sbx_2["connector_run_id"] != live_sbx["connector_run_id"]
+
+    {:ok, %{objects: live_markers}} =
+      S3.list(Keys.ctl_group_live_sandboxes_prefix(ctx.tenant_id, ctx.group_id))
+
+    assert Enum.map(live_markers, & &1.key) == [
+             Keys.ctl_group_live_sandbox_run(
+               ctx.tenant_id,
+               ctx.group_id,
+               live_sbx_id,
+               live_sbx_2["connector_run_id"]
+             )
+           ]
+
+    laptop_id = Ids.new_device_id()
+
+    {:ok, _, _laptop} =
+      Registry.connect("laptop-node", %{
+        "tenant_id" => ctx.tenant_id,
+        "group_id" => ctx.group_id,
+        "device_id" => laptop_id,
+        "connector_id" => "conn-laptop",
+        "owner_user_id" => "usr_owner",
+        "surface" => "comma",
+        "name" => "Owner Mac"
+      })
+
+    # Also seed an abandoned and an expired user device past the 105 sandboxes for sweep_devices.
+    abandoned_id = Ids.new_device_id()
+
+    {:ok, _} =
+      S3.put(
+        Keys.ctl_group_device(ctx.tenant_id, ctx.group_id, abandoned_id),
+        Jason.encode!(%{
+          "device_id" => abandoned_id,
+          "tenant_id" => ctx.tenant_id,
+          "group_id" => ctx.group_id,
+          "status" => "disconnected",
+          "latest_credential_generation" => 1,
+          "revoked_through_generation" => 1,
+          "meta" => %{"owner_user_id" => "usr_owner", "surface" => "comma"}
+        })
+      )
+
+    expired_id = Ids.new_device_id()
+    stale_ms = now - 35 * 24 * 60 * 60 * 1000
+
+    {:ok, _} =
+      S3.put(
+        Keys.ctl_group_device(ctx.tenant_id, ctx.group_id, expired_id),
+        Jason.encode!(%{
+          "device_id" => expired_id,
+          "tenant_id" => ctx.tenant_id,
+          "group_id" => ctx.group_id,
+          "status" => "disconnected",
+          "disconnected_at" => stale_ms,
+          "updated_at" => stale_ms,
+          "meta" => %{"owner_user_id" => "usr_other", "surface" => "comma"}
+        })
+      )
+
+    # 1. Public page_group_environments sees Cloud VM, live sandbox, and user devices with 0 disconnected sandbox GETs.
+    SalixStore.S3.Fake.reset_read_log()
+
+    assert {:ok, %{records: public_page, next_cursor: nil}} =
+             Control.page_group_environments(ctx.group_id, ctx.tenant_id, limit: 100)
+
+    public_ids = Enum.map(public_page, & &1["device_id"])
+    assert cloud_vm_id in public_ids
+    assert live_sbx_id in public_ids
+    assert laptop_id in public_ids
+    refute Enum.any?(public_ids, &(&1 =~ "cnv1_0001"))
+
+    reads = SalixStore.S3.Fake.read_log(SystemsRuntime.Proc.self())
+
+    refute Enum.any?(reads, fn
+             {:get, key} -> String.contains?(key, "dev-sbx-cnv1_0")
+             _ -> false
+           end)
+
+    # 2. Pagination with limit: 1 walks every public device seamlessly across the dev-sbx-* gap.
+    walked = walk_public_pages(ctx.group_id, ctx.tenant_id, nil, [])
+    assert walked == public_ids
+
+    # 3. page_owned_environments returns the owner's computer on page 1 with 0 dev-sbx-* GETs.
+    SalixStore.S3.Fake.reset_read_log()
+
+    assert {:ok, %{records: [%{"device_id" => ^laptop_id}], next_cursor: nil}} =
+             Control.page_owned_environments(ctx.group_id, ctx.tenant_id, "usr_owner", limit: 20)
+
+    owned_reads = SalixStore.S3.Fake.read_log(SystemsRuntime.Proc.self())
+
+    refute Enum.any?(owned_reads, fn
+             {:get, key} -> String.contains?(key, "dev-sbx-")
+             _ -> false
+           end)
+
+    # 4. sweep_devices skips all 105 dev-sbx-* sandboxes and sweeps abandoned + expired user devices.
+    SalixStore.S3.Fake.reset_read_log()
+
+    assert {:ok, %{deleted: [^abandoned_id], expired: [%{"device_id" => ^expired_id}]}} =
+             Registry.sweep_devices(ctx.tenant_id, ctx.group_id, "usr_owner", "comma", laptop_id)
+
+    sweep_reads = SalixStore.S3.Fake.read_log(SystemsRuntime.Proc.self())
+
+    refute Enum.any?(sweep_reads, fn
+             {:get, key} -> String.contains?(key, "dev-sbx-")
+             _ -> false
+           end)
+
+    # 5. Disconnecting the live sandbox removes its live marker and hides it from public lists.
+    assert {:ok, _} = Registry.mark_disconnected(live_sbx_2["connector_run_id"])
+
+    {:ok, %{objects: remaining_markers}} =
+      S3.list(Keys.ctl_group_live_sandboxes_prefix(ctx.tenant_id, ctx.group_id))
+
+    assert remaining_markers == []
+
+    assert {:ok, listed_after} = Control.list_group_environments(ctx.group_id, ctx.tenant_id)
+    refute Enum.any?(listed_after, &(&1["device_id"] == live_sbx_id))
+    assert Enum.any?(listed_after, &(&1["device_id"] == laptop_id))
+
+    assert {:ok, %{"status" => "disconnected"}} =
+             Control.get_environment(live_sbx_id, ctx.group_id, ctx.tenant_id)
+  end
+
+  defp walk_public_pages(group_id, tenant_id, cursor, acc) do
+    opts = if cursor, do: [limit: 1, cursor: cursor], else: [limit: 1]
+
+    {:ok, %{records: records, next_cursor: next}} =
+      Control.page_group_environments(group_id, tenant_id, opts)
+
+    acc = acc ++ Enum.map(records, & &1["device_id"])
+    if next, do: walk_public_pages(group_id, tenant_id, next, acc), else: acc
+  end
+
   defp connect_runtime!(tenant_id, group_id, now) do
     device_id = Ids.new_device_id()
     runtime_id = "codex-default"
@@ -758,4 +951,36 @@ defmodule SalixWeb.EnvGetTest do
 
   defp restore(app, key, nil), do: SystemsRuntime.delete_env(app, key)
   defp restore(app, key, value), do: SystemsRuntime.put_env(app, key, value)
+
+  test "stale live_sandboxes marker for a disconnected sandbox fails closed in list_group_environments",
+       ctx do
+    sbx_id = "dev-sbx-stale-marker-check"
+
+    {:ok, run_id, _sandbox} =
+      Registry.connect("sandbox-node", %{
+        "tenant_id" => ctx.tenant_id,
+        "group_id" => ctx.group_id,
+        "device_id" => sbx_id,
+        "connector_id" => "conn-sbx-stale-marker",
+        "alias" => "sandbox",
+        "name" => "Coding sandbox"
+      })
+
+    assert {:ok, _} = Registry.mark_disconnected(run_id)
+
+    # Simulate a leaked live_sandboxes marker left behind after a failed cleanup.
+    stale_key =
+      SalixStore.Keys.ctl_group_live_sandbox_run(ctx.tenant_id, ctx.group_id, sbx_id, run_id)
+
+    {:ok, _} =
+      SalixStore.S3.put(stale_key, Jason.encode!(%{"device_id" => sbx_id, "run_id" => run_id}))
+
+    assert {:ok, listed} = Control.list_group_environments(ctx.group_id, ctx.tenant_id)
+    refute Enum.any?(listed, &(&1["device_id"] == sbx_id))
+
+    assert {:ok, %{records: paged}} =
+             Control.page_group_environments(ctx.group_id, ctx.tenant_id, limit: 10)
+
+    refute Enum.any?(paged, &(&1["device_id"] == sbx_id))
+  end
 end

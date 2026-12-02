@@ -173,6 +173,9 @@ Stateless operations serve request, response, usage, and test projections throug
 Chat history assigns deterministic suffixes to repeated tool-call IDs only in the outbound copy.
 It reserves original IDs, including later calls, and rewrites each invocation's tool-result and reasoning-detail references together. Signed payload bytes and stored history stay unchanged.
 This projection also precedes vision annotations and missing-result repair.
+For all three protocols, a request sends a stored call id of more than 64 bytes as a digest of that id. OpenAI Responses refuses a longer `call_id`.
+The digest depends on the id only: a call and its result get the same id, and a later message does not change it. Stored history keeps the original id.
+The call's extras and reasoning details follow the digest. A suffix that makes a repeated Chat id unique also keeps the id within 64 bytes.
 Elixir keeps credential lookup, HTTP and compression I/O, callback execution, process cancellation, and timer execution.
 It uses Req and the stream watchdog. It does not parse or reassemble agent-loop provider responses.
 
@@ -196,6 +199,9 @@ Each projection decides a message from the earlier messages only, so a later mes
 - Anthropic sends a runtime-authored message after the leading run as a mid-conversation `system` message, and a runtime message with external content (`untrusted`) as user text.
   The `[No new user message.]` turn precedes a `system` message that does not follow a user turn. The `[Noted.]` assistant turn precedes a user turn that follows a `system` message.
   Both depend only on earlier messages.
+- Chat and Anthropic end a request that has context or a synthetic call but no conversation turn with the `[No new user message.]` turn.
+  Each later request keeps that turn in front of the first reply or tool result (`opensWithoutUser`, `holdsContext`), so the earlier request stays a prefix and each request has a user message.
+  A history without context or a call gets no such turn, since no request sent it; blank system and summary messages are not context.
 Anthropic messages are compared without cache markers, and one text block is equal to its text.
 `Provider.Stateless` proves that the projection reads no host answer, so two runs agree on all journals.
 

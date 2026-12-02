@@ -1,0 +1,914 @@
+:root {
+  /* Icon-button hit area. The spacing scale (Figma-synced) has no 28px step,
+     so compose it rather than hardcoding; `size-7` is the Tailwind twin the
+     UI package uses for the same control. */
+  --comma-icon-button-size: calc(var(--spacing-3xl) + var(--spacing-xs));
+  --panel-open-dur: 400ms;
+  --panel-close-dur: 350ms;
+  --panel-translate-y: 100px;
+  --panel-blur: 2px;
+  --panel-ease: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.t-panel-slide {
+  transform: translateY(var(--panel-translate-y));
+  opacity: 0;
+  filter: blur(var(--panel-blur));
+  pointer-events: none;
+  transition:
+    transform var(--panel-close-dur) var(--panel-ease),
+    opacity var(--panel-close-dur) var(--panel-ease),
+    filter var(--panel-close-dur) var(--panel-ease);
+  will-change: transform, opacity, filter;
+}
+
+.t-panel-slide[data-open="true"] {
+  transform: translateY(0);
+  opacity: 1;
+  filter: blur(0);
+  pointer-events: auto;
+  transition:
+    transform var(--panel-open-dur) var(--panel-ease),
+    opacity var(--panel-open-dur) var(--panel-ease),
+    filter var(--panel-open-dur) var(--panel-ease);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .t-panel-slide {
+    transition: none !important;
+  }
+}
+
+html,
+body,
+#root {
+  min-width: 320px;
+  min-height: 100%;
+}
+
+/* Root containment in Chromium 148 stops body overflow from reaching the
+   viewport. Clip it explicitly so narrow native windows do not add scrollbars. */
+html,
+body {
+  overflow: hidden;
+}
+
+#root {
+  height: 100vh;
+}
+
+.comma-content {
+  container-name: comma-content;
+  container-type: inline-size;
+  z-index: 1;
+  border-radius: var(--comma-window-inner-corner-radius);
+  box-shadow: var(--shadow-sm);
+  -webkit-app-region: no-drag;
+}
+
+.comma-content::after {
+  position: absolute;
+  z-index: 10;
+  inset: 0;
+  border-radius: inherit;
+  box-shadow: inset 0 0 0 var(--border-width-0-5) var(--color-border-primary);
+  content: "";
+  pointer-events: none;
+}
+
+[data-slot="dropdown-popover"],
+[data-slot="menu-popover"] {
+  -webkit-app-region: no-drag;
+}
+
+/* Unlayered, so it would beat the layered `data-[exiting]:pointer-events-none`
+   of the popover surfaces. A closing popover takes no input: a closing menu
+   under the pointer opened a submenu on hover, and that submenu then took the
+   next click only to close itself. */
+[data-slot="dropdown-popover"]:not([data-exiting]),
+[data-slot="menu-popover"]:not([data-exiting]) {
+  pointer-events: auto;
+}
+
+/* The route's own rectangle is its native no-drag region. The ⌘K preview and
+   the share page show a route outside the content panel, over the drag
+   shell. Its messages carry no region (ui styles.css, base layer), so content
+   scrolled under the ContentHeader does not mask the header's drag surface. */
+.comma-chat-route {
+  -webkit-app-region: no-drag;
+}
+
+.comma-chat-route[data-variant="command-preview"][data-slot="task-conversation-preview-thread"]
+  .comma-chat-thread {
+  --comma-chat-thread-top-inset: var(--spacing-xl);
+
+  padding: var(--spacing-xl) var(--spacing-lg) 0;
+}
+
+/* The command preview is a passive snapshot. Keep its ScrollArea outside this
+   boundary usable while nested chat controls expose no hover affordance.
+   Only a display-only thread carries the attribute, so the elements of every
+   other thread reject this rule without checking it. */
+.comma-chat-thread[data-display-only],
+.comma-chat-thread[data-display-only] * {
+  pointer-events: none;
+}
+
+.comma-chat-route[data-variant="command-preview"][data-slot="task-conversation-preview-thread"]
+  .comma-chat-turn {
+  --comma-chat-turn-row-gap: var(--spacing-xl);
+}
+
+/* The share dialog frames the preview as a short card. Its latest turn ends
+   one top inset above the card edge, not a composer's clearance above it. */
+.comma-task-share-preview .comma-chat-turn-shell[data-chat-latest-turn="true"] {
+  padding-bottom: var(--spacing-xl);
+}
+
+/* On the preview, not on each descendant: descendants inherit a highlight
+   style from their parent's. */
+[data-slot="task-conversation-preview"]::highlight(comma-task-preview-search-match) {
+  background-color: color-mix(in srgb, var(--color-bg-brand-solid) 24%, transparent);
+}
+
+.comma-task-preview-search-highlight-overlay {
+  position: absolute;
+  z-index: 1;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.comma-task-preview-search-highlight-rect {
+  position: absolute;
+  background-color: color-mix(in srgb, var(--color-bg-brand-solid) 24%, transparent);
+  pointer-events: none;
+}
+
+.comma-route-outlet {
+  overflow: hidden;
+}
+
+/* The product route owns its declared minimum width. Let the trailing Chat
+   Sidebar yield before it can squeeze the route (and its composer) to zero. */
+.comma-content > .comma-chat-sidebar,
+.comma-content > .comma-chat-sidebar > .comma-chat-sidebar-surface {
+  width: min(
+    var(--comma-right-sidebar-rendered-width),
+    max(0px, calc(100cqw - var(--comma-primary-content-min-width)))
+  );
+}
+
+.comma-content > .comma-chat-sidebar > .comma-chat-sidebar-surface {
+  min-width: min(
+    var(--comma-right-sidebar-rendered-width),
+    max(0px, calc(100cqw - var(--comma-primary-content-min-width)))
+  );
+}
+
+.comma-content > .comma-chat-sidebar[data-open="false"] {
+  width: 0;
+}
+
+.comma-chat-sidebar-chat,
+.comma-chat-sidebar-browser {
+  display: flex;
+  min-height: 0;
+  min-width: 0;
+  flex: 1;
+  flex-direction: column;
+}
+
+.comma-feed-column-chat .comma-chat-route {
+  background: transparent;
+}
+
+.comma-feed-column-chat .comma-chat-header {
+  display: flex;
+}
+
+.comma-feed-column-chat .comma-scroll-area__content {
+  min-width: 0;
+  width: 100%;
+}
+
+/* What shows under the native view before it paints: the sidebar's own
+   surface, the same as every other tab's. */
+.comma-chat-sidebar-browser-viewport {
+  position: relative;
+  min-height: 0;
+  flex: 1;
+  background: var(--color-bg-primary);
+}
+
+/* The native view paints above the content panel's hairline and outside its
+   rounded clip. Where the viewport meets the panel's edge, keep it inside the
+   hairline and give it the panel's corner, concentric: ChatSidebar hands Main
+   this box and these radii. */
+.comma-content > .comma-chat-sidebar .comma-chat-sidebar-browser-viewport {
+  margin-right: var(--border-width-0-5);
+  margin-bottom: var(--border-width-0-5);
+  border-bottom-right-radius: calc(
+    var(--comma-window-inner-corner-radius) - var(--border-width-0-5)
+  );
+}
+
+/* Frame-accurate stand-in for the native browser view while a full-window DOM
+   overlay suppresses it; sized to the viewport the view occupied so the swap
+   is pixel-continuous. */
+.comma-chat-sidebar-browser-snapshot {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  border-radius: inherit;
+  object-fit: fill;
+}
+
+html[data-comma-window-role="browser-inspection-composer"],
+html[data-comma-window-role="browser-inspection-composer"] body,
+body[data-comma-window-role="browser-inspection-composer"] #root {
+  overflow: hidden;
+  background: transparent;
+}
+
+.comma-browser-inspection-composer-surface {
+  width: 100%;
+  padding: 10px;
+  background: transparent;
+}
+
+.comma-chat-sidebar-browser-unavailable {
+  display: flex;
+  min-height: 0;
+  flex: 1;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 24px;
+  color: var(--color-text-tertiary);
+  font-size: 0.8125rem;
+  line-height: 1.1875rem;
+  text-align: center;
+}
+
+.comma-chat-sidebar-browser-unavailable p {
+  max-width: 280px;
+  margin: 0;
+}
+
+.comma-chat-sidebar-browser-unavailable a {
+  color: var(--color-text-brand-primary);
+  font-weight: 500;
+  text-decoration: none;
+}
+
+.comma-chat-ref-card:is(button) {
+  cursor: pointer;
+  font: inherit;
+  text-align: left;
+}
+
+.comma-settings-route {
+  display: flex;
+  min-height: 0;
+  width: 100%;
+  flex: 1;
+  justify-content: center;
+  background: var(--color-bg-primary);
+  padding: 48px;
+}
+
+.comma-settings-stack {
+  display: flex;
+  width: min(680px, 100%);
+  flex-direction: column;
+  gap: 28px;
+}
+
+.comma-settings-header p,
+.comma-settings-header h1,
+.comma-settings-card-copy h2,
+.comma-settings-card-copy p {
+  margin: 0;
+}
+
+.comma-settings-header {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.comma-settings-header p {
+  color: var(--color-text-tertiary);
+  font-size: 0.75rem;
+  font-weight: 600;
+  line-height: 1.125rem;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+}
+
+.comma-settings-header h1 {
+  color: var(--color-text-primary);
+  font-size: 1.75rem;
+  font-weight: 600;
+  line-height: 2.25rem;
+  letter-spacing: -0.02em;
+}
+
+.comma-settings-card {
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+  border: 1px solid var(--color-border-primary);
+  border-radius: 18px;
+  background: var(--color-bg-primary);
+  box-shadow: var(--shadow-sm);
+  padding: 24px;
+}
+
+.comma-settings-card-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.comma-settings-card-copy h2 {
+  color: var(--color-text-primary);
+  font-size: 1rem;
+  font-weight: 600;
+  line-height: 1.5rem;
+}
+
+.comma-settings-card-copy p {
+  color: var(--color-text-tertiary);
+  font-size: 0.8125rem;
+  line-height: 1.1875rem;
+}
+
+.comma-appearance-fieldset {
+  min-width: 0;
+  border: 0;
+  margin: 0;
+  padding: 0;
+}
+
+.comma-appearance-fieldset legend {
+  margin-bottom: 10px;
+  color: var(--color-text-secondary);
+  font-size: 0.8125rem;
+  font-weight: 600;
+  line-height: 1.25rem;
+}
+
+.comma-appearance-options {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.comma-appearance-option {
+  position: relative;
+  display: flex;
+  min-width: 0;
+  cursor: pointer;
+  align-items: flex-start;
+  gap: 10px;
+  border: 1px solid var(--color-border-primary);
+  border-radius: 12px;
+  background: var(--color-bg-secondary);
+  padding: 14px;
+  transition:
+    border-color 140ms ease,
+    background-color 140ms ease,
+    transform 140ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+.comma-appearance-option:has(input:checked) {
+  border-color: var(--color-border-brand);
+  background: var(--color-bg-primary);
+}
+
+.comma-appearance-option:active {
+  transform: scale(0.99);
+}
+
+.comma-appearance-option:focus-within {
+  box-shadow: var(--shadow-focus-brand-shadow-xs);
+}
+
+.comma-appearance-option input {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  accent-color: var(--color-fg-brand-primary);
+  margin: 2px 0 0;
+}
+
+.comma-appearance-option-copy {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.comma-appearance-option-copy strong {
+  color: var(--color-text-primary);
+  font-size: 0.8125rem;
+  line-height: 1.1875rem;
+}
+
+.comma-appearance-option-copy > span {
+  color: var(--color-text-tertiary);
+  font-size: 0.75rem;
+  line-height: 1.0625rem;
+}
+
+@container comma-window (width <= 720px) {
+  .comma-settings-route {
+    padding: 28px 24px;
+  }
+
+  .comma-appearance-options {
+    grid-template-columns: 1fr;
+  }
+}
+
+.comma-chat-route[data-variant="home"] {
+  container-name: comma-home;
+  container-type: inline-size;
+}
+
+/* Only the grid and rail shells need these widths. Content must not inherit
+   each drag update and recalculate styles across Home. */
+@property --comma-home-greet-preferred {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 300px;
+}
+
+@property --comma-home-greet-width {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 300px;
+}
+
+@property --comma-home-tasks-preferred {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 300px;
+}
+
+/* The shell writes these on a sidebar toggle (below). Inherited, each toggle
+   restyled all of Home — every message of the transcript — in one frame. */
+@property --comma-home-greet-shell-clearance {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+@property --comma-home-tasks-shell-clearance {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+/* Home rails resize from their chat-facing seams and fold below 240px.
+   Route pressure folds Tasks first, then Greeting, preserving the chat floor. */
+.comma-home-layout {
+  --comma-home-chat-min: 393px;
+  --comma-home-rail-min: 240px;
+  --comma-home-greet-width: clamp(
+    var(--comma-home-rail-min),
+    calc(100cqw - 441px),
+    var(--comma-home-greet-preferred, 300px)
+  );
+  --comma-home-rail-fold-shift: var(--comma-rail-fold-shift);
+  --comma-home-rail-fold-scale: var(--comma-rail-fold-scale);
+  --comma-home-rail-handle-length: var(--spacing-3xl);
+  --comma-home-rail-handle-hover-length: var(--spacing-6xl);
+  --comma-home-greet-shell-clearance: 0px;
+  --comma-home-tasks-shell-clearance: 0px;
+  /* The same beat a submenu waits before it opens, used here for the same
+     reason: to tell an approach apart from a cursor passing through. */
+
+  position: relative;
+  display: grid;
+  min-width: 0;
+  min-height: 0;
+  flex: 1;
+  grid-template-columns:
+    calc(
+      (var(--comma-home-greet-width) + var(--spacing-xl)) *
+        (1 - var(--comma-home-greet-fold))
+    )
+    minmax(0, 1fr)
+    /* Cap the moving track by the space chat can spare. Keep this expression
+       on the layout property: an inherited custom property would invalidate
+       the content trees on every animation frame. */
+    min(
+      calc(
+        (var(--comma-home-tasks-preferred, 300px) + var(--spacing-xl)) *
+          (1 - var(--comma-home-tasks-fold))
+      ),
+      max(
+        0px,
+        calc(
+          100cqw - 425px - (var(--comma-home-greet-width) + var(--spacing-xl)) *
+            (1 - var(--comma-home-greet-fold)) -
+            var(--comma-home-greet-shell-clearance) * var(--comma-home-greet-fold) -
+            var(--comma-home-tasks-shell-clearance) * var(--comma-home-tasks-fold)
+        )
+      )
+    );
+  /* The one row is the layout's own height. Sized by content (the implicit
+     auto row), every change inside the chat made the grid measure each rail
+     again before it could place the row. */
+  grid-template-rows: minmax(0, 1fr);
+  justify-content: stretch;
+  overflow: hidden;
+  padding-block: 0;
+  padding-left: calc(
+    var(--spacing-xl) + var(--comma-home-greet-shell-clearance) *
+      var(--comma-home-greet-fold)
+  );
+  padding-right: calc(
+    var(--spacing-xl) + var(--comma-home-tasks-shell-clearance) *
+      var(--comma-home-tasks-fold)
+  );
+}
+
+/* The shell resize targets deliberately overhang their sidebars by 8px on
+   the left and 12px on the right. When a Home rail has a handle, move its
+   folded endpoint past that overhang and grow the matching route inset by
+   the same animated fold value. This keeps the two hit regions disjoint
+   without stealing any chat pixels while the rail is open. Auto-folded rails
+   render no handle, so they do not reserve this clearance. */
+.comma-window-frame:has(> .comma-sidebar-slot[data-collapsed="false"])
+  .comma-home-layout:has(> .comma-home-greet-rail-handle) {
+  --comma-home-greet-shell-clearance: var(--spacing-md);
+}
+
+/* The open state is a data attribute the shell writes, not a `:has()` on the
+   aside: a `:has()` anchored on the content panel re-resolved the panel's
+   whole subtree on every sidebar toggle (~25ms of style recalc measured on a
+   Task route), an attribute change invalidates only the matching rails. */
+.comma-content[data-chat-sidebar-open="true"]
+  .comma-home-layout:has(> .comma-home-tasks-rail-handle) {
+  --comma-home-tasks-shell-clearance: var(--spacing-lg);
+}
+
+/* Only folds animate, driven per frame by the rail fold spring
+   (railFoldSpring.ts). Preferred-width changes follow a drag or keyboard
+   input directly. */
+@property --comma-home-greet-fold {
+  syntax: "<number>";
+  inherits: false;
+  initial-value: 0;
+}
+
+@property --comma-home-tasks-fold {
+  syntax: "<number>";
+  inherits: false;
+  initial-value: 0;
+}
+
+/* The rail surface's own fold progress. Not inherited: the spring writes it
+   on the surface each frame, and the cards inside must not restyle with it. */
+@property --comma-home-rail-fold-progress {
+  syntax: "<number>";
+  inherits: false;
+  initial-value: 0;
+}
+
+/* Hide the landmark and skip its contents once the exit has come to rest.
+   Keep visibility inherited so a retained Home also obeys its route owner's
+   hidden state. */
+.comma-home-rail {
+  position: relative;
+}
+
+.comma-home-rail[data-folded="true"]:not([data-fold-moving]) {
+  visibility: hidden;
+  content-visibility: hidden;
+}
+
+/* One local hit target blocks the exiting content. Changing pointer-events
+   on the rail would recalculate that inherited property on every card. */
+.comma-home-rail[data-folded="true"]::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  cursor: default;
+  user-select: none;
+}
+
+.comma-home-chat {
+  display: flex;
+  width: auto;
+  min-width: 0;
+  min-height: 0;
+  flex-direction: column;
+  grid-column: 2;
+}
+
+/* Below the theme's --container-md (560px, written out: container queries
+   accept no var()) both rails have auto-folded and render no handle, so the
+   route inset that hosts the handles is empty. Chat then keeps one 16px edge
+   on each side: the route inset goes, the thread's own inset narrows, and the
+   shared avatar gutter closes, reopening only on a reply that paints
+   identity chrome in it. */
+@container comma-home (width < 560px) {
+  .comma-home-layout {
+    padding-inline: var(--spacing-none);
+  }
+
+  .comma-home-chat .comma-chat-thread,
+  .comma-home-chat .comma-chat-reply-thread-content,
+  .comma-home-chat .comma-chat-composer-zone {
+    padding-inline: var(--spacing-xl);
+  }
+
+  .comma-home-chat .comma-chat-column,
+  .comma-home-chat .comma-chat-composer-frame {
+    --comma-chat-avatar-gutter: var(--spacing-none);
+  }
+
+  .comma-home-chat
+    .comma-chat-message-assistant[data-actor-role]:not(
+      [data-router-identity-hidden="true"]
+    ) {
+    --comma-chat-avatar-gutter: calc(var(--spacing-3xl) + var(--spacing-md));
+
+    margin-inline-start: var(--comma-chat-avatar-gutter);
+    max-width: calc(100% - var(--comma-chat-avatar-gutter));
+  }
+
+  .chat-panel-image-group[data-single="true"] {
+    --chat-panel-image-group-single-max-inline-size: min(
+      var(--chat-panel-image-group-single-max-width),
+      75%
+    );
+  }
+}
+
+/* A phone opens the public Task Share page, the one Task route that gets this
+   narrow. It keeps the Home rule above: one 16px edge on each side, and the
+   avatar gutter only beside a reply that paints identity chrome. */
+@container comma-content (width < 560px) {
+  .comma-share-task .comma-chat-thread,
+  .comma-share-task .comma-chat-reply-thread-content {
+    padding-inline: var(--spacing-xl);
+  }
+
+  .comma-share-task .comma-chat-column {
+    --comma-chat-avatar-gutter: var(--spacing-none);
+  }
+
+  .comma-share-task
+    .comma-chat-message-assistant[data-actor-role]:not(
+      [data-router-identity-hidden="true"]
+    ) {
+    --comma-chat-avatar-gutter: calc(var(--spacing-3xl) + var(--spacing-md));
+
+    margin-inline-start: var(--comma-chat-avatar-gutter);
+    max-width: calc(100% - var(--comma-chat-avatar-gutter));
+  }
+
+  .chat-panel-image-group[data-single="true"] {
+    --chat-panel-image-group-single-max-inline-size: min(
+      var(--chat-panel-image-group-single-max-width),
+      75%
+    );
+  }
+}
+
+/* A guest's page of a Task together on a phone: the same 16px edge, but its
+   avatar gutter stays, as each person's face sits in it. */
+@container comma-content (width < 560px) {
+  .comma-collab-guest .comma-chat-thread,
+  .comma-collab-guest .comma-chat-reply-thread-content,
+  .comma-collab-guest .comma-chat-composer-zone {
+    padding-inline: var(--spacing-xl);
+  }
+}
+
+/* The grid track owns the clip, while the surface keeps its expanded width.
+   The final 16px of each track belongs to its full-height handle. */
+.comma-home-rail {
+  width: max(0px, calc(100% - var(--spacing-xl)));
+  min-width: 0;
+  min-height: 0;
+  justify-self: start;
+  overflow: clip;
+}
+
+.comma-home-greet-rail {
+  grid-column: 1;
+}
+
+.comma-home-rail,
+.comma-home-rail-surface {
+  --comma-home-greet-width: inherit;
+}
+
+.comma-home-tasks-rail {
+  --comma-home-tasks-preferred: inherit;
+  --comma-home-greet-shell-clearance: inherit;
+  margin-inline-start: var(--spacing-xl);
+  grid-column: 3;
+}
+
+.comma-home-greet-rail .comma-home-rail-surface {
+  width: var(--comma-home-greet-width);
+  --comma-home-rail-fold-direction: -1;
+}
+
+.comma-home-tasks-rail .comma-home-rail-surface {
+  --comma-home-tasks-preferred: inherit;
+  --comma-home-greet-shell-clearance: inherit;
+  /* Resolve the resting width on its consumer. A fold must not invalidate
+     unrelated content through an inherited geometry variable on Home. */
+  width: clamp(
+    var(--comma-home-rail-min),
+    calc(100cqw - 425px - var(--comma-home-greet-width) - 2 * var(--spacing-xl)),
+    var(--comma-home-tasks-preferred, 300px)
+  );
+  --comma-home-rail-fold-direction: 1;
+}
+
+.comma-home-layout[data-greet-folded="true"]
+  > .comma-home-tasks-rail
+  > .comma-home-rail-surface {
+  width: clamp(
+    var(--comma-home-rail-min),
+    calc(100cqw - 425px - var(--comma-home-greet-shell-clearance) - var(--spacing-xl)),
+    var(--comma-home-tasks-preferred, 300px)
+  );
+}
+
+/* A rail's collapse handle owns the gutter between that rail and the chat
+   column, and rides the boundary as the fold plays: beside an open rail it is
+   the 16px gap, and once the rail is shut it has travelled to the route's own
+   inset — where a reader looks for the way back. Its containing block is the
+   grid track, so the handle and its rail move as one, and the
+   handle never sits over rail or chat content at either end. */
+.comma-home-rail-handle {
+  position: absolute;
+  z-index: 1;
+  top: 0;
+  bottom: 0;
+  width: var(--spacing-xl);
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  outline: none;
+  padding: 0;
+}
+
+.comma-home-greet-rail-handle {
+  grid-column: 1 / 2;
+  right: 0;
+}
+
+.comma-home-tasks-rail-handle {
+  grid-column: 3 / 4;
+  left: 0;
+}
+
+/* Entering rail content briefly reveals the short indicator. Direct handle
+   hover grows it without extending the handle's clickable area. */
+.comma-home-rail-handle::after {
+  /* Leaving is the slow, quiet direction and never waits — each state below
+     re-points these at the direction it owns, so arriving and leaving keep
+     their own timing instead of sharing one duration. */
+  --comma-home-rail-handle-fade: var(--motion-duration-feedback-out);
+  --comma-home-rail-handle-fade-delay: 0s;
+  --comma-home-rail-handle-grow: var(--motion-duration-feedback-out);
+  --comma-home-rail-handle-press: var(--motion-duration-press-recoil);
+  --comma-home-rail-handle-press-easing: var(--motion-easing-press-recoil);
+
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: var(--spacing-xs);
+  height: var(--comma-home-rail-handle-length);
+  border-radius: var(--radius-full);
+  background: var(--color-fg-quinary);
+  content: "";
+  opacity: 0;
+  transform: translate(-50%, -50%);
+  transition:
+    height var(--comma-home-rail-handle-grow) var(--motion-easing-smooth-out),
+    opacity var(--comma-home-rail-handle-fade) var(--motion-easing-smooth-out)
+      var(--comma-home-rail-handle-fade-delay),
+    background-color var(--comma-home-rail-handle-press)
+      var(--comma-home-rail-handle-press-easing);
+}
+
+.comma-home-rail-handle[aria-expanded="true"][data-region-hint="true"]::after {
+  --comma-home-rail-handle-fade: var(--motion-duration-feedback-in);
+
+  opacity: 1;
+}
+
+/* On the handle there is no intent left to test, so the growth starts at
+   once. Only the growth takes the quick duration: sliding back off keeps the
+   base rule's slower one, so the bar settles rather than snapping. */
+.comma-home-rail-handle[aria-expanded="true"]:hover::after,
+.comma-home-rail-handle[aria-expanded="false"][data-mouse-active="true"]:hover::after,
+.comma-home-rail-handle:focus-visible::after {
+  --comma-home-rail-handle-fade: var(--motion-duration-feedback-in);
+  --comma-home-rail-handle-fade-delay: 0s;
+  --comma-home-rail-handle-grow: var(--motion-duration-feedback-in);
+
+  height: var(--comma-home-rail-handle-hover-length);
+  opacity: 1;
+}
+
+/* Collapsed rails reveal the existing short indicator anywhere the mouse
+   moves. Hover must not keep it painted after the one-second idle timer. */
+.comma-home-rail-handle[aria-expanded="false"][data-mouse-active="true"]::after {
+  --comma-home-rail-handle-fade: var(--motion-duration-feedback-in);
+  --comma-home-rail-handle-fade-delay: 0s;
+
+  opacity: 1;
+}
+
+/* A press lands and recoils on the shell's press curve; at the old reveal
+   duration the colour never arrived before the rail had already moved. */
+.comma-home-rail-handle:active::after {
+  --comma-home-rail-handle-press: var(--motion-duration-press-travel);
+  --comma-home-rail-handle-press-easing: var(--motion-easing-press-travel);
+
+  background: var(--color-fg-quinary-hover);
+}
+
+.comma-home-rail-handle:focus-visible::after {
+  outline: var(--border-width-default) solid var(--color-border-brand);
+  outline-offset: var(--spacing-xxs);
+}
+
+:root[data-comma-reduced-motion="true"] .comma-home-rail-handle::after {
+  transition: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .comma-home-rail-handle::after {
+    transition: none;
+  }
+}
+
+.comma-home-rail-surface {
+  display: flex;
+  min-width: var(--comma-home-rail-min, 240px);
+  height: 100%;
+  min-height: 0;
+  flex-direction: column;
+  padding: var(--spacing-xl) 0;
+  /* The content has faded out by 40% of the fold, before the track has
+     closed far enough to crop it hard. */
+  opacity: calc(1 - min(1, var(--comma-home-rail-fold-progress) / 0.4));
+  transform: translateX(
+      calc(
+        var(--comma-home-rail-fold-direction) * var(--comma-home-rail-fold-shift) *
+          var(--comma-home-rail-fold-progress)
+      )
+    )
+    scale(
+      calc(
+        1 - (1 - var(--comma-home-rail-fold-scale)) *
+          var(--comma-home-rail-fold-progress)
+      )
+    );
+  transform-origin: left center;
+}
+
+.comma-home-rail[data-folded="true"] .comma-home-rail-surface {
+  --comma-home-rail-fold-progress: 1;
+}
+
+.comma-home-rail-title {
+  margin: 0 0 var(--spacing-md);
+  color: var(--color-text-secondary);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  line-height: var(--text-sm--line-height);
+}
+
+.comma-home-card-stack {
+  display: flex;
+  min-height: 0;
+  flex: 1;
+  flex-direction: column;
+  gap: var(--spacing-md);
+}
+
+.comma-chat-route[data-variant="home"] .comma-home-tasks-footer {
+  /* Match the 36px compact small-composer row and its border. Keep the footer
+     fixed when the composer grows upward with multiline input or attachments. */
+  height: calc(36px + var(--border-width-default) + var(--border-width-default));
+  padding-top: 0;
+}

@@ -1,12 +1,13 @@
 defmodule Comma.Workspaces.Capabilities do
   @moduledoc "Kind-level grants for Workspace operations. Ownership and session scope are checked separately."
 
-  @personal ~w(workspace personal_billing personal_llm_accounts local_computers voice personal_im
+  @guest ~w(workspace personal_billing personal_llm_accounts local_computers voice personal_im
                public_shares external_collaboration external_task_requests personal_recommendations)a
   @grants %{
-    "standard" => @personal,
-    "guest" => @personal,
-    "team" => ~w(workspace org_billing org_model_policy org_task_requests team_admin)a
+    "standard" => [:cft_swarm_requests | @guest],
+    "guest" => @guest,
+    "team" =>
+      ~w(workspace org_billing org_model_policy org_task_requests team_admin cft_swarm_requests)a
   }
 
   @capabilities @grants |> Map.values() |> List.flatten() |> Enum.uniq()

@@ -494,7 +494,11 @@ defmodule SalixWeb.CodingSandboxesTest do
   end
 
   # The sandbox's station connects; with `task_models`, it says which models it runs per runtime.
-  defp connect!(r, task_models \\ nil) do
+  defp connect!(r, task_models \\ nil), do: CodingSandboxes.connected(register!(r, task_models))
+
+  # Its connection is registered, as the socket registers it before the station
+  # is sent its accounts and the Workload is marked ready.
+  defp register!(r, task_models \\ nil) do
     transport = Store.transport_id(r.conversation_id)
 
     meta = %{
@@ -514,14 +518,14 @@ defmodule SalixWeb.CodingSandboxesTest do
 
     {:ok, ^transport, record} = Registry.connect("test-node", meta, transport_id: transport)
 
-    CodingSandboxes.connected(%{
+    %{
       tenant_id: r.tenant_id,
       group_id: r.group_id,
       device_id: r.device_id,
       connector_run_id: record["connector_run_id"],
       workload_id: workload(r).id,
       workload_generation: workload(r).generation
-    })
+    }
   end
 
   defp router_task!(r) do
@@ -2415,6 +2419,42 @@ defmodule SalixWeb.CodingSandboxesTest do
              WorkloadCredential.verify_connect(secrets["SALIX_WORKLOAD_CREDENTIAL"])
 
     assert w.spec["invited"] == true
+  end
+
+  test "a woken sandbox's station is given the Task once its Workload is ready, not when it says hello",
+       %{reservation: r} do
+    :ok = CodingSandboxes.reserve(r)
+    due!(r)
+    connect!(r)
+
+    reply!(r, "First")
+    :ok = StationTasks.appended(r.group_id, "cnv_code")
+    settle()
+    assert_received {:asked, "task.put", %{"messages" => [%{"text" => "First"}]}}
+
+    Station.status(%{"state" => "idle", "pending" => 0, "for_ms" => 3 * 3_600_000})
+    assert due!(r).spec["state"] == "stopped"
+
+    # A reply wakes it: the next generation starts from its disk, which holds
+    # the model key of the generation before.
+    reply!(r, "Second")
+    :ok = CodingSandboxes.wake(r.group_id, r.device_id)
+    assert due!(r).generation == 2
+
+    # Its station connects and says hello before it was sent this generation's
+    # accounts: it is given nothing yet.
+    connection = register!(r)
+    hello = %{"tasks" => [%{"task" => "cnv_code", "fetched" => 1}]}
+    assert {:ok, %{}} = StationTasks.hello(connection, hello)
+    settle()
+    assert workload(r).spec["state"] == "starting"
+    refute_received {:asked, "task.put", _}
+
+    # Marked ready, after its accounts were sent, it is given the reply.
+    :ok = CodingSandboxes.connected(connection)
+    settle()
+    assert workload(r).spec["state"] == "ready"
+    assert_received {:asked, "task.put", %{"messages" => [%{"text" => "Second"}]}}
   end
 
   test "a woken sandbox's run is timed from its station's connection and metered when it stops, as the first was",

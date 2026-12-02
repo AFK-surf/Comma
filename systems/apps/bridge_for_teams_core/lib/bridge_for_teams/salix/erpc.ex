@@ -86,7 +86,7 @@ defmodule BridgeForTeams.Salix.Erpc do
   @lark_daily_brief_source SalixIM.LarkDailyBriefSource
   @feishu_daily_brief_surface SalixIM.FeishuDailyBriefSurface
   @lark_daily_brief_surface SalixIM.LarkDailyBriefSurface
-  @lark_suite_triage_admin SalixIM.LarkSuiteTriage.Admin
+  @lark_suite_triage_admin SalixIM.GroupTriage.Admin
   @triage_read_model SalixIM.Triage.ReadModel
   @conversation_audience SalixIM.ConversationAudience
   @memory_writers SalixIM.MemoryWriters
@@ -235,6 +235,25 @@ defmodule BridgeForTeams.Salix.Erpc do
         hint: group_id
       )
       |> unknown_before_release(@task_placement)
+
+  # A previous Salix does not implement these calls. Never fall back to ordinary Task create.
+  @impl true
+  def create_swarm_request_task_conversation(group_id, router_agent_id, attrs, requester) do
+    @task_placement
+    |> call(
+      :create_swarm_request_task_conversation,
+      [group_id, router_agent_id, attrs, requester],
+      hint: group_id
+    )
+    |> unknown_before_release(@task_placement)
+  end
+
+  @impl true
+  def lookup_swarm_request_task_conversation(group_id, request_id) do
+    SalixIM.ConversationServer
+    |> call(:lookup_swarm_request_task_conversation, [group_id, request_id], hint: group_id)
+    |> unknown_before_release(SalixIM.ConversationServer)
+  end
 
   @impl true
   def get_group_conversation(group_id, conversation_id),

@@ -334,3 +334,57 @@ test("a host's toolchain is published only when the peers answer they have none"
     }
   }
 });
+
+test("checkout retries transient git fetch failures and succeeds once origin answers", async () => {
+  const root = mkdtempSync(join(tmpdir(), "synch-lock-"));
+  const gw = gateway({ lockBucket: "locks" });
+  await new Promise((resolve) => gw.server.listen(0, "127.0.0.1", resolve));
+  try {
+    const { env } = await fixture(root, gw.server.address().port, "locks");
+    const workspace = join(root, "ws");
+    const bin = join(root, "bin");
+    const countFile = join(root, "fetch-attempts");
+    mkdirSync(workspace);
+    mkdirSync(bin);
+    const realGit = (await run("which", ["git"])).stdout.trim();
+    // Simulate two transient DNS failures on git fetch before succeeding on attempt 3.
+    writeFileSync(
+      join(bin, "git"),
+      `#!/usr/bin/env bash
+for arg in "$@"; do
+  if [[ "$arg" == "fetch" ]]; then
+    n=0
+    [[ -f "${countFile}" ]] && n="$(cat "${countFile}")"
+    n=$((n + 1))
+    printf '%s' "$n" > "${countFile}"
+    if (( n < 3 )); then
+      echo "fatal: unable to access 'https://github.com/AFK-surf/Cue/': Could not resolve host: github.com" >&2
+      exit 128
+    fi
+    break
+  fi
+done
+exec "${realGit}" "$@"
+`,
+      { mode: 0o755 },
+    );
+    const { stderr } = await run("bash", [checkout], {
+      cwd: workspace,
+      env: {
+        ...env,
+        PATH: `${bin}:${process.env.PATH}`,
+        GITHUB_WORKSPACE: workspace,
+        GITHUB_SERVER_URL: `file://${root}`,
+        GITHUB_REPOSITORY: "origin",
+        PVG_FETCH_RETRY_DELAY: "0",
+      },
+    });
+    assert.match(stderr, /fetch failed \(attempt 1\/3, exit 128\)/);
+    assert.match(stderr, /fetch failed \(attempt 2\/3, exit 128\)/);
+    const head = (await run(realGit, ["-C", workspace, "rev-parse", "HEAD"])).stdout.trim();
+    assert.equal(head, env.GITHUB_SHA);
+  } finally {
+    gw.server.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

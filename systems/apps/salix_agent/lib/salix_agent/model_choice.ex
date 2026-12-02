@@ -46,9 +46,21 @@ defmodule SalixAgent.ModelChoice do
   takes it. A runtime request is `%{"kind" => "runtime", "provider" => "codex"
   | "claude", "model" => id}` with an optional `reasoning_effort`. A platform
   request is `%{"kind" => "platform", "tier" => tier}` for an Agent tier.
+
+  With `served: true`, a catalog choice that pins no Profile is stored only
+  when an enabled Profile of the Tenant can serve it as asked
+  (`SalixAgent.AccountPool.choice_served/3`): otherwise every round it runs
+  would stop as `model_unavailable`. The answer is then `{:error,
+  :model_not_served}`, or `{:error, :pay_per_use_required}` when only API
+  keys serve it and `allow_paid` is not true. A caller asks for that check
+  only where the Tenant's own Profiles will run the choice: not for a Team
+  Workspace, whose catalog choices run on platform keys, a Router a platform
+  Router mark replaces, or a migration or seed.
   """
-  @spec choose(term(), String.t()) :: {:ok, map()} | {:error, term()}
-  def choose(%{"kind" => "catalog", "model" => model_id} = choice, tenant_id)
+  @spec choose(term(), String.t(), keyword()) :: {:ok, map()} | {:error, term()}
+  def choose(choice, tenant_id, opts \\ [])
+
+  def choose(%{"kind" => "catalog", "model" => model_id} = choice, tenant_id, opts)
       when is_binary(model_id) do
     effort = choice["reasoning_effort"]
     profile_id = choice["profile_id"]
@@ -59,7 +71,8 @@ defmodule SalixAgent.ModelChoice do
          true <- optional_text?(profile_id),
          true <- Map.get(choice, "allow_paid", false) in [true, false],
          {:ok, _model, allow_paid} <-
-           check_catalog(model_id, effort, choice["allow_paid"] == true, tenant_id, profile_id) do
+           check_catalog(model_id, effort, choice["allow_paid"] == true, tenant_id, profile_id),
+         :ok <- check_served(model_id, allow_paid, tenant_id, profile_id, opts) do
       {:ok,
        compact(%{
          "kind" => "catalog",
@@ -76,7 +89,8 @@ defmodule SalixAgent.ModelChoice do
 
   def choose(
         %{"kind" => "runtime", "provider" => provider, "model" => model_id} = choice,
-        tenant_id
+        tenant_id,
+        _opts
       )
       when provider in @runtime_providers and is_binary(model_id) do
     effort = choice["reasoning_effort"]
@@ -97,14 +111,14 @@ defmodule SalixAgent.ModelChoice do
     end
   end
 
-  def choose(%{"kind" => "platform", "tier" => tier} = choice, _tenant_id)
+  def choose(%{"kind" => "platform", "tier" => tier} = choice, _tenant_id, _opts)
       when map_size(choice) == 2 do
     if tier in PlatformModels.agent_tiers(),
       do: {:ok, %{"kind" => "platform", "tier" => tier}},
       else: {:error, :invalid_model_configuration}
   end
 
-  def choose(_choice, _tenant_id), do: {:error, :invalid_model_configuration}
+  def choose(_choice, _tenant_id, _opts), do: {:error, :invalid_model_configuration}
 
   @doc "Whether `value` is a catalog choice with the platform Router mark."
   @spec platform?(term()) :: boolean()
@@ -337,6 +351,15 @@ defmodule SalixAgent.ModelChoice do
       _ -> {:error, :invalid_model_configuration}
     end
   end
+
+  # A pinned Profile was checked to serve the model (`check_catalog/5`).
+  defp check_served(model_id, allow_paid, tenant_id, nil, opts) do
+    if Keyword.get(opts, :served, false),
+      do: SalixAgent.AccountPool.choice_served(tenant_id, model_id, allow_paid),
+      else: :ok
+  end
+
+  defp check_served(_model_id, _allow_paid, _tenant_id, _profile_id, _opts), do: :ok
 
   # A model the catalog does not know is a Custom endpoint's: no subscription
   # serves it. `record/2` applies the same rule to a stored choice.

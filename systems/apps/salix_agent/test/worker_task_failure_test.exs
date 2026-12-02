@@ -171,6 +171,31 @@ defmodule SalixAgent.WorkerTaskFailureTest do
     refute text =~ "HTTP 503"
   end
 
+  # 25df, 2026-11-18: only the workspace's API key served the default Task
+  # model, which did not allow pay-per-use.
+  test "a Worker whose model only API keys serve asks before paying with them", %{agent: agent} do
+    {:error, meta} =
+      SalixAgent.LLM.Error.http(
+        "catalog",
+        503,
+        "only API keys serve gpt-6.1-sol here, and this model choice does not allow pay-per-use"
+      )
+
+    text =
+      report_for(
+        agent,
+        meta
+        |> Map.merge(billing_stop("model_unavailable"))
+        |> Map.put("pay_per_use_required", true)
+      )
+
+    assert text =~ "only API keys serve gpt-6.1-sol here"
+    assert text =~ "Ask the requester whether their API key may pay for this Task"
+    assert text =~ "allow_paid true"
+    assert text =~ "Allow pay-per-use (API keys)"
+    refute text =~ "HTTP 503"
+  end
+
   test "a Worker whose own subscription is at its limit names when it resets", %{agent: agent} do
     {:error, meta} = SalixAgent.LLM.Error.http("catalog", 503, "usage limit reached")
 

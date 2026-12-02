@@ -726,6 +726,7 @@ export const billingTeamPoolSchema = lazySchema(() =>
       pool_total_credits: nullableSafeCreditsIntSchema(),
       pool_used_credits: nullableSafeCreditsIntSchema(),
       pool_remaining_credits: nullableSafeCreditsIntSchema(),
+      cft_billed_separately: z.boolean().optional(),
       member_cap_credits: nullableSafeCreditsIntSchema(),
       member_used_credits: nullableSafeCreditsIntSchema(),
       member_remaining_credits: nullableSafeCreditsIntSchema(),
@@ -788,6 +789,7 @@ export const billingSummarySchema = lazySchema(() =>
             expires_at: z.string().nullable().optional(),
             source_type: z.string(),
             source_id: z.string().nullable(),
+            has_next_cycle: z.boolean().nullable().optional(),
           })
           .strip()
       ),

@@ -71,6 +71,15 @@ defmodule SalixAgent.ToolsHttpRequestTest do
           |> put_resp_content_type("application/json")
           |> send_resp(200, Jason.encode!(%{"blob" => String.duplicate("x", 300 * 1024)}))
 
+        "/page/" <> size ->
+          # A page whose head stays while its tail grows and shrinks. The
+          # head ends inside a three-byte character at byte 4096.
+          tail = String.duplicate("t", String.to_integer(size) - byte_size(page_head()))
+
+          conn
+          |> put_resp_content_type("text/html")
+          |> send_resp(200, page_head() <> tail)
+
         "/slow" ->
           SystemsRuntime.Proc.sleep(3_000)
           json(conn, 200, %{"late" => true})
@@ -84,6 +93,8 @@ defmodule SalixAgent.ToolsHttpRequestTest do
           json(conn, 404, %{"error" => "not found"})
       end
     end
+
+    def page_head, do: "<h1>release v42</h1>" <> String.duplicate("a", 4_095 - 20) <> "中"
 
     defp json(conn, status, payload) do
       conn
@@ -193,7 +204,43 @@ defmodule SalixAgent.ToolsHttpRequestTest do
     end
   end
 
-  describe "argument validation" do
+  describe "read cap" do
+    test "a small cap reads the head of a page, the same while only its tail changes", %{
+      base: base,
+      ctx: ctx
+    } do
+      results =
+        for size <- [71_695, 71_686, 71_688],
+            do: call(%{"url" => base <> "/page/#{size}", "max_response_bytes" => 4_096}, ctx)
+
+      seen = Enum.map(results, &Map.drop(&1, ["duration_ms", "headers"]))
+      assert [result] = Enum.uniq(seen)
+      assert %{"status" => 200, "ok" => true, "truncated" => true} = result
+
+      # The character the cap split is left out, never replaced.
+      head = MockApi.page_head()
+      assert result["body_text"] == binary_part(head, 0, byte_size(head) - 3)
+      refute Map.has_key?(result, "body")
+      assert Enum.all?(results, &(byte_size(Jason.encode!(&1)) < 8 * 1024))
+    end
+
+    test "a cap outside 256 to 262144 bytes is refused before anything is sent", %{
+      base: base,
+      ctx: ctx
+    } do
+      for cap <- [255, 262_145, "4096", 4_096.0] do
+        assert_raise RuntimeError,
+                     ~r/max_response_bytes must be an integer from 256 to 262144/,
+                     fn ->
+                       HttpRequest.request(
+                         %{"url" => base <> "/echo", "max_response_bytes" => cap},
+                         ctx
+                       )
+                     end
+      end
+
+      assert MockApi.last_request() == nil
+    end
   end
 
   describe "destination policy" do

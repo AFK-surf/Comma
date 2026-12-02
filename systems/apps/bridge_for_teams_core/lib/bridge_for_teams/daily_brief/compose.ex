@@ -371,11 +371,25 @@ defmodule BridgeForTeams.DailyBrief.Compose do
     end
   end
 
-  defp me(member, people, app_id),
-    do: %{
+  defp me(member, people, app_id) do
+    aliases = member.aliases || []
+
+    %{
       "label" => People.label(people, ActorRef.member_ref(member, app_id)),
-      "names" => for(a <- member.aliases, a.kind in ["name", "handle"], do: a.term)
+      "names" => for(a <- aliases, a.kind in ["name", "handle"], do: a.term)
     }
+    |> put_if("role", Enum.find_value(aliases, &if(&1.kind == "role", do: &1.term)))
+    |> put_if("duties", non_empty_terms(aliases, "duty"))
+    |> put_if("projects", non_empty_terms(aliases, "project"))
+    |> put_if("exclusions", non_empty_terms(aliases, "exclusion"))
+  end
+
+  defp non_empty_terms(aliases, kind) do
+    case for(a <- aliases, a.kind == kind, do: a.term) do
+      [] -> nil
+      terms -> terms
+    end
+  end
 
   # People who are not members are labelled by the name their IM shows, read
   # through the Swarm whose group each ref came from. A member is named as the

@@ -16,13 +16,12 @@
 .comma-nearby__veil {
   position: absolute;
   inset: 0;
-  background: var(--color-bg-overlay);
   opacity: 0;
   transition: opacity 300ms var(--motion-easing-smooth-out);
 }
 
 .comma-nearby[data-open] .comma-nearby__veil {
-  opacity: 0.3;
+  opacity: 1;
   pointer-events: auto;
   transition-duration: 450ms;
 }

@@ -868,6 +868,54 @@ defmodule BridgeForTeams.DailyBriefDeliveryTest do
     refute Map.has_key?(run.notes, "blocks")
   end
 
+  test "a brief that went out late does not delay the next day's", ctx do
+    mine = fn at ->
+      Enum.any?(Delivery.claim_due(at, 5), fn {_, m} -> m.id == ctx.alice.id end)
+    end
+
+    # 22:30 in Shanghai on Thursday; Friday's 09:00 comes 10.5 hours later.
+    late = ~U[2026-10-22 14:30:00.000000Z]
+    assert [{_, _} | _] = claimed = Delivery.claim_due(late, 5)
+    {_, alice} = Enum.find(claimed, fn {_, m} -> m.id == ctx.alice.id end)
+
+    assert {:ok, %{status: "completed"}} =
+             Delivery.deliver(ctx.settings, alice, [now: late] ++ @opts)
+
+    refute mine.(~U[2026-10-23 00:59:00.000000Z])
+    assert mine.(~U[2026-10-23 01:00:00.000000Z])
+  end
+
+  test "a brief its Pod did not finish is claimed again that day, and once sent is not", ctx do
+    mine = fn at ->
+      Enum.find(Delivery.claim_due(at, 5), fn {_, m} -> m.id == ctx.alice.id end)
+    end
+
+    # The Pod that claimed it died: nothing was recorded.
+    assert {_, _} = mine.(@now)
+    refute mine.(DateTime.add(@now, 1_800))
+    again = DateTime.add(@now, 3_660)
+    assert {_, alice} = mine.(again)
+
+    assert {:ok, %{status: "completed"}} =
+             Delivery.deliver(ctx.settings, alice, [now: again] ++ @opts)
+
+    refute mine.(DateTime.add(again, 3_660))
+
+    # A later time set the same day does not send a second one.
+    ctx.alice |> Ecto.Changeset.change(deliver_at: ~T[15:00:00]) |> Repo.update!()
+    refute mine.(~U[2026-10-23 08:00:00.000000Z])
+  end
+
+  test "a claim another Pod took over is not delivered by the first", ctx do
+    {settings, alice} =
+      @now |> Delivery.claim_due(5) |> Enum.find(fn {_, m} -> m.id == ctx.alice.id end)
+
+    assert Delivery.renew_claim(settings, alice, @now)
+    later = DateTime.add(@now, 3_660)
+    assert Enum.any?(Delivery.claim_due(later, 5), fn {_, m} -> m.id == alice.id end)
+    refute Delivery.renew_claim(settings, alice, @now)
+  end
+
   test "only a passing failure is retried within the day", ctx do
     [{_, _} | _] = Delivery.claim_due(SystemsClock.utc_now(), 5)
 

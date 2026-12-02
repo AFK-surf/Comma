@@ -229,10 +229,34 @@ defmodule BridgeForTeams.DailyBrief.Members do
 
     with {:ok, member} <- DailyBrief.put_member(attrs) do
       if is_nil(existing) do
-        DailyBrief.put_aliases(member, Enum.map(person.names, &%{term: &1, kind: "name"}))
+        DailyBrief.put_aliases(member, initial_aliases(person))
       end
 
       {:ok, member}
+    end
+  end
+
+  defp initial_aliases(person) do
+    names =
+      person.names
+      |> List.wrap()
+      |> Enum.map(&String.trim/1)
+      |> Enum.reject(&(&1 == ""))
+      |> Enum.uniq_by(&String.downcase/1)
+
+    name_set = MapSet.new(names, &String.downcase/1)
+    name_rows = Enum.map(names, &%{term: &1, kind: "name"})
+
+    case Map.get(person, :title) do
+      title when is_binary(title) ->
+        trimmed = title |> String.trim() |> String.slice(0, 128) |> String.trim()
+
+        if trimmed != "" and not MapSet.member?(name_set, String.downcase(trimmed)),
+          do: name_rows ++ [%{term: trimmed, kind: "role"}],
+          else: name_rows
+
+      _ ->
+        name_rows
     end
   end
 

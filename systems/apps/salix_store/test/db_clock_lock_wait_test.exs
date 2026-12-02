@@ -17,7 +17,7 @@ defmodule SalixStore.DbClockLockWaitTest do
         |> Keyword.take([:hostname, :port, :username, :password, :database])
       )
 
-    on_exit(fn -> if Process.alive?(holder), do: GenServer.stop(holder) end)
+    on_exit(fn -> stop_if_alive(holder) end)
     Postgrex.query!(holder, "BEGIN", [])
     Postgrex.query!(holder, "LOCK TABLE #{@table} IN ACCESS EXCLUSIVE MODE", [])
     %{rows: [[holder_pid]]} = Postgrex.query!(holder, "SELECT pg_backend_pid()", [])
@@ -72,5 +72,11 @@ defmodule SalixStore.DbClockLockWaitTest do
       [[true]] -> :ok
       [[false]] -> await(holder_pid, condition)
     end
+  end
+
+  defp stop_if_alive(pid) when is_pid(pid) do
+    GenServer.stop(pid)
+  catch
+    :exit, _ -> :ok
   end
 end

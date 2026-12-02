@@ -5,7 +5,9 @@ defmodule SalixAgent.AsyncToolResults do
 
   @internal_operation_source "async-tool-result"
   @reader_tool "tool_call.get_result"
+  @help_tool "help"
   @notification_result_preview_chars 16_000
+  @help_result_preview_chars 64_000
   @notification_error_message_chars 4_000
   @notification_error_class_chars 256
   @result_response_max_bytes ToolResultProjection.model_envelope_max_bytes()
@@ -214,6 +216,10 @@ defmodule SalixAgent.AsyncToolResults do
       {:ok, page} -> %{"result_page" => page}
       :error -> notification_result_payload(result)
     end
+  end
+
+  def notification_result_payload(result, @help_tool) do
+    result_payload(result, 0, @help_result_preview_chars)
   end
 
   def notification_result_payload(result, _tool_name),

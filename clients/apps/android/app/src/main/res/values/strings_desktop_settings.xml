@@ -376,6 +376,7 @@
     <string name="ds_usage_available">可用额度</string>
     <string name="ds_usage_balances">额度明细</string>
     <string name="ds_usage_cycle">本周期用量</string>
+    <string name="ds_usage_end">额度结束时间</string>
     <string name="ds_usage_expire">额度到期时间</string>
     <string name="ds_usage_grant_other">额度</string>
     <string name="ds_usage_grant_pack">额度包</string>
